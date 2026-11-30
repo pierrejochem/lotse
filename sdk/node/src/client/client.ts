@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AccessToken } from "../auth/access-token.js";
-import { AuthenticationError } from "../auth/errors.js";
+import { AuthenticationError, retriableSignIn } from "../auth/errors.js";
 import { tokenLifetimeDays } from "../auth/token-lifetime.js";
 import { ScramCredential } from "../auth/scram-credential.js";
 import { type Address, addressKey, formatAddress } from "../net/address.js";
@@ -29,6 +29,7 @@ import {
   type PublishResult,
   type ResourceMetadata,
   ResourceKind,
+  type SubjectRef,
 } from "../proto/messages.js";
 import type { GroupIndex } from "../proto/frames.js";
 import type { Request } from "../proto/request.js";
@@ -36,6 +37,7 @@ import type {
   DescribeMetricsResponse,
   DescribeSessionsResponse,
   DescribeQuotasResponse,
+  DescribeLimitsResponse,
   DescribeUpgradeResponse,
   Response,
   WhoAmIResponse,
@@ -211,6 +213,8 @@ export class LotseClient {
   private readonly zoneReplica = new Map<string, number>();
   /** The metadata and coordinator groups' indexes the answers named, which a zone read asks a node to have applied. */
   private readonly indexes = new Indexes();
+  /** How long requests waited for `throttle_ms`, ms (ADR 0148). */
+  private throttled = 0;
   /** The names of the resources this client has looked up, by id, and their newest ids by name. */
   private readonly names = new Map<bigint, string>();
   private readonly idsByName = new Map<string, bigint>();
@@ -237,7 +241,13 @@ export class LotseClient {
   constructor(options: ClientOptions) {
     this.cfg = resolveClientOptions(options);
     // Every answer's applied indexes raise this client's, before the answer reaches its caller.
-    this.pool = new ConnectionPool({ ...this.cfg.connection, onApplied: (applied) => this.indexes.raise(applied) });
+    this.pool = new ConnectionPool({
+      ...this.cfg.connection,
+      onApplied: (applied) => this.indexes.raise(applied),
+      onThrottled: (ms) => {
+        this.throttled += ms;
+      },
+    });
     if (this.cfg.renewCertificate !== null) {
       void this.keepRenewed(this.cfg.renewCertificate.certPemFile, this.cfg.renewCertificate.keyPemFile);
     }
@@ -2262,6 +2272,58 @@ export class LotseClient {
   }
 
   /**
+   * Sets a byte rate on each node (ADR 0148), in and out in bytes per second, `null` for no limit that way; both `null`
+   * removes it. With no `subject` it is the tenant's own, which needs the cluster-admin role; with one, a user's or
+   * identity provider group's traffic in the tenant (each member of a group on their own), which an admin of the whole
+   * tenant may set too, unless a cluster admin set it.
+   */
+  async alterRate(
+    tenant: string,
+    subject: SubjectRef | null,
+    inBps: bigint | number | null,
+    outBps: bigint | number | null,
+    options: CallOptions = {},
+  ): Promise<void> {
+    this.checkOpen();
+    const big = (v: bigint | number | null): bigint | null => (v === null ? null : BigInt(v));
+    const req = { type: "AlterRate" as const, tenant, subject, inBps: big(inBps), outBps: big(outBps) };
+    return this.adminChange(req, options.signal);
+  }
+
+  /**
+   * Sets or removes (`null`) how many connections a user, each member of an identity provider group, or with no
+   * `subject` every principal by default, may hold open on one node (ADR 0148). Needs the cluster-admin role.
+   */
+  async alterConnectionLimit(subject: SubjectRef | null, max: number | null, options: CallOptions = {}): Promise<void> {
+    this.checkOpen();
+    return this.adminChange({ type: "AlterConnectionLimit", subject, max }, options.signal);
+  }
+
+  /**
+   * The rates of `tenant`, or of every tenant the caller may see with `null`, and the connection limits that concern
+   * the caller (every one for a cluster admin or viewer), as a node applied them (ADR 0148).
+   */
+  async describeLimits(tenant: string | null = null, options: CallOptions = {}): Promise<DescribeLimitsResponse> {
+    this.checkOpen();
+    return this.retrying(
+      async () => {
+        const r = await this.callAdmin({ type: "DescribeLimits", tenant });
+        if (r.type !== "DescribeLimits") {
+          throw Attempt.retry(`unexpected response ${r.type}`);
+        }
+        this.adminAnswer(r.error, r.leaderHint, null, false);
+        return r;
+      },
+      options.signal,
+    );
+  }
+
+  /** How long this client's requests have waited because nodes asked it to slow down (`throttle_ms`, ADR 0148), ms. */
+  throttledMsTotal(): number {
+    return this.throttled;
+  }
+
+  /**
    * The storage limits and usage of `tenant`, or of every tenant the caller may see with `null` (ADR 0147), from the
    * metadata leader, which counts the usage.
    */
@@ -2630,6 +2692,10 @@ export class LotseClient {
     } catch (e) {
       if (e instanceof InsecureTransportError) {
         throw e;
+      }
+      // Over the principal's connection limit (ADR 0148): tried again like a request that was not sent.
+      if (e instanceof AuthenticationError && retriableSignIn(e)) {
+        throw CallFailure.notSent(e.message);
       }
       if (e instanceof AuthenticationError) {
         const f = CallFailure.denied(e.message);
