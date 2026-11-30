@@ -1133,3 +1133,26 @@ fn drop_head_takes_the_oldest_waiting_messages_until_the_queue_fits() {
     let bytes = LengthLimit { max_messages: 0, max_bytes: 4, overflow: Overflow::DropHead };
     assert_eq!(l.heads(&q, Some(&d), bytes, 6, &BTreeSet::new(), 100), vec![1]);
 }
+
+/// A subscription whose connection is paused for its byte rate (ADR 0148)
+/// gets nothing new and keeps its credit; another one gets the messages;
+/// once unpaused it is served again.
+#[test]
+fn a_paused_subscription_gets_nothing_and_keeps_its_credit() {
+    let q = queue(4);
+    let mut d = Dispatcher::new(&q);
+    d.subscribe(1, 1, 0, 10, 1 << 20);
+    d.set_paused([1].into_iter().collect());
+    assert_eq!(d.open_credit(), 0, "no open credit while paused");
+    let c = d.candidates(&q, 4, 10, &Default::default());
+    assert!(d.assign(&q, &c, 100, at(0)).is_empty(), "nothing for a paused subscription");
+    d.subscribe(2, 2, 0, 1, 1 << 20);
+    let c = d.candidates(&q, 4, d.open_credit() as usize, &Default::default());
+    let got = d.assign(&q, &c, 100, at(0));
+    assert_eq!(got.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![2], "the other one is served");
+    d.set_paused(Default::default());
+    assert_eq!(d.open_credit(), 10, "its credit is intact");
+    let c = d.candidates(&q, 4, d.open_credit() as usize, &Default::default());
+    let got = d.assign(&q, &c, 100, at(1));
+    assert_eq!(got.iter().map(|(s, d)| (*s, d.len())).collect::<Vec<_>>(), vec![(1, 3)]);
+}

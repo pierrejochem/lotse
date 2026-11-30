@@ -858,7 +858,7 @@ impl Clients {
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
             Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
-            Request::Subscribe(req) => self.subscribe(outbox, id, req, view, groups),
+            Request::Subscribe(req) => self.subscribe(outbox, id, req, &principal, view, groups),
             Request::Credit(req) => self.credit(&outbox, req),
             Request::Ack(req) => self.ack(outbox, id, req, view, groups),
             Request::Nack(req) => self.nack(outbox, id, req, view, groups),

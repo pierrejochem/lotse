@@ -270,3 +270,96 @@ fn a_publish_to_two_queues_is_charged_once() {
         );
     });
 }
+
+fn subscribe(credit_msgs: u32) -> Request {
+    Request::Subscribe(lotse_proto::SubscribeRequest {
+        queue_id: 7,
+        consumer_tag: "w".into(),
+        credit_msgs,
+        credit_bytes: 1 << 24,
+        exclusive: false,
+        notify_active: false,
+        resume: None,
+        held: None,
+    })
+}
+
+/// The offsets pushed so far.
+fn pushed(outbox: &Outbox) -> Vec<u64> {
+    let (_, pushes) = drain(outbox, ApiKey::SUBSCRIBE);
+    pushes.iter().flat_map(|p| p.deliveries.iter().map(|d| d.offset)).collect()
+}
+
+#[test]
+fn deliveries_over_the_out_rate_pause_and_resume() {
+    Sim::new(6).run(|rt| async move {
+        let mut groups = queue_group(&rt).await;
+        let bench = Bench::new();
+        let limits = limits(&[(None, None, Some(1_000))]);
+        let (outbox, mut clients) = (Arc::new(Outbox::default()), Clients::default());
+        let big = "x".repeat(BIG);
+        let view = bench.view(&rt, &limits);
+        for _ in 0..3 {
+            clients
+                .handle(ask(&outbox, ApiKey::PRODUCE, produce_request(&big), user("ada")), &view, &mut groups)
+                .await
+                .unwrap();
+            rounds(&mut clients, &view, &mut groups).await;
+            produced(&outbox);
+        }
+        clients.handle(ask(&outbox, ApiKey::SUBSCRIBE, subscribe(100), user("ada")), &view, &mut groups).await.unwrap();
+        rounds(&mut clients, &view, &mut groups).await;
+        let mut got = pushed(&outbox);
+        assert!(!got.is_empty(), "the first round goes out");
+        assert!(outbox.pauses().paused(Dir::Out, rt.now()), "and pauses the connection");
+        for _ in 0..2 {
+            clients
+                .handle(ask(&outbox, ApiKey::PRODUCE, produce_request(&big), user("ada")), &view, &mut groups)
+                .await
+                .unwrap();
+            rounds(&mut clients, &view, &mut groups).await;
+            let (_, pushes) = drain(&outbox, ApiKey::PRODUCE);
+            assert!(pushes.is_empty(), "nothing new while paused: {pushes:?}");
+        }
+        rt.sleep(Duration::from_millis(u64::from(crate::throttle::MAX_THROTTLE_MS) + 1)).await;
+        for _ in 0..10 {
+            let later = bench.view(&rt, &limits);
+            rounds(&mut clients, &later, &mut groups).await;
+            got.extend(pushed(&outbox));
+            rt.sleep(Duration::from_millis(u64::from(crate::throttle::MAX_THROTTLE_MS) + 1)).await;
+        }
+        let mut unique = got.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), got.len(), "none twice: {got:?}");
+        assert_eq!(got.len(), 5, "all of them, in the end: {got:?}");
+    });
+}
+
+#[test]
+fn an_in_pause_lets_deliveries_and_acks_through() {
+    Sim::new(7).run(|rt| async move {
+        let mut groups = queue_group(&rt).await;
+        let bench = Bench::new();
+        let limits = limits(&[(None, Some(1_000), None)]);
+        let view = bench.view(&rt, &limits);
+        let (outbox, mut clients) = (Arc::new(Outbox::default()), Clients::default());
+        let big = "x".repeat(BIG);
+        clients
+            .handle(ask(&outbox, ApiKey::PRODUCE, produce_request(&big), user("ada")), &view, &mut groups)
+            .await
+            .unwrap();
+        rounds(&mut clients, &view, &mut groups).await;
+        assert!(produced(&outbox)[0].0 > 0);
+        assert!(outbox.pauses().paused(Dir::In, rt.now()), "the producer is slowed");
+        clients.handle(ask(&outbox, ApiKey::SUBSCRIBE, subscribe(10), user("ada")), &view, &mut groups).await.unwrap();
+        rounds(&mut clients, &view, &mut groups).await;
+        let got = pushed(&outbox);
+        assert_eq!(got.len(), 1, "the same connection still receives: {got:?}");
+        let ack = Request::Ack(lotse_proto::AckRequest::plain(7, vec![(got[0], got[0] + 1)]));
+        clients.handle(ask(&outbox, ApiKey::ACK, ack, user("ada")), &view, &mut groups).await.unwrap();
+        rounds(&mut clients, &view, &mut groups).await;
+        let (r, _) = drain(&outbox, ApiKey::ACK);
+        assert!(matches!(&r[..], [Response::Outcome(o)] if o.error == ErrorCode::NONE), "and acks: {r:?}");
+    });
+}
