@@ -278,20 +278,24 @@ impl Throttles {
 }
 
 /// New connections per second from one address (ADR 0148): a connection
-/// over the rate waits for the next second.
+/// over the rate waits for the next second, as many from one host at a
+/// time as the rate; the rest close at once, so a storm does not hold
+/// sockets open.
 #[derive(Debug)]
 pub(crate) struct AddressRate {
     per_s: u32,
     /// The second counted and how many connections each host made in it.
     second: u64,
     counts: BTreeMap<String, u32>,
+    /// How many connections of each host wait for their turn.
+    waiting: BTreeMap<String, u32>,
 }
 
 impl AddressRate {
     /// At most `per_s` new connections per second from one host; 0 is no
     /// limit.
     pub(crate) fn new(per_s: u32) -> AddressRate {
-        AddressRate { per_s, second: 0, counts: BTreeMap::new() }
+        AddressRate { per_s, second: 0, counts: BTreeMap::new(), waiting: BTreeMap::new() }
     }
 
     /// How long a connection from `peer` (`host:port`) that came at
@@ -311,6 +315,29 @@ impl AddressRate {
             return 0;
         }
         (second + 1) * 1_000 - now_ms
+    }
+
+    /// Whether a connection from `peer` that must wait may: no more of a
+    /// host's connections wait at a time than its rate admits in a
+    /// second. One that may is counted until [`AddressRate::done_waiting`].
+    pub(crate) fn may_wait(&mut self, peer: &str) -> bool {
+        let n = self.waiting.entry(host(peer).to_string()).or_default();
+        if *n >= self.per_s {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+
+    /// A connection from `peer` that waited is served or closed.
+    pub(crate) fn done_waiting(&mut self, peer: &str) {
+        let h = host(peer);
+        if let Some(n) = self.waiting.get_mut(h) {
+            *n -= 1;
+            if *n == 0 {
+                self.waiting.remove(h);
+            }
+        }
     }
 
     /// How many hosts are counted now.

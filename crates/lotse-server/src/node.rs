@@ -2070,8 +2070,19 @@ async fn accept_clients<R: Runtime>(
             // their own task so others are not held up; one still over the
             // rate after the longest throttle closes (ADR 0148).
             let came = rt2.now();
+            let mut queued = false;
             let served = loop {
-                let wait = rate.lock().expect("rate lock").wait_ms(&peer, crate::throttle::millis(rt2.now()));
+                let wait = {
+                    let mut rate = rate.lock().expect("rate lock");
+                    let wait = rate.wait_ms(&peer, crate::throttle::millis(rt2.now()));
+                    // Beyond as many waiting as the rate admits, a storm's
+                    // connections close at once.
+                    if wait > 0 && !queued && !rate.may_wait(&peer) {
+                        break false;
+                    }
+                    queued |= wait > 0;
+                    wait
+                };
                 if wait == 0 {
                     break true;
                 }
@@ -2083,6 +2094,9 @@ async fn accept_clients<R: Runtime>(
                     break false;
                 }
             };
+            if queued {
+                rate.lock().expect("rate lock").done_waiting(&peer);
+            }
             if served {
                 crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
             } else if !stop.is_set() {

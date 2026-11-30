@@ -166,6 +166,16 @@ mod addresses {
     }
 
     #[test]
+    fn as_many_wait_per_host_as_its_rate() {
+        let mut r = AddressRate::new(2);
+        assert!(r.may_wait("10.0.0.1:1") && r.may_wait("10.0.0.1:2"));
+        assert!(!r.may_wait("10.0.0.1:3"), "a third closes at once");
+        assert!(r.may_wait("10.0.0.2:1"), "another host waits on its own");
+        r.done_waiting("10.0.0.1:1");
+        assert!(r.may_wait("10.0.0.1:4"), "a place came free");
+    }
+
+    #[test]
     fn ipv6_addresses_lose_only_their_port() {
         let mut r = AddressRate::new(1);
         assert_eq!(r.wait_ms("[::1]:5000", 0), 0);
