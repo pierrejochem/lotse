@@ -135,6 +135,8 @@ pub struct NodeConfig {
     /// before it makes the next one wait (ADR 0148); 0 is no limit.
     /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
     pub connections_per_ip_per_s: u32,
+    /// The audit log (ADR 0149): its group and retention.
+    pub audit: AuditConfig,
     /// This node's release and the cluster versions it runs with (ADR
     /// 0127); the build's own by default. Simulations give nodes others.
     pub versions: crate::version::Versions,
@@ -202,6 +204,28 @@ pub const DEFAULT_QUOTA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// default (ADR 0148): enough for any ordinary client, not for a reconnect
 /// storm.
 pub const DEFAULT_CONNECTIONS_PER_IP_PER_S: u32 = 100;
+
+/// How long the audit log keeps its records by default: a year.
+pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 365 * 24 * 3_600_000;
+
+/// The audit log (ADR 0149): a group configured on every node, like the
+/// coordinator group, kept by age and size from the cluster file only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditConfig {
+    /// The audit group, one of `groups`; `None`: no audit log.
+    pub group: Option<GroupId>,
+    /// Records are kept this many ms.
+    pub retention_ms: u64,
+    /// The log keeps at least this many bytes before old records go;
+    /// `None`: no limit by size.
+    pub retention_bytes: Option<u64>,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        AuditConfig { group: None, retention_ms: DEFAULT_AUDIT_RETENTION_MS, retention_bytes: None }
+    }
+}
 
 /// What a compaction sweep's map may take unless the node says otherwise:
 /// 64 MiB, about 1.4 million keys.
@@ -272,7 +296,7 @@ const MEMBERSHIP_EVERY_TICKS: u32 = 20;
 /// The groups whose membership follows the metadata group (ADR 0048): the
 /// metadata and coordinator groups, and every runtime group.
 fn core_groups(cfg: &NodeConfig) -> Vec<GroupId> {
-    cfg.metadata.into_iter().chain(cfg.coordinator).collect()
+    cfg.metadata.into_iter().chain(cfg.coordinator).chain(cfg.audit.group).collect()
 }
 
 /// What the membership passes remember between rounds.
@@ -719,6 +743,8 @@ const REPORT_AGAIN: Duration = Duration::from_secs(1);
 fn retention_of(cfg: &NodeConfig, g: GroupId, queue: bool) -> Retention {
     if cfg.metadata == Some(g) || cfg.coordinator == Some(g) {
         Retention::State
+    } else if cfg.audit.group == Some(g) {
+        Retention::Stream { ms: Some(cfg.audit.retention_ms), bytes: cfg.audit.retention_bytes, compact: None }
     } else if queue {
         Retention::Queue
     } else {

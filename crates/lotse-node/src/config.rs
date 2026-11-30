@@ -13,6 +13,8 @@ use serde::Deserialize;
 pub const METADATA_GROUP: u64 = 1;
 /// The coordinator group (producer ids, transactions, consumer groups).
 pub const COORDINATOR_GROUP: u64 = 2;
+/// The audit group (ADR 0149).
+pub const AUDIT_GROUP: u64 = 3;
 
 /// What is wrong with a cluster file.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +69,9 @@ pub struct ClusterFile {
     /// What each node allows its clients (ADR 0148).
     #[serde(default)]
     pub limits: LimitsSection,
+    /// How long the audit log keeps its records (ADR 0149).
+    #[serde(default)]
+    pub audit: AuditSection,
     /// How clients authenticate.
     #[serde(default)]
     pub auth: Auth,
@@ -244,6 +249,20 @@ pub struct LimitsSection {
     /// one waits (default 100, 0 for no limit, at most 100,000).
     #[serde(default)]
     pub connections_per_ip_per_s: Option<u32>,
+}
+
+/// How long the audit log keeps its records (ADR 0149). Only here: no
+/// request changes it, so shortening it needs every node's configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditSection {
+    /// Days records are kept (default 365, at least 1).
+    #[serde(default)]
+    pub retention_days: Option<u64>,
+    /// Bytes the log keeps at least before old records go (default: no
+    /// limit by size).
+    #[serde(default)]
+    pub retention_bytes: Option<u64>,
 }
 
 /// How much free space nodes keep on their data volume (ADR 0122).
@@ -480,6 +499,11 @@ impl ClusterFile {
         {
             return invalid(format!("disk.check_interval_ms is {ms}: give 10 to 60000 (10 ms to a minute)"));
         }
+        if let Some(d) = self.audit.retention_days
+            && !(1..=36_500).contains(&d)
+        {
+            return invalid(format!("audit.retention_days is {d}: give 1 to 36500 (a day to a hundred years)"));
+        }
         if let Some(n) = self.limits.connections_per_ip_per_s
             && n > 100_000
         {
@@ -593,7 +617,7 @@ impl ClusterFile {
             id,
             listen: me.peer_bind.clone().unwrap_or_else(|| me.peer.clone()),
             peers,
-            groups: vec![METADATA_GROUP, COORDINATOR_GROUP],
+            groups: vec![METADATA_GROUP, COORDINATOR_GROUP, AUDIT_GROUP],
             tick: Duration::from_millis(self.cluster.tick_ms),
             election_timeout: Duration::from_millis(self.cluster.election_timeout_ms()),
             heartbeat_interval: Duration::from_millis(self.cluster.heartbeat_ms()),
@@ -641,6 +665,14 @@ impl ClusterFile {
                 .limits
                 .connections_per_ip_per_s
                 .unwrap_or(lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S),
+            audit: lotse_server::AuditConfig {
+                group: Some(AUDIT_GROUP),
+                retention_ms: self
+                    .audit
+                    .retention_days
+                    .map_or(lotse_server::DEFAULT_AUDIT_RETENTION_MS, |d| d * 24 * 3_600_000),
+                retention_bytes: self.audit.retention_bytes,
+            },
             versions: lotse_server::version::Versions::default(),
             auth,
             retention: lotse_server::RetentionConfig {
