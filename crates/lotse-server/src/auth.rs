@@ -241,6 +241,9 @@ pub(crate) struct Auth<R> {
     /// Connection limits as the metadata group last applied them
     /// (ADR 0148).
     limits: Mutex<crate::throttle::Limits>,
+    /// Connections this node refused for their principal or address
+    /// (ADR 0148).
+    pub(crate) refusals: crate::throttle::Refusals,
     /// Certificates the renewal CA issued and the principal each names, as
     /// the metadata group last applied them (ADR 0123). A change wakes the
     /// revocations' signal: a replaced one ends its connections.
@@ -362,6 +365,7 @@ impl<R: Clock + Http + Clone> Auth<R> {
             seen: Mutex::new(BTreeMap::new()),
             sessions: OpenSessions::new(),
             limits: Mutex::new(crate::throttle::Limits::NONE),
+            refusals: crate::throttle::Refusals::new(),
             renewed: Mutex::new(BTreeMap::new()),
             tokens: Mutex::new(BTreeMap::new()),
             token_sign_ins: TokenSignIns::new(),

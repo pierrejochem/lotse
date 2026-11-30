@@ -1597,6 +1597,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 host,
                 sessions: &auth.sessions,
                 token_sign_ins: &auth.token_sign_ins,
+                refusals: &auth.refusals,
                 disk: disk.metrics(),
                 disk_low: &disk_low,
                 quotas_full: &quotas_full,
@@ -2084,6 +2085,8 @@ async fn accept_clients<R: Runtime>(
             };
             if served {
                 crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+            } else if !stop.is_set() {
+                auth.refusals.address();
             }
             net.connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let mut n = live.0.lock().expect("live lock");

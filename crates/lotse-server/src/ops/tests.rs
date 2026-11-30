@@ -245,3 +245,39 @@ fn quota_metrics_render() {
     assert!(text.contains("lotse_quota_full{node=\"3\""), "every node reports the limits it applied");
     assert!(!text.lines().any(|l| l.starts_with("lotse_quota_used_bytes{")), "only the metadata leader counts usage");
 }
+
+#[test]
+fn throttling_metrics_render() {
+    let obs = Observation {
+        node_id: 2,
+        rate_limits: vec![
+            RateLimitGauge { tenant: "shop".into(), subject: String::new(), direction: "in", bps: 1_000 },
+            RateLimitGauge { tenant: "shop".into(), subject: "group:ops".into(), direction: "out", bps: 50 },
+        ],
+        rates: vec![
+            RateGauge { tenant: "shop".into(), user: String::new(), direction: "in", bps: 1_500 },
+            RateGauge { tenant: "shop".into(), user: "ada".into(), direction: "out", bps: 70 },
+        ],
+        throttle_ms: vec![ThrottleCount { tenant: "shop".into(), direction: "in", ms: 2_074 }],
+        connection_limits: vec![(String::new(), 100), ("user:ada".into(), 2)],
+        connections_refused_principal: 3,
+        connections_refused_address: 1,
+        ..Observation::default()
+    };
+    let text = render(&obs);
+    for line in [
+        "# TYPE lotse_rate_limit_bytes_per_second gauge",
+        "lotse_rate_limit_bytes_per_second{node=\"2\",tenant=\"shop\",subject=\"\",direction=\"in\"} 1000",
+        "lotse_rate_limit_bytes_per_second{node=\"2\",tenant=\"shop\",subject=\"group:ops\",direction=\"out\"} 50",
+        "lotse_rate_bytes_per_second{node=\"2\",tenant=\"shop\",user=\"\",direction=\"in\"} 1500",
+        "lotse_rate_bytes_per_second{node=\"2\",tenant=\"shop\",user=\"ada\",direction=\"out\"} 70",
+        "# TYPE lotse_throttle_ms counter",
+        "lotse_throttle_ms_total{node=\"2\",tenant=\"shop\",direction=\"in\"} 2074",
+        "lotse_connection_limit{node=\"2\",subject=\"\"} 100",
+        "lotse_connection_limit{node=\"2\",subject=\"user:ada\"} 2",
+        "lotse_connections_refused_total{node=\"2\",reason=\"principal\"} 3",
+        "lotse_connections_refused_total{node=\"2\",reason=\"address\"} 1",
+    ] {
+        assert!(text.lines().any(|l| l == line), "missing {line:?} in:\n{text}");
+    }
+}

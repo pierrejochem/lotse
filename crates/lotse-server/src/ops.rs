@@ -130,6 +130,56 @@ pub struct Observation {
     /// and every tenant (its own limit or not, prefix empty); `None`
     /// elsewhere and before the first count.
     pub quota_usage: Option<Vec<QuotaUsage>>,
+    /// Byte rates as this node has applied them (ADR 0148).
+    pub rate_limits: Vec<RateLimitGauge>,
+    /// What this node measured for each bucket with a rate.
+    pub rates: Vec<RateGauge>,
+    /// Throttle time this node gave out, per tenant and direction.
+    pub throttle_ms: Vec<ThrottleCount>,
+    /// Connection limits as this node has applied them: subject
+    /// (`user:<name>`, `group:<name>`, empty for the default) and limit.
+    pub connection_limits: Vec<(String, u32)>,
+    /// Sign-ins this node refused for a principal's connection limit.
+    pub connections_refused_principal: u64,
+    /// Connections this node closed for their address's rate.
+    pub connections_refused_address: u64,
+}
+
+/// One byte rate on `/metrics` (ADR 0148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitGauge {
+    /// The tenant.
+    pub tenant: String,
+    /// `user:<name>` or `group:<name>`; empty for the tenant's own rate.
+    pub subject: String,
+    /// `in` or `out`.
+    pub direction: &'static str,
+    /// Bytes per second.
+    pub bps: u64,
+}
+
+/// A measured rate on `/metrics` (ADR 0148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateGauge {
+    /// The tenant.
+    pub tenant: String,
+    /// The user whose traffic it is; empty for the tenant's.
+    pub user: String,
+    /// `in` or `out`.
+    pub direction: &'static str,
+    /// Bytes per second over the window.
+    pub bps: u64,
+}
+
+/// Throttle time given out on `/metrics` (ADR 0148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThrottleCount {
+    /// The tenant charged.
+    pub tenant: String,
+    /// `in` or `out`.
+    pub direction: &'static str,
+    /// Milliseconds asked of clients in all.
+    pub ms: u64,
 }
 
 /// One storage limit on `/metrics` (ADR 0147).
@@ -266,6 +316,59 @@ pub fn render(obs: &Observation) -> String {
     );
     for u in obs.quota_usage.iter().flatten() {
         out.sample("lotse_quota_used_bytes", &quota(&u.tenant, &u.prefix), u.used_bytes);
+    }
+    out.family(
+        "lotse_rate_limit_bytes_per_second",
+        "gauge",
+        "Byte rates on each node, as this node has applied them.",
+        "bytes_per_second",
+    );
+    for r in &obs.rate_limits {
+        let labels = [
+            ("node", obs.node_id.to_string()),
+            ("tenant", r.tenant.clone()),
+            ("subject", r.subject.clone()),
+            ("direction", r.direction.to_string()),
+        ];
+        out.sample("lotse_rate_limit_bytes_per_second", &labels, r.bps);
+    }
+    out.family(
+        "lotse_rate_bytes_per_second",
+        "gauge",
+        "Bytes per second this node measured for each tenant and user with a rate.",
+        "bytes_per_second",
+    );
+    for r in &obs.rates {
+        let labels = [
+            ("node", obs.node_id.to_string()),
+            ("tenant", r.tenant.clone()),
+            ("user", r.user.clone()),
+            ("direction", r.direction.to_string()),
+        ];
+        out.sample("lotse_rate_bytes_per_second", &labels, r.bps);
+    }
+    out.family("lotse_throttle_ms", "counter", "Throttle time this node asked of clients, per tenant charged.", "");
+    for t in &obs.throttle_ms {
+        let labels =
+            [("node", obs.node_id.to_string()), ("tenant", t.tenant.clone()), ("direction", t.direction.into())];
+        out.sample("lotse_throttle_ms_total", &labels, t.ms);
+    }
+    out.family("lotse_connection_limit", "gauge", "Open connections a principal may hold on each node.", "");
+    for (subject, max) in &obs.connection_limits {
+        out.sample(
+            "lotse_connection_limit",
+            &[("node", obs.node_id.to_string()), ("subject", subject.clone())],
+            u64::from(*max),
+        );
+    }
+    out.family("lotse_connections_refused", "counter", "Connections this node refused, by reason.", "");
+    for (reason, n) in [("principal", obs.connections_refused_principal), ("address", obs.connections_refused_address)]
+    {
+        out.sample(
+            "lotse_connections_refused_total",
+            &[("node", obs.node_id.to_string()), ("reason", reason.into())],
+            n,
+        );
     }
     out.family("lotse_token_sign_ins", "counter", "Sign-ins with an access token on this node, by result.", "");
     for (result, n) in [("ok", obs.token_sign_ins_ok), ("failed", obs.token_sign_ins_failed)] {

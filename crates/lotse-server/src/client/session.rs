@@ -139,6 +139,9 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         // A certificate names its principal at once: counted before this
         // connection is (slots start at 1).
         session.over_limit = session.principal.as_ref().is_some_and(|p| session.auth.at_connection_limit(p, 0));
+        if session.over_limit {
+            session.auth.refusals.principal();
+        }
         session.slot = session.auth.sessions.open(session.open());
         session
     }
@@ -365,6 +368,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         self.sasl_name = Some(name);
         self.since_ms = since_ms;
         if self.auth.at_connection_limit(&principal, self.slot) {
+            self.auth.refusals.principal();
             return Step {
                 response: answer(
                     ErrorCode::CONNECTION_LIMIT,

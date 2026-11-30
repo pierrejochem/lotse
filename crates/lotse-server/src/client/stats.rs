@@ -57,6 +57,8 @@ pub(crate) struct NodeView<'a> {
     pub(crate) sessions: &'a crate::auth::OpenSessions,
     /// Its token sign-ins so far (ADR 0133).
     pub(crate) token_sign_ins: &'a crate::auth::TokenSignIns,
+    /// Connections it refused (ADR 0148).
+    pub(crate) refusals: &'a crate::throttle::Refusals,
     /// Its free disk limit and whether it is below it (ADR 0122); `None`
     /// until the host was read.
     pub(crate) disk: Option<lotse_proto::DiskMetrics>,
@@ -84,6 +86,8 @@ static NO_SESSIONS: crate::auth::OpenSessions = crate::auth::OpenSessions::new()
 
 static NO_SIGN_INS: crate::auth::TokenSignIns = crate::auth::TokenSignIns::new();
 
+static NO_REFUSALS: crate::throttle::Refusals = crate::throttle::Refusals::new();
+
 static NO_NET: NetStats = NetStats {
     client_in: AtomicU64::new(0),
     client_out: AtomicU64::new(0),
@@ -101,6 +105,7 @@ impl Default for NodeView<'_> {
             host: HostStats::default(),
             sessions: &NO_SESSIONS,
             token_sign_ins: &NO_SIGN_INS,
+            refusals: &NO_REFUSALS,
             disk: None,
             disk_low: &NO_LOW,
             quotas_full: &NO_FULL_QUOTAS,
@@ -393,7 +398,40 @@ impl Clients {
             metadata.map(|state| state.cert_requests.values().filter(|r| r.pending(view.unix_ms)).count() as u64);
         let tokens = metadata.map(|state| state.live_tokens(view.unix_ms) as u64);
         let (token_sign_ins_ok, token_sign_ins_failed) = view.node.token_sign_ins.get();
+        let (rates, throttle_ms) = self.throttles.observe(crate::throttle::millis(view.now));
+        let (connections_refused_principal, connections_refused_address) = view.node.refusals.get();
+        let rate_limits = metadata
+            .map(|state| {
+                let mut all = Vec::new();
+                for ((tenant, subject), r) in &state.rates {
+                    let dirs = [(crate::throttle::Dir::In, r.in_bps), (crate::throttle::Dir::Out, r.out_bps)];
+                    for (dir, bps) in dirs {
+                        if let Some(bps) = bps {
+                            all.push(crate::ops::RateLimitGauge {
+                                tenant: tenant.clone(),
+                                subject: crate::throttle::subject_label(subject.as_ref()),
+                                direction: dir.name(),
+                                bps,
+                            });
+                        }
+                    }
+                }
+                all
+            })
+            .unwrap_or_default();
+        let connection_limits = metadata
+            .map(|state| {
+                let l = state.connection_limits.iter();
+                l.map(|(s, max)| (crate::throttle::subject_label(s.as_ref()), *max)).collect()
+            })
+            .unwrap_or_default();
         crate::ops::Observation {
+            rate_limits,
+            rates,
+            throttle_ms,
+            connection_limits,
+            connections_refused_principal,
+            connections_refused_address,
             node_id: view.node.id,
             metrics: self.metrics(view, groups),
             resources,

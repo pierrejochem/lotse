@@ -100,6 +100,55 @@ pub(crate) enum Dir {
     Out,
 }
 
+impl Dir {
+    /// `in` or `out`, as metrics name it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Dir::In => "in",
+            Dir::Out => "out",
+        }
+    }
+}
+
+/// How a subject is named on `/metrics`.
+pub(crate) fn subject_label(subject: Option<&Subject>) -> String {
+    match subject {
+        None => String::new(),
+        Some(Subject::User(n)) => format!("user:{n}"),
+        Some(Subject::Group(n)) => format!("group:{n}"),
+    }
+}
+
+/// Connections a node refused (ADR 0148), for `/metrics`.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    principal: std::sync::atomic::AtomicU64,
+    address: std::sync::atomic::AtomicU64,
+}
+
+impl Refusals {
+    /// None yet, usable in a `static`.
+    pub(crate) const fn new() -> Refusals {
+        Refusals { principal: std::sync::atomic::AtomicU64::new(0), address: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// Counts a sign-in refused for its principal's connection limit.
+    pub(crate) fn principal(&self) {
+        self.principal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Counts a connection closed for its address's rate.
+    pub(crate) fn address(&self) {
+        self.address.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Both counts.
+    pub(crate) fn get(&self) -> (u64, u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        (self.principal.load(o), self.address.load(o))
+    }
+}
+
 /// The limits of the metadata state a node applies (ADR 0148), as of its
 /// applied view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,6 +202,9 @@ type Bucket = (String, Option<String>, Dir);
 #[derive(Debug, Default)]
 pub(crate) struct Throttles {
     meters: BTreeMap<Bucket, Meter>,
+    /// Throttle time asked of clients, ms, per tenant charged and
+    /// direction, for `/metrics`.
+    given: BTreeMap<(String, Dir), u64>,
 }
 
 impl Throttles {
@@ -184,7 +236,37 @@ impl Throttles {
             }
         }
         self.meters.retain(|_, m| !m.idle(now_ms));
+        if delay > 0 {
+            for (tenant, _) in charges {
+                *self.given.entry((tenant.clone(), dir)).or_default() += u64::from(delay);
+            }
+        }
         delay
+    }
+
+    /// What `/metrics` shows: each metered bucket's rate at `now_ms`, and
+    /// the throttle time given out so far.
+    pub(crate) fn observe(&self, now_ms: u64) -> (Vec<crate::ops::RateGauge>, Vec<crate::ops::ThrottleCount>) {
+        let rates = self
+            .meters
+            .iter()
+            .map(|((tenant, user, dir), m)| crate::ops::RateGauge {
+                tenant: tenant.clone(),
+                user: user.clone().unwrap_or_default(),
+                direction: dir.name(),
+                bps: m.rate(now_ms),
+            })
+            .collect();
+        let given = self
+            .given
+            .iter()
+            .map(|((tenant, dir), ms)| crate::ops::ThrottleCount {
+                tenant: tenant.clone(),
+                direction: dir.name(),
+                ms: *ms,
+            })
+            .collect();
+        (rates, given)
     }
 
     /// The bytes a bucket counted within its window.

@@ -363,3 +363,23 @@ fn an_in_pause_lets_deliveries_and_acks_through() {
         assert!(matches!(&r[..], [Response::Outcome(o)] if o.error == ErrorCode::NONE), "and acks: {r:?}");
     });
 }
+
+#[test]
+fn throttling_shows_on_the_observation() {
+    Sim::new(8).run(|rt| async move {
+        let mut groups = queue_group(&rt).await;
+        let bench = Bench::new();
+        let limits = limits(&[(None, Some(1_000), None)]);
+        let view = bench.view(&rt, &limits);
+        let (outbox, mut clients) = (Arc::new(Outbox::default()), Clients::default());
+        let big = "x".repeat(BIG);
+        clients.handle(ask(&outbox, ApiKey::PRODUCE, produce_request(&big), user("ada")), &view, &mut groups).await.unwrap();
+        rounds(&mut clients, &view, &mut groups).await;
+        let delay = produced(&outbox)[0].0;
+        let obs = clients.observe(&view, &groups);
+        let tenant = lotse_proto::DEFAULT_TENANT;
+        assert_eq!(obs.throttle_ms.len(), 1);
+        assert_eq!((obs.throttle_ms[0].tenant.as_str(), obs.throttle_ms[0].ms), (tenant, u64::from(delay)));
+        assert!(obs.rates.iter().any(|r| r.tenant == tenant && r.direction == "in" && r.bps > 1_000), "{:?}", obs.rates);
+    });
+}
