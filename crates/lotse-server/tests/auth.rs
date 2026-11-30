@@ -2102,3 +2102,95 @@ fn a_client_signs_in_with_a_token_it_created() {
         });
     });
 }
+
+/// A user at their open-connection limit (ADR 0148) is refused at sign-in
+/// with CONNECTION_LIMIT and the connection closes; once one of theirs
+/// closes, they sign in again at once. Another user is not held back.
+#[test]
+fn a_user_at_their_connection_limit_signs_in_again_once_one_closes() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            admin.set_user_password("alice", "alice-pw").await.expect("creates alice");
+            admin.set_user_password("bob", "bob-pw").await.expect("creates bob");
+            let alice = lotse_auth::roles::Subject::User("alice".into());
+            admin.alter_connection_limit(Some(alice), Some(1)).await.expect("a limit of one");
+            // Every node learns the limit once the metadata group applied it.
+            rt.sleep(TICK * 50).await;
+            let first = raw(&rt, "a1").await;
+            assert!(login(&rt, &first, "alice", "alice-pw").await.is_ok(), "her first connection");
+            let second = raw(&rt, "a2").await;
+            assert_eq!(login(&rt, &second, "alice", "alice-pw").await, Err(ErrorCode::CONNECTION_LIMIT));
+            assert!(next(&rt, &second).await.is_none(), "and the connection closes");
+            let bob = raw(&rt, "b1").await;
+            assert!(login(&rt, &bob, "bob", "bob-pw").await.is_ok(), "bob has no limit");
+            drop(first);
+            rt.sleep(TICK * 10).await;
+            let third = raw(&rt, "a3").await;
+            assert!(login(&rt, &third, "alice", "alice-pw").await.is_ok(), "her place is free again");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A client that ignores `throttle_ms` (ADR 0148) is held anyway: its next
+/// produce on the connection is served only once the pause ends, while a
+/// request of another kind is answered at once.
+#[test]
+fn a_client_that_ignores_throttle_ms_is_held() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            admin.alter_rate(lotse_proto::DEFAULT_TENANT, None, Some(1_000), None).await.expect("a slow tenant");
+            rt.sleep(TICK * 50).await;
+            // The stream's leader: produces go there.
+            let leader = nodes[0].handle().status(3).and_then(|g| g.leader).expect("a leader");
+            let conn = rt.node("raw").connect(&format!("n{leader}:9000"), Link::Client).await.unwrap();
+            assert!(login(&rt, &conn, "admin", "admin-pw").await.is_ok());
+            let produce = |id: u32| {
+                let req = Request::Produce(lotse_proto::ProduceRequest {
+                    tenant: lotse_proto::DEFAULT_TENANT.into(),
+                    txn_id: None,
+                    timeout_ms: 30_000,
+                    resources: vec![lotse_proto::ProduceResource {
+                        resource_id: 7,
+                        partitions: vec![lotse_proto::ProducePartition {
+                            partition: 0,
+                            batch: batch(&"x".repeat(3_000)),
+                        }],
+                    }],
+                });
+                lotse_proto::encode_request(id, &req)
+            };
+            // The node starts the pause when it handles the produce, after it
+            // was sent and before its answer arrives.
+            let sent = rt.now();
+            conn.send(produce(20)).await.unwrap();
+            let first = next(&rt, &conn).await.expect("answered");
+            let Response::Produce(p) = lotse_proto::decode_response(first, lotse_proto::ApiKey::PRODUCE).unwrap().1
+            else {
+                panic!("a produce answer")
+            };
+            assert!(p.throttle_ms > 0, "over the rate: {p:?}");
+            // Ignored: sent at once, with a metadata request behind it.
+            conn.send(produce(21)).await.unwrap();
+            let meta = Request::Metadata(lotse_proto::MetadataRequest { names: vec!["s".into()] });
+            conn.send(lotse_proto::encode_request(22, &meta)).await.unwrap();
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let frame = next(&rt, &conn).await.expect("answered in the end");
+                got.push((lotse_proto::response_correlation_id(&frame).unwrap(), rt.now()));
+            }
+            assert_eq!(got[0].0, 22, "the metadata request passes the held produce: {got:?}");
+            let waited = got[1].1.saturating_duration_since(sent);
+            assert!(
+                waited >= Duration::from_millis(u64::from(p.throttle_ms)),
+                "held {waited:?}, asked {}",
+                p.throttle_ms
+            );
+            stop(nodes).await;
+        });
+    });
+}

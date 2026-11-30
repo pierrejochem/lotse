@@ -538,6 +538,57 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
+    /// Sets a byte rate on each node (ADR 0148), in and out in bytes per
+    /// second, `None` for no limit that way; both `None` removes it. With
+    /// no `subject` it is the tenant's own, which needs the cluster-admin
+    /// role; with one, a user's or IdP group's traffic in the tenant (each
+    /// member of a group on their own), which an admin of the whole tenant
+    /// may set too, unless a cluster admin set it.
+    pub async fn alter_rate(
+        &self,
+        tenant: &str,
+        subject: Option<lotse_auth::roles::Subject>,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+    ) -> Result<(), ClientError> {
+        let req =
+            lotse_proto::AlterRateRequest { tenant: tenant.into(), subject: subject.map(subject_ref), in_bps, out_bps };
+        self.admin_change(Request::AlterRate(req)).await
+    }
+
+    /// Sets (`Some`) or removes (`None`) how many connections a user, each
+    /// member of an IdP group, or with no `subject` every principal by
+    /// default, may hold open on one node (ADR 0148). Needs the
+    /// cluster-admin role.
+    pub async fn alter_connection_limit(
+        &self,
+        subject: Option<lotse_auth::roles::Subject>,
+        max: Option<u32>,
+    ) -> Result<(), ClientError> {
+        let req = lotse_proto::AlterConnectionLimitRequest { subject: subject.map(subject_ref), max };
+        self.admin_change(Request::AlterConnectionLimit(req)).await
+    }
+
+    /// The rates of `tenant`, or of every tenant the caller may see, and
+    /// the connection limits that concern the caller (every one for a
+    /// cluster admin or viewer), as a node applied them (ADR 0148).
+    pub async fn describe_limits(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<lotse_proto::DescribeLimitsResponse, ClientError> {
+        let req = Request::DescribeLimits(lotse_proto::DescribeLimitsRequest { tenant: tenant.map(str::to_string) });
+        self.retrying(|| async {
+            match self.call_admin(&req).await? {
+                Response::DescribeLimits(d) => {
+                    self.admin_answer(d.error, d.leader_hint)?;
+                    Ok(d)
+                }
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
     /// Revokes one client certificate (ADR 0090): each node ends the
     /// connections that showed it and refuses it from then on, until it
     /// expires at `not_after_ms` (ms since the Unix epoch). `issuer` is the
@@ -1104,5 +1155,12 @@ impl std::fmt::Debug for CreatedToken {
             .field("id", &self.id)
             .field("expires_at_ms", &self.expires_at_ms)
             .finish_non_exhaustive()
+    }
+}
+
+fn subject_ref(s: lotse_auth::roles::Subject) -> lotse_proto::SubjectRef {
+    match s {
+        lotse_auth::roles::Subject::User(name) => lotse_proto::SubjectRef { group: false, name },
+        lotse_auth::roles::Subject::Group(name) => lotse_proto::SubjectRef { group: true, name },
     }
 }
