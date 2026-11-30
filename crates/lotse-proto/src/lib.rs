@@ -193,6 +193,12 @@ impl ApiKey {
     pub const ALTER_QUOTA: ApiKey = ApiKey(69);
     /// The storage limits and usage the asker may see (ADR 0147).
     pub const DESCRIBE_QUOTAS: ApiKey = ApiKey(70);
+    /// [`Request::AlterRate`] (ADR 0148).
+    pub const ALTER_RATE: ApiKey = ApiKey(71);
+    /// [`Request::AlterConnectionLimit`] (ADR 0148).
+    pub const ALTER_CONNECTION_LIMIT: ApiKey = ApiKey(72);
+    /// [`Request::DescribeLimits`] (ADR 0148).
+    pub const DESCRIBE_LIMITS: ApiKey = ApiKey(73);
     /// Publishes messages through exchanges; the node routes (ADR 0079).
     pub const PUBLISH: ApiKey = ApiKey(9);
     /// Subscribes to a queue.
@@ -217,7 +223,7 @@ impl ApiKey {
     pub const WRITE_TXN_MARKERS: ApiKey = ApiKey(1000);
 
     /// The keys this crate encodes, with their version range.
-    pub const SUPPORTED: [ApiVersionRange; 70] = [
+    pub const SUPPORTED: [ApiVersionRange; 73] = [
         ApiVersionRange { api_key: ApiKey::API_VERSIONS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::METADATA, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::FIND_COORDINATOR, min: 0, max: 0 },
@@ -287,6 +293,9 @@ impl ApiKey {
         ApiVersionRange { api_key: ApiKey::REVOKE_TOKEN, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::ALTER_QUOTA, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::DESCRIBE_QUOTAS, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::ALTER_RATE, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::ALTER_CONNECTION_LIMIT, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::DESCRIBE_LIMITS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::PUBLISH, min: 0, max: 0 },
     ];
 }
@@ -639,6 +648,12 @@ pub enum Request {
     AlterQuota(AlterQuotaRequest),
     /// [`ApiKey::DESCRIBE_QUOTAS`].
     DescribeQuotas(DescribeQuotasRequest),
+    /// [`ApiKey::ALTER_RATE`].
+    AlterRate(AlterRateRequest),
+    /// [`ApiKey::ALTER_CONNECTION_LIMIT`].
+    AlterConnectionLimit(AlterConnectionLimitRequest),
+    /// [`ApiKey::DESCRIBE_LIMITS`].
+    DescribeLimits(DescribeLimitsRequest),
     /// [`ApiKey::PUBLISH`].
     Publish(PublishRequest),
 }
@@ -716,6 +731,9 @@ impl Request {
             Request::RevokeToken(_) => ApiKey::REVOKE_TOKEN,
             Request::AlterQuota(_) => ApiKey::ALTER_QUOTA,
             Request::DescribeQuotas(_) => ApiKey::DESCRIBE_QUOTAS,
+            Request::AlterRate(_) => ApiKey::ALTER_RATE,
+            Request::AlterConnectionLimit(_) => ApiKey::ALTER_CONNECTION_LIMIT,
+            Request::DescribeLimits(_) => ApiKey::DESCRIBE_LIMITS,
             Request::Publish(_) => ApiKey::PUBLISH,
         }
     }
@@ -778,6 +796,8 @@ pub enum Response {
     DescribeTokens(DescribeTokensResponse),
     /// Answer to [`Request::DescribeQuotas`].
     DescribeQuotas(DescribeQuotasResponse),
+    /// Answer to [`Request::DescribeLimits`].
+    DescribeLimits(DescribeLimitsResponse),
     /// Answer to [`Request::RenewCertificate`].
     RenewCertificate(RenewCertificateResponse),
     /// Answer to [`Request::DescribeCertificateRequests`].
@@ -956,6 +976,9 @@ pub fn encode_request_tagged(correlation_id: u32, tags: &FrameTags, request: &Re
         Request::RevokeToken(r) => r.put(&mut w),
         Request::AlterQuota(r) => r.put(&mut w),
         Request::DescribeQuotas(r) => r.put(&mut w),
+        Request::AlterRate(r) => r.put(&mut w),
+        Request::AlterConnectionLimit(r) => r.put(&mut w),
+        Request::DescribeLimits(r) => r.put(&mut w),
         Request::Publish(r) => r.put(&mut w),
     }
     w.finish()
@@ -1056,6 +1079,9 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
         ApiKey::REVOKE_TOKEN => Request::RevokeToken(RevokeTokenRequest::get(&mut r)?),
         ApiKey::ALTER_QUOTA => Request::AlterQuota(AlterQuotaRequest::get(&mut r)?),
         ApiKey::DESCRIBE_QUOTAS => Request::DescribeQuotas(DescribeQuotasRequest::get(&mut r)?),
+        ApiKey::ALTER_RATE => Request::AlterRate(AlterRateRequest::get(&mut r)?),
+        ApiKey::ALTER_CONNECTION_LIMIT => Request::AlterConnectionLimit(AlterConnectionLimitRequest::get(&mut r)?),
+        ApiKey::DESCRIBE_LIMITS => Request::DescribeLimits(DescribeLimitsRequest::get(&mut r)?),
         ApiKey::PUBLISH => Request::Publish(PublishRequest::get(&mut r)?),
         _ => unreachable!("checked against SUPPORTED"),
     };
@@ -1101,6 +1127,7 @@ pub fn encode_response_tagged(correlation_id: u32, tags: &FrameTags, response: &
         Response::CreateToken(r) => r.put(&mut w),
         Response::DescribeTokens(r) => r.put(&mut w),
         Response::DescribeQuotas(r) => r.put(&mut w),
+        Response::DescribeLimits(r) => r.put(&mut w),
         Response::RenewCertificate(r) => r.put(&mut w),
         Response::DescribeCertificateRequests(r) => r.put(&mut w),
         Response::DescribeTenants(r) => r.put(&mut w),
@@ -1227,6 +1254,8 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         | ApiKey::ALTER_UPGRADE
         | ApiKey::REVOKE_TOKEN
         | ApiKey::ALTER_QUOTA
+        | ApiKey::ALTER_RATE
+        | ApiKey::ALTER_CONNECTION_LIMIT
         | ApiKey::REQUEST_CERTIFICATE
         | ApiKey::RECORD_CERTIFICATE
         | ApiKey::REASSIGN_PARTITION
@@ -1243,6 +1272,7 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         ApiKey::CREATE_TOKEN => Response::CreateToken(CreateTokenResponse::get(&mut r)?),
         ApiKey::DESCRIBE_TOKENS => Response::DescribeTokens(DescribeTokensResponse::get(&mut r)?),
         ApiKey::DESCRIBE_QUOTAS => Response::DescribeQuotas(DescribeQuotasResponse::get(&mut r)?),
+        ApiKey::DESCRIBE_LIMITS => Response::DescribeLimits(DescribeLimitsResponse::get(&mut r)?),
         ApiKey::RENEW_CERTIFICATE => Response::RenewCertificate(RenewCertificateResponse::get(&mut r)?),
         ApiKey::DESCRIBE_CERTIFICATE_REQUESTS => {
             Response::DescribeCertificateRequests(DescribeCertificateRequestsResponse::get(&mut r)?)

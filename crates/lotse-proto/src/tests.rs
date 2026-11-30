@@ -824,3 +824,56 @@ fn connection_limit_is_retriable() {
     assert!(ErrorCode::CONNECTION_LIMIT.retriable());
     assert_eq!(ErrorCode::CONNECTION_LIMIT.name(), "CONNECTION_LIMIT");
 }
+
+/// Rates and connection limits (ADR 0148) round-trip; their samples join
+/// the conformance vectors with the SDKs that decode them.
+#[test]
+fn limit_requests_and_answers_round_trip() {
+    let ada = || Some(SubjectRef { group: false, name: "ada".into() });
+    let ops = || Some(SubjectRef { group: true, name: "ops".into() });
+    for req in [
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(1 << 20),
+            out_bps: None,
+        }),
+        Request::AlterRate(AlterRateRequest { tenant: "shop".into(), subject: ops(), in_bps: None, out_bps: Some(5) }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: ada(), max: None }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: None }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: Some("shop".into()) }),
+    ] {
+        assert_eq!(decode_request(encode_request(3, &req)).unwrap().1, req);
+    }
+    let resp = Response::DescribeLimits(DescribeLimitsResponse {
+        error: ErrorCode::NONE,
+        leader_hint: None,
+        rates: vec![
+            RateEntry {
+                tenant: "shop".into(),
+                subject: None,
+                in_bps: Some(1),
+                out_bps: None,
+                set_by_cluster_admin: true,
+            },
+            RateEntry {
+                tenant: "shop".into(),
+                subject: ada(),
+                in_bps: None,
+                out_bps: Some(2),
+                set_by_cluster_admin: false,
+            },
+        ],
+        connection_limits: vec![
+            ConnectionLimitEntry { subject: None, max: 100 },
+            ConnectionLimitEntry { subject: ops(), max: 5 },
+        ],
+    });
+    assert_eq!(decode_response(encode_response(4, &resp), ApiKey::DESCRIBE_LIMITS).unwrap(), (4, resp));
+    let admin = Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None });
+    for key in [ApiKey::ALTER_RATE, ApiKey::ALTER_CONNECTION_LIMIT] {
+        assert_eq!(decode_response(encode_response(5, &admin), key).unwrap(), (5, admin.clone()));
+    }
+    assert_eq!((ApiKey::ALTER_RATE.0, ApiKey::ALTER_CONNECTION_LIMIT.0, ApiKey::DESCRIBE_LIMITS.0), (71, 72, 73));
+}

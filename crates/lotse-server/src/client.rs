@@ -70,6 +70,7 @@ mod groups;
 mod hold;
 mod ids;
 mod length;
+mod limits;
 mod nodes;
 mod offsets;
 mod publish;
@@ -575,6 +576,7 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
         | Request::DescribeCertificateRequests(_)
         | Request::DescribeUpgrade(_)
         | Request::DescribeTenants(_)
+        | Request::DescribeLimits(_)
         | Request::DescribeRoleBindings(_) => view.admin.metadata,
         _ => None,
     }
@@ -629,7 +631,10 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::DescribeTokens(_)
         | Request::RevokeToken(_)
         | Request::AlterQuota(_)
-        | Request::DescribeQuotas(_) => [metadata, None],
+        | Request::DescribeQuotas(_)
+        | Request::AlterRate(_)
+        | Request::AlterConnectionLimit(_)
+        | Request::DescribeLimits(_) => [metadata, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
         | Request::VerifyTxn(_)
@@ -920,6 +925,11 @@ impl Clients {
             Request::RevokeToken(req) => self.revoke_token(outbox, id, req, &principal, view, groups),
             Request::AlterQuota(req) => self.alter_quota(outbox, id, req, &principal, view, groups),
             Request::DescribeQuotas(req) => self.describe_quotas(&outbox, id, req, &principal, view, groups),
+            Request::AlterRate(req) => self.alter_rate(outbox, id, req, &principal, view, groups),
+            Request::AlterConnectionLimit(req) => {
+                self.alter_connection_limit(outbox, id, req, &principal, view, groups)
+            }
+            Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
             // Answered by the connection's own task, never forwarded.
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
