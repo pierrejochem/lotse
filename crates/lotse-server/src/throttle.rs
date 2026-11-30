@@ -195,6 +195,54 @@ impl Throttles {
     }
 }
 
+/// New connections per second from one address (ADR 0148): a connection
+/// over the rate waits for the next second.
+#[derive(Debug)]
+pub(crate) struct AddressRate {
+    per_s: u32,
+    /// The second counted and how many connections each host made in it.
+    second: u64,
+    counts: BTreeMap<String, u32>,
+}
+
+impl AddressRate {
+    /// At most `per_s` new connections per second from one host; 0 is no
+    /// limit.
+    pub(crate) fn new(per_s: u32) -> AddressRate {
+        AddressRate { per_s, second: 0, counts: BTreeMap::new() }
+    }
+
+    /// How long a connection from `peer` (`host:port`) that came at
+    /// `now_ms` must wait before it is served: 0 once it is counted.
+    pub(crate) fn wait_ms(&mut self, peer: &str, now_ms: u64) -> u64 {
+        if self.per_s == 0 {
+            return 0;
+        }
+        let second = now_ms / 1_000;
+        if second != self.second {
+            self.second = second;
+            self.counts.clear();
+        }
+        let count = self.counts.entry(host(peer).to_string()).or_default();
+        if *count < self.per_s {
+            *count += 1;
+            return 0;
+        }
+        (second + 1) * 1_000 - now_ms
+    }
+
+    /// How many hosts are counted now.
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.counts.len()
+    }
+}
+
+/// The host of `host:port`, `[v6]:port` included.
+fn host(peer: &str) -> &str {
+    peer.rsplit_once(':').map_or(peer, |(h, _)| h)
+}
+
 /// Milliseconds since the runtime's start, for the meters.
 pub(crate) fn millis(now: lotse_rt::Instant) -> u64 {
     now.as_nanos() / 1_000_000

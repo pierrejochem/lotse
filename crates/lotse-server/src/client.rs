@@ -293,6 +293,12 @@ pub(crate) async fn serve<R: Runtime>(
                     break;
                 }
             }
+            // A certificate over its principal's connection limit: refused
+            // at its first request, and the connection closes (ADR 0148).
+            Ok((header, _, request)) if session.over_limit() && !matches!(request, Request::ApiVersions) => {
+                outbox.push(header.correlation_id, &Response::Error(ErrorCode::CONNECTION_LIMIT));
+                break;
+            }
             Ok((header, tags, request)) => match session.principal(rt.now()) {
                 Some(p) => {
                     let dir = hold::direction(&request);

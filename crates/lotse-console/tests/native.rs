@@ -172,6 +172,7 @@ async fn the_console_shows_a_real_cluster() {
             disk_free_limit: lotse_server::FreeLimit { bytes: 1, permille: 0 },
             disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
             quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
+            connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
             versions: Default::default(),
             retention: lotse_server::RetentionConfig::keep(),
             join: false,

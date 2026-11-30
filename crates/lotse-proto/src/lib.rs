@@ -399,10 +399,14 @@ impl ErrorCode {
     /// it, turns are paused, or a group would lose its quorum without the
     /// node. The message says which; the caller asks again later.
     pub const TURN_UNAVAILABLE: ErrorCode = ErrorCode(35);
+    /// The principal holds as many connections on this node as its limit
+    /// allows (ADR 0148): the sign-in is refused and the connection closes.
+    /// Retriable once one of its connections has closed.
+    pub const CONNECTION_LIMIT: ErrorCode = ErrorCode(36);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 36] = [
+        const NAMES: [&str; 37] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -439,6 +443,7 @@ impl ErrorCode {
             "PRODUCER_LIMIT",
             "QUEUE_FULL",
             "TURN_UNAVAILABLE",
+            "CONNECTION_LIMIT",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }
@@ -457,6 +462,7 @@ impl ErrorCode {
                 | ErrorCode::CONCURRENT_GROUP_CHANGE
                 | ErrorCode::PRODUCER_LIMIT
                 | ErrorCode::STORAGE_FULL
+                | ErrorCode::CONNECTION_LIMIT
         )
     }
 }

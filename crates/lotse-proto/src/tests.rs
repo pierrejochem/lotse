@@ -817,3 +817,10 @@ fn quota_exceeded_is_not_retriable() {
     assert!(!ErrorCode::QUOTA_EXCEEDED.retriable());
     assert_eq!(ErrorCode::QUOTA_EXCEEDED.0, 10);
 }
+
+#[test]
+fn connection_limit_is_retriable() {
+    assert_eq!(ErrorCode::CONNECTION_LIMIT, ErrorCode(36));
+    assert!(ErrorCode::CONNECTION_LIMIT.retriable());
+    assert_eq!(ErrorCode::CONNECTION_LIMIT.name(), "CONNECTION_LIMIT");
+}

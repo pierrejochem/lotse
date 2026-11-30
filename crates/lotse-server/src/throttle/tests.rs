@@ -151,3 +151,43 @@ mod limits {
         assert_eq!(Limits::of(&s).connection_limit(&ada(&["dev"])), None);
     }
 }
+
+mod addresses {
+    use super::super::*;
+
+    #[test]
+    fn new_connections_over_the_ip_rate_wait_their_turn() {
+        let mut r = AddressRate::new(2);
+        assert_eq!(r.wait_ms("10.0.0.1:5000", 100), 0);
+        assert_eq!(r.wait_ms("10.0.0.1:5001", 200), 0, "the port does not matter");
+        assert_eq!(r.wait_ms("10.0.0.1:5002", 300), 700, "the third waits for the next second");
+        assert_eq!(r.wait_ms("10.0.0.2:5000", 300), 0, "another address has its own count");
+        assert_eq!(r.wait_ms("10.0.0.1:5002", 1_000), 0, "its turn");
+    }
+
+    #[test]
+    fn ipv6_addresses_lose_only_their_port() {
+        let mut r = AddressRate::new(1);
+        assert_eq!(r.wait_ms("[::1]:5000", 0), 0);
+        assert_eq!(r.wait_ms("[::1]:5001", 0), 1_000);
+        assert_eq!(r.wait_ms("[::2]:5001", 0), 0);
+    }
+
+    #[test]
+    fn a_rate_of_zero_is_no_limit() {
+        let mut r = AddressRate::new(0);
+        for i in 0..1_000 {
+            assert_eq!(r.wait_ms("10.0.0.1:1", i), 0);
+        }
+    }
+
+    #[test]
+    fn old_addresses_are_forgotten() {
+        let mut r = AddressRate::new(1);
+        for i in 0..100 {
+            r.wait_ms(&format!("10.0.0.{i}:1"), 0);
+        }
+        r.wait_ms("10.0.1.1:1", 5_000);
+        assert_eq!(r.tracked(), 1, "only this second's addresses are kept");
+    }
+}

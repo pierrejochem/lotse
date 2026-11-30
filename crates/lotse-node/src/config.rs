@@ -64,6 +64,9 @@ pub struct ClusterFile {
     /// How the metadata leader counts storage quotas.
     #[serde(default)]
     pub quotas: QuotasSection,
+    /// What each node allows its clients (ADR 0148).
+    #[serde(default)]
+    pub limits: LimitsSection,
     /// How clients authenticate.
     #[serde(default)]
     pub auth: Auth,
@@ -231,6 +234,16 @@ pub struct QuotasSection {
     /// these.
     #[serde(default)]
     pub check_interval_ms: Option<u64>,
+}
+
+/// What each node allows its clients (ADR 0148).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsSection {
+    /// New client connections per second from one address before the next
+    /// one waits (default 100, 0 for no limit, at most 100,000).
+    #[serde(default)]
+    pub connections_per_ip_per_s: Option<u32>,
 }
 
 /// How much free space nodes keep on their data volume (ADR 0122).
@@ -467,6 +480,11 @@ impl ClusterFile {
         {
             return invalid(format!("disk.check_interval_ms is {ms}: give 10 to 60000 (10 ms to a minute)"));
         }
+        if let Some(n) = self.limits.connections_per_ip_per_s
+            && n > 100_000
+        {
+            return invalid(format!("limits.connections_per_ip_per_s is {n}: give 0 (no limit) to 100000"));
+        }
         if let Some(ms) = self.quotas.check_interval_ms
             && !(1_000..=600_000).contains(&ms)
         {
@@ -619,6 +637,10 @@ impl ClusterFile {
                 .quotas
                 .check_interval_ms
                 .map_or(lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL, Duration::from_millis),
+            connections_per_ip_per_s: self
+                .limits
+                .connections_per_ip_per_s
+                .unwrap_or(lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S),
             versions: lotse_server::version::Versions::default(),
             auth,
             retention: lotse_server::RetentionConfig {

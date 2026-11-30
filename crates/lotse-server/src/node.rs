@@ -131,6 +131,10 @@ pub struct NodeConfig {
     /// default. A tenant may overshoot its limit by what it writes in about
     /// two of these.
     pub quota_check_interval: Duration,
+    /// New client connections per second a node takes from one address
+    /// before it makes the next one wait (ADR 0148); 0 is no limit.
+    /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
+    pub connections_per_ip_per_s: u32,
     /// This node's release and the cluster versions it runs with (ADR
     /// 0127); the build's own by default. Simulations give nodes others.
     pub versions: crate::version::Versions,
@@ -193,6 +197,11 @@ pub const DEFAULT_SEGMENT_MS: u64 = 3_600_000;
 /// How often the metadata leader counts group sizes unless the node says
 /// otherwise (ADR 0147): ten seconds, as the size poll always ran.
 pub const DEFAULT_QUOTA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// New client connections per second a node takes from one address by
+/// default (ADR 0148): enough for any ordinary client, not for a reconnect
+/// storm.
+pub const DEFAULT_CONNECTIONS_PER_IP_PER_S: u32 = 100;
 
 /// What a compaction sweep's map may take unless the node says otherwise:
 /// 64 MiB, about 1.4 million keys.
@@ -1115,7 +1124,8 @@ async fn run<R: Runtime, S: StateMachine>(
     links.follow(&rt, cfg.id, &cfg.peers, &shared, &jobs, cfg.tick);
     tasks.push(rt.spawn(accept(rt.clone(), listener, shared.clone(), cfg.metadata)));
     if let Some(l) = client_listener {
-        tasks.push(rt.spawn(accept_clients(rt.clone(), l, shared.clone(), auth.clone())));
+        let rate = cfg.connections_per_ip_per_s;
+        tasks.push(rt.spawn(accept_clients(rt.clone(), l, shared.clone(), auth.clone(), rate)));
     }
     let around = Around { links: &mut links, shared: &shared, jobs: &jobs, auth: &auth };
     let result = main_loop(&rt, &cfg, &first, &mut groups, &factory, around).await;
@@ -2029,7 +2039,14 @@ async fn accept<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Shared>, m
     }
 }
 
-async fn accept_clients<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Shared>, auth: Arc<Auth<R>>) {
+async fn accept_clients<R: Runtime>(
+    rt: R,
+    listener: R::Listener,
+    shared: Arc<Shared>,
+    auth: Arc<Auth<R>>,
+    per_ip_per_s: u32,
+) {
+    let rate = Arc::new(Mutex::new(crate::throttle::AddressRate::new(per_ip_per_s)));
     let to_main = shared.clone();
     let commands: Arc<dyn Fn(ClientRequest) + std::marker::Send + Sync> = Arc::new(move |req| {
         to_main.commands.lock().expect("commands lock").push_back(Command::Client(req));
@@ -2044,10 +2061,30 @@ async fn accept_clients<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Sh
         let (rt2, commands, stop, live) = (rt.clone(), commands.clone(), shared.stop.clone(), live.clone());
         let auth = auth.clone();
         let net = shared.net.clone();
+        let rate = rate.clone();
         // Dropping the handle detaches the task; `live` tracks it.
         drop(rt.spawn(async move {
             net.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+            // Too many new connections from one address wait their turn, in
+            // their own task so others are not held up; one still over the
+            // rate after the longest throttle closes (ADR 0148).
+            let came = rt2.now();
+            let served = loop {
+                let wait = rate.lock().expect("rate lock").wait_ms(&peer, crate::throttle::millis(rt2.now()));
+                if wait == 0 {
+                    break true;
+                }
+                let waited = rt2.now().saturating_duration_since(came);
+                if waited >= Duration::from_millis(u64::from(crate::throttle::MAX_THROTTLE_MS)) {
+                    break false;
+                }
+                if race(rt2.sleep(Duration::from_millis(wait)), &[&stop]).await.is_none() {
+                    break false;
+                }
+            };
+            if served {
+                crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+            }
             net.connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let mut n = live.0.lock().expect("live lock");
             *n -= 1;
@@ -2259,6 +2296,7 @@ impl Known {
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
         known.limits = crate::throttle::Limits::of(&state);
+        auth.set_limits(&known.limits);
         known.applied = self.applied;
         known.removed = std::mem::take(&mut self.removed);
         known.forgotten = std::mem::take(&mut self.forgotten);

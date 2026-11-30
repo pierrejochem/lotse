@@ -238,6 +238,9 @@ pub(crate) struct Auth<R> {
     seen: Mutex<BTreeMap<CertKey, SeenCert>>,
     /// The node's open client sessions, for `DescribeSessions` (ADR 0121).
     pub(crate) sessions: OpenSessions,
+    /// Connection limits as the metadata group last applied them
+    /// (ADR 0148).
+    limits: Mutex<crate::throttle::Limits>,
     /// Certificates the renewal CA issued and the principal each names, as
     /// the metadata group last applied them (ADR 0123). A change wakes the
     /// revocations' signal: a replaced one ends its connections.
@@ -327,6 +330,21 @@ impl OpenSessions {
         self.0.lock().expect("sessions lock").1.remove(&n);
     }
 
+    /// Whether `principal` holds `limit` sessions or more here besides
+    /// session `except`, the one asking (ADR 0148). Only users count, each
+    /// by name: a group's limit applies to each member on their own.
+    pub(crate) fn at_limit(&self, principal: &Principal, limit: Option<u32>, except: u64) -> bool {
+        let (Some(limit), Principal::User { name, .. }) = (limit, principal) else { return false };
+        let s = self.0.lock().expect("sessions lock");
+        let held =
+            s.1.iter()
+                .filter(|(n, o)| {
+                    **n != except && matches!(&o.principal, Some(Principal::User { name: x, .. }) if x == name)
+                })
+                .count();
+        held >= limit as usize
+    }
+
     /// Every open session, oldest first.
     pub(crate) fn list(&self) -> Vec<OpenSession> {
         self.0.lock().expect("sessions lock").1.values().cloned().collect()
@@ -343,11 +361,27 @@ impl<R: Clock + Http + Clone> Auth<R> {
             certs: Mutex::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
             sessions: OpenSessions::new(),
+            limits: Mutex::new(crate::throttle::Limits::NONE),
             renewed: Mutex::new(BTreeMap::new()),
             tokens: Mutex::new(BTreeMap::new()),
             token_sign_ins: TokenSignIns::new(),
             oidc,
         })
+    }
+
+    /// Publishes the connection limits the metadata group applied.
+    pub(crate) fn set_limits(&self, limits: &crate::throttle::Limits) {
+        let mut l = self.limits.lock().expect("limits lock");
+        if *l != *limits {
+            l.clone_from(limits);
+        }
+    }
+
+    /// Whether `principal` may not open one more session here besides
+    /// session `except` (ADR 0148).
+    pub(crate) fn at_connection_limit(&self, principal: &Principal, except: u64) -> bool {
+        let limit = self.limits.lock().expect("limits lock").connection_limit(principal);
+        self.sessions.at_limit(principal, limit, except)
     }
 
     /// Publishes the renewed certificates the metadata group applied.
@@ -520,3 +554,6 @@ impl<R: Clock + Http> Oidc<R> {
         Jwks::parse(&get(url).await?)
     }
 }
+
+#[cfg(test)]
+mod tests;
