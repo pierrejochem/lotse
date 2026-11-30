@@ -1258,3 +1258,110 @@ fn quota_full_for_a_removed_limit_does_nothing() {
     s.apply(3, &payload(&quota_full("shop", "orders.", true))).unwrap();
     assert!(s.quotas.is_empty());
 }
+
+fn set_rate(tenant: &str, subject: Option<Subject>, in_bps: Option<u64>, out_bps: Option<u64>, admin: bool) -> Change {
+    Change::SetRate { tenant: tenant.into(), subject, in_bps, out_bps, by_cluster_admin: admin }
+}
+
+fn set_connections(subject: Option<Subject>, max: Option<u32>) -> Change {
+    Change::SetConnectionLimit { subject, max }
+}
+
+fn user(name: &str) -> Option<Subject> {
+    Some(Subject::User(name.into()))
+}
+
+fn group(name: &str) -> Option<Subject> {
+    Some(Subject::Group(name.into()))
+}
+
+/// A state at cluster version 0.3 with tenant `shop` created at index 2.
+fn throttle_state() -> MetadataState {
+    let mut s = MetadataState::default();
+    s.apply(1, &payload(&Change::SetClusterVersion { version: crate::version::THROTTLING_SINCE })).unwrap();
+    s.apply(2, &payload(&Change::CreateTenant { name: "shop".into(), incarnated: true })).unwrap();
+    s
+}
+
+#[test]
+fn rate_and_connection_changes_read_back() {
+    for change in [
+        set_rate("shop", None, Some(1 << 20), None, true),
+        set_rate("shop", user("ada"), None, Some(5), false),
+        set_rate("shop", group("ops"), Some(1), Some(2), true),
+        set_rate("shop", user("ada"), None, None, false),
+        set_connections(None, Some(100)),
+        set_connections(group("ops"), Some(5)),
+        set_connections(user("ada"), None),
+    ] {
+        assert_eq!(decode_change(&payload(&change)).unwrap(), change);
+    }
+}
+
+#[test]
+fn rates_and_connection_limits_apply_and_round_trip() {
+    let mut s = throttle_state();
+    s.apply(3, &payload(&set_rate("shop", None, Some(1_000), Some(2_000), true))).unwrap();
+    s.apply(4, &payload(&set_rate("shop", user("ada"), Some(100), None, false))).unwrap();
+    s.apply(5, &payload(&set_rate("shop", group("ops"), None, Some(50), true))).unwrap();
+    s.apply(6, &payload(&set_connections(None, Some(100)))).unwrap();
+    s.apply(7, &payload(&set_connections(group("ops"), Some(5)))).unwrap();
+    assert_eq!(
+        s.rates[&("shop".to_string(), user("ada"))],
+        Rate { in_bps: Some(100), out_bps: None, by_cluster_admin: false }
+    );
+    assert_eq!(s.connection_limits[&None], 100);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(decoded, s);
+    assert_eq!((decoded.rates.len(), decoded.connection_limits.len()), (3, 2));
+    // Changed, then removed.
+    s.apply(8, &payload(&set_rate("shop", user("ada"), None, Some(7), false))).unwrap();
+    assert_eq!(s.rates[&("shop".to_string(), user("ada"))].in_bps, None, "a change sets both directions");
+    s.apply(9, &payload(&set_rate("shop", user("ada"), None, None, false))).unwrap();
+    s.apply(10, &payload(&set_connections(None, None))).unwrap();
+    assert!(!s.rates.contains_key(&("shop".to_string(), user("ada"))));
+    assert!(!s.connection_limits.contains_key(&None));
+}
+
+#[test]
+fn a_deleted_tenant_drops_its_rates() {
+    let mut s = throttle_state();
+    s.apply(3, &payload(&set_rate("shop", None, Some(1_000), None, true))).unwrap();
+    s.apply(4, &payload(&set_rate("shop", user("ada"), Some(100), None, false))).unwrap();
+    s.apply(5, &payload(&set_connections(user("ada"), Some(3)))).unwrap();
+    s.apply(6, &payload(&Change::DeleteTenant { name: "shop".into() })).unwrap();
+    assert!(s.rates.is_empty(), "they go with the tenant");
+    assert_eq!(s.connection_limits.len(), 1, "connection limits belong to no tenant");
+    s.apply(7, &payload(&set_rate("shop", None, Some(1), None, true))).unwrap();
+    assert!(s.rates.is_empty(), "a deleted tenant takes no rate");
+}
+
+#[test]
+fn rates_beyond_the_cap_are_not_kept() {
+    let mut s = throttle_state();
+    for i in 0..crate::metadata::MAX_SUBJECT_RATES {
+        s.apply(10 + i as u64, &payload(&set_rate("shop", user(&format!("u{i}")), Some(1), None, false))).unwrap();
+    }
+    let at = 10 + crate::metadata::MAX_SUBJECT_RATES as u64;
+    s.apply(at, &payload(&set_rate("shop", None, Some(1), None, true))).unwrap();
+    s.apply(at + 1, &payload(&set_rate("shop", user("extra"), Some(1), None, false))).unwrap();
+    assert_eq!(s.rates.len(), crate::metadata::MAX_SUBJECT_RATES + 1, "the subjects' and the tenant's own");
+    s.apply(at + 2, &payload(&set_rate("shop", user("u0"), Some(2), None, false))).unwrap();
+    assert_eq!(s.rates[&("shop".to_string(), user("u0"))].in_bps, Some(2), "an existing one still changes");
+    for i in 0..crate::metadata::MAX_CONNECTION_LIMITS {
+        s.apply(at + 10 + i as u64, &payload(&set_connections(user(&format!("c{i}")), Some(1)))).unwrap();
+    }
+    let at = at + 10 + crate::metadata::MAX_CONNECTION_LIMITS as u64;
+    s.apply(at, &payload(&set_connections(user("extra"), Some(1)))).unwrap();
+    assert_eq!(s.connection_limits.len(), crate::metadata::MAX_CONNECTION_LIMITS);
+}
+
+#[test]
+fn throttling_is_not_written_before_0_3() {
+    let mut s = throttle_state();
+    s.apply(3, &payload(&set_rate("shop", None, Some(1_000), None, true))).unwrap();
+    s.apply(4, &payload(&set_connections(None, Some(10)))).unwrap();
+    s.cluster_version = Some(crate::version::QUOTAS_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.rates.is_empty() && decoded.connection_limits.is_empty(), "a 0.2 node could not read section 22");
+}

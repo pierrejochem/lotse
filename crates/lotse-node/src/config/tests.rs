@@ -233,3 +233,15 @@ fn check_interval_ms_is_read_and_bounded() {
     }
     assert!(ClusterFile::parse(&format!("{THREE}\n[quotas]\ninterval = 1\n"), "t").is_err(), "an unknown key");
 }
+
+#[test]
+fn connections_per_ip_per_s_has_a_default_and_bounds() {
+    let c = ClusterFile::parse(THREE, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.connections_per_ip_per_s, 100, "a hundred by default");
+    let set = format!("{THREE}\n[limits]\nconnections_per_ip_per_s = 0\n");
+    let c = ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.connections_per_ip_per_s, 0, "no limit");
+    let text = format!("{THREE}\n[limits]\nconnections_per_ip_per_s = 100001\n");
+    assert!(err(&text).contains("limits.connections_per_ip_per_s"), "{}", err(&text));
+    assert!(ClusterFile::parse(&format!("{THREE}\n[limits]\nper_ip = 1\n"), "t").is_err(), "an unknown key");
+}

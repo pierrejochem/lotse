@@ -316,6 +316,24 @@ impl Access {
                 Principal::User { .. } => Ok(()),
                 _ => admin(),
             },
+            // Rates and connection limits (ADR 0148): a tenant's own rate
+            // and every connection limit are a cluster admin's; a user's or
+            // group's rate also an admin's of the whole tenant. Whether a
+            // cluster admin set a rate only the metadata state knows, so
+            // the handler judges that. Anyone lists what concerns them.
+            Request::AlterRate(r) if r.subject.is_none() => admin(),
+            Request::AlterRate(r) => {
+                if self.cluster_admin(p) || self.may(p, Admin, &r.tenant, "") {
+                    Ok(())
+                } else {
+                    Err(format!("{p} has no role that allows rates in tenant {}", r.tenant))
+                }
+            }
+            Request::AlterConnectionLimit(_) => admin(),
+            Request::DescribeLimits(_) => match p {
+                Principal::User { .. } => Ok(()),
+                _ => admin(),
+            },
             // A user asks in their own name and sees their own requests; a
             // cluster admin asks for anyone and sees all (ADR 0119).
             Request::RequestCertificate(r) => match p {

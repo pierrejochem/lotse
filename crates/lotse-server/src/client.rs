@@ -67,8 +67,10 @@ pub(crate) mod certs;
 mod coord;
 mod empty;
 mod groups;
+mod hold;
 mod ids;
 mod length;
+mod limits;
 mod nodes;
 mod offsets;
 mod publish;
@@ -114,6 +116,8 @@ pub(crate) struct Outbox {
     closed: AtomicBool,
     /// The client's address, for metrics.
     peer: String,
+    /// When this connection's pauses for its byte rates end (ADR 0148).
+    pauses: Mutex<hold::Pauses>,
     /// The client certificate the connection authenticated with and the
     /// principal it names, for `RenewCertificate` (ADR 0123).
     presented: Option<(lotse_rt::CertInfo, String)>,
@@ -124,6 +128,20 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    /// Pauses this connection's data requests in `dir` for `throttle_ms`
+    /// from `now` (ADR 0148); nothing for 0.
+    pub(crate) fn pause(&self, dir: crate::throttle::Dir, now: Instant, throttle_ms: u32) {
+        if throttle_ms > 0 {
+            let until = now + Duration::from_millis(u64::from(throttle_ms));
+            self.pauses.lock().expect("pauses lock").pause(dir, until);
+        }
+    }
+
+    /// When this connection's pauses end.
+    pub(crate) fn pauses(&self) -> hold::Pauses {
+        *self.pauses.lock().expect("pauses lock")
+    }
+
     /// Answers `correlation_id`. While the main loop handles that request
     /// ([`Outbox::answering`]), the answer carries the indexes it is
     /// answered at; any later answer names them with
@@ -206,6 +224,7 @@ pub(crate) async fn serve<R: Runtime>(
     let outbox = Arc::new(Outbox { peer, presented: session.presented(), ..Outbox::default() });
     let closed = Signal::default();
     let writer = rt.spawn(write_to(conn.clone(), outbox.clone(), net.clone(), stop.clone(), closed.clone()));
+    let mut held: hold::Hold<ClientRequest> = hold::Hold::default();
     loop {
         // A revoked session ends the connection, also while it waits
         // (ADR 0070); the client then authenticates afresh.
@@ -222,12 +241,27 @@ pub(crate) async fn serve<R: Runtime>(
         if closes_at.is_some_and(|t| rt.now() >= t) {
             break;
         }
+        // Held data requests whose pause ended are served first, in order
+        // (ADR 0148); a connection that holds too many is not read until
+        // its next pause ends.
+        for req in held.due(outbox.pauses(), rt.now()) {
+            commands(req);
+        }
+        let wake = held.wake(outbox.pauses());
         let ends = async {
-            match closes_at {
-                Some(t) => rt.sleep(t.saturating_duration_since(rt.now()).min(TOKEN_RECHECK)).await,
+            let token = closes_at.map(|t| t.saturating_duration_since(rt.now()).min(TOKEN_RECHECK));
+            let pause = wake.map(|t| t.saturating_duration_since(rt.now()));
+            match token.into_iter().chain(pause).min() {
+                Some(d) => rt.sleep(d).await,
                 None => std::future::pending().await,
             }
         };
+        if held.full() {
+            if race(ends, &[&stop, &changed]).await.is_none() && stop.is_set() {
+                break;
+            }
+            continue;
+        }
         let frame = match race(before(conn.recv(), ends), &[&stop, &changed]).await {
             Some(Some(Ok(Some(frame)))) => frame,
             // The token expired, or it is time to compare its expiry with
@@ -260,15 +294,27 @@ pub(crate) async fn serve<R: Runtime>(
                     break;
                 }
             }
+            // A certificate over its principal's connection limit: refused
+            // at its first request, and the connection closes (ADR 0148).
+            Ok((header, _, request)) if session.over_limit() && !matches!(request, Request::ApiVersions) => {
+                outbox.push(header.correlation_id, &Response::Error(ErrorCode::CONNECTION_LIMIT));
+                break;
+            }
             Ok((header, tags, request)) => match session.principal(rt.now()) {
-                Some(p) => commands(ClientRequest {
-                    outbox: outbox.clone(),
-                    header,
-                    request,
-                    principal: p.clone(),
-                    mechanism: session.mechanism(),
-                    read_at_least: tags.read_at_least,
-                }),
+                Some(p) => {
+                    let dir = hold::direction(&request);
+                    let req = ClientRequest {
+                        outbox: outbox.clone(),
+                        header,
+                        request,
+                        principal: p.clone(),
+                        mechanism: session.mechanism(),
+                        read_at_least: tags.read_at_least,
+                    };
+                    if let Some(req) = held.offer(dir, req, outbox.pauses(), rt.now()) {
+                        commands(req);
+                    }
+                }
                 // Which versions a node speaks is no secret: a client asks
                 // before it knows how to authenticate.
                 None if matches!(request, Request::ApiVersions) => commands(ClientRequest {
@@ -366,6 +412,8 @@ struct PendingFetch {
     correlation_id: u32,
     deadline: Instant,
     request: FetchRequest,
+    /// Who reads, for the byte rates (ADR 0148).
+    principal: Principal,
 }
 
 /// What the main loop knows about the cluster, for answering clients.
@@ -427,6 +475,11 @@ impl ClusterView<'_> {
             _ => format!("nodes {} have", low.join(", ")),
         };
         Some(format!("{who} less free disk space than the limit; nothing was written, try again later"))
+    }
+
+    /// The tenant of a resource this node knows.
+    pub(crate) fn tenant_of(&self, resource_id: u64) -> Option<String> {
+        self.access.resources.get(&resource_id).map(|(_, tenant)| tenant.clone())
     }
 
     /// Why a group takes no new data now because a storage limit over its
@@ -523,6 +576,7 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
         | Request::DescribeCertificateRequests(_)
         | Request::DescribeUpgrade(_)
         | Request::DescribeTenants(_)
+        | Request::DescribeLimits(_)
         | Request::DescribeRoleBindings(_) => view.admin.metadata,
         _ => None,
     }
@@ -577,7 +631,10 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::DescribeTokens(_)
         | Request::RevokeToken(_)
         | Request::AlterQuota(_)
-        | Request::DescribeQuotas(_) => [metadata, None],
+        | Request::DescribeQuotas(_)
+        | Request::AlterRate(_)
+        | Request::AlterConnectionLimit(_)
+        | Request::DescribeLimits(_) => [metadata, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
         | Request::VerifyTxn(_)
@@ -709,12 +766,26 @@ pub(crate) struct Clients {
     admin_writes: Vec<admin::AdminWrite>,
     /// Counted for `DescribeMetrics`.
     stats: stats::Stats,
+    /// Metered byte rates (ADR 0148).
+    throttles: crate::throttle::Throttles,
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl Clients {
+    /// The bytes a bucket of the byte rates counted within its window.
+    #[cfg(test)]
+    pub(crate) fn counted(
+        &self,
+        tenant: &str,
+        user: Option<&str>,
+        dir: crate::throttle::Dir,
+        view: &ClusterView<'_>,
+    ) -> u64 {
+        self.throttles.counted(crate::throttle::millis(view.now), tenant, user, dir)
+    }
+
     /// A new consumer id: random, so a client cannot guess another's and
     /// resume in its place (ADR 0109); never 0, which means none.
     fn consumer_id(&mut self) -> u64 {
@@ -786,7 +857,7 @@ impl Clients {
                 }),
             ),
             Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
-            Request::Produce(p) => self.produce(outbox, id, p, view, groups),
+            Request::Produce(p) => self.produce(outbox, id, p, &principal, view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
@@ -798,7 +869,7 @@ impl Clients {
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
             Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
-            Request::Subscribe(req) => self.subscribe(outbox, id, req, view, groups),
+            Request::Subscribe(req) => self.subscribe(outbox, id, req, &principal, view, groups),
             Request::Credit(req) => self.credit(&outbox, req),
             Request::Ack(req) => self.ack(outbox, id, req, view, groups),
             Request::Nack(req) => self.nack(outbox, id, req, view, groups),
@@ -854,6 +925,11 @@ impl Clients {
             Request::RevokeToken(req) => self.revoke_token(outbox, id, req, &principal, view, groups),
             Request::AlterQuota(req) => self.alter_quota(outbox, id, req, &principal, view, groups),
             Request::DescribeQuotas(req) => self.describe_quotas(&outbox, id, req, &principal, view, groups),
+            Request::AlterRate(req) => self.alter_rate(outbox, id, req, &principal, view, groups),
+            Request::AlterConnectionLimit(req) => {
+                self.alter_connection_limit(outbox, id, req, &principal, view, groups)
+            }
+            Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
             // Answered by the connection's own task, never forwarded.
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
@@ -862,8 +938,9 @@ impl Clients {
             Request::Requeue(req) => self.queue_action(outbox, id, req, actions::Kind::Requeue, view, groups).await?,
             Request::Fetch(f) => {
                 let deadline = view.now + Duration::from_millis(u64::from(f.max_wait_ms));
-                let pending = PendingFetch { outbox, correlation_id: id, deadline, request: f };
-                if let Some(p) = try_fetch(pending, view, groups, false, &mut self.stats).await? {
+                let pending =
+                    PendingFetch { outbox, correlation_id: id, deadline, request: f, principal: principal.clone() };
+                if let Some(p) = try_fetch(pending, view, groups, false, &mut self.stats, &mut self.throttles).await? {
                     self.fetches.push(p);
                 }
             }
@@ -876,10 +953,14 @@ impl Clients {
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: ProduceRequest,
+        principal: &Principal,
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let mut response = ProduceResponse { throttle_ms: 0, resources: Vec::new() };
+        // The batches this leader takes, per tenant, for the byte rates
+        // (ADR 0148).
+        let mut charges: Vec<(String, u64)> = Vec::new();
         let mut waiting = Vec::new();
         let mut held = Vec::new();
         for (ri, res) in req.resources.into_iter().enumerate() {
@@ -921,10 +1002,12 @@ impl Clients {
                                     },
                                 );
                                 let bytes = p.batch.len() as u64;
+                                charges.extend(view.tenant_of(res.resource_id).map(|t| (t, bytes)));
                                 held.push(verify::Held { resource: ri, partition: pi, key, batch, bytes });
                             }
                             _ => {
                                 let bytes = p.batch.len() as u64;
+                                charges.extend(view.tenant_of(res.resource_id).map(|t| (t, bytes)));
                                 let qc = view.queues.iter().find(|q| q.group == g);
                                 let gate = qc.and_then(|qc| self.gate(qc, replica));
                                 let at = (ri, pi);
@@ -940,6 +1023,10 @@ impl Clients {
             }
             response.resources.push(ProduceResourceResponse { resource_id: res.resource_id, partitions });
         }
+        let now_ms = crate::throttle::millis(view.now);
+        response.throttle_ms =
+            self.throttles.charge(now_ms, view.node.limits, principal, &charges, crate::throttle::Dir::In);
+        outbox.pause(crate::throttle::Dir::In, view.now, response.throttle_ms);
         let deadline = view.now + Duration::from_millis(u64::from(req.timeout_ms));
         let pending = PendingProduce { outbox, correlation_id, arrived: view.now, deadline, response, waiting, held };
         if let Some(p) = settle(pending, view, groups, &mut self.stats) {
@@ -1050,7 +1137,7 @@ impl Clients {
         for f in fetches {
             if committed || view.now >= f.deadline {
                 let final_try = view.now >= f.deadline;
-                if let Some(f) = try_fetch(f, view, groups, final_try, &mut self.stats).await? {
+                if let Some(f) = try_fetch(f, view, groups, final_try, &mut self.stats, &mut self.throttles).await? {
                     self.fetches.push(f);
                 }
             } else {
@@ -1336,6 +1423,7 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
     groups: &BTreeMap<GroupId, Replica<R, S>>,
     final_try: bool,
     stats: &mut stats::Stats,
+    throttles: &mut crate::throttle::Throttles,
 ) -> Result<Option<PendingFetch>, Error> {
     let req = &p.request;
     // Bytes per group, counted only if this try answers.
@@ -1429,6 +1517,21 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
         for (g, n) in served {
             stats.group(g).fetch_bytes += n as u64;
         }
+        // What the answer carries counts against the reader's rates
+        // (ADR 0148); it goes out now, and the reader waits after it.
+        let charges: Vec<(String, u64)> = response
+            .resources
+            .iter()
+            .filter_map(|r| {
+                let bytes: usize = r.partitions.iter().map(|p| p.records.len()).sum();
+                let tenant = view.tenant_of(r.resource_id)?;
+                (bytes > 0).then_some((tenant, bytes as u64))
+            })
+            .collect();
+        let now_ms = crate::throttle::millis(view.now);
+        response.throttle_ms =
+            throttles.charge(now_ms, view.node.limits, &p.principal, &charges, crate::throttle::Dir::Out);
+        p.outbox.pause(crate::throttle::Dir::Out, view.now, response.throttle_ms);
         p.outbox.push(p.correlation_id, &Response::Fetch(response));
         return Ok(None);
     }

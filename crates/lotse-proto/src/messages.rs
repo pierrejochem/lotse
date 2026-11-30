@@ -5101,6 +5101,201 @@ impl DescribeQuotasResponse {
     }
 }
 
+/// A user or an identity provider group a limit applies to (ADR 0148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectRef {
+    /// An IdP group rather than a user.
+    pub group: bool,
+    /// The user's or group's name.
+    pub name: String,
+}
+
+fn put_opt_subject(w: &mut Writer, s: Option<&SubjectRef>) {
+    match s {
+        None => w.u8(0),
+        Some(s) => {
+            w.u8(1);
+            w.u8(u8::from(s.group));
+            w.string(&s.name);
+        }
+    }
+}
+
+fn get_opt_subject(r: &mut Reader) -> Result<Option<SubjectRef>, DecodeError> {
+    if r.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(SubjectRef { group: r.u8()? != 0, name: r.string()? }))
+}
+
+/// `AlterRate` (ADR 0148): sets or removes a byte rate of a tenant
+/// (`subject` absent) or of one user's or IdP group's traffic in it, on
+/// each node, both directions at once. Served by the metadata group's
+/// leader; answered with [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterRateRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// The user or group; absent for the tenant's own rate.
+    pub subject: Option<SubjectRef>,
+    /// Produced and published bytes per second; absent for no limit.
+    pub in_bps: Option<u64>,
+    /// Fetched and delivered bytes per second; absent for no limit. Both
+    /// absent removes the rate.
+    pub out_bps: Option<u64>,
+}
+
+impl AlterRateRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        put_opt_subject(w, self.subject.as_ref());
+        put_opt_u64(w, self.in_bps);
+        put_opt_u64(w, self.out_bps);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = AlterRateRequest {
+            tenant: r.string()?,
+            subject: get_opt_subject(r)?,
+            in_bps: get_opt_u64(r)?,
+            out_bps: get_opt_u64(r)?,
+        };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// `AlterConnectionLimit` (ADR 0148): sets or removes how many connections
+/// a user or IdP group's member (each on their own), or every principal by
+/// default (`subject` absent), may hold open on one node. Served by the
+/// metadata group's leader; answered with [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterConnectionLimitRequest {
+    /// The user or group; absent for the default.
+    pub subject: Option<SubjectRef>,
+    /// The limit; absent removes it.
+    pub max: Option<u32>,
+}
+
+impl AlterConnectionLimitRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        put_opt_subject(w, self.subject.as_ref());
+        w.u8(u8::from(self.max.is_some()));
+        w.u32(self.max.unwrap_or(0));
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let subject = get_opt_subject(r)?;
+        let some = r.u8()? != 0;
+        let max = r.u32()?;
+        let req = AlterConnectionLimitRequest { subject, max: some.then_some(max) };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// `DescribeLimits` (ADR 0148): the rates of the tenants the asker may see
+/// and the connection limits that concern it (all of them for a cluster
+/// admin or viewer). Answered by any node from its applied metadata state;
+/// answered with [`DescribeLimitsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DescribeLimitsRequest {
+    /// Only this tenant's rates; absent for every tenant the asker may see.
+    pub tenant: Option<String>,
+}
+
+impl DescribeLimitsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.opt_string(self.tenant.as_deref());
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = DescribeLimitsRequest { tenant: r.opt_string()? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// One rate in [`DescribeLimitsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateEntry {
+    /// The tenant.
+    pub tenant: String,
+    /// The user or group; absent for the tenant's own rate.
+    pub subject: Option<SubjectRef>,
+    /// Produced and published bytes per second, if limited.
+    pub in_bps: Option<u64>,
+    /// Fetched and delivered bytes per second, if limited.
+    pub out_bps: Option<u64>,
+    /// A cluster admin set it, so only a cluster admin changes it.
+    pub set_by_cluster_admin: bool,
+}
+
+/// One connection limit in [`DescribeLimitsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionLimitEntry {
+    /// The user or group; absent for the default.
+    pub subject: Option<SubjectRef>,
+    /// Open connections on one node.
+    pub max: u32,
+}
+
+/// Answer to [`DescribeLimitsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DescribeLimitsResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// The rates.
+    pub rates: Vec<RateEntry>,
+    /// The connection limits.
+    pub connection_limits: Vec<ConnectionLimitEntry>,
+}
+
+impl DescribeLimitsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.array(&self.rates, |w, e| {
+            w.string(&e.tenant);
+            put_opt_subject(w, e.subject.as_ref());
+            put_opt_u64(w, e.in_bps);
+            put_opt_u64(w, e.out_bps);
+            w.u8(u8::from(e.set_by_cluster_admin));
+            w.no_tags();
+        });
+        w.array(&self.connection_limits, |w, e| {
+            put_opt_subject(w, e.subject.as_ref());
+            w.u32(e.max);
+            w.no_tags();
+        });
+        // The leader hint is the structure's block of tagged fields.
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let error = ErrorCode(r.u16()?);
+        // tenant, subject, in?, out?, flag, no tags.
+        let rates = r.array(2 + 1 + 1 + 1 + 1 + 1, |r| {
+            let e = RateEntry {
+                tenant: r.string()?,
+                subject: get_opt_subject(r)?,
+                in_bps: get_opt_u64(r)?,
+                out_bps: get_opt_u64(r)?,
+                set_by_cluster_admin: r.u8()? != 0,
+            };
+            r.tags()?;
+            Ok(e)
+        })?;
+        // subject, max, no tags.
+        let connection_limits = r.array(1 + 4 + 1, |r| {
+            let e = ConnectionLimitEntry { subject: get_opt_subject(r)?, max: r.u32()? };
+            r.tags()?;
+            Ok(e)
+        })?;
+        Ok(DescribeLimitsResponse { error, leader_hint: get_hint(r)?, rates, connection_limits })
+    }
+}
+
 /// `PurgeQueue` and `Requeue` (ADR 0064): an action on a queue's ready
 /// messages, served by the queue's leader. Each request acts on at most a
 /// few thousand messages below `up_to`; the answer says whether more are

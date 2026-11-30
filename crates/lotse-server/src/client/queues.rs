@@ -133,6 +133,8 @@ pub(super) struct Serving {
     pub(super) term: u64,
     pub(super) dispatcher: Dispatcher,
     pub(super) conns: BTreeMap<ConnId, Arc<Outbox>>,
+    /// Who subscribed on each connection, for the byte rates (ADR 0148).
+    principals: BTreeMap<ConnId, crate::auth::Principal>,
     /// Subscriptions that asked to hear when they become the single active
     /// consumer (ADR 0076).
     pub(super) notify: std::collections::BTreeSet<SubscriptionId>,
@@ -341,6 +343,7 @@ impl Clients {
             term,
             dispatcher: Dispatcher::new(replica.queue().expect("a queue group")),
             conns: BTreeMap::new(),
+            principals: BTreeMap::new(),
             notify: std::collections::BTreeSet::new(),
             levels: 0,
             scanned: 0,
@@ -364,6 +367,7 @@ impl Clients {
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: SubscribeRequest,
+        principal: &crate::auth::Principal,
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,
     ) {
@@ -413,6 +417,7 @@ impl Clients {
             s.dispatcher.resume(id);
         }
         s.conns.insert(conn, outbox.clone());
+        s.principals.insert(conn, principal.clone());
         // The answer says whether it waits; a push follows when it is its
         // turn, if it asked.
         // Becoming active now, it hears so in the answer.
@@ -821,6 +826,7 @@ impl Clients {
                 }
                 s.dispatcher.disconnect(c);
                 s.conns.remove(&c);
+                s.principals.remove(&c);
             }
 
             // Subscriptions past the ack timeout end; their messages wait
@@ -859,7 +865,18 @@ impl Clients {
             }
             let skip = &skip;
             let due = Due { now: view.now, unix_ms: view.unix_ms, limits: qc.limits };
+            // A connection paused for its out-rate gets nothing new until
+            // the pause ends; its credit stays (ADR 0148).
+            let paused = s
+                .dispatcher
+                .subscriptions()
+                .filter(|(_, c)| s.conns.get(c).is_some_and(|o| o.pauses().paused(crate::throttle::Dir::Out, view.now)))
+                .map(|(id, _)| id)
+                .collect();
+            s.dispatcher.set_paused(paused);
             let (rounds, late) = deliver(s, replica, limit, due, skip).await?;
+            let tenant = view.tenant_of(qc.resource_id);
+            let now_ms = crate::throttle::millis(view.now);
             if late && let Some(r) = self.retiring.get_mut(&g) {
                 r.scan_now();
             }
@@ -869,8 +886,17 @@ impl Clients {
             for (id, round) in rounds {
                 self.stats.group(g).delivered += round.deliveries.len() as u64;
                 let consumer = s.dispatcher.consumer_of(id).expect("assigned to a subscription");
-                let outbox = s.dispatcher.subscriptions().find(|(x, _)| *x == id).and_then(|(_, c)| s.conns.get(&c));
+                let conn = s.dispatcher.subscriptions().find(|(x, _)| *x == id).map(|(_, c)| c);
+                let outbox = conn.and_then(|c| s.conns.get(&c));
                 let Some(outbox) = outbox.cloned() else { continue };
+                // What goes out counts against the subscriber's out-rate,
+                // and pauses its connection when over (ADR 0148).
+                if let (Some(tenant), Some(principal)) = (&tenant, conn.and_then(|c| s.principals.get(&c))) {
+                    let charges = [(tenant.clone(), round.bytes)];
+                    let delay =
+                        self.throttles.charge(now_ms, view.node.limits, principal, &charges, crate::throttle::Dir::Out);
+                    outbox.pause(crate::throttle::Dir::Out, view.now, delay);
+                }
                 let mut batch = BytesMut::from(
                     &lotse_record::checkout_batch(consumer, &round.deliveries).expect("deliveries fit a batch")[..],
                 );
@@ -881,6 +907,7 @@ impl Clients {
             }
             let live: Vec<ConnId> = s.dispatcher.subscriptions().map(|(_, c)| c).collect();
             s.conns.retain(|c, _| live.contains(c));
+            s.principals.retain(|c, _| live.contains(c));
             for c in checkouts {
                 self.write_queue(None, g, replica, c, view.now);
             }

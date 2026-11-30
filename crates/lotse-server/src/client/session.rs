@@ -68,6 +68,10 @@ pub(super) struct Session<R> {
     /// When that token expires: the connection closes then, also while it
     /// waits.
     token_ends: Option<Instant>,
+    /// Its principal held as many connections here as its limit allows
+    /// when the connection came (ADR 0148): its first request is refused
+    /// with `CONNECTION_LIMIT` and the connection closes.
+    over_limit: bool,
 }
 
 /// What every failed token sign-in says, whatever the reason, so a guesser
@@ -130,7 +134,14 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             expires_ms: 0,
             token_id: None,
             token_ends: None,
+            over_limit: false,
         };
+        // A certificate names its principal at once: counted before this
+        // connection is (slots start at 1).
+        session.over_limit = session.principal.as_ref().is_some_and(|p| session.auth.at_connection_limit(p, 0));
+        if session.over_limit {
+            session.auth.refusals.principal();
+        }
         session.slot = session.auth.sessions.open(session.open());
         session
     }
@@ -146,6 +157,12 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             expires_ms: self.expires_ms,
             token_id: self.token_id,
         }
+    }
+
+    /// Whether the connection came over its principal's connection limit
+    /// (ADR 0148).
+    pub(super) fn over_limit(&self) -> bool {
+        self.over_limit
     }
 
     /// Who the connection acts as at `now`; `None` before authenticating or
@@ -350,6 +367,20 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         self.until = Some(rt.now() + lifetime);
         self.sasl_name = Some(name);
         self.since_ms = since_ms;
+        if self.auth.at_connection_limit(&principal, self.slot) {
+            self.auth.refusals.principal();
+            return Step {
+                response: answer(
+                    ErrorCode::CONNECTION_LIMIT,
+                    Some(
+                        "the principal holds as many connections on this node as its limit allows; close one or try again later",
+                    ),
+                    Bytes::new(),
+                    0,
+                ),
+                close: true,
+            };
+        }
         self.principal = Some(principal);
         let ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
         self.mechanism = mechanism;

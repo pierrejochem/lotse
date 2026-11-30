@@ -128,6 +128,14 @@ How the metadata leader counts storage quotas ([ADR 0147](https://github.com/pie
 | --- | --- | --- | --- |
 | `check_interval_ms` | integer, ms | 10000 | How often the metadata leader asks every node for its groups' sizes and counts each limit. A tenant may overshoot its limit by what it writes in about two of these. 1000 to 600000. |
 
+## `[limits]`
+
+What each node allows its clients ([ADR 0148](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0148-throttling-byte-rates-and-connection-limits.md)); see [Throttling](throttling.md).
+
+| Key | Type, unit | Default | Meaning |
+| --- | --- | --- | --- |
+| `connections_per_ip_per_s` | integer, connections per second | 100 | New client connections a node takes from one address per second; the next one waits for the following second, and closes if it is still over after 10 s. 0 for no limit, at most 100000. |
+
 ## `[producers]`
 
 How each partition keeps idempotent producers ([ADR 0110](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0110-idle-producers-expire-and-a-full-partition-refuses-new-ones.md)). Use the same values on every node.
