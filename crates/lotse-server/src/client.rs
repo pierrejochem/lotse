@@ -366,6 +366,8 @@ struct PendingFetch {
     correlation_id: u32,
     deadline: Instant,
     request: FetchRequest,
+    /// Who reads, for the byte rates (ADR 0148).
+    principal: Principal,
 }
 
 /// What the main loop knows about the cluster, for answering clients.
@@ -427,6 +429,11 @@ impl ClusterView<'_> {
             _ => format!("nodes {} have", low.join(", ")),
         };
         Some(format!("{who} less free disk space than the limit; nothing was written, try again later"))
+    }
+
+    /// The tenant of a resource this node knows.
+    pub(crate) fn tenant_of(&self, resource_id: u64) -> Option<String> {
+        self.access.resources.get(&resource_id).map(|(_, tenant)| tenant.clone())
     }
 
     /// Why a group takes no new data now because a storage limit over its
@@ -709,12 +716,26 @@ pub(crate) struct Clients {
     admin_writes: Vec<admin::AdminWrite>,
     /// Counted for `DescribeMetrics`.
     stats: stats::Stats,
+    /// Metered byte rates (ADR 0148).
+    throttles: crate::throttle::Throttles,
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl Clients {
+    /// The bytes a bucket of the byte rates counted within its window.
+    #[cfg(test)]
+    pub(crate) fn counted(
+        &self,
+        tenant: &str,
+        user: Option<&str>,
+        dir: crate::throttle::Dir,
+        view: &ClusterView<'_>,
+    ) -> u64 {
+        self.throttles.counted(crate::throttle::millis(view.now), tenant, user, dir)
+    }
+
     /// A new consumer id: random, so a client cannot guess another's and
     /// resume in its place (ADR 0109); never 0, which means none.
     fn consumer_id(&mut self) -> u64 {
@@ -786,7 +807,7 @@ impl Clients {
                 }),
             ),
             Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
-            Request::Produce(p) => self.produce(outbox, id, p, view, groups),
+            Request::Produce(p) => self.produce(outbox, id, p, &principal, view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
@@ -862,8 +883,9 @@ impl Clients {
             Request::Requeue(req) => self.queue_action(outbox, id, req, actions::Kind::Requeue, view, groups).await?,
             Request::Fetch(f) => {
                 let deadline = view.now + Duration::from_millis(u64::from(f.max_wait_ms));
-                let pending = PendingFetch { outbox, correlation_id: id, deadline, request: f };
-                if let Some(p) = try_fetch(pending, view, groups, false, &mut self.stats).await? {
+                let pending =
+                    PendingFetch { outbox, correlation_id: id, deadline, request: f, principal: principal.clone() };
+                if let Some(p) = try_fetch(pending, view, groups, false, &mut self.stats, &mut self.throttles).await? {
                     self.fetches.push(p);
                 }
             }
@@ -876,10 +898,14 @@ impl Clients {
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: ProduceRequest,
+        principal: &Principal,
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let mut response = ProduceResponse { throttle_ms: 0, resources: Vec::new() };
+        // The batches this leader takes, per tenant, for the byte rates
+        // (ADR 0148).
+        let mut charges: Vec<(String, u64)> = Vec::new();
         let mut waiting = Vec::new();
         let mut held = Vec::new();
         for (ri, res) in req.resources.into_iter().enumerate() {
@@ -921,10 +947,12 @@ impl Clients {
                                     },
                                 );
                                 let bytes = p.batch.len() as u64;
+                                charges.extend(view.tenant_of(res.resource_id).map(|t| (t, bytes)));
                                 held.push(verify::Held { resource: ri, partition: pi, key, batch, bytes });
                             }
                             _ => {
                                 let bytes = p.batch.len() as u64;
+                                charges.extend(view.tenant_of(res.resource_id).map(|t| (t, bytes)));
                                 let qc = view.queues.iter().find(|q| q.group == g);
                                 let gate = qc.and_then(|qc| self.gate(qc, replica));
                                 let at = (ri, pi);
@@ -940,6 +968,9 @@ impl Clients {
             }
             response.resources.push(ProduceResourceResponse { resource_id: res.resource_id, partitions });
         }
+        let now_ms = crate::throttle::millis(view.now);
+        response.throttle_ms =
+            self.throttles.charge(now_ms, view.node.limits, principal, &charges, crate::throttle::Dir::In);
         let deadline = view.now + Duration::from_millis(u64::from(req.timeout_ms));
         let pending = PendingProduce { outbox, correlation_id, arrived: view.now, deadline, response, waiting, held };
         if let Some(p) = settle(pending, view, groups, &mut self.stats) {
@@ -1050,7 +1081,7 @@ impl Clients {
         for f in fetches {
             if committed || view.now >= f.deadline {
                 let final_try = view.now >= f.deadline;
-                if let Some(f) = try_fetch(f, view, groups, final_try, &mut self.stats).await? {
+                if let Some(f) = try_fetch(f, view, groups, final_try, &mut self.stats, &mut self.throttles).await? {
                     self.fetches.push(f);
                 }
             } else {
@@ -1336,6 +1367,7 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
     groups: &BTreeMap<GroupId, Replica<R, S>>,
     final_try: bool,
     stats: &mut stats::Stats,
+    throttles: &mut crate::throttle::Throttles,
 ) -> Result<Option<PendingFetch>, Error> {
     let req = &p.request;
     // Bytes per group, counted only if this try answers.
@@ -1429,6 +1461,20 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
         for (g, n) in served {
             stats.group(g).fetch_bytes += n as u64;
         }
+        // What the answer carries counts against the reader's rates
+        // (ADR 0148); it goes out now, and the reader waits after it.
+        let charges: Vec<(String, u64)> = response
+            .resources
+            .iter()
+            .filter_map(|r| {
+                let bytes: usize = r.partitions.iter().map(|p| p.records.len()).sum();
+                let tenant = view.tenant_of(r.resource_id)?;
+                (bytes > 0).then_some((tenant, bytes as u64))
+            })
+            .collect();
+        let now_ms = crate::throttle::millis(view.now);
+        response.throttle_ms =
+            throttles.charge(now_ms, view.node.limits, &p.principal, &charges, crate::throttle::Dir::Out);
         p.outbox.push(p.correlation_id, &Response::Fetch(response));
         return Ok(None);
     }

@@ -1591,6 +1591,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 disk_low: &disk_low,
                 quotas_full: &quotas_full,
                 quota_usage: quota_usage.as_deref(),
+                limits: &known.limits,
             },
             now: rt.now(),
             unix_ms: rt.unix_time().as_millis() as u64,
@@ -2190,6 +2191,8 @@ struct Known {
     /// The metadata group's applied index these were built from.
     applied: u64,
     /// Who may do what.
+    /// Rates and connection limits of the state (ADR 0148).
+    limits: crate::throttle::Limits,
     access: Access,
     /// The cluster's nodes: those from the configuration and those added
     /// since, without those gone; `(peer, client)` addresses.
@@ -2216,6 +2219,7 @@ impl Known {
             forgotten: BTreeSet::new(),
             applied: 0,
             access: Access::build(&cfg.auth, &configured_ids(cfg), &MetadataState::default()),
+            limits: crate::throttle::Limits::NONE,
             nodes: cfg
                 .peers
                 .iter()
@@ -2254,6 +2258,7 @@ impl Known {
         auth.set_tokens(&state.tokens);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
+        known.limits = crate::throttle::Limits::of(&state);
         known.applied = self.applied;
         known.removed = std::mem::take(&mut self.removed);
         known.forgotten = std::mem::take(&mut self.forgotten);

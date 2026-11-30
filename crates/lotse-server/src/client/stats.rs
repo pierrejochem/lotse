@@ -69,7 +69,12 @@ pub(crate) struct NodeView<'a> {
     /// On the metadata leader: when it last counted storage usage, ms
     /// since the Unix epoch, and what it found (ADR 0147).
     pub(crate) quota_usage: Option<&'a (u64, crate::quota::Usage)>,
+    /// Byte rates and connection limits as this node applied them
+    /// (ADR 0148).
+    pub(crate) limits: &'a crate::throttle::Limits,
 }
+
+static NO_LIMITS: crate::throttle::Limits = crate::throttle::Limits::NONE;
 
 static NO_FULL_QUOTAS: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
 
@@ -100,6 +105,7 @@ impl Default for NodeView<'_> {
             disk_low: &NO_LOW,
             quotas_full: &NO_FULL_QUOTAS,
             quota_usage: None,
+            limits: &NO_LIMITS,
         }
     }
 }

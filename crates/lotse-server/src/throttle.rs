@@ -2,9 +2,6 @@
 //! window of one-second samples as Kafka measures its quotas, so a short
 //! burst passes and a steady overshoot is slowed.
 
-// Used by the node from Task 5 of the plan on; until then only by the tests.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, VecDeque};
 
 use lotse_auth::roles::Subject;
@@ -69,7 +66,12 @@ impl Meter {
 
     /// Whether nothing was counted within the window: the meter can go.
     pub(crate) fn idle(&self, now_ms: u64) -> bool {
-        self.measure(now_ms).0 == 0
+        self.bytes(now_ms) == 0
+    }
+
+    /// The bytes counted within the window.
+    pub(crate) fn bytes(&self, now_ms: u64) -> u64 {
+        self.measure(now_ms).0
     }
 
     /// Bytes within the window and the window's length in milliseconds,
@@ -107,6 +109,9 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
+    /// No limits.
+    pub(crate) const NONE: Limits = Limits { rates: BTreeMap::new(), connections: BTreeMap::new() };
+
     /// The limits `state` holds.
     pub(crate) fn of(state: &MetadataState) -> Limits {
         Limits { rates: state.rates.clone(), connections: state.connection_limits.clone() }
@@ -129,6 +134,8 @@ impl Limits {
     /// How many connections `principal` may hold open on a node: the
     /// user's own limit, else the most generous of their IdP groups', else
     /// the default. Anonymous sessions and nodes have none.
+    // Used from the sign-in check (plan Task 8) on.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn connection_limit(&self, principal: &Principal) -> Option<u32> {
         let Principal::User { name, groups } = principal else { return None };
         let of = |s: Subject| self.connections.get(&Some(s)).copied();
@@ -136,6 +143,61 @@ impl Limits {
             .or_else(|| groups.iter().filter_map(|g| of(Subject::Group(g.clone()))).max())
             .or_else(|| self.connections.get(&None).copied())
     }
+}
+
+/// A bucket: a tenant's traffic, or one user's in it, one way.
+type Bucket = (String, Option<String>, Dir);
+
+/// The meters of a node's limited buckets (ADR 0148). Only buckets with a
+/// limit are metered; one untouched for a whole window goes.
+#[derive(Debug, Default)]
+pub(crate) struct Throttles {
+    meters: BTreeMap<Bucket, Meter>,
+}
+
+impl Throttles {
+    /// Counts what `principal` moved in `dir`, `(tenant, bytes)` each, and
+    /// how long the connection must wait: the largest delay of the buckets
+    /// touched, 0 if none is over its limit. Nodes are never counted.
+    pub(crate) fn charge(
+        &mut self,
+        now_ms: u64,
+        limits: &Limits,
+        principal: &Principal,
+        charges: &[(String, u64)],
+        dir: Dir,
+    ) -> u32 {
+        if matches!(principal, Principal::Node(_)) {
+            return 0;
+        }
+        let mut delay = 0;
+        for (tenant, bytes) in charges {
+            let user = match principal {
+                Principal::User { name, .. } => limits.user_rate(tenant, principal, dir).map(|r| (name.clone(), r)),
+                _ => None,
+            };
+            let buckets = [limits.tenant_rate(tenant, dir).map(|r| (None, r)), user.map(|(n, r)| (Some(n), r))];
+            for (who, limit) in buckets.into_iter().flatten() {
+                let meter = self.meters.entry((tenant.clone(), who, dir)).or_default();
+                meter.record(now_ms, *bytes);
+                delay = delay.max(meter.delay_ms(now_ms, limit));
+            }
+        }
+        self.meters.retain(|_, m| !m.idle(now_ms));
+        delay
+    }
+
+    /// The bytes a bucket counted within its window.
+    #[cfg(test)]
+    pub(crate) fn counted(&self, now_ms: u64, tenant: &str, user: Option<&str>, dir: Dir) -> u64 {
+        let key = (tenant.to_string(), user.map(str::to_string), dir);
+        self.meters.get(&key).map_or(0, |m| m.bytes(now_ms))
+    }
+}
+
+/// Milliseconds since the runtime's start, for the meters.
+pub(crate) fn millis(now: lotse_rt::Instant) -> u64 {
+    now.as_nanos() / 1_000_000
 }
 
 fn pick(rate: &Rate, dir: Dir) -> Option<u64> {
