@@ -43,9 +43,18 @@ fn the_token_format_waits_for_cluster_version_0_1() {
 }
 
 #[test]
-fn release_0_2_runs_beside_0_1() {
-    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 1));
-    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 2));
+fn release_0_3_runs_beside_0_2() {
+    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 2));
+    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 3));
+}
+
+#[test]
+fn throttling_formats_wait_for_0_3() {
+    use crate::metadata::MetadataState;
+    let mut state = MetadataState { cluster_version: Some(cluster_version::of(0, 2)), ..Default::default() };
+    assert!(!state.writes(THROTTLING_SINCE), "the previous release's version");
+    state.cluster_version = Some(cluster_version::of(0, 3));
+    assert!(state.writes(THROTTLING_SINCE));
 }
 
 #[test]
