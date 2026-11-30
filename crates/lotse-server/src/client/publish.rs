@@ -129,6 +129,7 @@ impl Clients {
         }
         let now_ms = crate::throttle::millis(view.now);
         response.throttle_ms = self.throttles.charge(now_ms, view.node.limits, who, &charges, crate::throttle::Dir::In);
+        outbox.pause(crate::throttle::Dir::In, view.now, response.throttle_ms);
         if writes.is_empty() {
             return outbox.push(id, &Response::Publish(response));
         }

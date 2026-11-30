@@ -67,6 +67,7 @@ pub(crate) mod certs;
 mod coord;
 mod empty;
 mod groups;
+mod hold;
 mod ids;
 mod length;
 mod nodes;
@@ -114,6 +115,8 @@ pub(crate) struct Outbox {
     closed: AtomicBool,
     /// The client's address, for metrics.
     peer: String,
+    /// When this connection's pauses for its byte rates end (ADR 0148).
+    pauses: Mutex<hold::Pauses>,
     /// The client certificate the connection authenticated with and the
     /// principal it names, for `RenewCertificate` (ADR 0123).
     presented: Option<(lotse_rt::CertInfo, String)>,
@@ -124,6 +127,20 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    /// Pauses this connection's data requests in `dir` for `throttle_ms`
+    /// from `now` (ADR 0148); nothing for 0.
+    pub(crate) fn pause(&self, dir: crate::throttle::Dir, now: Instant, throttle_ms: u32) {
+        if throttle_ms > 0 {
+            let until = now + Duration::from_millis(u64::from(throttle_ms));
+            self.pauses.lock().expect("pauses lock").pause(dir, until);
+        }
+    }
+
+    /// When this connection's pauses end.
+    pub(crate) fn pauses(&self) -> hold::Pauses {
+        *self.pauses.lock().expect("pauses lock")
+    }
+
     /// Answers `correlation_id`. While the main loop handles that request
     /// ([`Outbox::answering`]), the answer carries the indexes it is
     /// answered at; any later answer names them with
@@ -206,6 +223,7 @@ pub(crate) async fn serve<R: Runtime>(
     let outbox = Arc::new(Outbox { peer, presented: session.presented(), ..Outbox::default() });
     let closed = Signal::default();
     let writer = rt.spawn(write_to(conn.clone(), outbox.clone(), net.clone(), stop.clone(), closed.clone()));
+    let mut held: hold::Hold<ClientRequest> = hold::Hold::default();
     loop {
         // A revoked session ends the connection, also while it waits
         // (ADR 0070); the client then authenticates afresh.
@@ -222,12 +240,27 @@ pub(crate) async fn serve<R: Runtime>(
         if closes_at.is_some_and(|t| rt.now() >= t) {
             break;
         }
+        // Held data requests whose pause ended are served first, in order
+        // (ADR 0148); a connection that holds too many is not read until
+        // its next pause ends.
+        for req in held.due(outbox.pauses(), rt.now()) {
+            commands(req);
+        }
+        let wake = held.wake(outbox.pauses());
         let ends = async {
-            match closes_at {
-                Some(t) => rt.sleep(t.saturating_duration_since(rt.now()).min(TOKEN_RECHECK)).await,
+            let token = closes_at.map(|t| t.saturating_duration_since(rt.now()).min(TOKEN_RECHECK));
+            let pause = wake.map(|t| t.saturating_duration_since(rt.now()));
+            match token.into_iter().chain(pause).min() {
+                Some(d) => rt.sleep(d).await,
                 None => std::future::pending().await,
             }
         };
+        if held.full() {
+            if race(ends, &[&stop, &changed]).await.is_none() && stop.is_set() {
+                break;
+            }
+            continue;
+        }
         let frame = match race(before(conn.recv(), ends), &[&stop, &changed]).await {
             Some(Some(Ok(Some(frame)))) => frame,
             // The token expired, or it is time to compare its expiry with
@@ -261,14 +294,20 @@ pub(crate) async fn serve<R: Runtime>(
                 }
             }
             Ok((header, tags, request)) => match session.principal(rt.now()) {
-                Some(p) => commands(ClientRequest {
-                    outbox: outbox.clone(),
-                    header,
-                    request,
-                    principal: p.clone(),
-                    mechanism: session.mechanism(),
-                    read_at_least: tags.read_at_least,
-                }),
+                Some(p) => {
+                    let dir = hold::direction(&request);
+                    let req = ClientRequest {
+                        outbox: outbox.clone(),
+                        header,
+                        request,
+                        principal: p.clone(),
+                        mechanism: session.mechanism(),
+                        read_at_least: tags.read_at_least,
+                    };
+                    if let Some(req) = held.offer(dir, req, outbox.pauses(), rt.now()) {
+                        commands(req);
+                    }
+                }
                 // Which versions a node speaks is no secret: a client asks
                 // before it knows how to authenticate.
                 None if matches!(request, Request::ApiVersions) => commands(ClientRequest {
@@ -971,6 +1010,7 @@ impl Clients {
         let now_ms = crate::throttle::millis(view.now);
         response.throttle_ms =
             self.throttles.charge(now_ms, view.node.limits, principal, &charges, crate::throttle::Dir::In);
+        outbox.pause(crate::throttle::Dir::In, view.now, response.throttle_ms);
         let deadline = view.now + Duration::from_millis(u64::from(req.timeout_ms));
         let pending = PendingProduce { outbox, correlation_id, arrived: view.now, deadline, response, waiting, held };
         if let Some(p) = settle(pending, view, groups, &mut self.stats) {
@@ -1475,6 +1515,7 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
         let now_ms = crate::throttle::millis(view.now);
         response.throttle_ms =
             throttles.charge(now_ms, view.node.limits, &p.principal, &charges, crate::throttle::Dir::Out);
+        p.outbox.pause(crate::throttle::Dir::Out, view.now, response.throttle_ms);
         p.outbox.push(p.correlation_id, &Response::Fetch(response));
         return Ok(None);
     }
