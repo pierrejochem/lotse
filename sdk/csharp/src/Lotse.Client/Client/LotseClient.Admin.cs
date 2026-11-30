@@ -607,6 +607,69 @@ public sealed partial class LotseClient
     }
 
     /// <summary>
+    /// Sets a byte rate on each node (ADR 0148), in and out in bytes per second, <c>null</c> for no limit that way;
+    /// both <c>null</c> removes it. With no <paramref name="subject"/> it is the tenant's own, which needs the
+    /// cluster-admin role; with one, a user's or identity provider group's traffic in the tenant (each member of a
+    /// group on their own), which an admin of the whole tenant may set too, unless a cluster admin set it.
+    /// </summary>
+    /// <param name="tenant">The tenant.</param>
+    /// <param name="subject">A user or group in it, or <c>null</c> for the tenant's own rate.</param>
+    /// <param name="inBps">Bytes per second in, or <c>null</c>.</param>
+    /// <param name="outBps">Bytes per second out, or <c>null</c>.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public Task AlterRateAsync(
+        string tenant, Messages.SubjectRef? subject, ulong? inBps, ulong? outBps, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        return AdminChangeAsync(new Request.AlterRate(tenant, subject, inBps, outBps), cancellationToken);
+    }
+
+    /// <summary>
+    /// Sets or removes (<c>null</c>) how many connections a user, each member of an identity provider group, or with
+    /// no <paramref name="subject"/> every principal by default, may hold open on one node (ADR 0148). Needs the
+    /// cluster-admin role.
+    /// </summary>
+    /// <param name="subject">A user or group, or <c>null</c> for the default.</param>
+    /// <param name="max">The limit, or <c>null</c> to remove it.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public Task AlterConnectionLimitAsync(Messages.SubjectRef? subject, uint? max, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        return AdminChangeAsync(new Request.AlterConnectionLimit(subject, max), cancellationToken);
+    }
+
+    /// <summary>
+    /// The rates of <paramref name="tenant"/>, or of every tenant the caller may see with <c>null</c>, and the
+    /// connection limits that concern the caller (every one for a cluster admin or viewer), as a node applied them
+    /// (ADR 0148).
+    /// </summary>
+    /// <param name="tenant">Only this tenant's rates, or <c>null</c>.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public async Task<Response.DescribeLimits> DescribeLimitsAsync(string? tenant = null, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        var req = new Request.DescribeLimits(tenant);
+        return await RetryingAsync<Response.DescribeLimits>(
+            async () =>
+            {
+                Response r = await CallAdminAsync(req, cancellationToken).ConfigureAwait(false);
+                if (r is not Response.DescribeLimits d)
+                {
+                    throw Attempt.Retry("unexpected response " + r);
+                }
+                AdminAnswer(d.Error, d.LeaderHint, null);
+                return d;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// How long this client's requests have waited because nodes asked it to slow down (<c>throttle_ms</c>, ADR 0148),
+    /// in ms.
+    /// </summary>
+    public long ThrottledMsTotal => Interlocked.Read(ref _throttledMs);
+
+    /// <summary>
     /// Revokes an access token (ADR 0133): every node ends the sessions it opened and refuses it from then on. A user
     /// revokes their own tokens, a cluster admin anyone's.
     /// </summary>

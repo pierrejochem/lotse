@@ -64,6 +64,9 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     // The metadata and coordinator groups' indexes the answers named, which a zone read asks a node to have applied.
     private readonly Zone.Indexes _indexes = new();
 
+    // How long requests waited for throttle_ms, in ms (ADR 0148).
+    private long _throttledMs;
+
     // Exchanges by name, and when metadata said so (Stopwatch ticks). Guarded by _state.
     private readonly Dictionary<string, (Exchange Exchange, long At)> _exchanges = new();
 
@@ -114,7 +117,7 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     public LotseClient(ClientConfig config)
     {
         _cfg = config ?? throw new ArgumentNullException(nameof(config));
-        _pool = new ConnectionPool(config.ConnectionOptions(_indexes.Raise));
+        _pool = new ConnectionPool(config.ConnectionOptions(_indexes.Raise, ms => Interlocked.Add(ref _throttledMs, ms)));
         if (config.RenewCertificateFiles is { } files)
         {
             CancellationToken stop = _stopRenewing.Token;
@@ -1496,6 +1499,11 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
         catch (InsecureTransportException)
         {
             throw;
+        }
+        catch (AuthenticationException e) when (ErrorCode.ConnectionLimit.Equals(e.Code))
+        {
+            // Over the principal's connection limit (ADR 0148): tried again like a request that was not sent.
+            throw CallFailure.NotSent(e.Message);
         }
         catch (AuthenticationException e)
         {

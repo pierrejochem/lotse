@@ -118,6 +118,12 @@ public readonly record struct ErrorCode(ushort Code)
     /// </summary>
     public static readonly ErrorCode TurnUnavailable = new(35);
 
+    /// <summary>
+    /// The principal holds as many connections on the node as its limit allows (ADR 0148): the sign-in is refused and
+    /// the connection closes. Retriable once one of its connections closes.
+    /// </summary>
+    public static readonly ErrorCode ConnectionLimit = new(36);
+
     private static readonly string[] Names =
     {
         "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -128,7 +134,7 @@ public readonly record struct ErrorCode(ushort Code)
         "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
         "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
         "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-        "QUEUE_FULL", "TURN_UNAVAILABLE",
+        "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT",
     };
 
     /// <summary>Whether this is <see cref="None"/>.</summary>
@@ -141,7 +147,7 @@ public readonly record struct ErrorCode(ushort Code)
     /// Whether the same request may succeed later, after reloading metadata. Retrying a request whose outcome is
     /// unknown (<see cref="RequestTimedOut"/>) is only safe where the request is idempotent.
     /// </summary>
-    public bool Retriable => Code is 1 or 2 or 5 or 6 or 11 or 18 or 19 or 24 or 25 or 33;
+    public bool Retriable => Code is 1 or 2 or 5 or 6 or 11 or 18 or 19 or 24 or 25 or 33 or 36;
 
     /// <inheritdoc/>
     public override string ToString() => $"{CodeName} ({Code})";
