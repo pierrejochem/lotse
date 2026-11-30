@@ -67,3 +67,87 @@ fn a_meter_without_bytes_in_its_window_is_idle() {
     assert!(!m.idle(10_999));
     assert!(m.idle(11_000));
 }
+
+mod limits {
+    use super::super::*;
+    use crate::auth::Principal;
+    use crate::metadata::{MetadataState, Rate};
+    use lotse_auth::roles::Subject;
+
+    fn rate(in_bps: Option<u64>, out_bps: Option<u64>) -> Rate {
+        Rate { in_bps, out_bps, by_cluster_admin: true }
+    }
+
+    fn ada(groups: &[&str]) -> Principal {
+        Principal::User { name: "ada".into(), groups: groups.iter().map(|g| g.to_string()).collect() }
+    }
+
+    fn state() -> MetadataState {
+        let mut s = MetadataState::default();
+        s.rates.insert(("shop".into(), None), rate(Some(1_000), Some(2_000)));
+        s.rates.insert(("shop".into(), Some(Subject::Group("ops".into()))), rate(Some(300), Some(30)));
+        s.rates.insert(("shop".into(), Some(Subject::Group("dev".into()))), rate(Some(500), None));
+        s.connection_limits.insert(None, 100);
+        s.connection_limits.insert(Some(Subject::Group("ops".into())), 5);
+        s.connection_limits.insert(Some(Subject::Group("dev".into())), 8);
+        s
+    }
+
+    #[test]
+    fn a_tenants_own_rate_resolves_per_direction() {
+        let l = Limits::of(&state());
+        assert_eq!(l.tenant_rate("shop", Dir::In), Some(1_000));
+        assert_eq!(l.tenant_rate("shop", Dir::Out), Some(2_000));
+        assert_eq!(l.tenant_rate("other", Dir::In), None);
+    }
+
+    #[test]
+    fn a_users_own_rate_wins_over_their_groups() {
+        let mut s = state();
+        s.rates.insert(("shop".into(), Some(Subject::User("ada".into()))), rate(Some(10), Some(20)));
+        let l = Limits::of(&s);
+        assert_eq!(l.user_rate("shop", &ada(&["ops", "dev"]), Dir::In), Some(10));
+        assert_eq!(l.user_rate("shop", &ada(&["ops", "dev"]), Dir::Out), Some(20));
+    }
+
+    #[test]
+    fn the_most_generous_group_applies() {
+        let l = Limits::of(&state());
+        assert_eq!(l.user_rate("shop", &ada(&["ops", "dev"]), Dir::In), Some(500));
+        assert_eq!(l.user_rate("shop", &ada(&["ops"]), Dir::In), Some(300));
+        assert_eq!(l.user_rate("shop", &ada(&[]), Dir::In), None);
+    }
+
+    #[test]
+    fn directions_resolve_on_their_own() {
+        let mut s = state();
+        s.rates.insert(("shop".into(), Some(Subject::User("ada".into()))), rate(Some(10), None));
+        let l = Limits::of(&s);
+        assert_eq!(l.user_rate("shop", &ada(&["ops"]), Dir::In), Some(10));
+        assert_eq!(l.user_rate("shop", &ada(&["ops"]), Dir::Out), Some(30), "out falls back to the group");
+        // Of ops (30) and dev (none), out stays limited by ops.
+        assert_eq!(l.user_rate("shop", &ada(&["ops", "dev"]), Dir::Out), Some(30));
+    }
+
+    #[test]
+    fn anonymous_and_nodes_have_no_limits() {
+        let l = Limits::of(&state());
+        for p in [Principal::Anonymous, Principal::Node(1)] {
+            assert_eq!(l.user_rate("shop", &p, Dir::In), None);
+            assert_eq!(l.connection_limit(&p), None);
+        }
+    }
+
+    #[test]
+    fn the_default_connection_limit_applies_without_an_override() {
+        let mut s = state();
+        let l = Limits::of(&s);
+        assert_eq!(l.connection_limit(&ada(&[])), Some(100));
+        assert_eq!(l.connection_limit(&ada(&["ops"])), Some(5));
+        assert_eq!(l.connection_limit(&ada(&["ops", "dev"])), Some(8), "the most generous group");
+        s.connection_limits.insert(Some(Subject::User("ada".into())), 2);
+        assert_eq!(Limits::of(&s).connection_limit(&ada(&["dev"])), Some(2), "the user's own wins");
+        s.connection_limits.clear();
+        assert_eq!(Limits::of(&s).connection_limit(&ada(&["dev"])), None);
+    }
+}

@@ -5,7 +5,12 @@
 // Used by the node from Task 5 of the plan on; until then only by the tests.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+
+use lotse_auth::roles::Subject;
+
+use crate::auth::Principal;
+use crate::metadata::{MetadataState, Rate};
 
 /// How many samples a window holds.
 pub(crate) const SAMPLES: usize = 11;
@@ -81,6 +86,62 @@ impl Meter {
         while self.samples.front().is_some_and(|(s, _)| !live(*s, now_ms)) {
             self.samples.pop_front();
         }
+    }
+}
+
+/// Which way bytes go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Dir {
+    /// Produced and published.
+    In,
+    /// Fetched and delivered.
+    Out,
+}
+
+/// The limits of the metadata state a node applies (ADR 0148), as of its
+/// applied view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    rates: BTreeMap<(String, Option<Subject>), Rate>,
+    connections: BTreeMap<Option<Subject>, u32>,
+}
+
+impl Limits {
+    /// The limits `state` holds.
+    pub(crate) fn of(state: &MetadataState) -> Limits {
+        Limits { rates: state.rates.clone(), connections: state.connection_limits.clone() }
+    }
+
+    /// The tenant's own rate in `dir`, bytes per second.
+    pub(crate) fn tenant_rate(&self, tenant: &str, dir: Dir) -> Option<u64> {
+        self.rates.get(&(tenant.to_string(), None)).and_then(|r| pick(r, dir))
+    }
+
+    /// The rate of `principal`'s traffic in `tenant` in `dir`: the user's
+    /// own, else the most generous of their IdP groups'. Anonymous sessions
+    /// and nodes have none.
+    pub(crate) fn user_rate(&self, tenant: &str, principal: &Principal, dir: Dir) -> Option<u64> {
+        let Principal::User { name, groups } = principal else { return None };
+        let of = |s: Subject| self.rates.get(&(tenant.to_string(), Some(s))).and_then(|r| pick(r, dir));
+        of(Subject::User(name.clone())).or_else(|| groups.iter().filter_map(|g| of(Subject::Group(g.clone()))).max())
+    }
+
+    /// How many connections `principal` may hold open on a node: the
+    /// user's own limit, else the most generous of their IdP groups', else
+    /// the default. Anonymous sessions and nodes have none.
+    pub(crate) fn connection_limit(&self, principal: &Principal) -> Option<u32> {
+        let Principal::User { name, groups } = principal else { return None };
+        let of = |s: Subject| self.connections.get(&Some(s)).copied();
+        of(Subject::User(name.clone()))
+            .or_else(|| groups.iter().filter_map(|g| of(Subject::Group(g.clone()))).max())
+            .or_else(|| self.connections.get(&None).copied())
+    }
+}
+
+fn pick(rate: &Rate, dir: Dir) -> Option<u64> {
+    match dir {
+        Dir::In => rate.in_bps,
+        Dir::Out => rate.out_bps,
     }
 }
 
