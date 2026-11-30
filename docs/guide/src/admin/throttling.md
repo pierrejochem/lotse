@@ -32,8 +32,14 @@ Throttling keeps one tenant, or one runaway client, from taking a node's bandwid
 | With | Set | Read |
 | --- | --- | --- |
 | Rust client | `alter_rate`, `alter_connection_limit` | `describe_limits` |
+| Java SDK | `alterRate`, `alterConnectionLimit` | `describeLimits` |
+| Kotlin layer | `alterRate`, `alterConnectionLimit` (`suspend`) | `describeLimits` |
+| C# SDK | `AlterRateAsync`, `AlterConnectionLimitAsync` | `DescribeLimitsAsync` |
+| Node.js SDK | `alterRate`, `alterConnectionLimit` | `describeLimits` |
 | `lotse mcp` | `set_rate`, `set_connection_limit` | `describe_limits` |
-| Console | the tenants page and the people page | the same |
+| Console | *Tenants*, *Byte rates* in a tenant's panel, in MB/s; *People*, the *Sessions* tab, *Connection limits* | the same |
+
+Every client counts how long a node made it wait: `throttled_ms_total` in Rust, `throttledMsTotal` in Java, Kotlin and Node.js, `ThrottledMsTotal` in C#.
 
 `describe_limits` lists the rates of the tenants you may see, and the connection limits that concern you; a cluster admin or viewer sees every one.
 
