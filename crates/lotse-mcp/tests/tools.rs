@@ -570,3 +570,80 @@ fn storage_limits_are_set_and_read_through_the_tools() {
         });
     });
 }
+
+/// Rates and connection limits (ADR 0148): a cluster admin sets a
+/// tenant's rate, a user's rate and a connection limit, and reads them
+/// back; a viewer reads but sets nothing.
+#[test]
+fn rates_and_connection_limits_are_set_and_read_through_the_tools() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = tools(&rt, "root", "default");
+            // Limits need cluster version 0.3, which a new cluster takes
+            // once every node has reported its release.
+            let deadline = rt.now() + Duration::from_secs(60);
+            loop {
+                let up = root.call("describe_upgrade", json!({})).await;
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3") {
+                    break;
+                }
+                assert!(rt.now() < deadline, "no cluster version 0.3: {}", up.structured);
+                rt.sleep(TICK * 20).await;
+            }
+            ok(&root, "set_rate", json!({"tenant": "default", "in_bytes_per_second": 1_000_000})).await;
+            ok(&root, "set_rate", json!({"tenant": "default", "user": "v", "out_bytes_per_second": 5_000})).await;
+            ok(&root, "set_connection_limit", json!({"connections": 100})).await;
+            ok(&root, "set_connection_limit", json!({"group": "ops", "connections": 5})).await;
+            settle(&rt).await;
+            let l = ok(&root, "describe_limits", json!({"tenant": "default"})).await;
+            let rates = l["rates"].as_array().unwrap();
+            let own =
+                rates.iter().find(|r| r["user"].is_null() && r["group"].is_null()).expect("the tenant's own rate");
+            assert_eq!(
+                (own["in_bytes_per_second"].as_u64(), own["out_bytes_per_second"].as_u64()),
+                (Some(1_000_000), None),
+                "{l}"
+            );
+            assert!(rates.iter().any(|r| r["user"] == "v" && r["out_bytes_per_second"] == 5_000), "{l}");
+            let conns = l["connection_limits"].as_array().unwrap();
+            assert!(conns.iter().any(|c| c["group"] == "ops" && c["connections"] == 5), "{l}");
+            fails(
+                &root,
+                "set_rate",
+                json!({"tenant": "default", "user": "a", "group": "b", "in_bytes_per_second": 1}),
+                "INVALID_ARGUMENT",
+            )
+            .await;
+            ok(&root, "set_rate", json!({"tenant": "default", "user": "v"})).await;
+            settle(&rt).await;
+            let l = ok(&root, "describe_limits", json!({})).await;
+            assert!(!l["rates"].as_array().unwrap().iter().any(|r| r["user"] == "v"), "removed: {l}");
+
+            let admin = Client::new(
+                rt.node("c-setup"),
+                ClientConfig {
+                    credentials: Some(Credentials::Scram { user: "root".into(), password: "root-pw".into() }),
+                    ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            let viewer = RoleBindingData {
+                subject_kind: subject_kind::USER,
+                subject: "v".into(),
+                role: role::VIEWER,
+                tenant: "default".into(),
+                prefix: String::new(),
+            };
+            admin.alter_role_bindings(vec![viewer], vec![]).await.unwrap();
+            settle(&rt).await;
+            let v = tools(&rt, "v", "default");
+            let mine = ok(&v, "describe_limits", json!({})).await;
+            let conns = mine["connection_limits"].as_array().unwrap();
+            assert!(conns.iter().all(|c| c["group"].is_null()), "v is not in ops: {mine}");
+            fails(&v, "set_rate", json!({"tenant": "default", "user": "x", "in_bytes_per_second": 1}), "UNAUTHORIZED")
+                .await;
+            fails(&v, "set_connection_limit", json!({"connections": 1}), "UNAUTHORIZED").await;
+            stop(nodes).await;
+        });
+    });
+}

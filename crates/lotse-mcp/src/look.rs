@@ -115,6 +115,19 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
             true,
             false,
         ),
+        spec(
+            "describe_limits",
+            "Byte rates and connection limits: the rates of the tenants you may see, a tenant's own and those of \
+             users and identity provider groups in it, in bytes per second on each node; and the open-connection \
+             limits that concern you, every one for a cluster admin or viewer. A node over a rate slows the client \
+             down with throttle_ms; nothing is refused for it.",
+            json!({
+                "tenant": {"type": "string", "description": "Only this tenant's rates."},
+            }),
+            &[],
+            true,
+            false,
+        ),
     ]
 }
 
@@ -714,6 +727,45 @@ pub(crate) async fn describe_quotas<R: Net + Clock + Spawn + Rng>(c: &Client<R>,
         None => format!("{limits} storage limits, {full} full; usage is not counted yet."),
     };
     done(json!({"quotas": quotas, "counted_at_ms": d.counted_at_ms}), text)
+}
+
+/// A limit's subject as JSON fields: `user` or `group`, each `null` when
+/// absent.
+fn subject_fields(s: Option<&lotse_proto::SubjectRef>) -> (Value, Value) {
+    match s {
+        None => (Value::Null, Value::Null),
+        Some(s) if s.group => (Value::Null, json!(s.name)),
+        Some(s) => (json!(s.name), Value::Null),
+    }
+}
+
+pub(crate) async fn describe_limits<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let d = c.describe_limits(a.opt_str("tenant")?).await?;
+    let rates: Vec<Value> = d
+        .rates
+        .iter()
+        .map(|r| {
+            let (user, group) = subject_fields(r.subject.as_ref());
+            json!({
+                "tenant": r.tenant,
+                "user": user,
+                "group": group,
+                "in_bytes_per_second": r.in_bps,
+                "out_bytes_per_second": r.out_bps,
+                "set_by_cluster_admin": r.set_by_cluster_admin,
+            })
+        })
+        .collect();
+    let connections: Vec<Value> = d
+        .connection_limits
+        .iter()
+        .map(|l| {
+            let (user, group) = subject_fields(l.subject.as_ref());
+            json!({"user": user, "group": group, "connections": l.max})
+        })
+        .collect();
+    let text = format!("{} byte rates, {} connection limits.", rates.len(), connections.len());
+    done(json!({"rates": rates, "connection_limits": connections}), text)
 }
 
 pub(crate) async fn describe_upgrade<R: Net + Clock + Spawn + Rng>(c: &Client<R>) -> Outcome {
