@@ -9,6 +9,8 @@
 #![warn(missing_docs)]
 
 mod access;
+#[allow(dead_code)] // used from Task 4 of the audit plan on; removed there
+mod audit;
 mod auth;
 mod client;
 mod coordinator;
