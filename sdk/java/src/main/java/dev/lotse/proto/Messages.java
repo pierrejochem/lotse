@@ -1340,4 +1340,57 @@ public final class Messages {
      * @param moving of those, groups whose voters are not yet in place, a {@code u32}
      */
     public record NodeEntry(long nodeId, String peer, String client, int state, long replicas, long moving) {}
+
+    /**
+     * A user or an identity provider group a limit applies to (ADR 0148).
+     *
+     * @param group an IdP group rather than a user
+     * @param name the user's or group's name
+     */
+    public record SubjectRef(boolean group, String name) {}
+
+    static void putOptSubject(Writer w, SubjectRef s) {
+        w.bool(s != null);
+        if (s != null) {
+            w.bool(s.group()).string(s.name());
+        }
+    }
+
+    static SubjectRef getOptSubject(Reader r) {
+        if (!r.bool()) {
+            return null;
+        }
+        boolean group = r.bool();
+        return new SubjectRef(group, r.string());
+    }
+
+    static void putOptU64(Writer w, Long v) {
+        w.bool(v != null);
+        if (v != null) {
+            w.u64(v);
+        }
+    }
+
+    static Long getOptU64(Reader r) {
+        return r.bool() ? r.u64() : null;
+    }
+
+    /**
+     * One byte rate in {@link Response.DescribeLimits} (ADR 0148).
+     *
+     * @param tenant the tenant
+     * @param subject the user or group; {@code null} for the tenant's own rate
+     * @param inBps produced and published bytes per second, or {@code null} for no limit
+     * @param outBps fetched and delivered bytes per second, or {@code null} for no limit
+     * @param setByClusterAdmin a cluster admin set it, so only a cluster admin changes it
+     */
+    public record RateEntry(String tenant, SubjectRef subject, Long inBps, Long outBps, boolean setByClusterAdmin) {}
+
+    /**
+     * One open-connection limit in {@link Response.DescribeLimits} (ADR 0148).
+     *
+     * @param subject the user or group; {@code null} for the default
+     * @param max open connections on one node
+     */
+    public record ConnectionLimitEntry(SubjectRef subject, long max) {}
 }

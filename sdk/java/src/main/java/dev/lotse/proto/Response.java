@@ -1644,6 +1644,67 @@ public sealed interface Response {
     }
 
     /**
+     * {@code DescribeLimits} (73): rates and connection limits, from any node (ADR 0148). The leader hint is the
+     * structure's block of tagged fields, after the limits.
+     *
+     * @param error the outcome
+     * @param leaderHint the metadata group's leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     * @param rates the rates
+     * @param connectionLimits the connection limits
+     */
+    record DescribeLimits(
+            ErrorCode error,
+            LeaderHint leaderHint,
+            List<Messages.RateEntry> rates,
+            List<Messages.ConnectionLimitEntry> connectionLimits)
+            implements Response {
+        /** Creates the response. */
+        public DescribeLimits {
+            rates = List.copyOf(rates);
+            connectionLimits = List.copyOf(connectionLimits);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code());
+            w.array(rates, (w1, e) -> {
+                w1.string(e.tenant());
+                Messages.putOptSubject(w1, e.subject());
+                Messages.putOptU64(w1, e.inBps());
+                Messages.putOptU64(w1, e.outBps());
+                w1.bool(e.setByClusterAdmin()).noTags();
+            });
+            w.array(connectionLimits, (w1, e) -> {
+                Messages.putOptSubject(w1, e.subject());
+                w1.u32(e.max()).noTags();
+            });
+            Messages.putHint(w, leaderHint);
+        }
+
+        static DescribeLimits read(Reader r) {
+            ErrorCode error = new ErrorCode(r.u16());
+            // tenant, subject, in?, out?, flag, no tags.
+            List<Messages.RateEntry> rates = r.array(2 + 1 + 1 + 1 + 1 + 1, r1 -> {
+                String tenant = r1.string();
+                Messages.SubjectRef subject = Messages.getOptSubject(r1);
+                Long inBps = Messages.getOptU64(r1);
+                Long outBps = Messages.getOptU64(r1);
+                Messages.RateEntry e = new Messages.RateEntry(tenant, subject, inBps, outBps, r1.bool());
+                r1.tags();
+                return e;
+            });
+            // subject, max, no tags.
+            List<Messages.ConnectionLimitEntry> limits = r.array(1 + 4 + 1, r1 -> {
+                Messages.SubjectRef subject = Messages.getOptSubject(r1);
+                Messages.ConnectionLimitEntry e = new Messages.ConnectionLimitEntry(subject, r1.u32());
+                r1.tags();
+                return e;
+            });
+            return new DescribeLimits(error, Messages.getHint(r), rates, limits);
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): storage limits and usage, from the metadata leader (ADR 0147). The leader hint is
      * the structure's block of tagged fields, after the limits.
      *
