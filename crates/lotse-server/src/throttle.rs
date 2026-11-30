@@ -1,0 +1,94 @@
+//! Throttling (ADR 0148): byte rates measured on each node, in a sliding
+//! window of one-second samples as Kafka measures its quotas, so a short
+//! burst passes and a steady overshoot is slowed.
+
+// Used by the node from Task 5 of the plan on; until then only by the tests.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::VecDeque;
+
+/// How many samples a window holds.
+pub(crate) const SAMPLES: usize = 11;
+
+/// How long one sample covers, in milliseconds.
+pub(crate) const SAMPLE_MS: u64 = 1_000;
+
+/// The longest a node asks a client to wait, in milliseconds.
+pub(crate) const MAX_THROTTLE_MS: u32 = 10_000;
+
+/// Bytes counted over the last [`SAMPLES`] samples.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Meter {
+    /// Each sample's start and the bytes counted in it, oldest first.
+    samples: VecDeque<(u64, u64)>,
+}
+
+impl Meter {
+    /// Counts `bytes` at `now_ms`.
+    pub(crate) fn record(&mut self, now_ms: u64, bytes: u64) {
+        self.expire(now_ms);
+        let start = now_ms - now_ms % SAMPLE_MS;
+        match self.samples.back_mut() {
+            Some((s, b)) if *s == start => *b = b.saturating_add(bytes),
+            _ => {
+                if self.samples.len() == SAMPLES {
+                    self.samples.pop_front();
+                }
+                self.samples.push_back((start, bytes));
+            }
+        }
+    }
+
+    /// Bytes per second over the window at `now_ms`.
+    pub(crate) fn rate(&self, now_ms: u64) -> u64 {
+        let (bytes, window) = self.measure(now_ms);
+        u64::try_from(u128::from(bytes) * 1_000 / u128::from(window)).unwrap_or(u64::MAX)
+    }
+
+    /// How long a client must wait for the rate to fall back to `limit`
+    /// bytes per second, in milliseconds: Kafka's `(O - T) / T × W`, with
+    /// `O` the measured rate, `T` the limit and `W` the window measured.
+    /// A limit of 0 is no limit.
+    pub(crate) fn delay_ms(&self, now_ms: u64, limit: u64) -> u32 {
+        if limit == 0 {
+            return 0;
+        }
+        let (_, window) = self.measure(now_ms);
+        let rate = self.rate(now_ms);
+        if rate <= limit {
+            return 0;
+        }
+        let delay = u128::from(rate - limit) * u128::from(window) / u128::from(limit);
+        u32::try_from(delay).unwrap_or(u32::MAX).min(MAX_THROTTLE_MS)
+    }
+
+    /// Whether nothing was counted within the window: the meter can go.
+    pub(crate) fn idle(&self, now_ms: u64) -> bool {
+        self.measure(now_ms).0 == 0
+    }
+
+    /// Bytes within the window and the window's length in milliseconds,
+    /// from its oldest live sample to `now_ms`, at least one sample long.
+    fn measure(&self, now_ms: u64) -> (u64, u64) {
+        let live = self.samples.iter().filter(|(s, _)| live(*s, now_ms));
+        let oldest = live.clone().map(|(s, _)| *s).next();
+        let bytes = live.fold(0u64, |sum, (_, b)| sum.saturating_add(*b));
+        let window = oldest.map_or(SAMPLE_MS, |s| now_ms.saturating_sub(s).max(SAMPLE_MS));
+        (bytes, window)
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        while self.samples.front().is_some_and(|(s, _)| !live(*s, now_ms)) {
+            self.samples.pop_front();
+        }
+    }
+}
+
+/// Whether a sample that starts at `start` is still in the window at
+/// `now_ms`.
+fn live(start: u64, now_ms: u64) -> bool {
+    start + SAMPLES as u64 * SAMPLE_MS > now_ms
+}
+
+#[cfg(test)]
+mod tests;

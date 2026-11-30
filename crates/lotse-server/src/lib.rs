@@ -24,6 +24,7 @@ mod producers;
 mod quota;
 mod replica;
 mod signal;
+mod throttle;
 mod txns;
 pub mod version;
 pub mod wire;
