@@ -1175,17 +1175,8 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                     until_ms: None,
                 })
                 .await?;
-            for r in &page.records {
-                match &last {
-                    None => out.anchor = r.prev_hash.clone(),
-                    Some(h) if *h != r.prev_hash => {
-                        out.broken_at = Some((r.offset, h.clone(), r.prev_hash.clone()));
-                        return Ok(out);
-                    }
-                    Some(_) => {}
-                }
-                last = Some(r.hash.clone());
-                out.checked += 1;
+            if !check_chain(&page.records, &mut last, &mut out) {
+                return Ok(out);
             }
             if page.records.is_empty() || Some(page.next) == at {
                 return Ok(out);
@@ -1215,6 +1206,30 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         })
         .await
     }
+}
+
+/// Checks that each of `records` names the hash of the one before, `last`
+/// being the hash of the record before them (none at the start); counts
+/// into `out`, notes the anchor and the first break there. `false` once
+/// the chain is broken.
+pub(crate) fn check_chain(
+    records: &[lotse_proto::AuditRecord],
+    last: &mut Option<Bytes>,
+    out: &mut AuditVerified,
+) -> bool {
+    for r in records {
+        match last.as_ref() {
+            None => out.anchor = r.prev_hash.clone(),
+            Some(h) if *h != r.prev_hash => {
+                out.broken_at = Some((r.offset, h.clone(), r.prev_hash.clone()));
+                return false;
+            }
+            Some(_) => {}
+        }
+        *last = Some(r.hash.clone());
+        out.checked += 1;
+    }
+    true
 }
 
 /// What [`Client::verify_audit`] found (ADR 0149).

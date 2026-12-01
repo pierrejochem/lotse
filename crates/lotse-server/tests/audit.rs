@@ -539,3 +539,58 @@ fn the_audit_log_refuses_every_write() {
         });
     });
 }
+
+/// Cluster admins and auditors read every event; an admin of a whole
+/// tenant reads only that tenant's; an admin of some of its names, or a
+/// viewer, reads none.
+#[test]
+fn describe_audit_filters_to_whole_tenant_admins() {
+    use lotse_proto::{RoleBindingData, role, subject_kind};
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c1", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            for t in ["shop", "lab"] {
+                admin.create_tenant(t).await.expect("tenant");
+            }
+            let bind = |user: &str, r: u8, tenant: &str, prefix: &str| RoleBindingData {
+                subject_kind: subject_kind::USER,
+                subject: user.into(),
+                role: r,
+                tenant: tenant.into(),
+                prefix: prefix.into(),
+            };
+            for (user, r, tenant, prefix) in [
+                ("whole", role::TENANT_ADMIN, "shop", ""),
+                ("part", role::TENANT_ADMIN, "shop", "orders."),
+                ("look", role::VIEWER, "shop", ""),
+                ("aud", role::CLUSTER_AUDITOR, "", ""),
+            ] {
+                admin.set_user_password(user, "pw").await.expect("user");
+                admin.alter_role_bindings(vec![bind(user, r, tenant, prefix)], vec![]).await.expect("bound");
+            }
+            let everything = audit_until(&rt, &admin, "both tenants", |log| {
+                ["shop", "lab"].iter().all(|t| log.iter().any(|r| r.action == "create_tenant" && r.resource == *t))
+            })
+            .await;
+            rt.sleep(TICK * 50).await;
+            let as_user = |u: &str| signed_in(&rt, &format!("as-{u}"), u, "pw");
+            let aud = audit_log(&as_user("aud")).await;
+            assert!(aud.len() >= everything.len(), "an auditor reads every event");
+            let whole = audit_log(&as_user("whole")).await;
+            assert!(!whole.is_empty() && whole.iter().all(|r| r.tenant == "shop"), "only shop's: {whole:?}");
+            assert!(whole.iter().any(|r| r.action == "create_tenant" && r.resource == "shop"));
+            for u in ["part", "look"] {
+                match as_user(u).describe_audit(all_from(None, 0)).await {
+                    Err(ClientError::Broker { code: ErrorCode::UNAUTHORIZED, .. }) => {}
+                    other => panic!("{u} read the audit log: {other:?}"),
+                }
+            }
+            let verified = as_user("aud").verify_audit(None).await.expect("verified");
+            assert_eq!(verified.broken_at, None);
+            assert!(verified.checked as usize >= everything.len());
+            stop(nodes).await;
+        });
+    });
+}
