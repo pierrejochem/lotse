@@ -49,7 +49,8 @@ fn config(id: NodeId) -> NodeConfig {
         id,
         listen: peers[&id].clone(),
         peers,
-        groups: vec![1, 2],
+        // 1 metadata, 2 coordinator, 3 the audit log.
+        groups: vec![1, 2, 3],
         tick: TICK,
         election_timeout: TICK * 10,
         heartbeat_interval: TICK * 2,
@@ -73,7 +74,7 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-        audit: lotse_server::AuditConfig::default(),
+        audit: lotse_server::AuditConfig { group: Some(3), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
         join: false,
@@ -586,7 +587,7 @@ fn rates_and_connection_limits_are_set_and_read_through_the_tools() {
             let deadline = rt.now() + Duration::from_secs(60);
             loop {
                 let up = root.call("describe_upgrade", json!({})).await;
-                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3") {
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3" || v == "0.4") {
                     break;
                 }
                 assert!(rt.now() < deadline, "no cluster version 0.3: {}", up.structured);
@@ -644,6 +645,53 @@ fn rates_and_connection_limits_are_set_and_read_through_the_tools() {
             fails(&v, "set_rate", json!({"tenant": "default", "user": "x", "in_bytes_per_second": 1}), "UNAUTHORIZED")
                 .await;
             fails(&v, "set_connection_limit", json!({"connections": 1}), "UNAUTHORIZED").await;
+            stop(nodes).await;
+        });
+    });
+}
+
+/// `describe_audit` reads the audit log as the signed-in principal: the
+/// cluster admin sees the changes made, a viewer is refused (ADR 0149).
+#[test]
+fn describe_audit_reads_as_the_principal() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = tools(&rt, "root", "default");
+            let deadline = rt.now() + Duration::from_secs(60);
+            loop {
+                let up = root.call("describe_upgrade", json!({})).await;
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.4") {
+                    break;
+                }
+                assert!(rt.now() < deadline, "no cluster version 0.4: {}", up.structured);
+                rt.sleep(TICK * 20).await;
+            }
+            ok(&root, "create_stream", json!({"name": "audited", "partitions": 1, "replication": 1})).await;
+            let mut found = Value::Null;
+            for _ in 0..100 {
+                let a = ok(&root, "describe_audit", json!({"kind": "change", "limit": 50})).await;
+                if a["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["action"] == "create_stream" && e["resource"] == "audited")
+                {
+                    found = a;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let e = found["events"]
+                .as_array()
+                .expect("the change arrived")
+                .iter()
+                .find(|e| e["resource"] == "audited")
+                .unwrap()
+                .clone();
+            assert_eq!(e["principal"], "user:root");
+            assert!(found["next"].as_u64().is_some(), "{found}");
+            fails(&tools(&rt, "v", "default"), "describe_audit", json!({}), "UNAUTHORIZED").await;
             stop(nodes).await;
         });
     });
