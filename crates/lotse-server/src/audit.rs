@@ -455,6 +455,19 @@ impl AuditState {
 
     /// Whether `e` is in already: a change at or below the last index
     /// copied, or a node's event at or below its last sequence.
+    /// Whether `e` is a node's event numbered from an earlier start than
+    /// one the log holds: the node's clock went back across a restart, and
+    /// its events count as had until the clock catches up. A retry
+    /// resends numbers of the same start, which says nothing.
+    pub(crate) fn numbered_from_an_earlier_start(&self, e: &Event) -> bool {
+        match (e.meta_index, e.node_seq) {
+            (None, Some(seq)) => {
+                self.node_seqs.get(&e.node).is_some_and(|held| seq >> NODE_SEQ_SHIFT < held >> NODE_SEQ_SHIFT)
+            }
+            _ => false,
+        }
+    }
+
     fn has(&self, e: &Event) -> bool {
         match (e.meta_index, e.node_seq) {
             (Some(i), _) => i <= self.last_meta_index,
@@ -564,6 +577,10 @@ pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Vec<Bytes> {
     }
     out
 }
+
+/// A node numbers its events from its start time in ms shifted by this
+/// many bits, so numbers rise across restarts without being stored.
+pub(crate) const NODE_SEQ_SHIFT: u32 = 20;
 
 /// Bytes of events one `AppendAudit` carries at most, well below a frame.
 pub(crate) const WRITE_BYTES: usize = 4 << 20;

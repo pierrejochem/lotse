@@ -4569,3 +4569,19 @@ fn a_node_behind_does_not_call_a_name_unknown() {
 }
 
 mod throttling;
+
+#[test]
+fn a_request_is_named_without_formatting_what_it_carries() {
+    // A denied 16 MiB produce must not be formatted whole just for its name.
+    struct Huge;
+    impl std::fmt::Debug for Huge {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Produce")?;
+            f.write_str("(")?;
+            panic!("formatted past the name");
+        }
+    }
+    assert_eq!(super::debug_head(&Huge), "Produce");
+    let req = Request::DescribeTenants(lotse_proto::DescribeTenantsRequest);
+    assert_eq!(super::request_name(&req), "DescribeTenants");
+}
