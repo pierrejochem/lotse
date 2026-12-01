@@ -188,6 +188,7 @@ fn a_replaced_entry_is_not_reported_as_failed_until_the_commit_decides() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         clients.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         five.run(2, &all, None, |from, to| from == 1 && to == 2).await;
@@ -272,6 +273,7 @@ fn a_retry_of_a_batch_in_flight_waits_for_the_original() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         }
@@ -391,6 +393,7 @@ fn after_a_restart_an_unapplied_open_transaction_stays_hidden() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 },
                 &view,
                 &mut groups,
@@ -513,6 +516,7 @@ fn a_follower_serves_committed_data_and_nothing_beyond() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(request, &view, &mut groups).await.unwrap();
             let frame = outbox.queue.lock().unwrap().pop_front().expect("answered at once");
@@ -586,6 +590,7 @@ fn a_commit_racing_a_timeout_abort_is_refused() {
                         principal: Principal::Anonymous,
                         mechanism: 0,
                         read_at_least: Vec::new(),
+                        dialect: Dialect::Native,
                     },
                     &view,
                     groups,
@@ -744,6 +749,7 @@ fn a_queue_refuses_acks_beyond_its_log_and_delivers_what_is_not_acked() {
                         principal: Principal::Anonymous,
                         mechanism: 0,
                         read_at_least: Vec::new(),
+                        dialect: Dialect::Native,
                     },
                     &view,
                     groups,
@@ -848,6 +854,7 @@ fn a_late_nack_does_not_take_back_what_a_newer_subscription_holds() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
             // A delivery takes one more commit: its checkout (ADR 0109).
@@ -972,6 +979,7 @@ fn a_new_queue_leader_delivers_only_after_applying_its_own_term() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         c1.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         five.run(6, &all, Some(1), |_, _| true).await;
@@ -987,6 +995,7 @@ fn a_new_queue_leader_delivers_only_after_applying_its_own_term() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         c1.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         let near = |f: NodeId, t: NodeId| (f == 1 && (t == 2 || t == 3)) || ((f == 2 || f == 3) && t == 1);
@@ -1017,6 +1026,7 @@ fn a_new_queue_leader_delivers_only_after_applying_its_own_term() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let groups = five.nodes.get_mut(&2).unwrap();
         c2.handle(req, &view, groups).await.unwrap();
@@ -1098,6 +1108,7 @@ fn a_member_slow_to_release_is_removed_no_sooner_than_a_session() {
                             principal: Principal::Anonymous,
                             mechanism: 0,
                             read_at_least: Vec::new(),
+                            dialect: Dialect::Native,
                         },
                         &view,
                         groups,
@@ -1204,6 +1215,7 @@ fn offsets_for_a_released_partition_are_refused() {
                             principal: Principal::Anonymous,
                             mechanism: 0,
                             read_at_least: Vec::new(),
+                            dialect: Dialect::Native,
                         },
                         &view,
                         groups,
@@ -1266,6 +1278,7 @@ fn offsets_for_a_released_partition_are_refused() {
                         principal: Principal::Anonymous,
                         mechanism: 0,
                         read_at_least: Vec::new(),
+                        dialect: Dialect::Native,
                     },
                     &view,
                     &mut groups,
@@ -1344,6 +1357,7 @@ fn the_node_list_is_answered_only_as_new_as_the_asking_node_knows_it() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
             match &drain(&outbox, key).0[..] {
@@ -1409,6 +1423,7 @@ fn dead_letter_settings_are_created_described_changed_and_protect_their_queue() 
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 outboxes.push((outbox, key));
@@ -1592,6 +1607,7 @@ fn a_bind_or_alter_overtaken_by_a_delete_is_not_acknowledged() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 outboxes.push((outbox, key));
@@ -1938,6 +1954,7 @@ fn a_transactional_batch_waits_for_the_coordinator() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let last = groups[&G].raft_ref().last_index();
 
@@ -2137,6 +2154,7 @@ fn list_offsets_with(seed: u64, segment_bytes: u64) {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
             let frame = outbox.queue.lock().unwrap().pop_front().expect("answered at once");
@@ -2212,6 +2230,7 @@ fn the_coordinator_forgets_the_ids_of_a_tenant_incarnation_that_is_gone() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
             for _ in 0..3 {
@@ -2353,6 +2372,7 @@ fn a_member_with_an_instance_id_comes_back_to_its_partitions() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 for _ in 0..3 {
@@ -2469,6 +2489,7 @@ fn a_subscription_to_a_stream_the_coordinator_has_not_applied_yet_is_kept() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 for _ in 0..3 {
@@ -2540,6 +2561,7 @@ fn a_transactional_ack_is_verified_fenced_and_checked_against_the_log() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -2706,6 +2728,7 @@ fn a_publish_is_routed_checked_and_answered_once_written() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -2815,6 +2838,7 @@ fn a_push_for_a_subscription_that_ended_meanwhile_is_released() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -2933,6 +2957,7 @@ fn the_first_subscriber_of_a_single_active_consumer_is_active_at_once() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
             let answer = outbox.queue.lock().unwrap().drain(..).last().unwrap();
@@ -2989,6 +3014,7 @@ fn a_message_is_pushed_only_once_its_checkout_is_applied() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -3131,6 +3157,7 @@ fn a_queue_leader_checks_out_appended_plain_data_and_stops_at_what_may_not_be_de
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -3286,6 +3313,7 @@ fn writes_taken_in_one_round_count_against_the_length_limit() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
         }
@@ -3313,6 +3341,7 @@ fn writes_taken_in_one_round_count_against_the_length_limit() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         clients.handle(ack, &view, &mut groups).await.unwrap();
         for _ in 0..3 {
@@ -3350,6 +3379,7 @@ fn writes_taken_in_one_round_count_against_the_length_limit() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
         }
@@ -3415,6 +3445,7 @@ fn a_voter_low_on_disk_refuses_only_new_data() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let produced = |outbox: &Outbox| -> Vec<ErrorCode> {
             drain(outbox, ApiKey::PRODUCE)
@@ -3540,6 +3571,7 @@ fn a_full_storage_limit_refuses_only_new_data_under_it() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let produced = |outbox: &Outbox| -> Vec<(ErrorCode, Option<String>)> {
             drain(outbox, ApiKey::PRODUCE)
@@ -3784,6 +3816,7 @@ fn a_fetch_without_zone_gets_no_preferred_replica() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(request, &view, &mut groups).await.unwrap();
             let frame = outbox.queue.lock().unwrap().pop_front().expect("answered at once");
@@ -3829,6 +3862,7 @@ async fn five_with_a_queue(rt: &SimRuntime) -> (Five, u64) {
         principal: Principal::Anonymous,
         mechanism: 0,
         read_at_least: Vec::new(),
+        dialect: Dialect::Native,
     };
     clients.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
     five.run(8, &all, Some(1), |_, _| true).await;
@@ -3882,7 +3916,15 @@ async fn zone_ask(
 ) -> Response {
     let (outbox, key) = (Arc::new(Outbox::default()), request.api_key());
     let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
-    let req = ClientRequest { outbox: outbox.clone(), header, request, principal, mechanism: 0, read_at_least };
+    let req = ClientRequest {
+        outbox: outbox.clone(),
+        header,
+        request,
+        principal,
+        mechanism: 0,
+        read_at_least,
+        dialect: Dialect::Native,
+    };
     let mut clients = Clients::default();
     clients.handle(req, view, five.nodes.get_mut(&n).unwrap()).await.unwrap();
     match &drain(&outbox, key).0[..] {
@@ -4317,6 +4359,7 @@ async fn ask_tagged(
         principal: Principal::Anonymous,
         mechanism: 0,
         read_at_least: Vec::new(),
+        dialect: Dialect::Native,
     };
     clients.handle(req, view, groups).await.unwrap();
     let entry = groups[&group].raft_ref().last_index();
@@ -4476,6 +4519,7 @@ fn a_heartbeat_answer_carries_the_coordinator_index() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         clients.handle(req, &view, &mut groups).await.unwrap();
         match drain_tagged(&outbox, key).as_slice() {
@@ -4535,6 +4579,7 @@ fn a_follower_zone_read_carries_its_applied_index() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: at(G, applied),
+            dialect: Dialect::Native,
         };
         Clients::default().handle(req, &view, five.nodes.get_mut(&2).unwrap()).await.unwrap();
         match drain_tagged(&outbox, key).as_slice() {

@@ -135,6 +135,9 @@ pub struct NodeConfig {
     /// before it makes the next one wait (ADR 0148); 0 is no limit.
     /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
     pub connections_per_ip_per_s: u32,
+    /// Kafka listeners (ADR 0150), on the host of `client_listen`; `None`
+    /// serves no Kafka clients.
+    pub kafka: Option<crate::kafka::KafkaConfig>,
     /// The audit log (ADR 0149): its group and retention.
     pub audit: AuditConfig,
     /// This node's release and the cluster versions it runs with (ADR
@@ -1114,14 +1117,30 @@ impl<R: Runtime> Node<R> {
             )));
         }
         let listener = rt.listen(&cfg.listen, Link::Node).await?;
-        let client_listener = match &cfg.client_listen {
-            Some(addr) => Some(rt.listen(addr, Link::Client).await?),
-            None => None,
-        };
+        let mut client_listeners = Vec::new();
+        if let Some(addr) = &cfg.client_listen {
+            client_listeners.push((rt.listen(addr, Link::Client).await?, Served::Native));
+        }
+        if let Some(kafka) = &cfg.kafka {
+            let invalid = |why: String| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+            kafka.check(rt.verifies_peers()).map_err(invalid)?;
+            // Kafka listeners bind where the node serves its clients, each on its own port.
+            let host = cfg
+                .client_listen
+                .as_deref()
+                .and_then(|a| a.rsplit_once(':'))
+                .map(|(h, _)| h.to_owned())
+                .ok_or_else(|| invalid("Kafka listeners need the node's client address".into()))?;
+            for (port, listeners) in kafka.ports() {
+                let l = rt.listen(&format!("{host}:{port}"), Link::Client).await?;
+                let port = crate::kafka::Port { listeners, tls: rt.verifies_peers() };
+                client_listeners.push((l, Served::Kafka(Arc::new(port))));
+            }
+        }
         let shared = Arc::new(Shared::default());
         let handle = NodeHandle { shared: shared.clone() };
         let factory: Factory<S> = Arc::new(state_machine);
-        let task = rt.clone().spawn(run(rt, cfg, voters, groups, factory, listener, client_listener, shared));
+        let task = rt.clone().spawn(run(rt, cfg, voters, groups, factory, listener, client_listeners, shared));
         Ok(Node { handle, task })
     }
 
@@ -1154,7 +1173,7 @@ async fn run<R: Runtime, S: StateMachine>(
     mut groups: BTreeMap<GroupId, Replica<R, S>>,
     factory: Factory<S>,
     listener: R::Listener,
-    client_listener: Option<R::Listener>,
+    client_listeners: Vec<(R::Listener, Served)>,
     shared: Arc<Shared>,
 ) -> Result<(), Error> {
     let auth = Auth::new(rt.clone(), cfg.auth.clone());
@@ -1164,9 +1183,11 @@ async fn run<R: Runtime, S: StateMachine>(
     let mut links = Links { peers: BTreeMap::new() };
     links.follow(&rt, cfg.id, &cfg.peers, &shared, &jobs, cfg.tick);
     tasks.push(rt.spawn(accept(rt.clone(), listener, shared.clone(), cfg.metadata)));
-    if let Some(l) = client_listener {
-        let rate = cfg.connections_per_ip_per_s;
-        tasks.push(rt.spawn(accept_clients(rt.clone(), l, shared.clone(), auth.clone(), rate)));
+    // One count of new connections per address for all client ports.
+    let rate = Arc::new(Mutex::new(crate::throttle::AddressRate::new(cfg.connections_per_ip_per_s)));
+    for (l, served) in client_listeners {
+        let (shared, auth, rate) = (shared.clone(), auth.clone(), rate.clone());
+        tasks.push(rt.spawn(accept_clients(rt.clone(), l, served, shared, auth, rate)));
     }
     let around = Around { links: &mut links, shared: &shared, jobs: &jobs, auth: &auth };
     let result = main_loop(&rt, &cfg, &first, &mut groups, &factory, around).await;
@@ -2229,14 +2250,23 @@ async fn accept<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Shared>, m
     }
 }
 
+/// The protocol a client port speaks.
+#[derive(Clone)]
+enum Served {
+    /// Lotse's own.
+    Native,
+    /// Kafka's, for the listeners on the port (ADR 0150).
+    Kafka(Arc<crate::kafka::Port>),
+}
+
 async fn accept_clients<R: Runtime>(
     rt: R,
     listener: R::Listener,
+    served: Served,
     shared: Arc<Shared>,
     auth: Arc<Auth<R>>,
-    per_ip_per_s: u32,
+    rate: Arc<Mutex<crate::throttle::AddressRate>>,
 ) {
-    let rate = Arc::new(Mutex::new(crate::throttle::AddressRate::new(per_ip_per_s)));
     let to_main = shared.clone();
     let commands: Arc<dyn Fn(ClientRequest) + std::marker::Send + Sync> = Arc::new(move |req| {
         to_main.commands.lock().expect("commands lock").push_back(Command::Client(req));
@@ -2252,6 +2282,7 @@ async fn accept_clients<R: Runtime>(
         let auth = auth.clone();
         let net = shared.net.clone();
         let rate = rate.clone();
+        let protocol = served.clone();
         // Dropping the handle detaches the task; `live` tracks it.
         drop(rt.spawn(async move {
             net.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2287,7 +2318,16 @@ async fn accept_clients<R: Runtime>(
                 rate.lock().expect("rate lock").done_waiting(&peer);
             }
             if served {
-                crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+                match protocol {
+                    Served::Native => crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await,
+                    // A connection whose server name no listener has closes after the handshake.
+                    Served::Kafka(port) => match port.choose(conn.server_name().as_deref()) {
+                        Some(l) => crate::kafka::serve(rt2, conn, peer, l, commands, net.clone(), stop, auth).await,
+                        None => {
+                            tracing::debug!(%peer, server_name = ?conn.server_name(), "no Kafka listener for the server name");
+                        }
+                    },
+                }
             } else if !stop.is_set() {
                 auth.refusals.address();
             }
@@ -2501,6 +2541,7 @@ impl Known {
         auth.set_tokens(&state.tokens);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
+        auth.set_tenants(known.access.tenants.keys().cloned());
         known.limits = crate::throttle::Limits::of(&state);
         auth.set_limits(&known.limits);
         known.applied = self.applied;

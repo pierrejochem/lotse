@@ -37,7 +37,7 @@
 //! does the coordinator group.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ use lotse_rt::{Conn, Instant, Runtime};
 use crate::access::Access;
 use crate::auth::{Auth, Principal};
 use crate::replica::{Error, MarkerOutcome, ProposeError, Proposed, Replica, StateMachine};
-use crate::signal::{Signal, before, race};
+use crate::signal::{Signal, race};
 use crate::wire::GroupId;
 
 mod actions;
@@ -66,11 +66,14 @@ mod admin;
 mod audit;
 use audit::describe_audit;
 pub(crate) mod certs;
+mod conn;
+pub(crate) use conn::{Commands, Connection};
 mod coord;
 mod empty;
 mod groups;
-mod hold;
+pub(crate) mod hold;
 mod ids;
+mod kafka;
 mod length;
 mod limits;
 mod nodes;
@@ -80,7 +83,7 @@ pub(crate) use nodes::{managed_groups, moving};
 mod queues;
 mod quotas;
 mod retire;
-mod session;
+pub(crate) mod session;
 mod sessions;
 mod stats;
 mod tokens;
@@ -94,7 +97,6 @@ pub(crate) use empty::{EmptyAnswer, EmptyJob};
 pub(crate) use publish::{PublishJob, PublishWrite};
 pub use queues::QueueConfig;
 pub(crate) use retire::ForwardJob;
-use session::Session;
 pub(crate) use stats::{NetStats, NodeView};
 pub(crate) use verify::{Key as VerifyKey, VerifyJob};
 
@@ -173,7 +175,7 @@ impl Outbox {
         Answering(self)
     }
 
-    fn push_frame(&self, frame: Bytes) {
+    pub(crate) fn push_frame(&self, frame: Bytes) {
         self.queue.lock().expect("outbox lock").push_back(frame);
         self.ready.set();
     }
@@ -202,6 +204,44 @@ pub(crate) struct ClientRequest {
     /// The request header's `read_at_least`: for each group, the highest
     /// index the client saw applied. Only zone reads look at it.
     read_at_least: Vec<lotse_proto::GroupIndex>,
+    /// The protocol the request came in.
+    dialect: Dialect,
+}
+
+/// The protocol a request came in.
+pub(crate) enum Dialect {
+    /// Lotse's own: `header` and `request` say what is asked.
+    Native,
+    /// Kafka's: the call says what is asked, and the answer is Kafka's.
+    /// Boxed: Kafka's requests are large beside a native one.
+    Kafka(Box<crate::kafka::KafkaCall>),
+}
+
+impl ClientRequest {
+    /// A Kafka request from a connection signed in as `principal`. The
+    /// native `header` carries only the correlation id; the main loop
+    /// reads the call alone and never the native `request`.
+    pub(crate) fn kafka(
+        outbox: Arc<Outbox>,
+        call: crate::kafka::KafkaCall,
+        principal: Principal,
+        mechanism: u8,
+    ) -> ClientRequest {
+        ClientRequest {
+            outbox,
+            header: RequestHeader {
+                api_key: ApiKey::API_VERSIONS,
+                api_version: 0,
+                correlation_id: call.header.correlation_id as u32,
+                flags: 0,
+            },
+            request: Request::ApiVersions,
+            principal,
+            mechanism,
+            read_at_least: Vec::new(),
+            dialect: Dialect::Kafka(Box::new(call)),
+        }
+    }
 }
 
 /// Reads requests from one connection and writes its responses. Requests
@@ -211,140 +251,67 @@ pub(crate) async fn serve<R: Runtime>(
     rt: R,
     conn: R::Conn,
     peer: String,
-    commands: Arc<dyn Fn(ClientRequest) + std::marker::Send + Sync>,
+    commands: Commands,
     net: Arc<NetStats>,
     stop: Signal,
     auth: Arc<Auth<R>>,
 ) {
-    let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
-    let mut session = Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms);
-    // The inventory learns of the certificate now, and again every so often
-    // while the connection lives (ADR 0091).
-    session.note_cert(now_ms);
-    let mut noted = rt.now();
-    let conn = Arc::new(conn);
-    let outbox = Arc::new(Outbox { peer, presented: session.presented(), ..Outbox::default() });
-    let closed = Signal::default();
-    let writer = rt.spawn(write_to(conn.clone(), outbox.clone(), net.clone(), stop.clone(), closed.clone()));
-    let mut held: hold::Hold<ClientRequest> = hold::Hold::default();
-    loop {
-        // A revoked session ends the connection, also while it waits
-        // (ADR 0070); the client then authenticates afresh.
-        let changed = session.revocations_changed();
-        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
-        if session.revoked(now_ms) {
-            session.record_revoked(now_ms);
-            break;
-        }
-        // A session signed in with an access token ends with the token,
-        // and the connection with it, also while it waits (ADR 0133). It
-        // wakes at least every `TOKEN_RECHECK` to compare the token's
-        // expiry with the wall clock, which may have stepped forward
-        // past it while monotonic time did not.
-        let closes_at = session.closes_at();
-        if closes_at.is_some_and(|t| rt.now() >= t) {
-            break;
-        }
-        // Held data requests whose pause ended are served first, in order
-        // (ADR 0148); a connection that holds too many is not read until
-        // its next pause ends.
-        for req in held.due(outbox.pauses(), rt.now()) {
-            commands(req);
-        }
-        let wake = held.wake(outbox.pauses());
-        let ends = async {
-            let token = closes_at.map(|t| t.saturating_duration_since(rt.now()).min(TOKEN_RECHECK));
-            let pause = wake.map(|t| t.saturating_duration_since(rt.now()));
-            match token.into_iter().chain(pause).min() {
-                Some(d) => rt.sleep(d).await,
-                None => std::future::pending().await,
-            }
-        };
-        if held.full() {
-            if race(ends, &[&stop, &changed]).await.is_none() && stop.is_set() {
-                break;
-            }
-            continue;
-        }
-        let frame = match race(before(conn.recv(), ends), &[&stop, &changed]).await {
-            Some(Some(Ok(Some(frame)))) => frame,
-            // The token expired, or it is time to compare its expiry with
-            // the wall clock: the checks above end the connection if so.
-            Some(None) => continue,
-            None if !stop.is_set() => continue,
-            _ => break,
-        };
-        // The wall clock may have stepped past the token's expiry while the
-        // connection waited, less than a `TOKEN_RECHECK` ago: such a frame
-        // is not served.
-        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
-        if session.revoked(now_ms) {
-            session.record_revoked(now_ms);
-            break;
-        }
-        if session.closes_at().is_some_and(|t| rt.now() >= t) {
-            break;
-        }
-        NetStats::add(&net.client_in, frame.len());
-        if rt.now() - noted >= NOTE_CERT_EVERY {
-            noted = rt.now();
-            session.note_cert(u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX));
-        }
+    let mut c = Connection::open(rt, conn, peer, commands, net, stop, auth);
+    while let Some(frame) = c.next().await {
         match lotse_proto::decode_request_tagged(frame) {
             Ok((header, _, Request::SaslHandshake(req))) => {
-                outbox.push(header.correlation_id, &Response::SaslHandshake(session.handshake(&req)));
+                let answer = c.session.handshake(&req);
+                c.outbox.push(header.correlation_id, &Response::SaslHandshake(answer));
             }
             Ok((header, _, Request::SaslAuthenticate(req))) => {
-                let Some(step) = race(session.authenticate(&rt, &req), &[&stop]).await else { break };
-                outbox.push(header.correlation_id, &Response::SaslAuthenticate(step.response));
+                let Some(step) = c.authenticate(&req).await else { break };
+                c.outbox.push(header.correlation_id, &Response::SaslAuthenticate(step.response));
                 if step.close {
                     break;
                 }
             }
             // A certificate over its principal's connection limit: refused
             // at its first request, and the connection closes (ADR 0148).
-            Ok((header, _, request)) if session.over_limit() && !matches!(request, Request::ApiVersions) => {
-                outbox.push(header.correlation_id, &Response::Error(ErrorCode::CONNECTION_LIMIT));
+            Ok((header, _, request)) if c.session.over_limit() && !matches!(request, Request::ApiVersions) => {
+                c.outbox.push(header.correlation_id, &Response::Error(ErrorCode::CONNECTION_LIMIT));
                 break;
             }
-            Ok((header, tags, request)) => match session.principal(rt.now()) {
-                Some(p) => {
+            Ok((header, tags, request)) => match c.principal() {
+                Some((principal, mechanism)) => {
                     let dir = hold::direction(&request);
                     let req = ClientRequest {
-                        outbox: outbox.clone(),
+                        outbox: c.outbox.clone(),
                         header,
                         request,
-                        principal: p.clone(),
-                        mechanism: session.mechanism(),
+                        principal,
+                        mechanism,
                         read_at_least: tags.read_at_least,
+                        dialect: Dialect::Native,
                     };
-                    if let Some(req) = held.offer(dir, req, outbox.pauses(), rt.now()) {
-                        commands(req);
-                    }
+                    c.dispatch(dir, req);
                 }
                 // Which versions a node speaks is no secret: a client asks
                 // before it knows how to authenticate.
-                None if matches!(request, Request::ApiVersions) => commands(ClientRequest {
-                    outbox: outbox.clone(),
+                None if matches!(request, Request::ApiVersions) => c.send(ClientRequest {
+                    outbox: c.outbox.clone(),
                     header,
                     request,
                     principal: Principal::Anonymous,
                     mechanism: lotse_proto::session_mechanism::NONE,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 }),
-                None => outbox.push(header.correlation_id, &Response::Error(ErrorCode::UNAUTHORIZED)),
+                None => c.outbox.push(header.correlation_id, &Response::Error(ErrorCode::UNAUTHORIZED)),
             },
             // The client may retry with a version this node speaks.
             Err(lotse_proto::DecodeError::Unsupported(h)) => {
-                outbox.push(h.correlation_id, &Response::Error(ErrorCode::UNSUPPORTED_VERSION))
+                c.outbox.push(h.correlation_id, &Response::Error(ErrorCode::UNSUPPORTED_VERSION))
             }
             // A frame that does not decode leaves nothing to answer: close.
             Err(_) => break,
         }
     }
-    closed.set();
-    outbox.closed.store(true, Ordering::Release);
-    writer.await;
+    c.close().await;
 }
 
 async fn write_to<C: Conn>(conn: Arc<C>, outbox: Arc<Outbox>, net: Arc<NetStats>, stop: Signal, closed: Signal) {
@@ -889,7 +856,11 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
-        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least } = req;
+        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
+        if let Dialect::Kafka(call) = dialect {
+            self.kafka(&outbox, *call, &principal, view, groups);
+            return Ok(());
+        }
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
         // other request ignores the tag.

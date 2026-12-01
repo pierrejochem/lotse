@@ -17,6 +17,7 @@ mod disk;
 mod elections;
 mod groups;
 mod join;
+mod kafka;
 mod membership;
 mod metadata;
 mod node;
@@ -34,6 +35,7 @@ pub use access::DEFAULT_TENANT;
 pub use auth::{AuthConfig, ClientCas, DEFAULT_MAX_SESSION, JWKS_REFETCH_EVERY, OidcConfig, Principal, RenewalSlot};
 pub use client::{QueueConfig, StreamConfig};
 pub use disk::FreeLimit;
+pub use kafka::{DEFAULT_ADVERTISE, KafkaConfig, KafkaListener};
 pub use metadata::{DYNAMIC_BASE, MAX_PARTITIONS};
 pub use node::{
     AuditConfig, DEFAULT_AUDIT_RETENTION_MS, DEFAULT_COMPACTION_MAP_BYTES, DEFAULT_CONNECTIONS_PER_IP_PER_S,

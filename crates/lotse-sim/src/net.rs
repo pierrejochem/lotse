@@ -260,8 +260,19 @@ impl SimNet {
         let down = pipe(&server, host);
         s.next_port += 1;
         let peer = format!("{host}:{}", s.next_port);
-        let client = SimConn { net: self.clone(), tx: up, rx: down, peer: client_sees.0, cert: client_sees.1 };
-        let accepted = SimConn { net: self.clone(), tx: down, rx: up, peer: server_sees.0, cert: server_sees.1 };
+        // With TLS the client sends the host it dialled as the server name
+        // (SNI); plain TCP carries none.
+        let server_name = s.verify.then(|| host_of(addr).to_owned());
+        let client = SimConn {
+            net: self.clone(),
+            tx: up,
+            rx: down,
+            peer: client_sees.0,
+            cert: client_sees.1,
+            server_name: None,
+        };
+        let accepted =
+            SimConn { net: self.clone(), tx: down, rx: up, peer: server_sees.0, cert: server_sees.1, server_name };
         let l = s.listeners.get_mut(addr).expect("checked above");
         l.backlog.push_back((accepted, peer));
         if let Some(w) = l.acceptor.take() {
@@ -323,6 +334,8 @@ pub struct SimConn {
     rx: u64,
     peer: Option<PeerIdentity>,
     cert: Option<CertInfo>,
+    /// The server name an accepting end was asked for (SNI).
+    server_name: Option<String>,
 }
 
 impl fmt::Debug for SimConn {
@@ -372,6 +385,10 @@ impl lotse_rt::Conn for SimConn {
 
     fn peer_cert(&self) -> Option<CertInfo> {
         self.cert.clone()
+    }
+
+    fn server_name(&self) -> Option<String> {
+        self.server_name.clone()
     }
 
     fn send(&self, frame: Bytes) -> impl Future<Output = io::Result<()>> + Send {

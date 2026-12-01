@@ -260,3 +260,87 @@ fn audit_section_parses_and_defaults() {
     assert!(err(&text).contains("audit.retention_days"), "{}", err(&text));
     assert!(ClusterFile::parse(&format!("{THREE}\n[audit]\ndays = 1\n"), "t").is_err(), "an unknown key");
 }
+
+/// Two Kafka listeners: one on the shared port, told apart by its server name, one on a port of its own.
+#[cfg(feature = "kafka")]
+const KAFKA: &str = r#"
+[kafka]
+port = 9092
+
+[[kafka.listener]]
+tenant = "payments"
+server_names = ["payments-*.kafka.example.com"]
+advertise = "payments-{node}.kafka.example.com:9092"
+auto_create_topics = true
+
+[[kafka.listener]]
+tenant = "billing"
+port = 9093
+"#;
+
+#[cfg(feature = "kafka")]
+#[test]
+fn a_kafka_section_parses() {
+    let c = ClusterFile::parse(&format!("{THREE}{KAFKA}"), "t").unwrap().node_config(1).unwrap();
+    let kafka = c.kafka.expect("the node serves Kafka clients");
+    assert_eq!(kafka.port, Some(9092));
+    assert_eq!(
+        kafka.listeners,
+        vec![
+            lotse_server::KafkaListener {
+                tenant: "payments".into(),
+                port: None,
+                server_names: vec!["payments-*.kafka.example.com".into()],
+                advertise: "payments-{node}.kafka.example.com:9092".into(),
+                auto_create_topics: true,
+            },
+            lotse_server::KafkaListener {
+                tenant: "billing".into(),
+                port: Some(9093),
+                server_names: Vec::new(),
+                advertise: "{host}:{port}".into(),
+                auto_create_topics: true,
+            },
+        ]
+    );
+    let without = ClusterFile::parse(THREE, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(without.kafka, None, "no [kafka] section, no Kafka listener");
+    let unknown = format!("{THREE}{KAFKA}\nsni = true\n");
+    assert!(ClusterFile::parse(&unknown, "t").is_err(), "an unknown key");
+}
+
+#[cfg(feature = "kafka")]
+#[test]
+fn two_listeners_on_one_port_need_server_names() {
+    let shared = format!(
+        "{THREE}\n[kafka]\nport = 9092\n\n[[kafka.listener]]\ntenant = \"payments\"\nserver_names = \
+         [\"payments.kafka.example.com\"]\n\n[[kafka.listener]]\ntenant = \"billing\"\n"
+    );
+    let e = err(&shared);
+    assert!(e.contains("server_names") && e.contains("9092"), "{e}");
+    let named = shared
+        .replace("tenant = \"billing\"\n", "tenant = \"billing\"\nserver_names = [\"billing.kafka.example.com\"]\n");
+    ClusterFile::parse(&named, "t").expect("each listener on the shared port has its names");
+    let no_port = format!("{THREE}\n[kafka]\n\n[[kafka.listener]]\ntenant = \"payments\"\n");
+    assert!(err(&no_port).contains("port"), "{}", err(&no_port));
+    let two_stars = named.replace("billing.kafka", "*-*.kafka");
+    assert!(err(&two_stars).contains("*-*.kafka.example.com"), "{}", err(&two_stars));
+}
+
+#[cfg(feature = "kafka")]
+#[test]
+fn a_listener_may_name_a_tenant_not_created_yet() {
+    // Tenants are created at runtime: the file names `shop` only, and the listener's tenant may come later.
+    let text = format!("{THREE}\n[kafka]\n\n[[kafka.listener]]\ntenant = \"payments\"\nport = 9092\n");
+    let c = ClusterFile::parse(&text, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.kafka.unwrap().listeners[0].tenant, "payments");
+    let empty = text.replace("\"payments\"", "\"\"");
+    assert!(err(&empty).contains("tenant"), "{}", err(&empty));
+}
+
+#[cfg(not(feature = "kafka"))]
+#[test]
+fn without_the_feature_kafka_is_refused() {
+    let text = format!("{THREE}\n[kafka]\n\n[[kafka.listener]]\ntenant = \"payments\"\nport = 9092\n");
+    assert!(err(&text).contains("this build has no Kafka support"), "{}", err(&text));
+}

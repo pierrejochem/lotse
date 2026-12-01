@@ -30,7 +30,7 @@ enum Sasl {
 }
 
 /// One connection's authentication.
-pub(super) struct Session<R> {
+pub(crate) struct Session<R> {
     auth: Arc<Auth<R>>,
     principal: Option<Principal>,
     /// The certificate the connection showed, if a cluster admin may revoke
@@ -88,15 +88,15 @@ impl<R> Drop for Session<R> {
 }
 
 /// What became of one `SaslAuthenticate` step.
-pub(super) struct Step {
-    pub(super) response: SaslAuthenticateResponse,
+pub(crate) struct Step {
+    pub(crate) response: SaslAuthenticateResponse,
     /// The attempt failed: the connection closes after the answer.
-    pub(super) close: bool,
+    pub(crate) close: bool,
 }
 
 impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// A session for a connection whose other end proved `identity`.
-    pub(super) fn new(
+    pub(crate) fn new(
         auth: Arc<Auth<R>>,
         identity: Option<PeerIdentity>,
         cert: Option<CertInfo>,
@@ -161,7 +161,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     }
 
     /// Records that a revocation ended this connection (ADR 0149).
-    pub(super) fn record_revoked(&self, now_ms: u64) {
+    pub(crate) fn record_revoked(&self, now_ms: u64) {
         let Some(p) = &self.principal else { return };
         let principal = match p {
             Principal::User { name, .. } => format!("user:{name}"),
@@ -188,13 +188,13 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
 
     /// Whether the connection came over its principal's connection limit
     /// (ADR 0148).
-    pub(super) fn over_limit(&self) -> bool {
+    pub(crate) fn over_limit(&self) -> bool {
         self.over_limit
     }
 
     /// Who the connection acts as at `now`; `None` before authenticating or
     /// after the session ended.
-    pub(super) fn principal(&self, now: Instant) -> Option<&Principal> {
+    pub(crate) fn principal(&self, now: Instant) -> Option<&Principal> {
         if self.until.is_some_and(|u| now >= u) {
             return None;
         }
@@ -202,7 +202,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     }
 
     /// How the session signed in, [`lotse_proto::session_mechanism`].
-    pub(super) fn mechanism(&self) -> u8 {
+    pub(crate) fn mechanism(&self) -> u8 {
         self.mechanism
     }
 
@@ -210,7 +210,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// token it signed in with is gone or expired at `now_ms` (ms since the
     /// Unix epoch): the connection closes, and the client authenticates
     /// afresh on a new one.
-    pub(super) fn revoked(&self, now_ms: u64) -> bool {
+    pub(crate) fn revoked(&self, now_ms: u64) -> bool {
         // A certificate a cluster admin revoked ends the connection whoever
         // it then authenticates as (ADR 0090).
         self.cert.as_ref().is_some_and(|c| self.auth.cert_revoked(c))
@@ -228,7 +228,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// When the connection closes by itself: when the token it signed in
     /// with expires. `None` for every other session, which only stops
     /// serving requests when it ends.
-    pub(super) fn closes_at(&self) -> Option<Instant> {
+    pub(crate) fn closes_at(&self) -> Option<Instant> {
         self.token_ends
     }
 
@@ -247,24 +247,24 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
 
     /// The client certificate the connection authenticated with and the
     /// principal it names, for a renewal (ADR 0123).
-    pub(super) fn presented(&self) -> Option<(CertInfo, String)> {
+    pub(crate) fn presented(&self) -> Option<(CertInfo, String)> {
         Some((self.cert.clone()?, self.cert_name.clone()?))
     }
 
     /// Tells the node that the connection's certificate was accepted, for
     /// the inventory (ADR 0091): only a certificate that authenticates.
-    pub(super) fn note_cert(&self, now_ms: u64) {
+    pub(crate) fn note_cert(&self, now_ms: u64) {
         if let (Some(cert), Some(name)) = (&self.cert, &self.cert_name) {
             self.auth.saw_cert(cert, name, now_ms);
         }
     }
 
     /// Set when revocations change, so a waiting connection checks again.
-    pub(super) fn revocations_changed(&self) -> crate::signal::Signal {
+    pub(crate) fn revocations_changed(&self) -> crate::signal::Signal {
         self.auth.revocations_changed()
     }
 
-    pub(super) fn handshake(&mut self, req: &SaslHandshakeRequest) -> SaslHandshakeResponse {
+    pub(crate) fn handshake(&mut self, req: &SaslHandshakeRequest) -> SaslHandshakeResponse {
         let mechanisms = self.auth.cfg.mechanisms();
         let chosen = match req.mechanism.as_str() {
             scram::MECHANISM if self.auth.cfg.scram => Some(scram::MECHANISM),
@@ -286,7 +286,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
 
     /// One `SaslAuthenticate`, recorded in the audit log when it signs the
     /// connection in or is refused (ADR 0149).
-    pub(super) async fn authenticate(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
+    pub(crate) async fn authenticate(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
         let mechanism = match &self.sasl {
             Sasl::Chosen(m) if *m == scram::MECHANISM => {
                 self.tried = crate::audit::scram_name(&req.auth_bytes);

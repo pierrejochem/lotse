@@ -457,3 +457,20 @@ async fn a_handshake_takes_a_revocation_list_only_from_the_certificates_issuer()
     let dialler = with(&n, new.crl(&[&n2.cert_pem]));
     assert!(dialler.connect(&l2.local_addr(), Link::Node).await.is_err(), "its issuer's list revokes node 2");
 }
+
+#[tokio::test]
+async fn the_listener_learns_the_server_name_dialled() {
+    let ca = DevCa::new();
+    let a = node(&ca, 1);
+    let l = a.listen("127.0.0.1:0", Link::Client).await.unwrap();
+    let port = l.local_addr().rsplit_once(':').unwrap().1.to_owned();
+    let client = rt().with_tls(ca.client_tls(None).unwrap());
+    let by_name = client.connect(&format!("localhost:{port}"), Link::Client).await.unwrap();
+    let server = accepted(&l).await.expect("a client is let in");
+    assert_eq!(server.server_name().as_deref(), Some("localhost"), "the name the client sent (SNI)");
+    assert_eq!(by_name.server_name(), None, "the dialling end was asked for nothing");
+    // A client dialling an IP address sends no server name.
+    let _by_ip = client.connect(&format!("127.0.0.1:{port}"), Link::Client).await.unwrap();
+    let server = accepted(&l).await.expect("a client is let in");
+    assert_eq!(server.server_name(), None);
+}

@@ -39,6 +39,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "io-std"] }
 
+[features]
+# Kafka listeners in the cluster file (ADR 0150); off until the Kafka protocol is complete.
+kafka = []
+
 [dev-dependencies]
 lotse-rt-tokio = { workspace = true, features = ["dev-certs"] }
 

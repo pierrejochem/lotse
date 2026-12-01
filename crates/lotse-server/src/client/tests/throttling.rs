@@ -130,6 +130,7 @@ fn ask(outbox: &Arc<Outbox>, key: ApiKey, request: Request, principal: Principal
         principal,
         mechanism: 0,
         read_at_least: Vec::new(),
+        dialect: super::Dialect::Native,
     }
 }
 

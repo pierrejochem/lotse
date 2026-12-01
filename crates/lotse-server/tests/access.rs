@@ -83,6 +83,7 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        kafka: None,
         audit: lotse_server::AuditConfig::default(),
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),

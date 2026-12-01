@@ -75,6 +75,65 @@ pub struct ClusterFile {
     /// How clients authenticate.
     #[serde(default)]
     pub auth: Auth,
+    /// Kafka listeners (ADR 0150); only a build with the `kafka` feature
+    /// takes them.
+    #[serde(default)]
+    pub kafka: Option<KafkaSection>,
+}
+
+/// Kafka listeners, each bound to one tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaSection {
+    /// The port listeners without one of their own share, told apart by
+    /// TLS server name.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// The listeners.
+    #[serde(default, rename = "listener")]
+    pub listeners: Vec<KafkaListenerEntry>,
+}
+
+/// One Kafka listener.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaListenerEntry {
+    /// The tenant its clients act in; it may be created later.
+    pub tenant: String,
+    /// A port of its own instead of the shared one.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// The TLS server names it answers on the shared port, each with at
+    /// most one `*` in its first label.
+    #[serde(default)]
+    pub server_names: Vec<String>,
+    /// What each node advertises for itself: `{node}`, `{host}` and
+    /// `{port}` are filled in (default `{host}:{port}`).
+    #[serde(default)]
+    pub advertise: Option<String>,
+    /// Whether a missing topic a client asks for is created (default on).
+    #[serde(default = "yes")]
+    pub auto_create_topics: bool,
+}
+
+impl KafkaSection {
+    /// The node's Kafka configuration.
+    pub fn config(&self) -> lotse_server::KafkaConfig {
+        lotse_server::KafkaConfig {
+            port: self.port,
+            listeners: self
+                .listeners
+                .iter()
+                .map(|l| lotse_server::KafkaListener {
+                    tenant: l.tenant.clone(),
+                    port: l.port,
+                    server_names: l.server_names.clone(),
+                    advertise: l.advertise.clone().unwrap_or_else(|| lotse_server::DEFAULT_ADVERTISE.into()),
+                    auto_create_topics: l.auto_create_topics,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Settings every node shares.
@@ -554,6 +613,12 @@ impl ClusterFile {
                 return invalid(format!("{key} must be positive, or -1 for no limit"));
             }
         }
+        if let Some(kafka) = &self.kafka {
+            if !cfg!(feature = "kafka") {
+                return invalid("[kafka]: this build has no Kafka support".into());
+            }
+            kafka.config().check(!self.tls.plaintext_on_loopback).map_err(ConfigError::Invalid)?;
+        }
         if self.auth.required && self.auth.admins.is_empty() {
             return invalid("auth.admins is empty: nobody could create tenants or grant roles".into());
         }
@@ -665,6 +730,7 @@ impl ClusterFile {
                 .limits
                 .connections_per_ip_per_s
                 .unwrap_or(lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S),
+            kafka: self.kafka.as_ref().filter(|_| cfg!(feature = "kafka")).map(KafkaSection::config),
             audit: lotse_server::AuditConfig {
                 group: Some(AUDIT_GROUP),
                 retention_ms: self
