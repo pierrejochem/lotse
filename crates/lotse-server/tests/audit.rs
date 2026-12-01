@@ -277,22 +277,32 @@ fn copied_changes_are_logged_as_json_lines() {
             Ok(())
         }
     }
-    let lines = Lines::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("lotse::audit=info")
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        Sim::new(7).run(|rt| async move {
-            let nodes = cluster(&rt).await;
-            let c = client(&rt, "c");
-            at_0_4(&rt, &c).await;
-            c.create_tenant("logged").await.expect("created");
-            audit_with(&rt, &c, &["logged".to_string()]).await;
-            stop(nodes).await;
-        });
+    // Process-wide, set once: a subscriber scoped to this thread would
+    // race other tests' threads over each callsite's cached interest, and
+    // setting a global one rebuilds that cache. Other tests' lines land
+    // here too; only this test's own change is looked for.
+    static LINES: std::sync::OnceLock<Lines> = std::sync::OnceLock::new();
+    let lines = LINES
+        .get_or_init(|| {
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter("lotse::audit=info")
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in this test binary");
+            lines
+        })
+        .clone();
+    Sim::new(7).run(|rt| async move {
+        let nodes = cluster(&rt).await;
+        let c = client(&rt, "c");
+        at_0_4(&rt, &c).await;
+        c.create_tenant("logged").await.expect("created");
+        audit_with(&rt, &c, &["logged".to_string()]).await;
+        stop(nodes).await;
     });
     let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let change = out.lines().filter_map(|l| l.find('{').map(|i| &l[i..])).find_map(|j| {
@@ -355,6 +365,26 @@ fn append_audit_is_for_nodes_only() {
                 Response::Refused { code, .. } => assert_eq!(code, ErrorCode::UNAUTHORIZED),
                 other => panic!("{other:?}"),
             }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Nodes on plain TCP (a one-machine trial on loopback) prove no identity,
+/// so they reach each other as anonymous: they still keep an audit log,
+/// and the metadata log is not held for ever.
+#[test]
+fn a_cluster_without_node_identities_keeps_its_audit_log() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = Vec::new();
+            for id in 1..=3 {
+                nodes.push(Node::start(rt.node(&format!("n{id}")), config(id), |_| Nothing).await.unwrap());
+            }
+            let c = client(&rt, "c");
+            at_0_4(&rt, &c).await;
+            c.create_tenant("plain").await.expect("created");
+            audit_with(&rt, &c, &["plain".to_string()]).await;
             stop(nodes).await;
         });
     });
@@ -638,6 +668,135 @@ fn describe_audit_filters_to_whole_tenant_admins() {
     });
 }
 
+/// A delete names what it deleted and its tenant, though by the time the
+/// pump copies it the resource is gone: a tenant's admin sees who deleted
+/// the tenant's streams.
+#[test]
+fn a_delete_keeps_its_name_and_tenant() {
+    check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let c = client(&rt, "c");
+            at_0_4(&rt, &c).await;
+            c.create_tenant("shop").await.expect("tenant");
+            let shop = Client::new(
+                rt.node("c-shop"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    tenant: "shop".into(),
+                    ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            shop.create_stream("orders", 1, 3).await.expect("stream");
+            shop.delete("orders").await.expect("deleted");
+            let log = audit_until(&rt, &c, "the delete", |log| log.iter().any(|r| r.action == "delete")).await;
+            let d = log.iter().find(|r| r.action == "delete").unwrap();
+            assert_eq!((d.resource.as_str(), d.tenant.as_str()), ("orders", "shop"), "{d:?}");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A conditional delete waits for every partition's answer before it is
+/// proposed: it is still made by whoever asked for it, not by whoever's
+/// request the node served last.
+#[test]
+fn a_conditional_delete_is_made_by_who_asked() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    check_few_seeds(5, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut users = BTreeMap::new();
+            for u in ["alice", "bob"] {
+                users.insert(u.to_string(), ScramCredential::new(&format!("{u}-pw"), b"configured-salt", 4096));
+            }
+            let auth = lotse_server::AuthConfig {
+                required: true,
+                scram: true,
+                users,
+                admins: vec!["alice".into(), "bob".into()],
+                ..lotse_server::AuthConfig::none()
+            };
+            let nodes = start(&rt, |id| NodeConfig { auth: auth.clone(), ..config(id) }).await;
+            let alice = signed_in(&rt, "c-alice", "alice", "alice-pw");
+            at_0_4(&rt, &alice).await;
+            alice.create_stream("old", 3, 3).await.expect("stream");
+            // Bob keeps the nodes busy with requests of his own meanwhile.
+            let done = Arc::new(AtomicBool::new(false));
+            let busy = {
+                let (rt2, done) = (rt.clone(), done.clone());
+                rt.spawn(async move {
+                    let bob = signed_in(&rt2, "c-bob", "bob", "bob-pw");
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = bob.describe_tenants().await;
+                        rt2.sleep(TICK / 4).await;
+                    }
+                })
+            };
+            alice.delete_if_empty("old").await.expect("deleted");
+            done.store(true, Ordering::Relaxed);
+            let _ = busy.await;
+            let log = audit_until(&rt, &alice, "the delete", |log| log.iter().any(|r| r.action == "delete")).await;
+            let d = log.iter().find(|r| r.action == "delete").unwrap();
+            assert_eq!(d.principal, "user:alice", "{d:?}");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A reader is shown only records that are applied: the audit leader may
+/// hold a record of its own that it has not committed, which an election
+/// can replace, and a reader paging with `next` would then skip the one
+/// that took its place.
+#[test]
+fn describe_audit_shows_only_applied_records() {
+    check_few_seeds(5, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c-admin", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            let before = audit_log(&admin).await;
+            let leader = nodes
+                .iter()
+                .position(|n| n.handle().status(AUDIT).is_some_and(|s| s.role == Role::Leader))
+                .expect("an audit leader") as u64
+                + 1;
+            // Cut the leader off from its followers; a client on it signs in,
+            // an event its node writes to itself and cannot commit.
+            for other in (1..=3).filter(|i| *i != leader) {
+                rt.net().block(&format!("n{leader}"), &format!("n{other}"));
+            }
+            let lonely = Client::new(
+                rt.node("c-lonely"),
+                ClientConfig {
+                    retry_for: Duration::from_millis(50),
+                    credentials: Some(Credentials::Scram { user: "admin".into(), password: "admin-pw".into() }),
+                    ..ClientConfig::new(vec![format!("n{leader}:9000")])
+                },
+            );
+            let mut shown = Vec::new();
+            for _ in 0..6 {
+                if let Ok(page) = lonely.describe_audit(all_from(None, 0)).await {
+                    shown.extend(page.records.into_iter().filter(|r| !before.iter().any(|b| b.offset == r.offset)));
+                }
+                rt.sleep(TICK).await;
+            }
+            rt.net().heal();
+            let after = audit_until(&rt, &admin, "records after the heal", |log| log.len() > before.len()).await;
+            for r in &shown {
+                let kept = after.iter().find(|a| a.offset == r.offset);
+                assert_eq!(
+                    kept.map(|a| &a.hash),
+                    Some(&r.hash),
+                    "offset {} was shown as {r:?}, the log holds {kept:?}",
+                    r.offset
+                );
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
 /// The audit simulation (ADR 0149): two cluster admins create tenants
 /// while nodes crash and come back, links break (also between the audit
 /// group's voters and the metadata leader) and leaders move. Checked,
@@ -663,7 +822,11 @@ fn audit_records_every_change_once_under_faults() {
                 admins: vec!["alice".into(), "bob".into()],
                 ..lotse_server::AuthConfig::none()
             };
-            let cfg = |id: NodeId| NodeConfig { auth: auth.clone(), ..config(id) };
+            // Small segments: the metadata log rolls and is trimmed, held
+            // back by the copy, and a node that comes back may need a
+            // snapshot of it.
+            let log = LogConfig { segment_bytes: 2048, index_interval_bytes: 512 };
+            let cfg = |id: NodeId| NodeConfig { auth: auth.clone(), log, ..config(id) };
             rt.net().verify_peers(true);
             let hosts: Vec<_> =
                 (1..=3).map(|id| rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))).collect();
@@ -692,6 +855,32 @@ fn audit_records_every_change_once_under_faults() {
                     }
                 }));
             }
+
+            // A reader keeps reading while the faults go on: whatever it is
+            // shown must stay where it was shown, as it was shown.
+            let seen: Arc<Mutex<BTreeMap<u64, Bytes>>> = Arc::default();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (rt2, seen, done) = (rt.clone(), seen.clone(), done.clone());
+                rt.spawn(async move {
+                    let c = signed_in(&rt2, "r-alice", "alice", "alice-pw");
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Ok(page) = c.describe_audit(all_from(None, 0)).await {
+                            let mut seen = seen.lock().unwrap();
+                            for r in page.records {
+                                let hash = r.hash.clone();
+                                let earlier = seen.insert(r.offset, r.hash);
+                                assert!(
+                                    earlier.is_none_or(|h| h == hash),
+                                    "offset {} was shown with another record",
+                                    r.offset
+                                );
+                            }
+                        }
+                        rt2.sleep(TICK * (1 + rt2.below(5) as u32)).await;
+                    }
+                })
+            };
 
             // Faults while they write.
             for _ in 0..8 {
@@ -726,6 +915,8 @@ fn audit_records_every_change_once_under_faults() {
             for w in writers {
                 let _ = w.await;
             }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = reader.await;
 
             let acked = acked.lock().unwrap().clone();
             let names: Vec<String> = acked.iter().map(|(n, _)| n.clone()).collect();
@@ -745,6 +936,14 @@ fn audit_records_every_change_once_under_faults() {
             assert!(indexes.windows(2).all(|w| w[0] < w[1]), "changes in metadata order: {indexes:?}");
             for w in log.windows(2) {
                 assert_eq!(w[1].prev_hash, w[0].hash, "the chain holds at {}", w[1].offset);
+            }
+            let kept: BTreeMap<u64, Bytes> = log.iter().map(|r| (r.offset, r.hash.clone())).collect();
+            for (offset, hash) in seen.lock().unwrap().iter() {
+                assert_eq!(
+                    kept.get(offset),
+                    Some(hash),
+                    "a record read at {offset} under faults is in the log as read"
+                );
             }
             stop(running.into_iter().flatten().collect()).await;
         });

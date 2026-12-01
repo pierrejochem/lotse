@@ -852,6 +852,19 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
+        let served = self.handle_one(req, view, groups).await;
+        // What the node proposes later, outside a request, is its own
+        // (ADR 0149): a deferred change carries who asked with it.
+        self.acting = crate::audit::node_actor(view.node.id);
+        served
+    }
+
+    async fn handle_one<R: Runtime, S: StateMachine>(
+        &mut self,
+        req: ClientRequest,
+        view: &ClusterView<'_>,
+        groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+    ) -> Result<(), Error> {
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least } = req;
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any

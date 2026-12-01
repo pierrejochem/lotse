@@ -113,3 +113,22 @@ fn plain_records_below_0_4() {
     let copied = Change::AuditCopied { index: 4 };
     assert_eq!(attribute(&at(crate::version::AUDIT_SINCE), &actor, copied.clone()), copied, "never attributed");
 }
+
+#[test]
+fn a_tenant_s_binding_change_shows_only_that_tenant_s_bindings() {
+    // A tenant's events are read by its admins, who must not learn what
+    // the subject holds elsewhere (ADR 0039).
+    let mut state = at(crate::version::AUDIT_SINCE);
+    let ada = |role, tenant: &str| RoleBinding {
+        subject: Subject::User("ada".into()),
+        role,
+        tenant: tenant.into(),
+        prefix: String::new(),
+    };
+    let held = vec![ada(Role::TenantAdmin, "lab"), ada(Role::ClusterAdmin, ""), ada(Role::Viewer, "shop")];
+    state.apply(6, &record_payload(&Change::SetBindings { add: held, remove: vec![] })).unwrap();
+    let d = describe(&state, &Change::SetBindings { add: vec![ada(Role::Producer, "shop")], remove: vec![] });
+    assert_eq!(d.tenant, "shop");
+    assert!(d.before.contains("viewer"), "{}", d.before);
+    assert!(!d.before.contains("lab") && !d.before.contains("cluster-admin"), "{}", d.before);
+}

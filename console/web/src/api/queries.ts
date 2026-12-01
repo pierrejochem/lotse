@@ -372,8 +372,8 @@ export const AUDIT_PAGE = 100;
 
 /**
  * The audit log as the signed-in user may see it (ADR 0149), page by page: each page reads on from the last one's
- * `next`. A node reads at most 1 MiB a time, so with a filter a short page, even an empty one, may have more behind
- * it; the end is where `next` stops moving, or, without a filter, a page shorter than asked for.
+ * `next`. A node reads at most 1 MiB a time and leaves out what the user may not see, so a short page, even an empty
+ * one, may have more behind it; the end is where `next` stops moving.
  */
 export const useAudit = (cluster: string, f: AuditFilter) =>
   useInfiniteQuery({
@@ -394,11 +394,8 @@ export const useAudit = (cluster: string, f: AuditFilter) =>
           },
         }),
       ),
-    getNextPageParam: (last: S['AuditView'], _pages: S['AuditView'][], from: number | undefined) => {
-      const filtered = Boolean(f.tenant || f.principal || f.kind);
-      if (last.next === (from ?? 0) || (!filtered && last.events.length < AUDIT_PAGE)) return undefined;
-      return last.next;
-    },
+    getNextPageParam: (last: S['AuditView'], _pages: S['AuditView'][], from: number | undefined) =>
+      last.next === (from ?? 0) ? undefined : last.next,
   });
 
 /** The access tokens of the signed-in user, or of `owner` for a cluster admin or viewer (ADR 0133). Never the text. */

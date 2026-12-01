@@ -290,6 +290,11 @@ fn get_opt_u64(b: &mut &[u8]) -> Result<Option<u64>, String> {
     }
 }
 
+/// A node acting on its own.
+pub(crate) fn node_actor(node: NodeId) -> Actor {
+    Actor { principal: format!("node:{node}"), mechanism: None, group: None }
+}
+
 /// `principal` as the audit log names it: `user:alice`, `node:3` or
 /// `anonymous`, how it signed in, and the identity provider group whose
 /// binding lets it act when no binding names it directly.
@@ -496,26 +501,85 @@ impl AuditState {
     }
 }
 
-/// The audit leader's batch of `events`: those not in yet (by `state`, the
-/// leader's own copy, moved on past what it proposed), each chained to the
-/// one before and stamped with its event's time; `None` if all were in.
-pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Option<Bytes> {
-    let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
-    let mut any = false;
+/// Bytes one batch of audit records takes at most: below the batch limit,
+/// with room for a record's framing.
+const BATCH_BYTES: usize = lotse_record::MAX_BATCH_LEN - 4096;
+/// An event larger than this loses its `before` and `after`, and its other
+/// text is cut to [`FIELD_BYTES`], so that it fits a batch on its own.
+const RECORD_BYTES: usize = BATCH_BYTES / 2;
+/// What a field of an event too large keeps at most.
+const FIELD_BYTES: usize = 1024;
+/// What an event too large says in place of its `before` and `after`.
+const OMITTED: &str = r#"{"omitted":"larger than an audit record takes"}"#;
+
+/// `s` cut to at most `max` bytes, at a character boundary.
+fn cut(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.truncate(at);
+    }
+}
+
+/// The audit leader's batches of `events`: those not in yet (by `state`,
+/// the leader's own copy, moved on past what it proposed), each chained to
+/// the one before and stamped with its event's time, as many batches as
+/// they need; empty if all were in. The events come off the wire, so their
+/// size is not trusted: a round that does not fit one batch is split, and
+/// an event that would not fit one alone is cut down, saying so.
+pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Vec<Bytes> {
+    let new = || lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+    let finish = |b: lotse_record::BatchBuilder| b.finish().expect("an audit batch is kept below the batch limit");
+    let mut out = Vec::new();
+    let mut b = new();
     for e in events {
         if state.has(&e) {
             continue;
         }
-        let c = Chained { event: e, prev_hash: state.last_hash };
+        let mut c = Chained { event: e, prev_hash: state.last_hash };
+        let mut value = c.encode();
+        if value.len() > RECORD_BYTES {
+            let ev = &mut c.event;
+            ev.before = OMITTED.into();
+            ev.after = OMITTED.into();
+            for f in [&mut ev.actor.principal, &mut ev.tenant, &mut ev.action, &mut ev.resource, &mut ev.peer] {
+                cut(f, FIELD_BYTES);
+            }
+            for f in [&mut ev.actor.mechanism, &mut ev.actor.group].into_iter().flatten() {
+                cut(f, FIELD_BYTES);
+            }
+            value = c.encode();
+        }
+        if !b.is_empty() && b.encoded_len() + value.len() + 32 > BATCH_BYTES {
+            out.push(finish(std::mem::replace(&mut b, new())));
+        }
         state.note(&c);
         let time = i64::try_from(c.event.time_ms).unwrap_or(i64::MAX);
-        b.push(time, None, Some(&c.encode()), &[]);
-        any = true;
+        b.push(time, None, Some(&value), &[]);
     }
-    if !any {
-        return None;
+    if !b.is_empty() {
+        out.push(finish(b));
     }
-    Some(b.finish().expect("audit records fit a batch"))
+    out
+}
+
+/// Bytes of events one `AppendAudit` carries at most, well below a frame.
+pub(crate) const WRITE_BYTES: usize = 4 << 20;
+
+/// How many of `events`, from the first, one write carries: no more than
+/// [`WRITE_BYTES`], but at least one, which the audit leader cuts down if
+/// it must. The rest wait for the next write, in their order.
+pub(crate) fn write_len(events: &[Event]) -> usize {
+    let mut bytes = 0;
+    for (i, e) in events.iter().enumerate() {
+        bytes += encode_event(e).len();
+        if bytes > WRITE_BYTES {
+            return i.max(1);
+        }
+    }
+    events.len()
 }
 
 /// Events a node holds at most until its next write.
@@ -562,6 +626,13 @@ impl Sink {
             return;
         }
         e.node = self.0.node.load(std::sync::atomic::Ordering::Relaxed);
+        // A refused sign-in names whatever the client sent: keep a little.
+        for f in [&mut e.actor.principal, &mut e.tenant, &mut e.action, &mut e.resource, &mut e.peer] {
+            cut(f, FIELD_BYTES);
+        }
+        for f in [&mut e.actor.mechanism, &mut e.actor.group].into_iter().flatten() {
+            cut(f, FIELD_BYTES);
+        }
         self.count(e.kind, u64::from(e.count));
         tracing::info!(target: "lotse::audit", "{}", json_line(&e));
         let mut p = self.0.pending.lock().expect("audit lock");

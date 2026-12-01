@@ -58,15 +58,25 @@ impl super::Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let Principal::Node(sender) = principal else {
-            return outbox
-                .push(id, &answer(ErrorCode::UNAUTHORIZED, Some("only broker nodes write to the audit log"), None));
+        // A node writes only its own events. On plain TCP nodes prove no
+        // identity and reach each other as anonymous, who may do anything
+        // on such a cluster anyway.
+        let sender = match principal {
+            Principal::Node(n) => Some(*n),
+            Principal::Anonymous if !view.node.verifies_peers => None,
+            _ => {
+                return outbox.push(
+                    id,
+                    &answer(ErrorCode::UNAUTHORIZED, Some("only broker nodes write to the audit log"), None),
+                );
+            }
         };
         let mut events = Vec::with_capacity(req.events.len());
         for bytes in &req.events {
             match decode_event(bytes) {
-                Ok(e) if e.node == *sender => events.push(e),
+                Ok(e) if sender.is_none_or(|s| e.node == s) => events.push(e),
                 Ok(e) => {
+                    let sender = sender.unwrap_or_default();
                     let why = format!("node {sender} writes audit events only for itself, not for node {}", e.node);
                     return outbox.push(id, &answer(ErrorCode::UNAUTHORIZED, Some(&why), None));
                 }
@@ -94,25 +104,27 @@ impl super::Clients {
         }
         let (_, copy) = self.audit.copy.as_mut().expect("taken above");
         let before = copy.clone();
-        let Some(batch) = chain(copy, events) else {
+        let batches = chain(copy, events);
+        if batches.is_empty() {
             // Everything was in already: a retry after a lost answer.
             return outbox.push(id, &answer(ErrorCode::NONE, None, None));
-        };
-        match replica.propose_internal(batch) {
-            Ok(crate::replica::Proposed { last, term: Some(term), .. }) => {
-                self.audit.writes.push(AuditWrite {
-                    reply: (outbox, id),
-                    deadline: view.now + WRITE_TIMEOUT,
-                    last,
-                    term,
-                });
-            }
-            _ => {
-                *copy = before;
-                self.audit.copy = None;
-                outbox.push(id, &answer(ErrorCode::NOT_LEADER, None, hint(replica.raft_ref())));
+        }
+        // The answer waits for the last batch: the log holds them in order.
+        let mut proposed = None;
+        for batch in batches {
+            match replica.propose_internal(batch) {
+                Ok(crate::replica::Proposed { last, term: Some(term), .. }) => proposed = Some((last, term)),
+                _ => {
+                    // Those proposed may still commit; the retry finds them
+                    // in and drops them, and this chain starts afresh.
+                    *copy = before;
+                    self.audit.copy = None;
+                    return outbox.push(id, &answer(ErrorCode::NOT_LEADER, None, hint(replica.raft_ref())));
+                }
             }
         }
+        let (last, term) = proposed.expect("at least one batch");
+        self.audit.writes.push(AuditWrite { reply: (outbox, id), deadline: view.now + WRITE_TIMEOUT, last, term });
     }
 
     /// Answers `AppendAudit` batches that are decided and applied.
@@ -208,7 +220,9 @@ pub(super) async fn describe_audit<R: Runtime, S: StateMachine>(
         n => n.min(MAX_RECORDS),
     };
     let log = replica.log();
-    let end = replica.applied() + 1;
+    // Indexes are offsets + 1: the record at offset `applied` is the first
+    // one not applied, and may not even be committed.
+    let end = replica.applied();
     let mut at = req.from.unwrap_or(0).max(log.start_offset());
     let mut records = Vec::new();
     let mut budget = MAX_BYTES;

@@ -1371,7 +1371,13 @@ fn attributed_records_round_trip_and_apply_their_change() {
     use crate::audit::Actor;
     let inner = Change::CreateTenant { name: "shop".into(), incarnated: true };
     let by = Actor { principal: "user:alice".into(), mechanism: Some("scram".into()), group: Some("ops".into()) };
-    let c = Change::Attributed { by, before: "{}".into(), change: Box::new(inner.clone()) };
+    let c = Change::Attributed {
+        by,
+        before: "{}".into(),
+        tenant: "shop".into(),
+        resource: "orders".into(),
+        change: Box::new(inner.clone()),
+    };
     let bytes = payload(&c);
     assert_eq!(decode_change(&bytes).unwrap(), c);
     let mut s = MetadataState::default();

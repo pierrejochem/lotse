@@ -217,10 +217,11 @@ pub(crate) enum Change {
     },
     /// An access token was revoked; one that is not there stays absent.
     RevokeToken { id: u64 },
-    /// A change and who made it, with what it touched as it was (ADR
-    /// 0149): applied as the change; written only from cluster version
-    /// 0.4. Never nested.
-    Attributed { by: crate::audit::Actor, before: String, change: Box<Change> },
+    /// A change and who made it, with what it touched as it was, and its
+    /// tenant and the name it concerns while that still exists (ADR 0149):
+    /// applied as the change; written only from cluster version 0.4. Never
+    /// nested.
+    Attributed { by: crate::audit::Actor, before: String, tenant: String, resource: String, change: Box<Change> },
     /// The metadata leader's pump copied every change up to `index` into
     /// the audit log; the log is trimmed only below it (ADR 0149).
     AuditCopied { index: u64 },
@@ -2272,12 +2273,14 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(36);
             b.put_u64_le(*id);
         }
-        Change::Attributed { by, before, change } => {
+        Change::Attributed { by, before, tenant, resource, change } => {
             b.put_u8(42);
             put_str(&mut b, &by.principal);
             put_opt_str(&mut b, by.mechanism.as_deref());
             put_opt_str(&mut b, by.group.as_deref());
             put_str(&mut b, before);
+            put_str(&mut b, tenant);
+            put_str(&mut b, resource);
             put_bytes(&mut b, &change_bytes(change));
         }
         Change::AuditCopied { index } => {
@@ -2707,6 +2710,7 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             let principal = get_str(b)?;
             let (mechanism, group) = (get_audit_opt_str(b)?, get_audit_opt_str(b)?);
             let before = get_str(b)?;
+            let (tenant, resource) = (get_str(b)?, get_str(b)?);
             let change = decode_change(&get_bytes(b)?)?;
             if matches!(change, Change::Attributed { .. }) {
                 return Err("an attributed metadata change inside another".into());
@@ -2714,6 +2718,8 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             Change::Attributed {
                 by: crate::audit::Actor { principal, mechanism, group },
                 before,
+                tenant,
+                resource,
                 change: Box::new(change),
             }
         }

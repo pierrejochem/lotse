@@ -1235,17 +1235,20 @@ fn audit_events<R: Runtime>(
             s.unsent = fresh;
         }
         s.in_flight = true;
-        s.unsent.clone()
+        // At most a write's bytes; the rest go next, in their order.
+        let n = crate::audit::write_len(&s.unsent);
+        s.unsent[..n].to_vec()
     };
     let client = client.clone();
     let stop = shared.stop.clone();
     jobs.spawn(rt, async move {
+        let n = events.len();
         let bytes = events.iter().map(crate::audit::encode_event).collect();
         let sent = matches!(race(client.append_audit(bytes), &[&stop]).await, Some(Ok(())));
         let mut s = slot.lock().expect("events lock");
         s.in_flight = false;
         if sent {
-            s.unsent.clear();
+            s.unsent.drain(..n);
         }
     });
 }
@@ -1775,6 +1778,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             coordinator: cfg.coordinator,
             node: NodeView {
                 id: cfg.id,
+                verifies_peers: rt.verifies_peers(),
                 started,
                 net: &shared.net,
                 host,

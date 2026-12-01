@@ -17,6 +17,7 @@ The audit log records who changed what in the cluster, who signed in and who was
 - **Never recorded:** passwords, SCRAM credentials, token texts or hashes, private keys. Setting a password is recorded as set, not the password.
 - **Not recorded yet:** reads and writes of data (produce, fetch, publish, consume).
 - **Folded:** identical refused sign-ins and denials from one client host within a node's round become one record with a `count`, so a script retrying a bad password does not flood the log. A node holds at most 10,000 events between writes; beyond that it counts what it drops and records one `dropped` event with the count.
+- **Size:** an event keeps at most 1 KiB of each name and address it records. A change whose before and after would not fit a record (1 MiB) is kept with a note that they were omitted.
 
 Every committed change appears exactly once, in the order the metadata group applied it, across crashes and leader changes: the metadata log is the source, and the metadata group keeps a change until the audit log holds it. Sign-ins and denials are written by each node once per round; a node that crashes loses the events of its last round from the audit log, but not from its own log (below).
 

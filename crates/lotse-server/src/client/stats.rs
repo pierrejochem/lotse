@@ -49,6 +49,9 @@ impl NetStats {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NodeView<'a> {
     pub(crate) id: NodeId,
+    /// Whether its network proves who each peer is: off on plain TCP,
+    /// where nodes reach each other as anonymous (ADR 0149).
+    pub(crate) verifies_peers: bool,
     pub(crate) started: Instant,
     pub(crate) net: &'a NetStats,
     /// The host as last read (every few seconds).
@@ -100,6 +103,7 @@ impl Default for NodeView<'_> {
     fn default() -> Self {
         NodeView {
             id: 0,
+            verifies_peers: false,
             started: Instant::ZERO,
             net: &NO_NET,
             host: HostStats::default(),

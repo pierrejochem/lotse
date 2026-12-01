@@ -121,10 +121,14 @@ describe('AuditLog', () => {
     expect(queries.filter((q) => q.kind === 'change').map((q) => q.from)).toEqual([undefined, 3, 9]);
   });
 
-  it('offers no more after a short page without a filter', async () => {
+  it('reads on after a short page without a filter too, until next stops moving', async () => {
+    // A tenant admin's page is short whenever other tenants' events fill the node's read.
+    const user = userEvent.setup();
+    answer = (q) => (q.from === 3 ? ok({ events: [], next: 3 }) : ok({ events: [event(1), event(2)], next: 3 }));
     view();
-    await screen.findByRole('table');
-    expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull();
+    await user.click(await screen.findByRole('button', { name: 'Show more' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull());
+    expect(queries.map((q) => q.from)).toEqual([undefined, 3]);
   });
 
   it('keeps a tenant fixed and offers no tenant field', async () => {

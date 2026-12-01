@@ -37,8 +37,16 @@ pub(crate) fn attribute(state: &MetadataState, by: &Actor, change: Change) -> Ch
     {
         return change;
     }
-    let before = describe(state, &change).before;
-    Change::Attributed { by: by.clone(), before, change: Box::new(change) }
+    // What the change concerns, while it still exists: a delete's resource
+    // is gone by the time the pump copies it.
+    let d = describe(state, &change);
+    Change::Attributed {
+        by: by.clone(),
+        before: d.before,
+        tenant: d.tenant,
+        resource: d.resource,
+        change: Box::new(change),
+    }
 }
 
 fn text(v: Value) -> String {
@@ -197,8 +205,15 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
                 add.iter().chain(remove).filter(|b| !b.role.cluster_wide()).map(|b| b.tenant.as_str()).collect();
             let tenant = if tenants.len() == 1 { tenants.into_iter().next().unwrap_or("") } else { "" };
             let subjects: std::collections::BTreeSet<&Subject> = add.iter().chain(remove).map(|b| &b.subject).collect();
-            let held: Vec<Value> =
-                state.bindings_of_roles.iter().filter(|b| subjects.contains(&b.subject)).map(binding).collect();
+            // A tenant's change is read by that tenant's admins: only what the
+            // subject holds there, never elsewhere (ADR 0039).
+            let held: Vec<Value> = state
+                .bindings_of_roles
+                .iter()
+                .filter(|b| subjects.contains(&b.subject))
+                .filter(|b| tenant.is_empty() || (!b.role.cluster_wide() && b.tenant == tenant))
+                .map(binding)
+                .collect();
             let names: Vec<String> = subjects.iter().map(|s| subject_name(s)).collect();
             d(
                 tenant,

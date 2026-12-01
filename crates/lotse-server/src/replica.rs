@@ -907,7 +907,11 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// if a segment begins there, the state as it is now (index `offset`)
     /// is a place retention can cut.
     async fn note_boundary(&mut self, offset: u64) -> Result<(), Error> {
-        let cuts = matches!(self.retention, Retention::Stream { .. } | Retention::Queue);
+        // The metadata group under the audit hold (ADR 0149) cuts at
+        // boundaries too, when the hold keeps it below what it applied: a
+        // snapshot taken now would hold changes past its own index.
+        let cuts = matches!(self.retention, Retention::Stream { .. } | Retention::Queue)
+            || (self.retention == Retention::State && self.audit_hold);
         if !cuts || offset <= self.raft.log().snapshot_index() {
             return Ok(());
         }
@@ -1058,7 +1062,9 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         }
         let Some(point) = self.retention_point(now_ms) else { return Ok(None) };
         let current = self.raft.log().snapshot_index();
-        let cut = if self.retention == Retention::State {
+        // A snapshot of the state now is one at `applied`; held below it, the
+        // cut goes to a boundary taken where applying reached that place.
+        let cut = if self.retention == Retention::State && point >= self.applied {
             // Worth a snapshot only once a whole segment can go.
             let active = self.log.segments().last().map_or(0, |s| s.base_offset);
             if !self.log.segments().any(|s| s.base_offset != active && s.next_offset <= point) {

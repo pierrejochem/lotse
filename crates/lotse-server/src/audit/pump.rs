@@ -48,16 +48,16 @@ pub(crate) struct Scan {
 
 /// The event an attributed change at `index` makes.
 pub(crate) fn event(state: &MetadataState, node: NodeId, now_ms: u64, index: u64, change: &Change) -> Option<Event> {
-    let Change::Attributed { by, before, change } = change else { return None };
+    let Change::Attributed { by, before, tenant, resource, change } = change else { return None };
     let d = changes::describe(state, change);
     Some(Event {
         time_ms: now_ms,
         node,
         kind: Kind::Change,
         actor: by.clone(),
-        tenant: d.tenant,
+        tenant: tenant.clone(),
         action: d.action,
-        resource: d.resource,
+        resource: resource.clone(),
         before: before.clone(),
         after: d.after,
         outcome: None,
@@ -80,13 +80,24 @@ pub(crate) async fn scan<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> Result<Option<Scan>, Error> {
     let applied = replica.applied();
     let log = replica.log();
-    // The offset of the entry after `copied`.
+    // The offset of the entry after `copied`. The hold keeps every
+    // replica's log from starting past it; if one ever did, the changes in
+    // between are lost to the audit log, and that must not pass quietly.
+    if copied > 0 && log.start_offset() > copied {
+        tracing::warn!(
+            target: "lotse::audit",
+            copied,
+            log_start = log.start_offset(),
+            "metadata changes after index {copied} up to the log start were trimmed before the audit log held them"
+        );
+    }
     let mut at = copied.max(log.start_offset());
     if at >= applied {
         return Ok(None);
     }
     let mut scan = Scan { events: Vec::new(), last: copied, more_than_copies: false };
     let mut records = 0;
+    let mut bytes = 0;
     'read: while at < applied && records < MAX_RECORDS {
         let read = log.read(at, MAX_BYTES).await?;
         if read.is_empty() {
@@ -109,7 +120,12 @@ pub(crate) async fn scan<R: lotse_rt::Runtime, S: StateMachine>(
                 scan.more_than_copies = true;
             }
             if let Some(e) = event(replica.metadata(), node, now_ms, batch.last_offset() + 1, &change) {
+                bytes += super::encode_event(&e).len();
                 scan.events.push(e);
+                // One write's worth: the next copy goes on from here.
+                if bytes > super::WRITE_BYTES {
+                    break 'read;
+                }
             }
         }
     }
