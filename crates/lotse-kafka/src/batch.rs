@@ -77,14 +77,21 @@ pub enum BatchError {
 fn kafka_codec(compression: Compression) -> u8 {
     match compression {
         Compression::None => 0,
+        Compression::Gzip => 1,
+        Compression::Snappy => 2,
         Compression::Lz4 => 3,
         Compression::Zstd => 4,
     }
 }
 
+/// Every codec Lotse stores. Kept beside [`kafka_codec`], whose exhaustive match fails to compile for a codec
+/// without a code; a test checks that this list names every codec that has one.
+const ALL_CODECS: [Compression; 5] =
+    [Compression::None, Compression::Gzip, Compression::Snappy, Compression::Lz4, Compression::Zstd];
+
 /// The Lotse codec for a Kafka compression code, if Lotse stores it.
 fn lotse_codec(code: u8) -> Option<Compression> {
-    [Compression::None, Compression::Zstd, Compression::Lz4].into_iter().find(|&c| kafka_codec(c) == code)
+    ALL_CODECS.into_iter().find(|&c| kafka_codec(c) == code)
 }
 
 /// Writes `batch` as a Kafka v2 batch to `out`: the header rewritten, the record block appended as stored.

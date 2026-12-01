@@ -30,6 +30,8 @@ bytes = "1.7"
 crc32c = "0.6"
 lz4_flex = { version = "0.14", default-features = false, features = ["frame", "std", "safe-decode", "safe-encode"] }
 zstd = { version = "0.14", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+snap = "1"
 thiserror = "2"
 proptest = "1.5"
 tokio = "1.40"

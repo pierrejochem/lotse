@@ -484,6 +484,8 @@ fn main() {
                 Compression::None => 0,
                 Compression::Zstd => 1,
                 Compression::Lz4 => 2,
+                Compression::Gzip => 3,
+                Compression::Snappy => 4,
             },
             a.transactional,
             a.control,

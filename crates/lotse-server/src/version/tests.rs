@@ -82,3 +82,12 @@ fn kafka_formats_need_cluster_version_0_5() {
     assert_eq!(KAFKA_SINCE, cluster_version::of(0, 5));
     const { assert!(CLUSTER_VERSION >= KAFKA_SINCE) };
 }
+
+#[test]
+fn the_record_format_names_the_same_cluster_version_for_its_new_codecs() {
+    // `lotse-record` may not depend on this crate, so it holds the number itself.
+    use lotse_record::Compression;
+    for codec in [Compression::Gzip, Compression::Snappy] {
+        assert_eq!(codec.needs_cluster_version(), KAFKA_SINCE, "{codec:?}");
+    }
+}

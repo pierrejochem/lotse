@@ -9,6 +9,12 @@ crate's own idea of them.
 | `plain.bin` | two records with keys, the first with a header; no producer (id -1, epoch -1, sequence -1) |
 | `idempotent.bin` | three records (a null key, a null value) from producer id 7, epoch 1, base sequence 0 |
 | `lz4.bin` | five records, the block compressed with LZ4 (Kafka's compression code 3) |
+| `gzip.bin` | five records, the block compressed with gzip (code 1) |
+| `snappy.bin` | the same five records, the block compressed with raw snappy (code 2; python-snappy 0.7.3) |
+
+`gzip.bin` and `snappy.bin` hold key `key-<i>` and value `"value <i> "` eight times, for i from 0 to 4, written by the same builder
+with only the compression code changed (`pip install --break-system-packages python-snappy==0.7.3`). The Java
+client's xerial-framed snappy is in `crates/lotse-record/tests/data/`.
 
 All have base offset 0 and partition leader epoch 0, as a producer sends them, and timestamps from
 1,764,547,200,000 ms (2025-12-01T00:00:00Z).

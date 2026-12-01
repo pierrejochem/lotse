@@ -94,9 +94,38 @@ pub enum Compression {
     /// The record block is one lz4 frame (the LZ4 frame format, not the
     /// bare block format).
     Lz4,
+    /// The record block is one gzip stream, as Kafka's Java client and
+    /// librdkafka write it. Stored as it comes from a Kafka client; written
+    /// only from cluster version 0.5 ([`Compression::needs_cluster_version`]).
+    Gzip,
+    /// The record block is snappy: raw (as [`BatchBuilder`] writes it and
+    /// librdkafka does) or in the xerial framing of the Java client, which
+    /// [`Compression::decompress`] tells apart by its magic. Written only
+    /// from cluster version 0.5.
+    Snappy,
 }
 
+/// The cluster version (`major << 16 | minor`) that introduced gzip and
+/// snappy batches. `lotse-record` may not depend on `lotse-server`, so the
+/// number is kept here and a test there checks it equals `KAFKA_SINCE`.
+const KAFKA_CODECS_SINCE: u32 = 5;
+
+/// The magic of snappy's xerial framing: `0x82 "SNAPPY" 0`.
+const XERIAL_MAGIC: [u8; 8] = *b"\x82SNAPPY\0";
+/// Magic, then two big-endian i32 versions.
+const XERIAL_HEADER_LEN: usize = 16;
+
 impl Compression {
+    /// The cluster version a batch with this codec may be written under;
+    /// 0 for the codecs every version knows. Applied by the server before it
+    /// takes a batch (ADR 0127).
+    pub const fn needs_cluster_version(self) -> u32 {
+        match self {
+            Compression::None | Compression::Zstd | Compression::Lz4 => 0,
+            Compression::Gzip | Compression::Snappy => KAFKA_CODECS_SINCE,
+        }
+    }
+
     /// Compresses a record block.
     fn compress(self, block: &[u8]) -> Result<Vec<u8>, Error> {
         use std::io::Write as _;
@@ -107,6 +136,17 @@ impl Compression {
                 let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::with_capacity(block.len() / 2 + 64));
                 enc.write_all(block).map_err(|e| Error::Codec(self, e.to_string()))?;
                 enc.finish().map_err(|e| Error::Codec(self, e.to_string()))
+            }
+            Compression::Gzip => {
+                let mut enc = flate2::write::GzEncoder::new(
+                    Vec::with_capacity(block.len() / 2 + 64),
+                    flate2::Compression::default(),
+                );
+                enc.write_all(block).map_err(|e| Error::Codec(self, e.to_string()))?;
+                enc.finish().map_err(|e| Error::Codec(self, e.to_string()))
+            }
+            Compression::Snappy => {
+                snap::raw::Encoder::new().compress_vec(block).map_err(|e| Error::Codec(self, e.to_string()))
             }
         }
     }
@@ -123,6 +163,8 @@ impl Compression {
                 zstd::stream::read::Decoder::new(block).and_then(|d| d.take(limit).read_to_end(&mut out))
             }
             Compression::Lz4 => lz4_flex::frame::FrameDecoder::new(block).take(limit).read_to_end(&mut out),
+            Compression::Gzip => flate2::read::GzDecoder::new(block).take(limit).read_to_end(&mut out),
+            Compression::Snappy => return snappy_decompress(block),
         };
         read.map_err(|e| Error::Codec(self, e.to_string()))?;
         if out.len() > MAX_RECORDS_LEN {
@@ -130,6 +172,40 @@ impl Compression {
         }
         Ok(Bytes::from(out))
     }
+}
+
+/// Decodes snappy in either form, refusing a block whose decoded size, as it
+/// states it, passes [`MAX_RECORDS_LEN`] before anything is allocated for it.
+fn snappy_decompress(block: &[u8]) -> Result<Bytes, Error> {
+    let fail = |m: String| Error::Codec(Compression::Snappy, m);
+    let mut decoder = snap::raw::Decoder::new();
+    let mut chunk = |raw: &[u8], out: &mut Vec<u8>| -> Result<(), Error> {
+        let len = snap::raw::decompress_len(raw).map_err(|e| fail(e.to_string()))?;
+        if out.len() + len > MAX_RECORDS_LEN {
+            return Err(Error::DecompressedTooLarge);
+        }
+        let at = out.len();
+        out.resize(at + len, 0);
+        let n = decoder.decompress(raw, &mut out[at..]).map_err(|e| fail(e.to_string()))?;
+        out.truncate(at + n);
+        Ok(())
+    };
+    let mut out = Vec::new();
+    if !block.starts_with(&XERIAL_MAGIC) {
+        chunk(block, &mut out)?;
+        return Ok(Bytes::from(out));
+    }
+    // A raw block cannot start with the magic's 0x82 0x53 ...: its length varint would be longer than
+    // snappy allows, so the magic is unambiguous.
+    let mut rest = block.get(XERIAL_HEADER_LEN..).ok_or_else(|| fail("xerial header cut short".into()))?;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>().ok_or_else(|| fail("xerial chunk length cut short".into()))?;
+        let len = u32::from_be_bytes(*len) as usize;
+        let (raw, tail) = tail.split_at_checked(len).ok_or_else(|| fail("xerial chunk cut short".into()))?;
+        chunk(raw, &mut out)?;
+        rest = tail;
+    }
+    Ok(Bytes::from(out))
 }
 
 /// What a batch carries. Queue state lives in the same log as the data.
@@ -181,6 +257,8 @@ impl Attributes {
             Compression::None => 0,
             Compression::Zstd => 1,
             Compression::Lz4 => 2,
+            Compression::Gzip => 3,
+            Compression::Snappy => 4,
         };
         let k = match self.kind {
             BatchKind::Data => 0,
@@ -200,6 +278,8 @@ impl Attributes {
             0 => Compression::None,
             1 => Compression::Zstd,
             2 => Compression::Lz4,
+            3 => Compression::Gzip,
+            4 => Compression::Snappy,
             _ => return Err(Error::Malformed("unknown compression")),
         };
         let kind = match (bits >> 5) & 0b111 {

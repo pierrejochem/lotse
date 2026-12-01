@@ -8,6 +8,8 @@ use super::*;
 const PLAIN: &[u8] = include_bytes!("../../tests/data/plain.bin");
 const IDEMPOTENT: &[u8] = include_bytes!("../../tests/data/idempotent.bin");
 const LZ4: &[u8] = include_bytes!("../../tests/data/lz4.bin");
+const GZIP: &[u8] = include_bytes!("../../tests/data/gzip.bin");
+const SNAPPY: &[u8] = include_bytes!("../../tests/data/snappy.bin");
 
 /// The timestamp the golden batches start at (see `tests/data/README.md`).
 const TS: i64 = 1_764_547_200_000;
@@ -87,6 +89,27 @@ fn a_kafka_batch_becomes_a_lotse_batch_with_a_valid_crc() {
         .collect();
     assert_eq!(lz4.records().unwrap(), expected);
     assert_eq!(lz4.max_timestamp(), TS + 4);
+}
+
+#[test]
+fn gzip_and_snappy_batches_from_a_kafka_client_translate() {
+    let expected: Vec<Record> = (0..5u64)
+        .map(|i| {
+            let value = format!("value {i} ").repeat(8);
+            record(i, TS + i as i64, Some(format!("key-{i}").as_bytes()), Some(value.as_bytes()))
+        })
+        .collect();
+    for (bytes, codec, code) in [(GZIP, Compression::Gzip, 1), (SNAPPY, Compression::Snappy, 2)] {
+        assert_eq!(be_i16(bytes, 21) & 0b111, code, "the golden batch's Kafka code");
+        let batch = parse(from_kafka(Bytes::from_static(bytes)).unwrap());
+        assert_eq!(batch.attributes().compression, codec);
+        assert_eq!(batch.records().unwrap(), expected, "{codec:?}");
+        // And back: the block stays as stored, the code is Kafka's again.
+        let mut out = BytesMut::new();
+        to_kafka(&batch, &mut out);
+        assert_eq!(be_i16(&out, 21) & 0b111, code);
+        assert_kafka_crc(&out);
+    }
 }
 
 #[test]
@@ -239,10 +262,12 @@ fn kafka_s_flags_and_codecs_map_to_lotse_s() {
     // Transactional (bit 4); the timestamp type (bit 3) is ignored: Lotse keeps create time.
     let txn = parse(with_attributes(0b1_1000).unwrap());
     assert_eq!(txn.attributes(), Attributes { transactional: true, ..Attributes::DATA });
-    // zstd is Kafka's 4; gzip (1) and snappy (2) wait for their codecs, 5 to 7 are no codec.
-    let zstd = with_attributes(4).unwrap();
-    assert_eq!(Attributes::from_bits(u16::from_le_bytes([zstd[25], zstd[26]])).unwrap().compression, Compression::Zstd);
-    for code in [1u8, 2, 5, 6, 7] {
+    // Kafka's 1 is gzip, 2 snappy, 4 zstd; 5 to 7 are no codec.
+    for (code, codec) in [(1, Compression::Gzip), (2, Compression::Snappy), (4, Compression::Zstd)] {
+        let stored = with_attributes(code).unwrap();
+        assert_eq!(Attributes::from_bits(u16::from_le_bytes([stored[25], stored[26]])).unwrap().compression, codec);
+    }
+    for code in [5u8, 6, 7] {
         assert_eq!(with_attributes(i16::from(code)), Err(BatchError::Compression(code)));
     }
     assert_eq!(with_attributes(1 << 7), Err(BatchError::Malformed("reserved attribute bits set")));
@@ -269,4 +294,17 @@ fn a_damaged_kafka_batch_is_refused() {
     b[43..51].copy_from_slice(&(-2i64).to_be_bytes());
     reseal_kafka(&mut b);
     assert_eq!(from_kafka(Bytes::from(b)), Err(BatchError::Malformed("negative producer id")));
+}
+
+#[test]
+fn every_lotse_codec_has_a_kafka_code_and_back() {
+    // Every codec the record format can store, found through its attribute bits, is in the list and maps back.
+    let mut seen = 0;
+    for bits in 0u16..8 {
+        let Ok(attributes) = Attributes::from_bits(bits) else { continue };
+        seen += 1;
+        assert!(ALL_CODECS.contains(&attributes.compression), "{:?} is not in ALL_CODECS", attributes.compression);
+        assert_eq!(lotse_codec(kafka_codec(attributes.compression)), Some(attributes.compression));
+    }
+    assert_eq!(seen, ALL_CODECS.len());
 }
