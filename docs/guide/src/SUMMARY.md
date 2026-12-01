@@ -19,6 +19,7 @@
 - [Retention and compaction](admin/retention-and-compaction.md)
 - [Storage quotas](admin/storage-quotas.md)
 - [Throttling](admin/throttling.md)
+- [The audit log](admin/audit.md)
 - [Monitoring](admin/monitoring.md)
 - [Operations](admin/operations.md)
 - [Upgrades](admin/upgrades.md)

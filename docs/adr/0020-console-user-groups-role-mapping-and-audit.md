@@ -1,6 +1,6 @@
 # 20. Console user groups, role mapping and audit
 
-- Status: Accepted
+- Status: Accepted; the audit log is built as [ADR 0149](0149-an-audit-log-in-a-replicated-hash-chained-group.md) describes (no data reads, break-glass or syslog forwarding yet)
 - Date: 2026-10-27
 
 ## Context
