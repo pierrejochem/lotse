@@ -167,7 +167,8 @@ impl Access {
                 | Request::ReportVersion(_)
                 | Request::DeadLetter(_)
                 | Request::VerifyTxn(_)
-                | Request::CheckEmpty(_),
+                | Request::CheckEmpty(_)
+                | Request::AppendAudit(_),
             ) => {
                 return Ok(());
             }
@@ -195,9 +196,10 @@ impl Access {
             (_, Request::DeadLetter(_)) => return Err("only broker nodes forward dead letters".into()),
             (_, Request::VerifyTxn(_)) => return Err("only broker nodes verify transactions".into()),
             (_, Request::CheckEmpty(_)) => return Err("only broker nodes ask whether a partition is empty".into()),
+            (_, Request::AppendAudit(_)) => return Err("only broker nodes write to the audit log".into()),
             (Principal::Node(id), _) => {
                 return Err(format!(
-                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters, verify transactions, check partitions for a delete and write what it publishes"
+                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters, verify transactions, check partitions for a delete, write what it publishes and write audit events"
                 ));
             }
             (Principal::Anonymous, _) => return Ok(()),
@@ -226,6 +228,8 @@ impl Access {
                 on(Write, &mut r.resources.iter().map(|x| x.resource_id))
             }
             Request::Fetch(r) => on(Read, &mut r.resources.iter().map(|x| x.resource_id)),
+            // Only nodes, and they were let through above.
+            Request::AppendAudit(_) => Err("only broker nodes write to the audit log".into()),
             // The queues a message routes to are checked when it is routed:
             // the roles must allow each of them too (ADR 0079).
             Request::Publish(r) => on(Write, &mut r.entries.iter().map(|e| e.exchange_id)),
@@ -347,6 +351,12 @@ impl Access {
             }
             Request::AlterConnectionLimit(_) => admin(),
             Request::DescribeLimits(_) => match p {
+                Principal::User { .. } => Ok(()),
+                _ => admin(),
+            },
+            // Filtered when answered: everything for a cluster admin or
+            // auditor, a whole tenant's events for its admins (ADR 0149).
+            Request::DescribeAudit(_) => match p {
                 Principal::User { .. } => Ok(()),
                 _ => admin(),
             },

@@ -61,6 +61,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct AdminView<'a> {
     /// The metadata group, if there is one.
     pub(crate) metadata: Option<GroupId>,
+    /// The audit group, if there is one (ADR 0149).
+    pub(crate) audit: Option<GroupId>,
     /// Every node.
     pub(crate) nodes: &'a [NodeId],
     /// Groups every node hosts from the configuration.
@@ -92,6 +94,7 @@ impl Default for AdminView<'_> {
     fn default() -> Self {
         AdminView {
             metadata: None,
+            audit: None,
             nodes: &[],
             configured_groups: 0,
             voters: &NO_VOTERS,

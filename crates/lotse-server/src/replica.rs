@@ -155,13 +155,23 @@ pub struct ReplicaOptions {
     pub queue: bool,
     /// The group is the audit log: keep where its chain ends (ADR 0149).
     pub audit: bool,
+    /// The metadata group of a cluster with an audit log: from cluster
+    /// version 0.4 keep every record above the last one the audit log holds
+    /// (ADR 0149).
+    pub audit_hold: bool,
     /// What [`Replica::retain`] may delete.
     pub retention: Retention,
 }
 
 impl Default for ReplicaOptions {
     fn default() -> Self {
-        ReplicaOptions { max_producers: DEFAULT_MAX_PRODUCERS, queue: false, audit: false, retention: Retention::Keep }
+        ReplicaOptions {
+            max_producers: DEFAULT_MAX_PRODUCERS,
+            queue: false,
+            audit: false,
+            audit_hold: false,
+            retention: Retention::Keep,
+        }
     }
 }
 
@@ -341,6 +351,8 @@ pub struct Replica<D: Disk, S> {
     /// The file the chunks of a snapshot being received go to.
     incoming: Option<D::File>,
     retention: Retention,
+    /// Hold the log for the audit log's copy (ADR 0149).
+    audit_hold: bool,
     /// Close the active segment once it is this many ms old (ADR 0146);
     /// `None` closes it by size only.
     segment_ms: Option<u64>,
@@ -496,6 +508,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             boundaries: std::collections::BTreeMap::new(),
             incoming: None,
             retention: options.retention,
+            audit_hold: options.audit_hold,
             segment_ms: None,
             active_since: None,
             compactor: compaction::Compactor::default(),
@@ -746,7 +759,6 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     }
 
     /// The audit group's chain, on its replicas (ADR 0149).
-    #[allow(dead_code)] // the audit leader reads it (audit plan, Task 6)
     pub(crate) fn audit(&self) -> Option<&crate::audit::AuditState> {
         self.state.audit.as_ref()
     }
@@ -1018,7 +1030,14 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
                 point
             }
         };
-        Some(point.min(lso).min(applied))
+        // A change the audit log does not hold yet stays (ADR 0149).
+        let metadata = &self.state.metadata;
+        let held = if self.audit_hold && metadata.writes(crate::version::AUDIT_SINCE) {
+            metadata.audit_copied() + 1
+        } else {
+            u64::MAX
+        };
+        Some(point.min(lso).min(applied).min(held))
     }
 
     /// Deletes what [`Retention`] lets go: up to the newest place at or

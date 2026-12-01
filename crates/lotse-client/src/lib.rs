@@ -44,7 +44,7 @@ mod publish;
 mod renewal;
 mod zone;
 
-pub use admin::{CreatedToken, RenewedCertificate};
+pub use admin::{AuditVerified, CreatedToken, RenewedCertificate};
 pub use auth::Credentials;
 pub use consumer::{Consumer, Message};
 pub use group::{GroupConfig, GroupConsumer, GroupRecord};
@@ -354,6 +354,8 @@ pub struct Client<R: Net + Clock + Spawn + Rng> {
     exchanges: Mutex<BTreeMap<String, (lotse_route::Exchange, lotse_rt::Instant)>>,
     /// The metadata group's leader, for admin requests.
     metadata_leader: Mutex<Option<u32>>,
+    /// The audit group's leader, as last heard (ADR 0149).
+    audit_leader: Mutex<Option<u32>>,
     /// Spreads admin requests over brokers while the leader is unknown.
     admin_turn: AtomicU32,
     /// A failed login, until a retry loop reports it or a login succeeds.
@@ -437,6 +439,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             names: Mutex::new(BTreeMap::new()),
             exchanges: Mutex::new(BTreeMap::new()),
             metadata_leader: Mutex::new(None),
+            audit_leader: Mutex::new(None),
             admin_turn: AtomicU32::new(0),
             fatal: Mutex::new(None),
         }

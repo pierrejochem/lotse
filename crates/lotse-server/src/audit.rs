@@ -13,6 +13,7 @@ use lotse_raft::NodeId;
 use sha2::{Digest, Sha256};
 
 pub(crate) mod changes;
+pub(crate) mod pump;
 
 #[cfg(test)]
 mod tests;
@@ -321,6 +322,7 @@ pub(crate) fn actor(principal: &crate::auth::Principal, mechanism: u8, access: &
 }
 
 /// The event as one line of JSON, for the node's log (target `lotse::audit`).
+#[allow(dead_code)] // a node's events (audit plan, Task 7)
 pub(crate) fn json_line(e: &Event) -> String {
     serde_json::json!({
         "time_ms": e.time_ms,
@@ -345,6 +347,7 @@ pub(crate) fn json_line(e: &Event) -> String {
 
 /// The events a node holds until its next write: identical ones fold into
 /// one with a count, and beyond `cap` the rest are only counted.
+#[allow(dead_code)] // a node's events (audit plan, Task 7)
 #[derive(Debug)]
 pub(crate) struct Pending {
     cap: usize,
@@ -354,6 +357,7 @@ pub(crate) struct Pending {
     dropped: u64,
 }
 
+#[allow(dead_code)] // a node's events (audit plan, Task 7)
 impl Pending {
     /// Holds at most `cap` distinct events.
     pub(crate) fn new(cap: usize) -> Pending {

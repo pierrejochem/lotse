@@ -891,6 +891,8 @@ struct Shared {
     quota_usage: Mutex<Option<Arc<(u64, crate::quota::Usage)>>>,
     /// When the last size poll finished, ms since the Unix epoch.
     sized_at: Mutex<Option<u64>>,
+    /// The metadata leader's copy into the audit log (ADR 0149).
+    audit_pump: crate::audit::pump::PumpSlot,
     /// On the metadata leader: the metadata index through which each node
     /// that answered has removed the files of deleted resources (ADR 0100).
     removed_through: Mutex<BTreeMap<NodeId, Option<u64>>>,
@@ -1086,6 +1088,7 @@ impl<R: Runtime> Node<R> {
                 max_producers: cfg.max_producers,
                 queue,
                 audit: cfg.audit.group == Some(g),
+                audit_hold: cfg.audit.group.is_some() && cfg.metadata == Some(g),
                 retention: retention_of(&cfg, g, queue),
             };
             let mut replica =
@@ -1174,6 +1177,74 @@ async fn run<R: Runtime, S: StateMachine>(
     }
     jobs.wait().await;
     result
+}
+
+/// The metadata leader copies what applied since the last copy into the
+/// audit log, one copy at a time, and records each copy the audit leader
+/// took (ADR 0149).
+async fn audit_pump<R: Runtime, S: StateMachine>(
+    rt: &R,
+    cfg: &NodeConfig,
+    groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+    client: &Arc<lotse_client::Client<R>>,
+    shared: &Arc<Shared>,
+    jobs: &Live,
+) -> Result<(), crate::replica::Error> {
+    if cfg.audit.group.is_none() {
+        return Ok(());
+    }
+    let Some(meta) = cfg.metadata.and_then(|g| groups.get_mut(&g)) else { return Ok(()) };
+    let raft = meta.raft_ref();
+    let leads = raft.role() == Role::Leader && raft.log().term_at(meta.applied()) == Some(raft.term());
+    if !leads || !meta.metadata().writes(crate::version::AUDIT_SINCE) {
+        return Ok(());
+    }
+    let copied = meta.metadata().audit_copied();
+    let term = raft.term();
+    let slot = shared.audit_pump.clone();
+    let done = {
+        let mut p = slot.lock().expect("pump lock");
+        if p.in_flight || p.recorded.is_some_and(|(t, i)| t == term && copied < i) {
+            return Ok(());
+        }
+        p.recorded = None;
+        p.done_through.take()
+    };
+    let record = |meta: &mut Replica<R, S>, index: u64| {
+        let change = crate::metadata::Change::AuditCopied { index };
+        if meta.propose_internal(crate::metadata::record(&change)).is_ok() {
+            slot.lock().expect("pump lock").recorded = Some((term, index));
+        }
+    };
+    if let Some(through) = done.filter(|t| *t > copied) {
+        record(meta, through);
+        return Ok(());
+    }
+    let now_ms = rt.unix_time().as_millis() as u64;
+    let Some(scan) = crate::audit::pump::scan(meta, cfg.id, now_ms, copied).await? else { return Ok(()) };
+    if !scan.more_than_copies {
+        return Ok(());
+    }
+    if scan.events.is_empty() {
+        // Nothing attributed to copy (records from before 0.4): only the
+        // mark moves on.
+        record(meta, scan.last);
+        return Ok(());
+    }
+    slot.lock().expect("pump lock").in_flight = true;
+    let client = client.clone();
+    let stop = shared.stop.clone();
+    let events: Vec<bytes::Bytes> = scan.events.iter().map(crate::audit::encode_event).collect();
+    let last = scan.last;
+    jobs.spawn(rt, async move {
+        let sent = matches!(race(client.append_audit(events), &[&stop]).await, Some(Ok(())));
+        let mut p = slot.lock().expect("pump lock");
+        p.in_flight = false;
+        if sent {
+            p.done_through = Some(last);
+        }
+    });
+    Ok(())
 }
 
 /// Tasks that come and go (marker jobs), counted so that the node can wait
@@ -1612,6 +1683,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             group_heartbeat: cfg.group_heartbeat_interval,
             admin: AdminView {
                 metadata: cfg.metadata,
+                audit: cfg.audit.group,
                 nodes: &known.active,
                 configured_groups: cfg.groups.len(),
                 voters: &known.voters,
@@ -1855,6 +1927,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 }
             }
         }
+        audit_pump(rt, cfg, groups, &marker_client, shared, jobs).await?;
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;
             membership_pass(rt, cfg, groups, &known, &configured_voters, &mut moves, &marker_client, shared, jobs);
@@ -2457,6 +2530,7 @@ impl Known {
                     max_producers: cfg.max_producers,
                     queue,
                     audit: cfg.audit.group == Some(g),
+                    audit_hold: cfg.audit.group.is_some() && cfg.metadata == Some(g),
                     retention: retention_of(cfg, g, queue),
                 };
                 let mut replica =

@@ -16,10 +16,11 @@ use bytes::Bytes;
 use lotse_proto::{
     AddNodeRequest, AlterConfigsRequest, AlterRoleBindingsRequest, AlterUserRequest, BindRequest, ConfigEntry,
     CreateQueueRequest, CreateStreamRequest, CreateTenantRequest, DeclareExchangeRequest, DeleteResourceRequest,
-    DeleteTenantRequest, DescribeConfigsRequest, DescribeMetricsRequest, DescribeMetricsResponse, DescribeNodesRequest,
-    DescribeRoleBindingsRequest, DescribeSessionsRequest, DescribeSessionsResponse, DescribeTenantsRequest,
-    DescribeUsersRequest, ErrorCode, GroupIndex, LeaderHint, NodeEntry, RemoveNodeRequest, Request, Response,
-    RoleBindingData, ScramCredentialData, SettleVotersRequest, TenantEntry, UserEntry, WhoAmIRequest, WhoAmIResponse,
+    DeleteTenantRequest, DescribeAuditRequest, DescribeAuditResponse, DescribeConfigsRequest, DescribeMetricsRequest,
+    DescribeMetricsResponse, DescribeNodesRequest, DescribeRoleBindingsRequest, DescribeSessionsRequest,
+    DescribeSessionsResponse, DescribeTenantsRequest, DescribeUsersRequest, ErrorCode, GroupIndex, LeaderHint,
+    NodeEntry, RemoveNodeRequest, Request, Response, RoleBindingData, ScramCredentialData, SettleVotersRequest,
+    TenantEntry, UserEntry, WhoAmIRequest, WhoAmIResponse,
 };
 use lotse_route::ExchangeKind;
 use lotse_rt::{Clock, Net, Rng, Spawn};
@@ -1085,7 +1086,18 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// [`Client::call_admin`] with the request header's `read_at_least`;
     /// empty, no tag.
     async fn call_admin_with(&self, req: &Request, read_at_least: &[GroupIndex]) -> Result<Response, Attempt> {
-        let leader = *self.metadata_leader.lock().expect("leader lock");
+        self.call_leader(&self.metadata_leader, req, read_at_least).await
+    }
+
+    /// Sends `req` to the leader `slot` remembers, or to a broker in turn
+    /// while none is known; a broken call forgets the leader.
+    async fn call_leader(
+        &self,
+        slot: &std::sync::Mutex<Option<u32>>,
+        req: &Request,
+        read_at_least: &[GroupIndex],
+    ) -> Result<Response, Attempt> {
+        let leader = *slot.lock().expect("leader lock");
         // A leader whose address this client has not seen (a node added
         // since it last asked): learn the cluster's nodes first, or it
         // keeps asking the others. If the broker that answers does not know
@@ -1115,12 +1127,106 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             Ok(r) => Ok(r),
             Err(e @ (CallError::Denied(_) | CallError::Refused(..))) => Err(e.into()),
             Err(e) => {
-                *self.metadata_leader.lock().expect("leader lock") = None;
+                *slot.lock().expect("leader lock") = None;
                 // The request may have arrived: a retry finds what it did.
                 Err(Attempt::RetryMaybeDone(e.to_string()))
             }
         }
     }
+
+    /// Audit events (ADR 0149): from `req.from` on, those that match its
+    /// filters and that the signed-in principal may see; `next` says where
+    /// to go on from. Read on the audit group's leader.
+    pub async fn describe_audit(&self, req: DescribeAuditRequest) -> Result<DescribeAuditResponse, ClientError> {
+        let req = Request::DescribeAudit(req);
+        self.retrying(|| async {
+            match self.call_leader(&self.audit_leader, &req, &[]).await? {
+                Response::DescribeAudit(d) => match d.error {
+                    ErrorCode::NONE => Ok(d),
+                    code if code.retriable() => {
+                        *self.audit_leader.lock().expect("leader lock") = d.leader_hint.map(|h| h.leader);
+                        Err(Attempt::Retry(code.to_string()))
+                    }
+                    code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+                },
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
+    /// Checks the audit log's chain from `from` (its start if `None`):
+    /// every record must name the hash of the one before. Needs a principal
+    /// that sees every event (cluster admin or auditor); the first record's
+    /// `prev_hash` is the anchor the check starts from.
+    pub async fn verify_audit(&self, from: Option<u64>) -> Result<AuditVerified, ClientError> {
+        let mut out = AuditVerified { checked: 0, anchor: Bytes::new(), broken_at: None };
+        let mut last: Option<Bytes> = None;
+        let mut at = from;
+        loop {
+            let page = self
+                .describe_audit(DescribeAuditRequest {
+                    from: at,
+                    limit: 0,
+                    tenant: None,
+                    principal: None,
+                    kind: None,
+                    since_ms: None,
+                    until_ms: None,
+                })
+                .await?;
+            for r in &page.records {
+                match &last {
+                    None => out.anchor = r.prev_hash.clone(),
+                    Some(h) if *h != r.prev_hash => {
+                        out.broken_at = Some((r.offset, h.clone(), r.prev_hash.clone()));
+                        return Ok(out);
+                    }
+                    Some(_) => {}
+                }
+                last = Some(r.hash.clone());
+                out.checked += 1;
+            }
+            if page.records.is_empty() || Some(page.next) == at {
+                return Ok(out);
+            }
+            at = Some(page.next);
+        }
+    }
+
+    /// Internal, for nodes: audit events, in the audit log's encoding, for
+    /// the audit group's leader to chain and append (ADR 0149). `Ok` once
+    /// they are applied; sent again after a lost answer, which the leader
+    /// recognises.
+    pub async fn append_audit(&self, events: Vec<Bytes>) -> Result<(), ClientError> {
+        let req = Request::AppendAudit(lotse_proto::AppendAuditRequest { events });
+        self.retrying(|| async {
+            match self.call_leader(&self.audit_leader, &req, &[]).await? {
+                Response::Admin(a) => match a.error {
+                    ErrorCode::NONE => Ok(()),
+                    code if code.retriable() => {
+                        *self.audit_leader.lock().expect("leader lock") = a.leader_hint.map(|h| h.leader);
+                        Err(Attempt::RetryMaybeDone(code.to_string()))
+                    }
+                    code => Err(Attempt::Fail(ClientError::Broker { code, message: a.error_msg.clone() })),
+                },
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+}
+
+/// What [`Client::verify_audit`] found (ADR 0149).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditVerified {
+    /// Records checked.
+    pub checked: u64,
+    /// The first record's `prev_hash`: where the check started from.
+    pub anchor: Bytes,
+    /// The first break: the record's offset, the hash the record before
+    /// has, and the one this record names.
+    pub broken_at: Option<(u64, Bytes, Bytes)>,
 }
 
 /// A renewed client certificate (ADR 0123).

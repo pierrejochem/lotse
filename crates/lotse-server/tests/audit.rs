@@ -5,10 +5,16 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lotse_client::{Client, ClientConfig, ClientError};
 use lotse_log::LogConfig;
+use lotse_proto::cluster_version::of;
+use lotse_proto::{
+    AlterUpgradeRequest, AppendAuditRequest, AuditRecord, DescribeAuditRequest, ErrorCode, Request, Response,
+};
 use lotse_raft::{NodeId, Role};
 use lotse_record::Batch;
-use lotse_rt::{Clock, PeerIdentity};
+use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity};
+use lotse_server::version::Versions;
 use lotse_server::{Node, NodeConfig, StateMachine};
 use lotse_sim::{Sim, SimRuntime, check_few_seeds};
 
@@ -70,13 +76,75 @@ fn config(id: NodeId) -> NodeConfig {
 }
 
 async fn cluster(rt: &SimRuntime) -> Vec<Node<SimRuntime>> {
+    cluster_at(rt, Versions::default()).await
+}
+
+async fn cluster_at(rt: &SimRuntime, versions: Versions) -> Vec<Node<SimRuntime>> {
     rt.net().verify_peers(true);
     let mut nodes = Vec::new();
     for id in 1..=3 {
         let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
-        nodes.push(Node::start(host, config(id), |_| Nothing).await.unwrap());
+        let cfg = NodeConfig { versions: versions.clone(), ..config(id) };
+        nodes.push(Node::start(host, cfg, |_| Nothing).await.unwrap());
     }
     nodes
+}
+
+fn client(rt: &SimRuntime, host: &str) -> Client<SimRuntime> {
+    Client::new(
+        rt.node(host),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+        },
+    )
+}
+
+fn all_from(from: Option<u64>, limit: u32) -> DescribeAuditRequest {
+    DescribeAuditRequest { from, limit, tenant: None, principal: None, kind: None, since_ms: None, until_ms: None }
+}
+
+/// Every record of the audit log, page by page.
+async fn audit_log(c: &Client<SimRuntime>) -> Vec<AuditRecord> {
+    let mut out = Vec::new();
+    let mut at = None;
+    loop {
+        let page = c.describe_audit(all_from(at, 0)).await.expect("the audit log reads");
+        if page.records.is_empty() {
+            return out;
+        }
+        out.extend(page.records);
+        at = Some(page.next);
+    }
+}
+
+/// The audit log once it holds the tenant creations named, waiting for
+/// the pump.
+async fn audit_with(rt: &SimRuntime, c: &Client<SimRuntime>, tenants: &[String]) -> Vec<AuditRecord> {
+    for _ in 0..300 {
+        let log = audit_log(c).await;
+        let made = |t: &String| log.iter().any(|r| r.action == "create_tenant" && r.resource == *t);
+        if tenants.iter().all(made) {
+            return log;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    let log = audit_log(c).await;
+    let held: Vec<(u64, &str, &str, Option<u64>)> =
+        log.iter().map(|r| (r.offset, r.action.as_str(), r.resource.as_str(), r.meta_index)).collect();
+    panic!("the audit log never held every tenant of {tenants:?}; it holds {held:?}");
+}
+
+/// Waits until the cluster runs at version 0.4, from which changes are
+/// audited (ADR 0149).
+async fn at_0_4(rt: &SimRuntime, c: &Client<SimRuntime>) {
+    for _ in 0..600 {
+        if c.describe_upgrade().await.ok().and_then(|d| d.cluster_version).is_some_and(|v| v >= of(0, 4)) {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the cluster never took version 0.4");
 }
 
 async fn stop(nodes: Vec<Node<SimRuntime>>) {
@@ -99,6 +167,175 @@ fn the_audit_group_elects_a_leader() {
             while !nodes.iter().any(|n| n.handle().status(AUDIT).is_some_and(|s| s.role == Role::Leader)) {
                 assert!(rt.now() < deadline, "no leader for the audit group");
                 rt.sleep(TICK * 5).await;
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Every metadata change lands in the audit log once, in index order,
+/// with who made it, also when the metadata leader goes away mid-way.
+#[test]
+fn the_pump_copies_each_change_once_across_a_failover() {
+    check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt).await;
+            let c = client(&rt, "c");
+            at_0_4(&rt, &c).await;
+            let names: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
+            for name in &names[..5] {
+                c.create_tenant(name).await.expect("created");
+            }
+            // The metadata leader goes; the others go on.
+            let leader = nodes
+                .iter()
+                .position(|n| n.handle().status(1).is_some_and(|s| s.role == Role::Leader))
+                .expect("a metadata leader");
+            let gone = nodes.remove(leader);
+            gone.handle().stop();
+            let _ = gone.join().await;
+            for name in &names[5..] {
+                c.create_tenant(name).await.expect("created on the new leader");
+            }
+            let log = audit_with(&rt, &c, &names).await;
+            let changes: Vec<&AuditRecord> = log.iter().filter(|r| r.kind == "change").collect();
+            let indexes: Vec<u64> = changes.iter().map(|r| r.meta_index.expect("a change names its index")).collect();
+            assert!(indexes.windows(2).all(|w| w[0] < w[1]), "once each, in index order: {indexes:?}");
+            for name in &names {
+                let r = changes.iter().find(|r| r.resource == *name).expect("there");
+                assert_eq!((r.action.as_str(), r.principal.as_str()), ("create_tenant", "anonymous"));
+                assert_eq!(r.tenant, *name);
+            }
+            for w in log.windows(2) {
+                assert_eq!(w[1].prev_hash, w[0].hash, "the chain holds at {}", w[1].offset);
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Below cluster version 0.4 nothing is attributed or copied; once it is
+/// raised, the next change is.
+#[test]
+fn nothing_is_audited_before_0_4() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let old = Versions { release: "0.3.0".into(), oldest: of(0, 2), newest: of(0, 3) };
+            let nodes = cluster_at(&rt, old).await;
+            let c = client(&rt, "c");
+            c.create_tenant("before").await.expect("created");
+            match c.describe_audit(all_from(None, 0)).await {
+                Err(ClientError::Broker { code: ErrorCode::UNSUPPORTED_VERSION, .. }) => {}
+                other => panic!("an audit log before 0.4: {other:?}"),
+            }
+            stop(nodes).await;
+            // The same disks with 0.4 nodes, and the version raised.
+            let nodes = cluster(&rt).await;
+            let raise = AlterUpgradeRequest { cluster_version: Some(of(0, 4)), ..Default::default() };
+            // Once every node reported its release (ADR 0127).
+            let mut raised = false;
+            for _ in 0..100 {
+                if c.alter_upgrade(raise).await.is_ok() {
+                    raised = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(raised, "the cluster version was never raised to 0.4");
+            c.create_tenant("after").await.expect("created");
+            let log = audit_with(&rt, &c, &["after".to_string()]).await;
+            assert!(!log.iter().any(|r| r.resource == "before"), "nothing from before 0.4: {log:?}");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Only nodes write to the audit log.
+#[test]
+fn append_audit_is_for_nodes_only() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let conn = rt.node("c").connect("n1:9000", Link::Client).await.unwrap();
+            let req = Request::AppendAudit(AppendAuditRequest { events: vec![Bytes::from_static(b"\x01")] });
+            conn.send(lotse_proto::encode_request(1, &req)).await.unwrap();
+            let frame = conn.recv().await.unwrap().expect("an answer");
+            match lotse_proto::decode_response(frame, lotse_proto::ApiKey::APPEND_AUDIT).unwrap().1 {
+                Response::Admin(a) => assert_eq!(a.error, ErrorCode::UNAUTHORIZED, "{a:?}"),
+                Response::Refused { code, .. } => assert_eq!(code, ErrorCode::UNAUTHORIZED),
+                other => panic!("{other:?}"),
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// `DescribeAudit` pages with `next`, which moves past records a filter
+/// leaves out.
+#[test]
+fn describe_audit_pages_with_next() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let c = client(&rt, "c");
+            at_0_4(&rt, &c).await;
+            let names: Vec<String> = (0..30).map(|i| format!("p{i:02}")).collect();
+            for name in &names {
+                c.create_tenant(name).await.expect("created");
+            }
+            let all = audit_with(&rt, &c, &names).await;
+            let mut paged = Vec::new();
+            let mut at = None;
+            loop {
+                let page = c.describe_audit(all_from(at, 7)).await.unwrap();
+                assert!(page.records.len() <= 7);
+                if page.records.is_empty() {
+                    break;
+                }
+                paged.extend(page.records);
+                at = Some(page.next);
+            }
+            assert_eq!(paged.len(), all.len(), "pages hold every record once");
+            // One tenant's events: `next` passes the others.
+            let only = DescribeAuditRequest { tenant: Some("p29".into()), ..all_from(None, 1) };
+            let page = c.describe_audit(only).await.unwrap();
+            assert_eq!(page.records.len(), 1);
+            assert_eq!(page.records[0].resource, "p29");
+            assert!(page.next > page.records[0].offset);
+            let kind = DescribeAuditRequest { kind: Some("nonsense".into()), ..all_from(None, 0) };
+            assert!(c.describe_audit(kind).await.is_err(), "an unknown kind is refused");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A new audit leader chains on from the last record it applied, so the
+/// chain holds across the change of leader.
+#[test]
+fn a_new_audit_leader_chains_on() {
+    check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt).await;
+            let c = client(&rt, "c");
+            at_0_4(&rt, &c).await;
+            let names: Vec<String> = (0..8).map(|i| format!("a{i}")).collect();
+            for name in &names[..4] {
+                c.create_tenant(name).await.expect("created");
+            }
+            audit_with(&rt, &c, &names[..4]).await;
+            let leader = nodes
+                .iter()
+                .position(|n| n.handle().status(AUDIT).is_some_and(|s| s.role == Role::Leader))
+                .expect("an audit leader");
+            let gone = nodes.remove(leader);
+            gone.handle().stop();
+            let _ = gone.join().await;
+            for name in &names[4..] {
+                c.create_tenant(name).await.expect("created");
+            }
+            let log = audit_with(&rt, &c, &names).await;
+            for w in log.windows(2) {
+                assert_eq!(w[1].prev_hash, w[0].hash, "the chain holds at {}", w[1].offset);
             }
             stop(nodes).await;
         });

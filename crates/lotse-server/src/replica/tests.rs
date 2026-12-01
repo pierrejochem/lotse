@@ -511,6 +511,36 @@ fn a_state_group_keeps_only_what_its_state_does_not_hold() {
     });
 }
 
+/// The metadata group of a cluster with an audit log (ADR 0149) keeps
+/// every record above the last one the audit log holds, whatever its
+/// snapshots say: a change trimmed before it is copied would be lost.
+#[test]
+fn the_metadata_log_waits_for_the_copy() {
+    use crate::metadata::{Change, record};
+    Sim::new(26).run(|rt| async move {
+        let options = ReplicaOptions { audit_hold: true, retention: Retention::State, ..ReplicaOptions::default() };
+        let mut r = Replica::open_with(rt.clone(), "m", Config::new(1, vec![1]), Recorder::default(), SMALL, options)
+            .await
+            .unwrap();
+        elect(&mut r).await;
+        let version = Change::SetClusterVersion { version: crate::version::AUDIT_SINCE };
+        r.propose_internal(record(&version)).unwrap();
+        for i in 0..30 {
+            let c = Change::CreateTenant { name: format!("t{i:02}"), incarnated: true };
+            r.propose_internal(record(&c)).unwrap();
+            r.process().await.unwrap();
+            r.process().await.unwrap();
+        }
+        assert_eq!(r.retain(0).await.unwrap(), None, "nothing copied, nothing goes");
+        let copied = 12;
+        r.propose_internal(record(&Change::AuditCopied { index: copied })).unwrap();
+        r.process().await.unwrap();
+        r.process().await.unwrap();
+        let start = r.retain(0).await.unwrap().expect("whole segments below the copy go");
+        assert!(start <= copied + 1, "the log starts at {start}, past {copied}, which is not copied beyond");
+    });
+}
+
 /// Rounds of ticks and messages among `rs` (node `i + 1` is `rs[i]`);
 /// messages to or from a node not `up` are lost.
 async fn rounds(rs: &mut [Replica<SimRuntime, Recorder>], up: &[bool], n: usize) {

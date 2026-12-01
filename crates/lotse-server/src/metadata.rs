@@ -706,7 +706,6 @@ impl MetadataState {
     /// written (ADR 0127): only once the cluster version in force is at
     /// least that, so it is not before every node has reported.
     /// The last metadata index the audit log holds (ADR 0149).
-    #[allow(dead_code)] // the pump reads it (audit plan, Task 6)
     pub(crate) fn audit_copied(&self) -> u64 {
         self.audit_copied
     }
@@ -2377,6 +2376,11 @@ fn change_bytes(change: &Change) -> Bytes {
         }
     }
     b.freeze()
+}
+
+/// The change a metadata record's payload holds.
+pub(crate) fn decode_record(payload: &[u8]) -> Result<Change, String> {
+    decode_change(payload)
 }
 
 fn decode_change(mut b: &[u8]) -> Result<Change, String> {

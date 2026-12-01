@@ -63,6 +63,8 @@ use crate::wire::GroupId;
 
 mod actions;
 mod admin;
+mod audit;
+use audit::describe_audit;
 pub(crate) mod certs;
 mod coord;
 mod empty;
@@ -635,6 +637,7 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::AlterRate(_)
         | Request::AlterConnectionLimit(_)
         | Request::DescribeLimits(_) => [metadata, None],
+        Request::AppendAudit(_) | Request::DescribeAudit(_) => [None, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
         | Request::VerifyTxn(_)
@@ -768,6 +771,9 @@ pub(crate) struct Clients {
     stats: stats::Stats,
     /// Metered byte rates (ADR 0148).
     throttles: crate::throttle::Throttles,
+    /// The audit group's leader: its own copy of the chain and the batches
+    /// waiting to apply (ADR 0149).
+    audit: audit::AuditLeader,
     /// Who the request being handled comes from, as the audit log names
     /// them (ADR 0149); the changes it proposes are attributed to them.
     acting: crate::audit::Actor,
@@ -934,6 +940,8 @@ impl Clients {
                 self.alter_connection_limit(outbox, id, req, &principal, view, groups)
             }
             Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
+            Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
+            Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
             // Answered by the connection's own task, never forwarded.
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
@@ -1130,6 +1138,7 @@ impl Clients {
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
         self.settle_admin(view, groups);
+        self.settle_audit(view, groups);
         self.settle_queue_writes(view.now, groups);
         self.serve_queues(view, groups).await?;
         self.replay_nacks(view, groups);
