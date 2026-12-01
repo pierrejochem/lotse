@@ -152,6 +152,8 @@ public final class LotseClient implements AutoCloseable {
     private final Map<PartitionKey, ReentrantLock> partitionLocks = new ConcurrentHashMap<>();
 
     private volatile Long metadataLeader;
+    /** The audit group's leader, as last heard (ADR 0149). */
+    private volatile Long auditLeader;
     private final AtomicInteger adminTurn = new AtomicInteger();
     private final AtomicReference<ClientException> fatal = new AtomicReference<>();
     private final Set<Connection> seen = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
@@ -1927,6 +1929,51 @@ public final class LotseClient implements AutoCloseable {
     }
 
     /**
+     * Audit events (ADR 0149) from {@code query.from()} on, those that match its filters and that the caller may see:
+     * every event for a cluster admin or auditor, a tenant's events for an admin of that whole tenant. The answer's
+     * {@code next} says where to go on from, also when nothing matched. Read on the audit group's leader.
+     */
+    public Response.DescribeAudit describeAudit(AuditQuery query) {
+        checkOpen();
+        Request req = new Request.DescribeAudit(query.from(), query.limit(), query.tenant(), query.principal(),
+                query.kind(), query.sinceMs(), query.untilMs());
+        return retrying(() -> {
+            Response r = callLeader(true, req, List.of());
+            if (!(r instanceof Response.DescribeAudit d)) {
+                throw Attempt.retry("unexpected response " + r);
+            }
+            if (d.error().isOk()) {
+                return d;
+            }
+            if (d.error().retriable()) {
+                auditLeader = d.leaderHint() == null ? null : d.leaderHint().leader();
+                throw Attempt.retry(d.error().toString());
+            }
+            throw Attempt.fail(new ClientException.Broker(d.error(), null));
+        });
+    }
+
+    /**
+     * Checks the audit log's chain from {@code from} (its start if {@code null}): every record must name the hash of
+     * the one before (ADR 0149). Needs a principal that sees every event, a cluster admin or auditor; the first
+     * record's {@code prevHash} is the anchor the check starts from.
+     */
+    public AuditVerified verifyAudit(Long from) {
+        AuditVerified.Check check = new AuditVerified.Check();
+        Long at = from;
+        while (true) {
+            Response.DescribeAudit page = describeAudit(AuditQuery.all().withFrom(at));
+            if (!check.add(page.records())) {
+                return check.result();
+            }
+            if (page.records().isEmpty() || (at != null && page.next() == at)) {
+                return check.result();
+            }
+            at = page.next();
+        }
+    }
+
+    /**
      * Pauses ({@code true}) or resumes ({@code false}) the cluster's restart turns (ADR 0127): while paused, no node
      * takes the next turn, and the one that holds it keeps it. Needs the cluster-admin role.
      */
@@ -2295,7 +2342,12 @@ public final class LotseClient implements AutoCloseable {
 
     /** {@link #callAdmin(Request)} with the request header's {@code read_at_least}; empty, no tag. */
     private Response callAdmin(Request req, List<GroupIndex> readAtLeast) {
-        Long leader = metadataLeader;
+        return callLeader(false, req, readAtLeast);
+    }
+
+    /** Sends a request to the leader of the metadata or, with {@code audit}, the audit group, or any broker. */
+    private Response callLeader(boolean audit, Request req, List<GroupIndex> readAtLeast) {
+        Long leader = audit ? auditLeader : metadataLeader;
         // A leader whose address this client has not seen (a node added since it last asked): learn the cluster's
         // nodes first, or it keeps asking the others. If the broker that answers does not know it either (one that
         // lags), ask the others for its address.
@@ -2323,7 +2375,11 @@ public final class LotseClient implements AutoCloseable {
             if (e.kind == CallFailure.Kind.DENIED || e.kind == CallFailure.Kind.REFUSED) {
                 throw e.toAttempt();
             }
-            metadataLeader = null;
+            if (audit) {
+                auditLeader = null;
+            } else {
+                metadataLeader = null;
+            }
             // The request may have arrived: a retry finds what it did.
             throw Attempt.retryMaybeDone(e.describe());
         }

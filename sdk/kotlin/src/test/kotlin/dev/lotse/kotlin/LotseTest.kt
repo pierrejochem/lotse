@@ -2,6 +2,8 @@ package dev.lotse.kotlin
 
 import dev.lotse.auth.AccessToken
 import dev.lotse.auth.TokenLifetime
+import dev.lotse.client.AuditQuery
+import dev.lotse.client.AuditVerified
 import dev.lotse.client.ClientException
 import dev.lotse.proto.ErrorCode
 import dev.lotse.proto.Messages
@@ -278,6 +280,32 @@ class LotseTest {
                 assertEquals(listOf(Request.AlterRate("shop", ops, 1_000L, null)), b.requests<Request.AlterRate>())
                 assertEquals(listOf(Request.AlterConnectionLimit(null, 100L)), b.requests<Request.AlterConnectionLimit>())
                 assertEquals(0L, lotse.throttledMsTotal)
+            }
+        }
+    }
+
+    @Test
+    fun theAuditLogIsReadAndVerifiedFromACoroutine() = runBlocking {
+        fun hash(b: Int) = ByteString.copyOf(ByteArray(32) { b.toByte() })
+        val record = Messages.AuditRecord(
+            0L, 1L, 1L, "change", "user:ada", "scram", null, "shop", "create_stream", "orders", "", "{}",
+            null, "", 1L, 100L, hash(9), hash(1),
+        )
+        val page = Response.DescribeAudit(ErrorCode.NONE, null, listOf(record), 1L)
+        val end = Response.DescribeAudit(ErrorCode.NONE, null, listOf(), 1L)
+        FakeBroker { r ->
+            when (r) {
+                is Request.DescribeAudit -> if (r.from() == null) page else end
+                else -> throw AssertionError("unexpected $r")
+            }
+        }.use { b ->
+            client(b).use { lotse ->
+                assertEquals(page, lotse.describeAudit(AuditQuery.all().withTenant("shop")))
+                assertEquals(AuditVerified(1L, hash(9), null), lotse.verifyAudit())
+                assertEquals(
+                    Request.DescribeAudit(null, 0L, "shop", null, null, null, null),
+                    b.requests<Request.DescribeAudit>().first(),
+                )
             }
         }
     }
