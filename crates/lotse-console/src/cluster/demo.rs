@@ -39,6 +39,9 @@ pub struct DemoCluster {
     state: Mutex<State>,
 }
 
+/// A byte rate in and out, bytes per second, `None` for no limit that way.
+type InOut = (Option<u64>, Option<u64>);
+
 #[derive(Debug, Default)]
 struct State {
     created: BTreeMap<String, (CreateQueue, String)>,
@@ -56,6 +59,10 @@ struct State {
     /// Storage limits set here, by tenant and prefix; `None` removed one
     /// (ADR 0147).
     quotas: BTreeMap<(String, String), Option<u64>>,
+    /// Byte rates set in this session, by tenant and subject (ADR 0148).
+    rates: BTreeMap<(String, Option<LimitSubject>), InOut>,
+    /// Connection limits set in this session, by subject (ADR 0148).
+    connection_limits: BTreeMap<Option<LimitSubject>, u32>,
     /// Users created or changed here, by name, with their iterations; the
     /// demo's sample users are `SAMPLE_USERS`. Deleted names are in `gone`.
     users: BTreeMap<String, u32>,
@@ -78,7 +85,65 @@ struct State {
 /// Users the demo cluster starts with, as `(name, configured)`.
 const SAMPLE_USERS: [(&str, bool); 3] = [("pierre", true), ("ingest-service", false), ("billing-reader", false)];
 
-const ROLES: [&str; 6] = ["cluster-admin", "cluster-viewer", "tenant-admin", "producer", "consumer", "viewer"];
+const ROLES: [&str; 7] =
+    ["cluster-admin", "cluster-viewer", "cluster-auditor", "tenant-admin", "producer", "consumer", "viewer"];
+
+/// The demo's audit log (ADR 0149): a few of each kind, the newest a
+/// minute before `now_ms`.
+fn sample_audit(now_ms: u64) -> Vec<AuditEventRow> {
+    let minute = 60_000;
+    let row = |offset: u64, ago: u64, kind: &str, principal: &str, tenant: &str, action: &str, resource: &str| {
+        AuditEventRow {
+            offset,
+            time_ms: now_ms.saturating_sub(ago * minute),
+            node: 1 + offset % 3,
+            kind: kind.into(),
+            principal: principal.into(),
+            mechanism: Some("oauthbearer".into()),
+            group: None,
+            tenant: tenant.into(),
+            action: action.into(),
+            resource: resource.into(),
+            before: String::new(),
+            after: String::new(),
+            outcome: None,
+            peer: String::new(),
+            count: 1,
+        }
+    };
+    vec![
+        AuditEventRow {
+            after: r#"{"partitions":12,"replication":3}"#.into(),
+            ..row(0, 300, "change", "user:pierre", "payments", "create_stream", "payments.events")
+        },
+        AuditEventRow {
+            after: r#"{"add":[{"subject":"ingest-service","role":"producer","prefix":"events."}],"remove":[]}"#.into(),
+            ..row(1, 290, "change", "user:pierre", "payments", "set_bindings", "ingest-service")
+        },
+        AuditEventRow {
+            peer: "10.0.4.17:51234".into(),
+            ..row(2, 120, "sign_in", "user:ingest-service", "", "sign_in", "")
+        },
+        AuditEventRow {
+            mechanism: Some("scram".into()),
+            outcome: Some("UNAUTHORIZED".into()),
+            peer: "10.0.9.3:40112".into(),
+            count: 14,
+            ..row(3, 45, "sign_in_refused", "user:billing", "", "sign_in", "")
+        },
+        AuditEventRow {
+            outcome: Some("UNAUTHORIZED".into()),
+            peer: "10.0.4.17:51234".into(),
+            ..row(4, 20, "denied", "user:ingest-service", "payments", "DeleteResource", "payments.events")
+        },
+        AuditEventRow {
+            group: Some("platform-team".into()),
+            before: r#"{"retention.ms":"604800000"}"#.into(),
+            after: r#"{"retention.ms":"1209600000"}"#.into(),
+            ..row(5, 1, "change", "user:pierre", "payments", "alter_configs", "payments.events")
+        },
+    ]
+}
 
 fn binding(kind: &str, subject: &str, role: &str, tenant: &str, prefix: &str, source: &str) -> BindingRow {
     BindingRow {
@@ -436,6 +501,7 @@ impl Cluster for DemoCluster {
             demo: true,
             tenants: true,
             queue_options: true,
+            audit: true,
         })
     }
 
@@ -952,6 +1018,7 @@ impl Cluster for DemoCluster {
 
     async fn tenants(&self, _who: &Identity) -> ApiResult<TenantsView> {
         let set = self.lock().quotas.clone();
+        let rates = self.lock().rates.clone();
         let t = |name: &str, used: u64, quota: u64, streams, queues, principals| {
             let quota = match set.get(&(name.to_string(), String::new())) {
                 Some(changed) => *changed,
@@ -982,12 +1049,23 @@ impl Cluster for DemoCluster {
                     })
                 })
                 .collect();
+            let rates = rates
+                .iter()
+                .filter(|((t, _), _)| t == name)
+                .map(|((_, subject), (in_bps, out_bps))| RateLimit {
+                    subject: subject.clone(),
+                    in_bps: *in_bps,
+                    out_bps: *out_bps,
+                    set_by_cluster_admin: true,
+                })
+                .collect();
             Tenant {
                 name: name.into(),
                 used_bytes: used,
                 quota_bytes: quota,
                 quota_full: quota.is_some_and(|q| used >= q),
                 prefix_quotas,
+                rates,
                 streams,
                 queues,
                 principals,
@@ -1110,6 +1188,26 @@ impl Cluster for DemoCluster {
             }
         }
     }
+    async fn set_rate(&self, _who: &Identity, req: &SetRate) -> ApiResult<()> {
+        let key = (req.tenant.clone(), req.subject.clone());
+        let mut st = self.lock();
+        if req.in_bps.is_none() && req.out_bps.is_none() {
+            st.rates.remove(&key);
+        } else {
+            st.rates.insert(key, (req.in_bps, req.out_bps));
+        }
+        Ok(())
+    }
+
+    async fn set_connection_limit(&self, _who: &Identity, req: &SetConnectionLimit) -> ApiResult<()> {
+        let mut st = self.lock();
+        match req.max {
+            Some(max) => st.connection_limits.insert(req.subject.clone(), max),
+            None => st.connection_limits.remove(&req.subject),
+        };
+        Ok(())
+    }
+
     async fn set_quota(&self, _who: &Identity, req: &SetQuota) -> ApiResult<()> {
         if req.bytes == Some(0) {
             return Err(ApiError::BadRequest("The cluster refused the limit: a limit is at least 1 byte.".into()));
@@ -1188,7 +1286,12 @@ impl Cluster for DemoCluster {
             !st.revoked.contains(&(false, s.principal.clone()))
                 && !s.groups.iter().any(|g| st.revoked.contains(&(true, g.clone())))
         });
-        Ok(SessionsView { sessions, unreachable: Vec::new(), everyone: true })
+        let connection_limits = st
+            .connection_limits
+            .iter()
+            .map(|(subject, max)| ConnectionLimit { subject: subject.clone(), max: *max })
+            .collect();
+        Ok(SessionsView { sessions, unreachable: Vec::new(), everyone: true, connection_limits })
     }
 
     async fn users(&self, _who: &Identity) -> ApiResult<UsersView> {
@@ -1442,6 +1545,26 @@ impl Cluster for DemoCluster {
         let owner = owner.unwrap_or(&who.principal);
         let tokens = self.lock().tokens.iter().filter(|t| t.owner == owner && t.expires_ms > now).cloned().collect();
         Ok(TokensView { tokens })
+    }
+
+    async fn audit(&self, _who: &Identity, q: &AuditParams) -> ApiResult<AuditView> {
+        // The demo user is a cluster admin: every event shows.
+        let all = sample_audit(crate::time::now_ms());
+        let next = all.len() as u64;
+        let limit = q.limit.unwrap_or(200).clamp(1, 1_000) as usize;
+        let given = |f: &Option<String>| f.clone().filter(|v| !v.is_empty());
+        let (tenant, principal, kind) = (given(&q.tenant), given(&q.principal), given(&q.kind));
+        let events: Vec<AuditEventRow> = all
+            .into_iter()
+            .filter(|e| e.offset >= q.from.unwrap_or(0))
+            .filter(|e| tenant.as_ref().is_none_or(|t| *t == e.tenant))
+            .filter(|e| principal.as_ref().is_none_or(|p| *p == e.principal))
+            .filter(|e| kind.as_ref().is_none_or(|k| *k == e.kind))
+            .filter(|e| q.since_ms.is_none_or(|t| e.time_ms >= t) && q.until_ms.is_none_or(|t| e.time_ms < t))
+            .take(limit)
+            .collect();
+        let next = events.last().map_or(next, |e| if events.len() == limit { e.offset + 1 } else { next });
+        Ok(AuditView { events, next })
     }
 
     async fn create_token(&self, who: &Identity, req: CreateTokenBody) -> ApiResult<CreatedTokenView> {

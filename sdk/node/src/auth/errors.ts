@@ -1,4 +1,4 @@
-import type { ErrorCodeValue } from "../proto/error-code.js";
+import { ErrorCode, type ErrorCodeValue } from "../proto/error-code.js";
 
 /**
  * The node did not accept the credentials, or the node could not prove it knows the user's credential. The
@@ -35,4 +35,12 @@ export class ScramError extends AuthenticationError {
     this.name = "ScramError";
     this.kind = kind;
   }
+}
+
+/**
+ * Whether a refused sign-in may be tried again: over the principal's connection limit (ADR 0148) it may, once one of its
+ * connections closed; anything else stays refused with the same credentials.
+ */
+export function retriableSignIn(e: AuthenticationError): boolean {
+  return e.code === ErrorCode.CONNECTION_LIMIT;
 }

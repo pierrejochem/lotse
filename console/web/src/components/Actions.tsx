@@ -1,7 +1,18 @@
 import { useState, type ReactNode, type RefObject } from 'react';
 import * as AlertDialog from '@radix-ui/react-alert-dialog';
 import { ApiError } from '../api/client';
-import { useMoveLeader, useNodes, usePlacePartition, usePurgeQueue, useRequeue, useSetQuota, useSetReplication } from '../api/queries';
+import {
+  useMoveLeader,
+  useNodes,
+  usePlacePartition,
+  usePurgeQueue,
+  useRequeue,
+  useSetConnectionLimit,
+  useSetQuota,
+  useSetRate,
+  useSetReplication,
+} from '../api/queries';
+import { Select } from './ui';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useToast } from './toast';
 
@@ -304,6 +315,192 @@ export function QuotaButton({
               </AlertDialog.Action>
             )}
             <AlertDialog.Action className="btn primary" disabled={!valid || set.isPending} onClick={() => send(Math.round(gib * GIB))}>
+              Set limit
+            </AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}
+
+/** A user or an identity provider group a rate or connection limit names (ADR 0148). */
+export type LimitSubject = { auth: string; name: string };
+
+const MB = 1_000_000;
+
+/** Bytes per second as MB/s, or "no limit". */
+export const mbps = (v: number | null | undefined) => (v == null ? 'no limit' : `${+(v / MB).toFixed(2)} MB/s`);
+
+/** "user alice" or "group ops". */
+export const subjectText = (s: LimitSubject) => `${s.auth} ${s.name}`;
+
+/** Asks for a user or group when none is fixed. */
+function SubjectFields({ kind, setKind, name, setName, id }: { kind: string; setKind: (v: string) => void; name: string; setName: (v: string) => void; id: string }) {
+  return (
+    <div className="two" style={{ padding: '4px 24px 0' }}>
+      <div className="field">
+        <span className="field-label">Applies to</span>
+        <Select label="Applies to" sans value={kind} onChange={setKind} options={[{ value: 'user' }, { value: 'group', label: 'Group from your identity provider' }]} />
+      </div>
+      <div className="field">
+        <label htmlFor={id}>{kind === 'group' ? 'Group name' : 'User name'}</label>
+        <input id={id} className="input mono" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" spellCheck={false} />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Sets or removes a byte rate in MB/s (ADR 0148): a tenant's own with `subject` null, a user's or group's in it, or,
+ * with `subject` undefined, asks whose. An empty direction has no limit.
+ */
+export function RateButton({
+  cluster,
+  tenant,
+  subject,
+  inBps,
+  outBps,
+  label,
+}: {
+  cluster: string;
+  tenant: string;
+  subject?: LimitSubject | null;
+  inBps: number | null;
+  outBps: number | null;
+  label: string;
+}) {
+  const set = useSetRate(cluster);
+  const toast = useToast();
+  const asks = subject === undefined;
+  const exists = inBps != null || outBps != null;
+  const [kind, setKind] = useState('user');
+  const [name, setName] = useState('');
+  const [inMb, setIn] = useState(inBps != null ? inBps / MB : NaN);
+  const [outMb, setOut] = useState(outBps != null ? outBps / MB : NaN);
+  const ok = (v: number) => Number.isNaN(v) || (Number.isFinite(v) && v > 0);
+  const some = !Number.isNaN(inMb) || !Number.isNaN(outMb);
+  const valid = some && ok(inMb) && ok(outMb) && (!asks || name.trim().length > 0);
+  const who: LimitSubject | null = asks ? { auth: kind, name: name.trim() } : subject;
+  const bps = (v: number) => (Number.isNaN(v) ? null : Math.round(v * MB));
+  const send = (in_bps: number | null, out_bps: number | null) =>
+    set.mutate(
+      { tenant, subject: who, in_bps, out_bps },
+      {
+        onSuccess: (d) => toast({ title: d.message, cli: d.cli }),
+        onError: (e) => toast({ title: e instanceof ApiError ? e.message : 'Could not change the rate.', error: true }),
+      },
+    );
+  const field = (id: string, text: string, v: number, change: (v: number) => void) => (
+    <div className="field">
+      <label htmlFor={id}>{text}</label>
+      <input id={id} className="input mono" type="number" min={0} step="any" placeholder="No limit" value={Number.isNaN(v) ? '' : v} onChange={(e) => change(e.target.valueAsNumber)} />
+    </div>
+  );
+  return (
+    <AlertDialog.Root
+      onOpenChange={(open) => {
+        if (open) {
+          setKind('user');
+          setName('');
+          setIn(inBps != null ? inBps / MB : NaN);
+          setOut(outBps != null ? outBps / MB : NaN);
+        }
+      }}
+    >
+      <AlertDialog.Trigger className="btn">{label}</AlertDialog.Trigger>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="overlay" />
+        <AlertDialog.Content className="dialog" style={narrow}>
+          <div className="dialog-head">
+            <div>
+              <AlertDialog.Title className="h2">Byte rate</AlertDialog.Title>
+              <AlertDialog.Description className="sub" style={{ margin: '4px 0 0' }}>
+                Each node counts on its own. Traffic over the rate is slowed, never refused: the node asks the client to wait
+                and holds its next requests that way. {subject ? <>Each member of a group is counted on their own.</> : <>For tenant <span className="mono">{tenant}</span>.</>}
+              </AlertDialog.Description>
+            </div>
+          </div>
+          {asks && <SubjectFields id="rate-name" kind={kind} setKind={setKind} name={name} setName={setName} />}
+          <div className="two" style={{ padding: '4px 24px 8px' }}>
+            {field('rate-in', 'In, MB/s', inMb, setIn)}
+            {field('rate-out', 'Out, MB/s', outMb, setOut)}
+          </div>
+          <div className="dialog-foot">
+            <AlertDialog.Cancel className="btn">Cancel</AlertDialog.Cancel>
+            {exists && (
+              <AlertDialog.Action className="btn" disabled={set.isPending} onClick={() => send(null, null)}>
+                Remove rate
+              </AlertDialog.Action>
+            )}
+            <AlertDialog.Action className="btn primary" disabled={!valid || set.isPending} onClick={() => send(bps(inMb), bps(outMb))}>
+              Set rate
+            </AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}
+
+/**
+ * Sets or removes how many connections a principal may hold open on one node (ADR 0148): the default with `subject`
+ * null, a user's or group's, or, with `subject` undefined, asks whose.
+ */
+export function ConnectionLimitButton({ cluster, subject, max, label }: { cluster: string; subject?: LimitSubject | null; max: number | null; label: string }) {
+  const set = useSetConnectionLimit(cluster);
+  const toast = useToast();
+  const asks = subject === undefined;
+  const [kind, setKind] = useState('user');
+  const [name, setName] = useState('');
+  const [n, setN] = useState(max ?? NaN);
+  const valid = Number.isInteger(n) && n > 0 && (!asks || name.trim().length > 0);
+  const who: LimitSubject | null = asks ? { auth: kind, name: name.trim() } : subject;
+  const send = (m: number | null) =>
+    set.mutate(
+      { subject: who, max: m },
+      {
+        onSuccess: (d) => toast({ title: d.message, cli: d.cli }),
+        onError: (e) => toast({ title: e instanceof ApiError ? e.message : 'Could not change the connection limit.', error: true }),
+      },
+    );
+  return (
+    <AlertDialog.Root
+      onOpenChange={(open) => {
+        if (open) {
+          setKind('user');
+          setName('');
+          setN(max ?? NaN);
+        }
+      }}
+    >
+      <AlertDialog.Trigger className="btn">{label}</AlertDialog.Trigger>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="overlay" />
+        <AlertDialog.Content className="dialog" style={narrow}>
+          <div className="dialog-head">
+            <div>
+              <AlertDialog.Title className="h2">Connection limit</AlertDialog.Title>
+              <AlertDialog.Description className="sub" style={{ margin: '4px 0 0' }}>
+                {subject ? <>For {subjectText(subject)}. </> : subject === null ? <>For every principal without a limit of its own. </> : null}
+                Each node counts on its own. Open connections stay; a new one over the limit is refused with CONNECTION_LIMIT, and
+                clients try again.
+              </AlertDialog.Description>
+            </div>
+          </div>
+          {asks && <SubjectFields id="limit-name" kind={kind} setKind={setKind} name={name} setName={setName} />}
+          <div className="field" style={{ padding: '4px 24px 8px' }}>
+            <label htmlFor="limit-max">Connections per node</label>
+            <input id="limit-max" className="input mono" type="number" min={1} step={1} value={Number.isNaN(n) ? '' : n} onChange={(e) => setN(e.target.valueAsNumber)} />
+          </div>
+          <div className="dialog-foot">
+            <AlertDialog.Cancel className="btn">Cancel</AlertDialog.Cancel>
+            {max != null && (
+              <AlertDialog.Action className="btn" disabled={set.isPending} onClick={() => send(null)}>
+                Remove limit
+              </AlertDialog.Action>
+            )}
+            <AlertDialog.Action className="btn primary" disabled={!valid || set.isPending} onClick={() => send(n)}>
               Set limit
             </AlertDialog.Action>
           </div>

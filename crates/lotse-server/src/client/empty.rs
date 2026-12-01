@@ -45,6 +45,8 @@ pub(crate) struct WaitingDelete {
     outbox: Arc<Outbox>,
     id: u32,
     resource_id: u64,
+    /// Who asked: the delete is theirs when it is proposed (ADR 0149).
+    acting: crate::audit::Actor,
 }
 
 /// The conditional deletes in flight on this node.
@@ -61,7 +63,7 @@ impl Clients {
     pub(super) fn delete_if_empty(&mut self, outbox: Arc<Outbox>, id: u32, resource_id: u64, partitions: Vec<u32>) {
         let e = &mut self.emptiness;
         e.next += 1;
-        e.waiting.insert(e.next, WaitingDelete { outbox, id, resource_id });
+        e.waiting.insert(e.next, WaitingDelete { outbox, id, resource_id, acting: self.acting.clone() });
         e.jobs.push(EmptyJob { key: e.next, resource_id, partitions });
     }
 
@@ -88,7 +90,9 @@ impl Clients {
                 let applied = super::applied_at(groups, &view.admin.metadata.into_iter().collect::<Vec<_>>());
                 let stamp = w.outbox.clone();
                 let _answering = stamp.answering(w.id, applied);
+                self.acting = w.acting;
                 self.delete_resource(w.outbox, w.id, req, view, groups);
+                self.acting = crate::audit::node_actor(view.node.id);
             }
             Ok(Some(partition)) => {
                 let why = format!("partition {partition} holds messages");

@@ -227,6 +227,31 @@ public sealed class ProducerTests : IDisposable
     }
 
     [Fact]
+    public async Task TheClientWaitsForThrottleMsBeforeTheNextProduce()
+    {
+        // ADR 0148: slowed, never refused; the wait counts.
+        Serve(n => new Response.Produce(300, ((Response.Produce)Ok()).Resources));
+        LotseClient lotse = Client(false);
+        await lotse.ProduceAsync("s", 0, Fx.Msgs(1));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await lotse.ProduceAsync("s", 0, Fx.Msgs(1));
+        Assert.True(watch.ElapsedMilliseconds >= 280, $"waited {watch.ElapsedMilliseconds} ms");
+        Assert.True(lotse.ThrottledMsTotal >= 250, $"counted {lotse.ThrottledMsTotal} ms");
+    }
+
+    [Fact]
+    public async Task AConnectionOverItsLimitIsTriedAgain()
+    {
+        // ADR 0148: CONNECTION_LIMIT is retriable; the produce goes through once there is room.
+        Serve(n => n <= 2 ? new Response.Failed(ErrorCode.ConnectionLimit) : Ok());
+        LotseClient lotse = Client(false);
+        await lotse.ProduceAsync("s", 0, Fx.Msgs(1));
+        Assert.Equal(3, _node.Requests<Request.Produce>().Count);
+        Assert.True(ErrorCode.ConnectionLimit.Retriable);
+        Assert.Equal("CONNECTION_LIMIT", ErrorCode.ConnectionLimit.CodeName);
+    }
+
+    [Fact]
     public async Task AFullStorageLimitEndsAProduceAtOnce()
     {
         // ADR 0147: QUOTA_EXCEEDED is not retried; a full tenant usually stays full until someone acts.

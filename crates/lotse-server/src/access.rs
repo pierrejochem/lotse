@@ -127,6 +127,16 @@ impl Access {
         }
     }
 
+    /// Whether `p` reads the whole audit log and the cluster's users,
+    /// bindings and certificates: a cluster admin or auditor (ADR 0149).
+    pub(crate) fn audits_cluster(&self, p: &Principal) -> bool {
+        match p {
+            Principal::Anonymous => true,
+            Principal::Node(_) => false,
+            Principal::User { name, groups } => self.grants.audits_cluster(&Who { name, groups }),
+        }
+    }
+
     /// Whether `p` may see that `tenant` exists.
     pub(crate) fn knows_tenant(&self, p: &Principal, tenant: &str) -> bool {
         match p {
@@ -157,7 +167,8 @@ impl Access {
                 | Request::ReportVersion(_)
                 | Request::DeadLetter(_)
                 | Request::VerifyTxn(_)
-                | Request::CheckEmpty(_),
+                | Request::CheckEmpty(_)
+                | Request::AppendAudit(_),
             ) => {
                 return Ok(());
             }
@@ -185,9 +196,10 @@ impl Access {
             (_, Request::DeadLetter(_)) => return Err("only broker nodes forward dead letters".into()),
             (_, Request::VerifyTxn(_)) => return Err("only broker nodes verify transactions".into()),
             (_, Request::CheckEmpty(_)) => return Err("only broker nodes ask whether a partition is empty".into()),
+            (_, Request::AppendAudit(_)) => return Err("only broker nodes write to the audit log".into()),
             (Principal::Node(id), _) => {
                 return Err(format!(
-                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters, verify transactions, check partitions for a delete and write what it publishes"
+                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters, verify transactions, check partitions for a delete, write what it publishes and write audit events"
                 ));
             }
             (Principal::Anonymous, _) => return Ok(()),
@@ -216,6 +228,8 @@ impl Access {
                 on(Write, &mut r.resources.iter().map(|x| x.resource_id))
             }
             Request::Fetch(r) => on(Read, &mut r.resources.iter().map(|x| x.resource_id)),
+            // Only nodes, and they were let through above.
+            Request::AppendAudit(_) => Err("only broker nodes write to the audit log".into()),
             // The queues a message routes to are checked when it is routed:
             // the roles must allow each of them too (ADR 0079).
             Request::Publish(r) => on(Write, &mut r.entries.iter().map(|e| e.exchange_id)),
@@ -275,19 +289,25 @@ impl Access {
             // Filtered when answered: the whole list for who sees the
             // cluster, a user's own sessions otherwise (ADR 0121).
             Request::DescribeMetrics(_) | Request::DescribeTenants(_) | Request::DescribeSessions(_) => Ok(()),
+            // An auditor reads who exists, who may do what and which
+            // certificates are out, as a cluster admin does (ADR 0149).
+            Request::DescribeUsers(_) | Request::DescribeRoleBindings(_) | Request::DescribeCertificates(_) => {
+                if self.audits_cluster(p) {
+                    Ok(())
+                } else {
+                    Err(format!("{p} is neither a cluster admin nor a cluster auditor"))
+                }
+            }
             Request::AlterUser(_)
-            | Request::DescribeUsers(_)
             | Request::CreateTenant(_)
             | Request::DeleteTenant(_)
             | Request::AlterRoleBindings(_)
-            | Request::DescribeRoleBindings(_)
             | Request::AddNode(_)
             | Request::RemoveNode(_)
             | Request::MoveLeader(_)
             | Request::ReassignPartition(_)
             | Request::RevokeSessions(_)
             | Request::RevokeCertificate(_)
-            | Request::DescribeCertificates(_)
             | Request::RecordCertificate(_)
             | Request::AlterUpgrade(_) => admin(),
             // A token acts as a user (ADR 0133): any user creates, lists and
@@ -313,6 +333,30 @@ impl Access {
                 }
             }
             Request::DescribeQuotas(_) => match p {
+                Principal::User { .. } => Ok(()),
+                _ => admin(),
+            },
+            // Rates and connection limits (ADR 0148): a tenant's own rate
+            // and every connection limit are a cluster admin's; a user's or
+            // group's rate also an admin's of the whole tenant. Whether a
+            // cluster admin set a rate only the metadata state knows, so
+            // the handler judges that. Anyone lists what concerns them.
+            Request::AlterRate(r) if r.subject.is_none() => admin(),
+            Request::AlterRate(r) => {
+                if self.cluster_admin(p) || self.may(p, Admin, &r.tenant, "") {
+                    Ok(())
+                } else {
+                    Err(format!("{p} has no role that allows rates in tenant {}", r.tenant))
+                }
+            }
+            Request::AlterConnectionLimit(_) => admin(),
+            Request::DescribeLimits(_) => match p {
+                Principal::User { .. } => Ok(()),
+                _ => admin(),
+            },
+            // Filtered when answered: everything for a cluster admin or
+            // auditor, a whole tenant's events for its admins (ADR 0149).
+            Request::DescribeAudit(_) => match p {
                 Principal::User { .. } => Ok(()),
                 _ => admin(),
             },
@@ -396,5 +440,15 @@ fn verb(op: Operation) -> &'static str {
         Operation::Write => "writing",
         Operation::Admin => "changing",
         Operation::ClusterAdmin => "administering the cluster",
+        Operation::Audit => "reading the audit log",
     }
 }
+
+/// The cluster version a set of bindings needs written: the auditor role
+/// is a format of 0.4 (ADR 0149), which older nodes cannot read.
+pub(crate) fn bindings_need(add: &[RoleBinding]) -> u32 {
+    if add.iter().any(|b| b.role == lotse_auth::roles::Role::ClusterAuditor) { crate::version::AUDIT_SINCE } else { 0 }
+}
+
+#[cfg(test)]
+mod tests;

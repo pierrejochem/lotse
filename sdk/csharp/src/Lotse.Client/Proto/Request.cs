@@ -1186,6 +1186,131 @@ public abstract record Request
         }
     }
 
+    /// <summary>
+    /// <c>AlterRate</c> (71): sets or removes a byte rate on each node (ADR 0148). Answered with <see cref="Response.Admin"/>.
+    /// </summary>
+    /// <param name="Tenant">The tenant.</param>
+    /// <param name="Subject">A user or group in it; <c>null</c> for the tenant's own rate.</param>
+    /// <param name="InBps">Bytes per second in; <c>null</c> for no limit that way.</param>
+    /// <param name="OutBps">Bytes per second out; <c>null</c> for no limit that way. Both <c>null</c> removes the rate.</param>
+    public sealed record AlterRate(string Tenant, SubjectRef? Subject, ulong? InBps, ulong? OutBps) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.AlterRate;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Tenant);
+            PutOptSubject(w, Subject);
+            PutOptU64(w, InBps);
+            PutOptU64(w, OutBps);
+            w.NoTags();
+        }
+
+        internal static AlterRate Read(Reader r)
+        {
+            string tenant = r.String();
+            SubjectRef? subject = GetOptSubject(r);
+            ulong? inBps = GetOptU64(r);
+            var x = new AlterRate(tenant, subject, inBps, GetOptU64(r));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>AlterConnectionLimit</c> (72): sets or removes how many connections a principal may hold open on one node
+    /// (ADR 0148). Answered with <see cref="Response.Admin"/>.
+    /// </summary>
+    /// <param name="Subject">A user or group; <c>null</c> for the default of every principal.</param>
+    /// <param name="Max">The limit; <c>null</c> removes it.</param>
+    public sealed record AlterConnectionLimit(SubjectRef? Subject, uint? Max) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.AlterConnectionLimit;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            PutOptSubject(w, Subject);
+            w.Bool(Max.HasValue).U32(Max ?? 0);
+            w.NoTags();
+        }
+
+        internal static AlterConnectionLimit Read(Reader r)
+        {
+            SubjectRef? subject = GetOptSubject(r);
+            bool some = r.Bool();
+            uint max = r.U32();
+            var x = new AlterConnectionLimit(subject, some ? max : (uint?)null);
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>DescribeAudit</c> (74): audit events from <c>From</c> on, at most <c>Limit</c> (and at most 1,000 or 1 MiB),
+    /// those that match every filter given (ADR 0149). Answered with <see cref="Response.DescribeAudit"/>.
+    /// </summary>
+    /// <param name="From">The offset to start at, or <c>null</c> for the log's start.</param>
+    /// <param name="Limit">Records at most; 0 for the node's most.</param>
+    /// <param name="Tenant">Only events of this tenant, or <c>null</c>.</param>
+    /// <param name="Principal">Only events of this principal (<c>user:alice</c>), or <c>null</c>.</param>
+    /// <param name="Kind">Only events of this kind (<c>change</c>, <c>sign_in</c>, ...), or <c>null</c>.</param>
+    /// <param name="SinceMs">Only events at or after this time, ms since the Unix epoch, or <c>null</c>.</param>
+    /// <param name="UntilMs">Only events before this time, ms since the Unix epoch, or <c>null</c>.</param>
+    public sealed record DescribeAudit(
+        ulong? From, uint Limit, string? Tenant, string? Principal, string? Kind, ulong? SinceMs, ulong? UntilMs) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DescribeAudit;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            PutOptU64(w, From);
+            w.U32(Limit).OptString(Tenant).OptString(Principal).OptString(Kind);
+            PutOptU64(w, SinceMs);
+            PutOptU64(w, UntilMs);
+            w.NoTags();
+        }
+
+        internal static DescribeAudit Read(Reader r)
+        {
+            ulong? from = GetOptU64(r);
+            uint limit = r.U32();
+            string? tenant = r.OptString();
+            string? principal = r.OptString();
+            string? kind = r.OptString();
+            ulong? sinceMs = GetOptU64(r);
+            var x = new DescribeAudit(from, limit, tenant, principal, kind, sinceMs, GetOptU64(r));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>DescribeLimits</c> (73): the rates and connection limits the asker may see, from any node (ADR 0148).
+    /// Answered with <see cref="Response.DescribeLimits"/>.
+    /// </summary>
+    /// <param name="Tenant">Only this tenant's rates, or <c>null</c> for every tenant the asker may see.</param>
+    public sealed record DescribeLimits(string? Tenant) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DescribeLimits;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w) => w.OptString(Tenant).NoTags();
+
+        internal static DescribeLimits Read(Reader r)
+        {
+            var x = new DescribeLimits(r.OptString());
+            r.Tags();
+            return x;
+        }
+    }
+
     /// <summary>Adds a certificate to the cluster's revocation list.</summary>
     /// <param name="Issuer">SHA-256 of the issuer's DER name and authority key identifier (ADR 0096) (32 bytes).</param>
     /// <param name="Serial">The serial number, big-endian, as the certificate has it.</param>

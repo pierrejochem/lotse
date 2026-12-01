@@ -110,6 +110,9 @@ struct Waiting {
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
     subs: BTreeMap<SubscriptionId, Subscription>,
+    /// Subscriptions whose connection is paused for its byte rate
+    /// (ADR 0148): they get nothing new and keep their credit.
+    paused: BTreeSet<SubscriptionId>,
     in_flight: BTreeMap<u64, InFlight>,
     /// Released, to be delivered again before anything new.
     redeliver: BTreeSet<u64>,
@@ -172,6 +175,7 @@ impl Dispatcher {
             redeliver: BTreeSet::new(),
             cursor: queue.floor(),
             rotate: 0,
+            paused: BTreeSet::new(),
             held: BTreeMap::new(),
             out: BTreeSet::new(),
             single_active: false,
@@ -593,9 +597,17 @@ impl Dispatcher {
     pub fn open_credit(&self) -> u64 {
         let open = |s: &&Subscription| !s.closing && s.credit_bytes > 0;
         if self.single_active {
-            return self.active.and_then(|id| self.subs.get(&id)).filter(open).map_or(0, |s| u64::from(s.credit_msgs));
+            let active = self.active.filter(|id| !self.paused.contains(id));
+            return active.and_then(|id| self.subs.get(&id)).filter(open).map_or(0, |s| u64::from(s.credit_msgs));
         }
-        self.subs.values().filter(open).map(|s| u64::from(s.credit_msgs)).sum()
+        let unpaused = self.subs.iter().filter(|(id, _)| !self.paused.contains(id)).map(|(_, s)| s);
+        unpaused.filter(open).map(|s| u64::from(s.credit_msgs)).sum()
+    }
+
+    /// The subscriptions paused for their connection's byte rate now
+    /// (ADR 0148), replacing those before.
+    pub fn set_paused(&mut self, paused: BTreeSet<SubscriptionId>) {
+        self.paused = paused;
     }
 
     /// Offsets to deliver next, at most `max`, all below `limit` (the last
@@ -675,7 +687,7 @@ impl Dispatcher {
             }
             let id = ids[(self.rotate + k) % ids.len()];
             let s = self.subs.get_mut(&id).expect("listed");
-            if s.closing || s.credit_msgs == 0 || s.credit_bytes == 0 {
+            if s.closing || s.credit_msgs == 0 || s.credit_bytes == 0 || self.paused.contains(&id) {
                 continue;
             }
             let n = (s.credit_msgs as usize).min(rest.len());

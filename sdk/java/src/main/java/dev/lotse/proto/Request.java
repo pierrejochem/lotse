@@ -1608,6 +1608,136 @@ public sealed interface Request {
     }
 
     /**
+     * {@code AlterRate} (71): sets or removes a byte rate on each node, both directions at once (ADR 0148).
+     * Answered with {@link Response.Admin}.
+     *
+     * @param tenant the tenant
+     * @param subject the user or group; {@code null} for the tenant's own rate
+     * @param inBps bytes per second in, or {@code null} for no limit; both {@code null} removes the rate
+     * @param outBps bytes per second out, or {@code null} for no limit
+     */
+    record AlterRate(String tenant, Messages.SubjectRef subject, Long inBps, Long outBps) implements Request {
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.ALTER_RATE;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(tenant);
+            Messages.putOptSubject(w, subject);
+            Messages.putOptU64(w, inBps);
+            Messages.putOptU64(w, outBps);
+            w.noTags();
+        }
+
+        static AlterRate read(Reader r) {
+            String tenant = r.string();
+            Messages.SubjectRef subject = Messages.getOptSubject(r);
+            Long inBps = Messages.getOptU64(r);
+            AlterRate x = new AlterRate(tenant, subject, inBps, Messages.getOptU64(r));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code AlterConnectionLimit} (72): sets or removes an open-connection limit on each node (ADR 0148). Answered
+     * with {@link Response.Admin}.
+     *
+     * @param subject the user or group; {@code null} for the default
+     * @param max the limit; {@code null} removes it
+     */
+    record AlterConnectionLimit(Messages.SubjectRef subject, Long max) implements Request {
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.ALTER_CONNECTION_LIMIT;
+        }
+
+        @Override
+        public void write(Writer w) {
+            Messages.putOptSubject(w, subject);
+            w.bool(max != null).u32(max == null ? 0 : max);
+            w.noTags();
+        }
+
+        static AlterConnectionLimit read(Reader r) {
+            Messages.SubjectRef subject = Messages.getOptSubject(r);
+            boolean some = r.bool();
+            long max = r.u32();
+            AlterConnectionLimit x = new AlterConnectionLimit(subject, some ? max : null);
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code DescribeLimits} (73): the rates and connection limits the asker may see (ADR 0148). Answered with
+     * {@link Response.DescribeLimits}.
+     *
+     * @param tenant only this tenant's rates, or {@code null} for every tenant the asker may see
+     */
+    record DescribeLimits(String tenant) implements Request {
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DESCRIBE_LIMITS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.optString(tenant).noTags();
+        }
+
+        static DescribeLimits read(Reader r) {
+            DescribeLimits x = new DescribeLimits(r.optString());
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code DescribeAudit} (74): audit events from {@code from} on, at most {@code limit} (and at most 1,000 or
+     * 1 MiB), those that match every filter given (ADR 0149). Answered with {@link Response.DescribeAudit}.
+     *
+     * @param from the offset to start at, or {@code null} for the log's start
+     * @param limit records at most; 0 for the node's most
+     * @param tenant only events of this tenant, or {@code null}
+     * @param principal only events of this principal ({@code user:alice}), or {@code null}
+     * @param kind only events of this kind ({@code change}, {@code sign_in}, ...), or {@code null}
+     * @param sinceMs only events at or after this time, ms since the Unix epoch, or {@code null}
+     * @param untilMs only events before this time, ms since the Unix epoch, or {@code null}
+     */
+    record DescribeAudit(
+            Long from, long limit, String tenant, String principal, String kind, Long sinceMs, Long untilMs)
+            implements Request {
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DESCRIBE_AUDIT;
+        }
+
+        @Override
+        public void write(Writer w) {
+            Messages.putOptU64(w, from);
+            w.u32(limit).optString(tenant).optString(principal).optString(kind);
+            Messages.putOptU64(w, sinceMs);
+            Messages.putOptU64(w, untilMs);
+            w.noTags();
+        }
+
+        static DescribeAudit read(Reader r) {
+            Long from = Messages.getOptU64(r);
+            long limit = r.u32();
+            String tenant = r.optString();
+            String principal = r.optString();
+            String kind = r.optString();
+            Long sinceMs = Messages.getOptU64(r);
+            DescribeAudit x = new DescribeAudit(from, limit, tenant, principal, kind, sinceMs, Messages.getOptU64(r));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): the storage limits and usage the asker may see (ADR 0147). Answered with
      * {@link Response.DescribeQuotas}.
      *
