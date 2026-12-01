@@ -846,6 +846,26 @@ Die 25 Werkzeuge: Ansehen (`cluster_overview`, `list_resources`, `describe_strea
 
 Die Liste wächst mit den Funktionen: Der Plan jeder neuen Funktion enthält ihre Werkzeuge, im selben Change und mit Tests, oder das ADR sagt, warum sie keine hat (AGENTS.md, Konventionen).
 
+## Kafka-Protokoll
+
+ADR 0150. Lotse soll Kafka ersetzen können: Eine Anwendung zeigt mit ihrer vorhandenen Client-Bibliothek auf Lotse und läuft unverändert, nur die Bootstrap-Adresse ändert sich. Abgestimmt ist Apache Kafka 4.4.0: Aus dessen Nachrichtendefinitionen entstehen die Codecs, und `ApiVersions` nennt dessen Request-Versionen für die APIs, die Lotse beantwortet. Kerberos, ZooKeeper, KRaft-Controller-APIs und Broker-zu-Broker-Requests gehören nicht dazu.
+
+| Thema | Entscheidung |
+| --- | --- |
+| Ort | Kafka-Listener laufen im Node und bedienen über dieselbe Request-Verarbeitung wie native Clients, also mit denselben Zugriffsprüfungen, Quotas, Drosselung und demselben Audit-Log. Kein Proxy-Prozess |
+| Batches | Lotse speichert Records wie Kafkas v2-Records; nur der Batch-Header unterscheidet sich (Lotse: Little-Endian, 64-Bit-Term, 65 Byte; Kafka: Big-Endian, 32-Bit-Leader-Epoch, 61 Byte). Produce und Fetch schreiben den Header im Node um, der Record-Block läuft unverändert und ohne Kopie durch, und die CRC32C wird rechnerisch übersetzt, ohne den Block zu lesen. gzip und snappy kommen als gespeicherte Codecs zu zstd und lz4 (ab Cluster-Version 0.5), nichts wird neu komprimiert. Die Leader-Epoch, die ein Client sieht, ist der Raft-Term |
+| Listener | Ein Listener gehört zu einem Mandanten, über einen eigenen Port oder einen TLS-Servernamen (SNI) auf einem gemeinsamen Port; jeder Mandant wirkt für Kafka-Clients wie ein eigener Cluster. Jeder Node nennt seine eigene Adresse wie `advertised.listeners`. TLS wie überall (ADR 0037), Klartext nur auf Loopback |
+| Namensraum | Ein Kafka-Topic ist ein Stream des Mandanten des Listeners; Consumer-Gruppen, committete Offsets und Transaktions-IDs teilen sich den Namensraum mit den nativen Clients je Mandant. Ein fehlendes Topic wird auf Wunsch des Clients angelegt (je Listener, standardmäßig an), wenn der Principal es anlegen darf. Die Topic-ID leitet sich stabil aus Ressourcen-ID und Inkarnation des Streams ab |
+| Topic-Einstellungen | Kafkas Configs gelten dort, wo Lotse eine entsprechende Einstellung hat; andere werden gespeichert und gemeldet. `max.message.bytes` (Batch-Grenze je Topic bis zu einem Höchstwert in der Cluster-Datei) und `min.insync.replicas` (`NOT_ENOUGH_REPLICAS` bei `acks=all`, wenn der Leader binnen einer Election-Timeout nicht von so vielen Votern gehört hat) werden wirksam |
+| Gruppen und Transaktionen | Klassisches Gruppenprotokoll, KIP-848 mit serverseitigen Assignors `uniform` und `range` und Share Groups (KIP-932); Transaktionen mit der serverseitigen Prüfung von KIP-890 (wie ADR 0057); Fetch aus einem Follower im Rack des Clients entspricht den Zonen-Lesezugriffen (ADR 0104, 0141) |
+| Zugriff | Kafka-ACLs sind ein zweites Modell, je Mandant in der Metadaten-Gruppe: Eine Anfrage geht durch, wenn eine Rolle oder eine ACL sie erlaubt; ein ACL-Deny verweigert auch, was eine Rolle erlaubt, für jedes Protokoll. Eine ACL erlaubt nie, ACLs oder Rollenbindungen zu verwalten; `allow.everyone.if.no.acl.found` gilt nie |
+| Anmeldung | SASL PLAIN nur über TLS gegen das gespeicherte SCRAM-SHA-512-Credential, SCRAM-SHA-256 als zweites Credential (ab Cluster-Version 0.5), SCRAM-SHA-512, OAUTHBEARER und mTLS wie bei nativen Clients |
+| Abbildung | Client-Quotas auf die Byte-Raten (ADR 0148), Delegation Tokens auf Zugriffstoken (ADR 0133), `ElectLeaders` auf angeheftete Leader (ADR 0065), `AlterPartitionReassignments` auf `ReassignPartition` (ADR 0115); jede Ablehnung trägt Kafkas Fehlercode |
+| Auslieferung | Alles erscheint zusammen in Release 0.5.0, in fünf Plänen (Fundament mit Metadata, Produce, Fetch und Topics; Gruppen; Transaktionen; Verwaltung, ACLs, Quotas, Tokens und Codecs in den SDKs; Share Groups, Client-Suiten in der CI, Guide und Einschalten). Bis zum letzten nimmt `lotse-node` einen Abschnitt `[kafka]` nur an, wenn er mit dem Cargo-Feature `kafka` gebaut ist (standardmäßig aus), und der Guide schweigt. Neue Formate folgen der Cluster-Version (`KAFKA_SINCE`, ADR 0127) |
+| Migration | Später, wie MirrorMaker 2: Ein Lotse-Cluster folgt einem laufenden Kafka-Cluster (Topics, Gruppen, ACLs) und übersetzt committete Offsets; die Clients verbinden sich beim Umschalten neu mit Lotse. Eine Offset-Abbildungsschicht braucht es nicht, weil Kafka-Clients Lotses eigene Offsets, Topic-IDs und Raft-Terms sehen |
+
+`lotse mcp` bekommt in diesem Teil keine Werkzeuge; die ACL-Werkzeuge kommen mit dem vierten Plan.
+
 ## Offene Punkte
 
 Die Designentscheidungen für Broker und Console sind getroffen. Offen für die Console:

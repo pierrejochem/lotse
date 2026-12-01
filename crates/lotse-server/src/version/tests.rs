@@ -43,9 +43,9 @@ fn the_token_format_waits_for_cluster_version_0_1() {
 }
 
 #[test]
-fn release_0_4_runs_beside_0_3() {
-    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 3));
-    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 4));
+fn release_0_5_runs_beside_0_4() {
+    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 4));
+    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 5));
 }
 
 #[test]
@@ -75,4 +75,10 @@ fn audit_formats_wait_for_0_4() {
     assert!(!state.writes(AUDIT_SINCE), "the previous release's version");
     state.cluster_version = Some(cluster_version::of(0, 4));
     assert!(state.writes(AUDIT_SINCE));
+}
+
+#[test]
+fn kafka_formats_need_cluster_version_0_5() {
+    assert_eq!(KAFKA_SINCE, cluster_version::of(0, 5));
+    const { assert!(CLUSTER_VERSION >= KAFKA_SINCE) };
 }

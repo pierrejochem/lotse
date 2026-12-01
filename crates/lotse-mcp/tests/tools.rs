@@ -587,7 +587,7 @@ fn rates_and_connection_limits_are_set_and_read_through_the_tools() {
             let deadline = rt.now() + Duration::from_secs(60);
             loop {
                 let up = root.call("describe_upgrade", json!({})).await;
-                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3" || v == "0.4") {
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3" || v == "0.4" || v == "0.5") {
                     break;
                 }
                 assert!(rt.now() < deadline, "no cluster version 0.3: {}", up.structured);
@@ -661,7 +661,7 @@ fn describe_audit_reads_as_the_principal() {
             let deadline = rt.now() + Duration::from_secs(60);
             loop {
                 let up = root.call("describe_upgrade", json!({})).await;
-                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.4") {
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.4" || v == "0.5") {
                     break;
                 }
                 assert!(rt.now() < deadline, "no cluster version 0.4: {}", up.structured);

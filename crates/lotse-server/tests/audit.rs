@@ -329,8 +329,10 @@ fn nothing_is_audited_before_0_4() {
                 other => panic!("an audit log before 0.4: {other:?}"),
             }
             stop(nodes).await;
-            // The same disks with 0.4 nodes, and the version raised.
-            let nodes = cluster(&rt).await;
+            // The same disks with 0.4 nodes (the next release, whose window still holds
+            // 0.3), and the version raised.
+            let next = Versions { release: "0.4.0".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let nodes = cluster_at(&rt, next).await;
             let raise = AlterUpgradeRequest { cluster_version: Some(of(0, 4)), ..Default::default() };
             // Once every node reported its release (ADR 0127).
             let mut raised = false;

@@ -153,5 +153,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0147 | [Storage quotas per tenant and name prefix](0147-storage-quotas-per-tenant-and-prefix.md) | Accepted |
 | 0148 | [Throttling: byte rates and connection limits](0148-throttling-byte-rates-and-connection-limits.md) | Accepted |
 | 0149 | [An audit log in a replicated, hash-chained group](0149-an-audit-log-in-a-replicated-hash-chained-group.md) | Accepted |
+| 0150 | [Kafka clients speak to Lotse through listeners in the node](0150-kafka-clients-speak-to-lotse-through-listeners-in-the-node.md) | Accepted |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

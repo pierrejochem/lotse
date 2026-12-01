@@ -1,0 +1,54 @@
+# 150. Kafka clients speak to Lotse through listeners in the node
+
+- Status: Accepted
+- Date: 2026-12-01
+
+## Context
+
+Lotse is to be a drop-in replacement for Kafka and RabbitMQ: an application written for either points its existing client library at Lotse and works, with the same code and configuration apart from the bootstrap address. This is the first of the protocol projects (Kafka, then AMQP 0-9-1, RabbitMQ's operator surface, AMQP 1.0, MQTT, STOMP, RabbitMQ Streams, and the migrations from Kafka and RabbitMQ). The design is in [the Kafka protocol design](../superpowers/specs/2026-12-01-kafka-protocol-design.md); this record keeps the decisions and the reasons.
+
+The two formats are close. Lotse encodes records as Kafka's v2 records are. Only the batch header differs: Lotse's is little-endian, carries a 64-bit Raft term and takes 65 bytes; Kafka's is big-endian, carries a 32-bit leader epoch and takes 61 bytes. Both CRCs (CRC32C) cover the attributes to the end of the batch.
+
+The other ways to serve Kafka clients cost more. Storing Kafka's format next to Lotse's puts two formats through the log, Raft, compaction, indexes, queues and every SDK. Making Kafka's format the only one needs a migration of every log, snapshot and SDK and squeezes the Raft term into 32 bits. A proxy process adds a network hop, sees neither ACLs nor advertised addresses, and cannot keep Kafka's idempotence and transaction guarantees.
+
+## Decision
+
+**Kafka listeners run inside the node and serve through the same request handling as native clients. Produce and fetch rewrite the batch header and pass the record block through untouched; everything else (topics, groups, transactions, access, quotas, throttling, audit) maps onto what Lotse has. Kafka support ships in one release, 0.5.0, and stays switched off until its last part is merged.**
+
+### Wire and translation
+
+- The matched release is Apache Kafka 4.4.0: its message definitions generate the codecs, and `ApiVersions` lists the request versions that release serves (versions marked unstable left out), for the APIs Lotse answers. The classic group protocol, KIP-848 (`ConsumerGroupHeartbeat`, server-side `uniform` and `range` assignors) and share groups (KIP-932) are in; Kerberos, ZooKeeper, KRaft controller APIs, broker-to-broker requests and request versions older than 4.4.0 serves are not.
+- Produce and fetch translate the batch header in the node: byte order, the 64-bit term to the 32-bit leader epoch and back, and the CRC arithmetically (a CRC32C over the same records under another header derives from the old CRC, the two headers and the block's length, without reading the block). The record block is not copied and not recompressed. gzip and snappy join zstd and lz4 as stored codecs, written only from cluster version 0.5 and read either way.
+- The leader epoch a client sees is the Raft term, and `OffsetForLeaderEpoch` reads it from the log's terms.
+
+### Listeners and namespace
+
+- A listener is bound to one tenant, by its own port or by a TLS server name on a shared port, so each tenant looks like a cluster of its own. Every node advertises its own address for the listener, as `advertised.listeners` does. TLS as everywhere (ADR 0037); plain TCP only on loopback.
+- A Kafka topic is a stream of the listener's tenant, and native clients, Kafka clients and the console see the same data. Consumer group ids, committed offsets and transactional ids share one namespace with native ones per tenant. A topic that is missing is created when the client asks for it, per listener and on by default, if the principal may create it.
+- Kafka topic configs map to Lotse settings where Lotse has one; others are stored and reported, so tools that set them do not fail. `max.message.bytes` (a per-topic batch limit up to a maximum in the cluster file) and `min.insync.replicas` (a leader that has not heard from that many voters within an election timeout answers `NOT_ENOUGH_REPLICAS` under `acks=all`) become real.
+- Fetches from a follower in the client's rack map to zone reads (ADR 0104, ADR 0141); `AddPartitionsToTxn` with the verification of KIP-890 matches ADR 0057.
+
+### Authorization and sign-in
+
+- Kafka ACLs are a second model, stored in the metadata group per tenant. A request passes if a role or an ACL allows it, and an ACL deny refuses even what a role allows, for every protocol. An ACL never grants managing ACLs or role bindings, and where neither allows, the request is refused: `allow.everyone.if.no.acl.found` never applies.
+- Sign-in: SASL PLAIN over TLS only, checked against the stored SCRAM-SHA-512 credential; SCRAM-SHA-256 as a second credential stored from cluster version 0.5; SCRAM-SHA-512, OAUTHBEARER and mutual TLS as native clients have them.
+- Kafka's client quotas map onto the byte rates of ADR 0148, delegation tokens onto access tokens (ADR 0133), `ElectLeaders` onto pinned leaders (ADR 0065) and `AlterPartitionReassignments` onto `ReassignPartition` (ADR 0115). Every refusal carries Kafka's own error code.
+
+### One release, behind a feature
+
+- The work is five plans: the wire foundation with metadata, produce, fetch and topics; consumer groups; transactions; admin, ACLs, quotas, SCRAM-SHA-256, tokens and the codecs in the SDKs; share groups, the client test suites in CI, the guide and switching it on. They land on `main` as separate pull requests and ship together in 0.5.0, with the client suites green.
+- Until the last, `lotse-node` takes a `[kafka]` section only when built with the cargo feature `kafka`, which is off by default; without it a cluster file with a Kafka listener is refused. The guide does not mention Kafka before then, so no release in between offers half of it.
+- New formats follow the cluster version (ADR 0127): `KAFKA_SINCE` is cluster version 0.5, and a test runs each format with 0.4 in force.
+
+### Migration
+
+Moving a running Kafka cluster to Lotse is a later project and works as MirrorMaker 2 does: a Lotse cluster follows the Kafka cluster live (topics, consumer groups, ACLs), translating committed offsets, and clients reconnect to Lotse at cutover. This project needs no offset mapping layer: Kafka clients see Lotse's own offsets, topic ids (derived stably from the stream's resource id and incarnation) and Raft terms.
+
+## Consequences
+
+- One format on disk: the log, Raft, compaction, indexes, queues and the SDKs stay as they are, and Kafka clients cost a header rewrite on the hot path, not a re-encode.
+- A resource has one access answer whichever protocol asks, because roles and ACLs are combined in one check; the access simulation has to cover both.
+- Lotse's own offsets (Raft entries, queue state) show to Kafka clients as gaps in a topic's offsets, which Kafka clients accept after compaction; how is left to the build.
+- The batch limit and its consequences (Raft log, snapshot chunks, the audit group) follow `max.message.bytes` once it is real.
+- Users set before cluster version 0.5 have no SCRAM-SHA-256 credential until their password is set again.
+- MCP: this part adds no tools to `lotse mcp`; the ACL tools come with the fourth plan, in the same change as ACLs (AGENTS.md, conventions).
