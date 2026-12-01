@@ -194,3 +194,16 @@ fn two_batches_in_one_round_chain() {
     let ts = parse(&first).records().unwrap()[0].timestamp;
     assert_eq!(ts, 1_000, "records carry their event's time, which retention goes by");
 }
+
+#[test]
+fn refusals_from_one_host_fold_whatever_their_port() {
+    let mut p = Pending::new(100);
+    for port in 0..20 {
+        let mut e = event();
+        e.peer = format!("10.0.0.9:{}", 40_000 + port);
+        p.push(e);
+    }
+    let out = p.take(1, 2);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!((out[0].count, out[0].peer.as_str()), (20, "10.0.0.9:40000"), "the first one's address");
+}

@@ -231,7 +231,9 @@ pub(crate) async fn serve<R: Runtime>(
         // A revoked session ends the connection, also while it waits
         // (ADR 0070); the client then authenticates afresh.
         let changed = session.revocations_changed();
-        if session.revoked(u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX)) {
+        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
+        if session.revoked(now_ms) {
+            session.record_revoked(now_ms);
             break;
         }
         // A session signed in with an access token ends with the token,
@@ -275,9 +277,12 @@ pub(crate) async fn serve<R: Runtime>(
         // The wall clock may have stepped past the token's expiry while the
         // connection waited, less than a `TOKEN_RECHECK` ago: such a frame
         // is not served.
-        if session.revoked(u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX))
-            || session.closes_at().is_some_and(|t| rt.now() >= t)
-        {
+        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
+        if session.revoked(now_ms) {
+            session.record_revoked(now_ms);
+            break;
+        }
+        if session.closes_at().is_some_and(|t| rt.now() >= t) {
             break;
         }
         NetStats::add(&net.client_in, frame.len());
@@ -584,6 +589,31 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
     }
 }
 
+/// A request's name for the audit log: its variant, `CreateTenant`.
+fn request_name(request: &Request) -> String {
+    let debug = format!("{request:?}");
+    debug.split(['(', ' ', '{']).next().unwrap_or_default().to_string()
+}
+
+/// The name a request concerns and its tenant, where it names one, for
+/// the audit log.
+fn request_resource(request: &Request, access: &crate::access::Access) -> (String, String) {
+    let by_id = |id: u64| access.resources.get(&id).cloned().unwrap_or_default();
+    match request {
+        Request::CreateStream(r) => (r.name.clone(), r.tenant.clone()),
+        Request::CreateQueue(r) => (r.name.clone(), r.tenant.clone()),
+        Request::DeclareExchange(r) => (r.name.clone(), r.tenant.clone()),
+        Request::CreateTenant(r) => (r.name.clone(), r.name.clone()),
+        Request::DeleteTenant(r) => (r.name.clone(), r.name.clone()),
+        Request::AlterUser(r) => (r.user.clone(), String::new()),
+        Request::DeleteResource(r) => by_id(r.resource_id),
+        Request::AlterConfigs(r) => by_id(r.resource_id),
+        Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        _ => (String::new(), String::new()),
+    }
+}
+
 /// The groups among the metadata and coordinator groups whose replicas
 /// answer `request` here: its answer carries what each has applied, so a
 /// client can ask a follower for no less (zone reads design, section 2).
@@ -774,6 +804,8 @@ pub(crate) struct Clients {
     /// The audit group's leader: its own copy of the chain and the batches
     /// waiting to apply (ADR 0149).
     audit: audit::AuditLeader,
+    /// Where denials go for the audit log (ADR 0149); set by the node.
+    pub(crate) audit_sink: crate::audit::Sink,
     /// Who the request being handled comes from, as the audit log names
     /// them (ADR 0149); the changes it proposes are attributed to them.
     acting: crate::audit::Actor,
@@ -846,6 +878,17 @@ impl Clients {
         };
         if !behind && let Err(why) = view.access.check(&principal, &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
+            // Recorded in the audit log (ADR 0149).
+            let mut e = crate::audit::node_event(
+                crate::audit::Kind::Denied,
+                crate::audit::actor(&principal, mechanism, view.access),
+                view.unix_ms,
+                &outbox.peer,
+            );
+            e.action = request_name(&request);
+            (e.resource, e.tenant) = request_resource(&request, view.access);
+            e.outcome = Some(ErrorCode::UNAUTHORIZED);
+            self.audit_sink.record(e);
             return Ok(());
         }
         self.acting = crate::audit::actor(&principal, mechanism, view.access);

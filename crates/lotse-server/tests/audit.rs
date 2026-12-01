@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_client::{Client, ClientConfig, ClientError};
+use lotse_auth::scram::ScramCredential;
+use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
 use lotse_proto::cluster_version::of;
 use lotse_proto::{
@@ -13,7 +14,7 @@ use lotse_proto::{
 };
 use lotse_raft::{NodeId, Role};
 use lotse_record::Batch;
-use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity};
+use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity, Spawn};
 use lotse_server::version::Versions;
 use lotse_server::{Node, NodeConfig, StateMachine};
 use lotse_sim::{Sim, SimRuntime, check_few_seeds};
@@ -80,14 +81,60 @@ async fn cluster(rt: &SimRuntime) -> Vec<Node<SimRuntime>> {
 }
 
 async fn cluster_at(rt: &SimRuntime, versions: Versions) -> Vec<Node<SimRuntime>> {
+    start(rt, |id| NodeConfig { versions: versions.clone(), ..config(id) }).await
+}
+
+async fn start(rt: &SimRuntime, cfg: impl Fn(NodeId) -> NodeConfig) -> Vec<Node<SimRuntime>> {
     rt.net().verify_peers(true);
     let mut nodes = Vec::new();
     for id in 1..=3 {
         let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
-        let cfg = NodeConfig { versions: versions.clone(), ..config(id) };
-        nodes.push(Node::start(host, cfg, |_| Nothing).await.unwrap());
+        nodes.push(Node::start(host, cfg(id), |_| Nothing).await.unwrap());
     }
     nodes
+}
+
+/// A cluster that requires SCRAM, with the configured admin `admin`.
+async fn secure_cluster(rt: &SimRuntime) -> Vec<Node<SimRuntime>> {
+    let mut users = BTreeMap::new();
+    users.insert("admin".to_string(), ScramCredential::new("admin-pw", b"configured-salt", 4096));
+    let auth = lotse_server::AuthConfig {
+        required: true,
+        scram: true,
+        users,
+        admins: vec!["admin".into()],
+        ..lotse_server::AuthConfig::none()
+    };
+    start(rt, |id| NodeConfig { auth: auth.clone(), ..config(id) }).await
+}
+
+fn signed_in(rt: &SimRuntime, host: &str, user: &str, password: &str) -> Client<SimRuntime> {
+    Client::new(
+        rt.node(host),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Scram { user: user.into(), password: password.into() }),
+            ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+        },
+    )
+}
+
+/// The audit log once `found` holds for it.
+async fn audit_until(
+    rt: &SimRuntime,
+    c: &Client<SimRuntime>,
+    what: &str,
+    found: impl Fn(&[AuditRecord]) -> bool,
+) -> Vec<AuditRecord> {
+    for _ in 0..300 {
+        let log = audit_log(c).await;
+        if found(&log) {
+            return log;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    let log = audit_log(c).await;
+    panic!("the audit log never held {what}; it holds {log:?}");
 }
 
 fn client(rt: &SimRuntime, host: &str) -> Client<SimRuntime> {
@@ -337,6 +384,131 @@ fn a_new_audit_leader_chains_on() {
             for w in log.windows(2) {
                 assert_eq!(w[1].prev_hash, w[0].hash, "the chain holds at {}", w[1].offset);
             }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Sign-ins and refused sign-ins are recorded with who, how and from where.
+#[test]
+fn sign_ins_and_refusals_reach_the_audit_log() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c1", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            // A sign-in after 0.4 is in force: the one before was not audited.
+            let fresh = signed_in(&rt, "c1", "admin", "admin-pw");
+            fresh.describe_upgrade().await.expect("signed in");
+            let eve = signed_in(&rt, "c2", "eve", "guess");
+            assert!(eve.create_tenant("x").await.is_err(), "a wrong password is refused");
+            let log = audit_until(&rt, &admin, "a sign-in and a refusal", |log| {
+                log.iter().any(|r| r.kind == "sign_in" && r.principal == "user:admin")
+                    && log.iter().any(|r| r.kind == "sign_in_refused" && r.principal == "eve")
+            })
+            .await;
+            let ok = log.iter().find(|r| r.kind == "sign_in" && r.principal == "user:admin").unwrap();
+            assert_eq!(ok.mechanism.as_deref(), Some("scram"));
+            assert!(ok.peer.starts_with("c1"), "{ok:?}");
+            let refused = log.iter().find(|r| r.kind == "sign_in_refused" && r.principal == "eve").unwrap();
+            assert_eq!(refused.outcome, Some(ErrorCode::AUTHENTICATION_FAILED.0));
+            assert!(refused.peer.starts_with("c2"), "{refused:?}");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A request the roles refuse is recorded with its name and who sent it.
+#[test]
+fn a_denied_request_is_recorded_with_its_resource() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c1", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            admin.set_user_password("bob", "bob-pw").await.expect("bob");
+            rt.sleep(TICK * 50).await;
+            let bob = signed_in(&rt, "c2", "bob", "bob-pw");
+            assert!(bob.create_tenant("bobs").await.is_err(), "bob has no role");
+            let log = audit_until(&rt, &admin, "bob's denial", |log| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:bob")
+            })
+            .await;
+            let d = log.iter().find(|r| r.kind == "denied" && r.principal == "user:bob").unwrap();
+            assert_eq!(d.action, "CreateTenant");
+            assert_eq!(d.resource, "bobs");
+            assert_eq!(d.outcome, Some(ErrorCode::UNAUTHORIZED.0));
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Many wrong passwords at once fold into few records with a count.
+#[test]
+fn refused_sign_ins_fold_per_round() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c1", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            let mut tries = Vec::new();
+            for i in 0..50 {
+                let rt2 = rt.clone();
+                tries.push(rt.spawn(async move {
+                    let c = Client::new(
+                        rt2.node("storm"),
+                        ClientConfig {
+                            retry_for: Duration::from_millis(1),
+                            credentials: Some(Credentials::Scram { user: "mallory".into(), password: format!("{i}") }),
+                            ..ClientConfig::new(vec!["n1:9000".into()])
+                        },
+                    );
+                    let _ = c.create_tenant("x").await;
+                }));
+            }
+            for t in tries {
+                let _ = t.await;
+            }
+            let log = audit_until(&rt, &admin, "mallory's 50 tries", |log| {
+                log.iter().filter(|r| r.principal == "mallory").map(|r| u64::from(r.count)).sum::<u64>() >= 50
+            })
+            .await;
+            let records = log.iter().filter(|r| r.principal == "mallory").count();
+            assert!(records < 50, "50 refusals in {records} records: folded");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Events wait on their node while the audit group has no quorum, and
+/// arrive once each when it has one again.
+#[test]
+fn events_wait_while_the_audit_group_is_down() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c1", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            for (a, b) in [("n1", "n2"), ("n1", "n3"), ("n2", "n3")] {
+                rt.net().block(a, b);
+            }
+            for i in 0..3 {
+                let c = signed_in(&rt, &format!("cut{i}"), "admin", "admin-pw");
+                let _ = c.describe_upgrade().await;
+            }
+            rt.sleep(TICK * 100).await;
+            rt.net().heal();
+            let log = audit_until(&rt, &admin, "the three sign-ins made while cut off", |log| {
+                (0..3).all(|i| log.iter().any(|r| r.kind == "sign_in" && r.peer.starts_with(&format!("cut{i}"))))
+            })
+            .await;
+            // Each connection's sign-in once: a client signs in on each node
+            // it talks to.
+            let peers: Vec<&str> = log.iter().filter(|r| r.kind == "sign_in").map(|r| r.peer.as_str()).collect();
+            let mut unique = peers.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), peers.len(), "a connection's sign-in twice: {peers:?}");
             stop(nodes).await;
         });
     });

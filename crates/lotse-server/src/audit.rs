@@ -293,15 +293,7 @@ fn get_opt_u64(b: &mut &[u8]) -> Result<Option<u64>, String> {
 pub(crate) fn actor(principal: &crate::auth::Principal, mechanism: u8, access: &crate::access::Access) -> Actor {
     use crate::auth::Principal;
     use lotse_auth::roles::Subject;
-    use lotse_proto::session_mechanism as m;
-    let mechanism = match mechanism {
-        m::CERTIFICATE => Some("certificate"),
-        m::SCRAM_SHA_512 => Some("scram"),
-        m::OAUTHBEARER => Some("oauth"),
-        m::TOKEN => Some("token"),
-        _ => None,
-    }
-    .map(str::to_string);
+    let mechanism = mechanism_name(mechanism);
     match principal {
         Principal::Anonymous => Actor { principal: "anonymous".into(), mechanism, group: None },
         Principal::Node(id) => Actor { principal: format!("node:{id}"), mechanism, group: None },
@@ -322,7 +314,6 @@ pub(crate) fn actor(principal: &crate::auth::Principal, mechanism: u8, access: &
 }
 
 /// The event as one line of JSON, for the node's log (target `lotse::audit`).
-#[allow(dead_code)] // a node's events (audit plan, Task 7)
 pub(crate) fn json_line(e: &Event) -> String {
     serde_json::json!({
         "time_ms": e.time_ms,
@@ -347,7 +338,6 @@ pub(crate) fn json_line(e: &Event) -> String {
 
 /// The events a node holds until its next write: identical ones fold into
 /// one with a count, and beyond `cap` the rest are only counted.
-#[allow(dead_code)] // a node's events (audit plan, Task 7)
 #[derive(Debug)]
 pub(crate) struct Pending {
     cap: usize,
@@ -357,7 +347,6 @@ pub(crate) struct Pending {
     dropped: u64,
 }
 
-#[allow(dead_code)] // a node's events (audit plan, Task 7)
 impl Pending {
     /// Holds at most `cap` distinct events.
     pub(crate) fn new(cap: usize) -> Pending {
@@ -366,7 +355,9 @@ impl Pending {
 
     /// Adds `e`, folding it into an equal pending one.
     pub(crate) fn push(&mut self, e: Event) {
-        let key = encode_event(&Event { time_ms: 0, count: 0, node_seq: None, ..e.clone() });
+        // Folded by host: each connection comes from its own port.
+        let peer = crate::throttle::host(&e.peer).to_string();
+        let key = encode_event(&Event { time_ms: 0, count: 0, node_seq: None, peer, ..e.clone() });
         if let Some(&i) = self.index.get(&key) {
             let held = &mut self.events[i];
             held.count = held.count.saturating_add(e.count);
@@ -522,4 +513,101 @@ pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Option<Bytes>
         return None;
     }
     Some(b.finish().expect("audit records fit a batch"))
+}
+
+/// Events a node holds at most until its next write.
+pub(crate) const MAX_PENDING: usize = 10_000;
+
+/// Where a node's connections and main loop leave the events they see
+/// (ADR 0149): each is logged as a JSON line at once and held, folded,
+/// until the node's next write to the audit group. Nothing is kept while
+/// the cluster has no audit log in force.
+#[derive(Clone, Default)]
+pub(crate) struct Sink(std::sync::Arc<SinkInner>);
+
+#[derive(Default)]
+struct SinkInner {
+    node: std::sync::atomic::AtomicU64,
+    active: std::sync::atomic::AtomicBool,
+    pending: std::sync::Mutex<Option<Pending>>,
+}
+
+impl Sink {
+    /// The node the events are from.
+    pub(crate) fn set_node(&self, node: NodeId) {
+        self.0.node.store(node, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether events are kept: the node has an audit group and the
+    /// cluster runs at 0.4 or newer.
+    pub(crate) fn set_active(&self, on: bool) {
+        self.0.active.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether events are kept now.
+    pub(crate) fn active(&self) -> bool {
+        self.0.active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Logs `e` and holds it for the next write.
+    pub(crate) fn record(&self, mut e: Event) {
+        if !self.active() {
+            return;
+        }
+        e.node = self.0.node.load(std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(target: "lotse::audit", "{}", json_line(&e));
+        let mut p = self.0.pending.lock().expect("audit lock");
+        p.get_or_insert_with(|| Pending::new(MAX_PENDING)).push(e);
+    }
+
+    /// What waits, with a `Dropped` event if any were dropped.
+    pub(crate) fn take(&self, now_ms: u64) -> Vec<Event> {
+        let node = self.0.node.load(std::sync::atomic::Ordering::Relaxed);
+        match self.0.pending.lock().expect("audit lock").as_mut() {
+            Some(p) if !p.is_empty() => p.take(now_ms, node),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// An event of `kind` by `actor`, with the fields a node event leaves
+/// empty empty.
+pub(crate) fn node_event(kind: Kind, actor: Actor, time_ms: u64, peer: &str) -> Event {
+    Event {
+        time_ms,
+        node: 0,
+        kind,
+        actor,
+        tenant: String::new(),
+        action: String::new(),
+        resource: String::new(),
+        before: String::new(),
+        after: String::new(),
+        outcome: None,
+        peer: peer.to_string(),
+        count: 1,
+        meta_index: None,
+        node_seq: None,
+    }
+}
+
+/// The name of the mechanism code `m`, [`lotse_proto::session_mechanism`].
+pub(crate) fn mechanism_name(m: u8) -> Option<String> {
+    use lotse_proto::session_mechanism as s;
+    match m {
+        s::CERTIFICATE => Some("certificate"),
+        s::SCRAM_SHA_512 => Some("scram"),
+        s::OAUTHBEARER => Some("oauth"),
+        s::TOKEN => Some("token"),
+        _ => None,
+    }
+    .map(str::to_string)
+}
+
+/// The user name a SCRAM client-first message tries (`n,,n=alice,r=...`),
+/// for a refused sign-in's record; `=2C` and `=3D` stand for `,` and `=`.
+pub(crate) fn scram_name(first: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(first).ok()?;
+    let n = text.split(',').find_map(|part| part.strip_prefix("n="))?;
+    Some(n.replace("=2C", ",").replace("=3D", "="))
 }

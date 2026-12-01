@@ -348,7 +348,7 @@ impl AddressRate {
 }
 
 /// The host of `host:port`, `[v6]:port` included.
-fn host(peer: &str) -> &str {
+pub(crate) fn host(peer: &str) -> &str {
     peer.rsplit_once(':').map_or(peer, |(h, _)| h)
 }
 

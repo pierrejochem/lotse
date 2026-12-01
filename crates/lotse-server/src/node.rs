@@ -893,6 +893,8 @@ struct Shared {
     sized_at: Mutex<Option<u64>>,
     /// The metadata leader's copy into the audit log (ADR 0149).
     audit_pump: crate::audit::pump::PumpSlot,
+    /// This node's own events on their way to the audit log (ADR 0149).
+    audit_events: Arc<Mutex<NodeEvents>>,
     /// On the metadata leader: the metadata index through which each node
     /// that answered has removed the files of deleted resources (ADR 0100).
     removed_through: Mutex<BTreeMap<NodeId, Option<u64>>>,
@@ -1156,6 +1158,7 @@ async fn run<R: Runtime, S: StateMachine>(
     shared: Arc<Shared>,
 ) -> Result<(), Error> {
     let auth = Auth::new(rt.clone(), cfg.auth.clone());
+    auth.audit.set_node(cfg.id);
     let mut tasks = Vec::new();
     let jobs = Live::default();
     let mut links = Links { peers: BTreeMap::new() };
@@ -1177,6 +1180,74 @@ async fn run<R: Runtime, S: StateMachine>(
     }
     jobs.wait().await;
     result
+}
+
+/// A node's events on their way to the audit log.
+#[derive(Default)]
+struct NodeEvents {
+    /// A write is under way.
+    in_flight: bool,
+    /// Events numbered and sent, not yet taken: sent again first, with the
+    /// same numbers, so the audit leader drops what it holds already.
+    unsent: Vec<crate::audit::Event>,
+    /// The next event's number: from this run's start time, in ms, shifted
+    /// past any number an earlier run of the node could have used.
+    next_seq: u64,
+}
+
+/// Each round, one write at most of this node's sign-ins, refusals,
+/// revocations and denials to the audit leader, once the cluster runs at
+/// 0.4 (ADR 0149). A write that fails is sent again; meanwhile new events
+/// wait, folded, in the sink.
+fn audit_events<R: Runtime>(
+    rt: &R,
+    cfg: &NodeConfig,
+    state: &crate::metadata::MetadataState,
+    sink: &crate::audit::Sink,
+    client: &Arc<lotse_client::Client<R>>,
+    shared: &Arc<Shared>,
+    jobs: &Live,
+) {
+    let on = cfg.audit.group.is_some() && state.writes(crate::version::AUDIT_SINCE);
+    sink.set_active(on);
+    if !on {
+        return;
+    }
+    let slot = shared.audit_events.clone();
+    let now_ms = rt.unix_time().as_millis() as u64;
+    let events = {
+        let mut s = slot.lock().expect("events lock");
+        if s.in_flight {
+            return;
+        }
+        if s.unsent.is_empty() {
+            let mut fresh = sink.take(now_ms);
+            if fresh.is_empty() {
+                return;
+            }
+            if s.next_seq == 0 {
+                s.next_seq = now_ms << 20;
+            }
+            for e in &mut fresh {
+                e.node_seq = Some(s.next_seq);
+                s.next_seq += 1;
+            }
+            s.unsent = fresh;
+        }
+        s.in_flight = true;
+        s.unsent.clone()
+    };
+    let client = client.clone();
+    let stop = shared.stop.clone();
+    jobs.spawn(rt, async move {
+        let bytes = events.iter().map(crate::audit::encode_event).collect();
+        let sent = matches!(race(client.append_audit(bytes), &[&stop]).await, Some(Ok(())));
+        let mut s = slot.lock().expect("events lock");
+        s.in_flight = false;
+        if sent {
+            s.unsent.clear();
+        }
+    });
 }
 
 /// The metadata leader copies what applied since the last copy into the
@@ -1463,6 +1534,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
     // five election timeouts when those are longer.
     let retry_for = (cfg.tick * 100).max(election * 5);
     let mut clients = Clients::default();
+    clients.audit_sink = auth.audit.clone();
     clients.random = Some(Box::new({
         let rt = rt.clone();
         move || rt.next_u64()
@@ -1928,6 +2000,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             }
         }
         audit_pump(rt, cfg, groups, &marker_client, shared, jobs).await?;
+        audit_events(rt, cfg, &known.state, &auth.audit, &marker_client, shared, jobs);
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;
             membership_pass(rt, cfg, groups, &known, &configured_voters, &mut moves, &marker_client, shared, jobs);
