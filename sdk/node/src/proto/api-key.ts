@@ -83,6 +83,8 @@ export const ApiKey = {
   ALTER_CONNECTION_LIMIT: 72,
   /** The rates and connection limits the asker may see, from any node (ADR 0148). */
   DESCRIBE_LIMITS: 73,
+  /** Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149). */
+  DESCRIBE_AUDIT: 74,
   WRITE_TXN_MARKERS: 1000,
 } as const;
 
@@ -154,6 +156,7 @@ export const IMPLEMENTED_KEYS: readonly number[] = [
   ApiKey.ALTER_RATE,
   ApiKey.ALTER_CONNECTION_LIMIT,
   ApiKey.DESCRIBE_LIMITS,
+  ApiKey.DESCRIBE_AUDIT,
   ApiKey.PUBLISH,
 ];
 

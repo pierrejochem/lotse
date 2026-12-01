@@ -352,6 +352,27 @@ export interface DescribeLimitsRequest {
   /** Only this tenant's rates, or `null` for every tenant the asker may see. */
   readonly tenant: string | null;
 }
+/**
+ * `DescribeAudit` (key 74): audit events from `from` on, at most `limit` (and at most 1,000 or 1 MiB), those that match
+ * every filter given (ADR 0149).
+ */
+export interface DescribeAuditRequest {
+  readonly type: "DescribeAudit";
+  /** The offset to start at; `null` for the log's start. */
+  readonly from: bigint | null;
+  /** Records at most; 0 for the node's most. */
+  readonly limit: number;
+  /** Only events of this tenant. */
+  readonly tenant: string | null;
+  /** Only events of this principal (`user:alice`, `node:3`). */
+  readonly principal: string | null;
+  /** Only events of this kind (`change`, `sign_in`, `sign_in_refused`, `denied`, `revoked`, `dropped`). */
+  readonly kind: string | null;
+  /** Only events at or after this time, ms since the Unix epoch. */
+  readonly sinceMs: bigint | null;
+  /** Only events before this time, ms since the Unix epoch. */
+  readonly untilMs: bigint | null;
+}
 /** `DescribeQuotas` (key 70): the storage limits and usage the asker may see (ADR 0147). */
 export interface DescribeQuotasRequest {
   readonly type: "DescribeQuotas";
@@ -505,6 +526,7 @@ export type Request =
   | AlterRateRequest
   | AlterConnectionLimitRequest
   | DescribeLimitsRequest
+  | DescribeAuditRequest
   | RenewCertificateRequest
   | RecordCertificatesRequest
   | RequestCertificateRequest
@@ -571,6 +593,7 @@ const KEYS: { readonly [T in Request["type"]]: number } = {
   AlterRate: ApiKey.ALTER_RATE,
   AlterConnectionLimit: ApiKey.ALTER_CONNECTION_LIMIT,
   DescribeLimits: ApiKey.DESCRIBE_LIMITS,
+  DescribeAudit: ApiKey.DESCRIBE_AUDIT,
   RenewCertificate: ApiKey.RENEW_CERTIFICATE,
   RecordCertificates: ApiKey.RECORD_CERTIFICATES,
   RequestCertificate: ApiKey.REQUEST_CERTIFICATE,
@@ -901,6 +924,13 @@ export function writeRequest(w: Writer, req: Request): void {
       return;
     case "DescribeLimits":
       w.optString(req.tenant).noTags();
+      return;
+    case "DescribeAudit":
+      putOptU64(w, req.from);
+      w.u32(req.limit).optString(req.tenant).optString(req.principal).optString(req.kind);
+      putOptU64(w, req.sinceMs);
+      putOptU64(w, req.untilMs);
+      w.noTags();
       return;
     case "RevokeCertificate":
       w.bytes(req.issuer).bytes(req.serial).u64(req.notAfterMs).string(req.reason).noTags();
@@ -1356,6 +1386,26 @@ export function readRequest(apiKey: number, r: Reader): Request {
     }
     case ApiKey.DESCRIBE_LIMITS: {
       const x: DescribeLimitsRequest = { type: "DescribeLimits", tenant: r.optString() };
+      r.tags();
+      return x;
+    }
+    case ApiKey.DESCRIBE_AUDIT: {
+      const from = getOptU64(r);
+      const limit = r.u32();
+      const tenant = r.optString();
+      const principal = r.optString();
+      const kind = r.optString();
+      const sinceMs = getOptU64(r);
+      const x: DescribeAuditRequest = {
+        type: "DescribeAudit",
+        from,
+        limit,
+        tenant,
+        principal,
+        kind,
+        sinceMs,
+        untilMs: getOptU64(r),
+      };
       r.tags();
       return x;
     }

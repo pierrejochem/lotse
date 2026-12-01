@@ -38,6 +38,7 @@ import type {
   DescribeSessionsResponse,
   DescribeQuotasResponse,
   DescribeLimitsResponse,
+  DescribeAuditResponse,
   DescribeUpgradeResponse,
   Response,
   WhoAmIResponse,
@@ -47,6 +48,7 @@ import { RecordFormatError } from "../record/errors.js";
 import type { BatchRecord, Header } from "../record/types.js";
 import { compareU64, U32_MAX, u64ToString } from "../record/unsigned.js";
 import { Attempt, CallFailure } from "./attempt.js";
+import { type AuditQuery, type AuditVerified, checkAuditChain } from "./audit.js";
 import { CreatedToken } from "./created-token.js";
 import { Indexes, leaderHintOf, refused, zoneNode } from "./zone.js";
 import { type ClientConfig, type ClientOptions, resolveClientOptions } from "./config.js";
@@ -233,6 +235,8 @@ export class LotseClient {
   private readonly partitionLocks = new Map<string, Mutex>();
 
   private metadataLeader: number | null = null;
+  /** The audit group's leader, as last heard (ADR 0149). */
+  private auditLeader: number | null = null;
   private adminTurn = 0;
   private fatal: ClientError | null = null;
   private readonly seen = new WeakSet<Connection>();
@@ -1375,7 +1379,16 @@ export class LotseClient {
    * header's `read_at_least`; empty, no tag.
    */
   private async callAdmin(req: Request, readAtLeast: readonly GroupIndex[] = []): Promise<Response> {
-    const leader = this.metadataLeader;
+    return this.callLeader("metadata", req, readAtLeast);
+  }
+
+  /** Sends a request to the leader of the metadata or the audit group, or any broker if it is not known. */
+  private async callLeader(
+    slot: "metadata" | "audit",
+    req: Request,
+    readAtLeast: readonly GroupIndex[] = [],
+  ): Promise<Response> {
+    const leader = slot === "metadata" ? this.metadataLeader : this.auditLeader;
     // A leader whose address this client has not seen (a node added since it last asked): learn the cluster's nodes
     // first, or it keeps asking the others. If the broker that answers does not know it either (one that lags), ask the
     // others for its address.
@@ -1409,7 +1422,11 @@ export class LotseClient {
       if (e.kind === "DENIED" || e.kind === "REFUSED") {
         throw e.toAttempt();
       }
-      this.metadataLeader = null;
+      if (slot === "metadata") {
+        this.metadataLeader = null;
+      } else {
+        this.auditLeader = null;
+      }
       // The request may have arrived: a retry finds what it did.
       throw Attempt.retryMaybeDone(e.describe());
     }
@@ -2297,6 +2314,63 @@ export class LotseClient {
   async alterConnectionLimit(subject: SubjectRef | null, max: number | null, options: CallOptions = {}): Promise<void> {
     this.checkOpen();
     return this.adminChange({ type: "AlterConnectionLimit", subject, max }, options.signal);
+  }
+
+  /**
+   * Audit events (ADR 0149) from `query.from` on, those that match its filters and that the caller may see: every event
+   * for a cluster admin or auditor, a tenant's events for an admin of that whole tenant. The answer's `next` says where
+   * to go on from, also when nothing matched. Read on the audit group's leader.
+   */
+  async describeAudit(query: AuditQuery = {}, options: CallOptions = {}): Promise<DescribeAuditResponse> {
+    this.checkOpen();
+    const req: Request = {
+      type: "DescribeAudit",
+      from: query.from ?? null,
+      limit: query.limit ?? 0,
+      tenant: query.tenant ?? null,
+      principal: query.principal ?? null,
+      kind: query.kind ?? null,
+      sinceMs: query.sinceMs ?? null,
+      untilMs: query.untilMs ?? null,
+    };
+    return this.retrying(
+      async () => {
+        const r = await this.callLeader("audit", req);
+        if (r.type !== "DescribeAudit") {
+          throw Attempt.retry(`unexpected response ${r.type}`);
+        }
+        if (r.error === ErrorCode.NONE) {
+          return r;
+        }
+        if (isRetriable(r.error)) {
+          this.auditLeader = r.leaderHint === null ? null : r.leaderHint.leader;
+          throw Attempt.retry(describeError(r.error));
+        }
+        throw Attempt.fail(new BrokerResponseError(r.error, null));
+      },
+      options.signal,
+    );
+  }
+
+  /**
+   * Checks the audit log's chain from `from` (its start if `null`): every record must name the hash of the one before
+   * (ADR 0149). Needs a principal that sees every event, a cluster admin or auditor; the first record's `prevHash` is
+   * the anchor the check starts from.
+   */
+  async verifyAudit(from: bigint | null = null, options: CallOptions = {}): Promise<AuditVerified> {
+    const out: AuditVerified = { checked: 0, anchor: new Uint8Array(0), brokenAt: null };
+    const last: { hash: Uint8Array | null } = { hash: null };
+    let at = from;
+    for (;;) {
+      const page = await this.describeAudit({ from: at }, options);
+      if (!checkAuditChain(page.records, last, out)) {
+        return out;
+      }
+      if (page.records.length === 0 || page.next === at) {
+        return out;
+      }
+      at = page.next;
+    }
   }
 
   /**

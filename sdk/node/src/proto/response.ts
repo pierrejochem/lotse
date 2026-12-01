@@ -238,6 +238,16 @@ export interface DescribeLimitsResponse {
   readonly rates: readonly m.RateEntry[];
   readonly connectionLimits: readonly m.ConnectionLimitEntry[];
 }
+/** `DescribeAudit` (key 74): audit events and where to go on from, from the audit group's leader (ADR 0149). */
+export interface DescribeAuditResponse {
+  readonly type: "DescribeAudit";
+  readonly error: ErrorCodeValue;
+  /** The audit group's leader, with `NOT_LEADER`. */
+  readonly leaderHint: m.LeaderHint | null;
+  readonly records: readonly m.AuditRecord[];
+  /** The offset to go on from: past what was read, matching or not. */
+  readonly next: bigint;
+}
 /** `DescribeQuotas` (key 70): storage limits and usage, from the metadata leader (ADR 0147). */
 export interface DescribeQuotasResponse {
   readonly type: "DescribeQuotas";
@@ -345,6 +355,7 @@ export type Response =
   | DescribeTokensResponse
   | DescribeQuotasResponse
   | DescribeLimitsResponse
+  | DescribeAuditResponse
   | RenewCertificateResponse
   | DescribeCertificateRequestsResponse
   | DescribeTenantsResponse
@@ -660,6 +671,20 @@ export function writeResponse(w: Writer, res: Response): void {
         m.putOptSubject(w1, e.subject);
         w1.u32(e.max).noTags();
       });
+      m.putHint(w, res.leaderHint);
+      return;
+    case "DescribeAudit":
+      w.u16(res.error);
+      w.array(res.records, (w1, e) => {
+        w1.u64(e.offset).u64(e.timeMs).u64(e.node).string(e.kind).string(e.principal);
+        w1.optString(e.mechanism).optString(e.group);
+        w1.string(e.tenant).string(e.action).string(e.resource).string(e.before).string(e.after);
+        w1.u8(e.outcome === null ? 0 : 1).u16(e.outcome ?? 0);
+        w1.string(e.peer).u32(e.count);
+        putOptU64(w1, e.metaIndex);
+        w1.bytes(e.prevHash).bytes(e.hash).noTags();
+      });
+      w.u64(res.next);
       m.putHint(w, res.leaderHint);
       return;
     case "DescribeTokens":
@@ -1086,6 +1111,54 @@ export function readResponse(apiKey: number, r: Reader): Response {
         return e;
       });
       return { type: "DescribeLimits", error, leaderHint: m.getHint(r), rates, connectionLimits };
+    }
+    case ApiKey.DESCRIBE_AUDIT: {
+      const error = r.u16();
+      // Three u64, nine strings, two absent strings, the outcome, the count, an absent index, two byte strings, no tags.
+      const records = r.array(8 * 3 + 2 * 9 + 2 + 3 + 2 + 4 + 1 + 8 + 1, (r1) => {
+        const offset = r1.u64();
+        const timeMs = r1.u64();
+        const node = r1.u64();
+        const kind = r1.string();
+        const principal = r1.string();
+        const mechanism = r1.optString();
+        const group = r1.optString();
+        const tenant = r1.string();
+        const action = r1.string();
+        const resource = r1.string();
+        const before = r1.string();
+        const after = r1.string();
+        const some = r1.u8() !== 0;
+        const code = r1.u16();
+        const peer = r1.string();
+        const count = r1.u32();
+        const metaIndex = getOptU64(r1);
+        const prevHash = r1.bytes();
+        const e: m.AuditRecord = {
+          offset,
+          timeMs,
+          node,
+          kind,
+          principal,
+          mechanism,
+          group,
+          tenant,
+          action,
+          resource,
+          before,
+          after,
+          outcome: some ? code : null,
+          peer,
+          count,
+          metaIndex,
+          prevHash,
+          hash: r1.bytes(),
+        };
+        r1.tags();
+        return e;
+      });
+      const next = r.u64();
+      return { type: "DescribeAudit", error, leaderHint: m.getHint(r), records, next };
     }
     case ApiKey.DESCRIBE_QUOTAS: {
       const error = r.u16();
