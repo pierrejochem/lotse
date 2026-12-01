@@ -1535,4 +1535,126 @@ public abstract record Response
             return new DescribeQuotas(error, GetHint(r), countedAtMs, quotas);
         }
     }
+
+    /// <summary>
+    /// <c>DescribeLimits</c> (73): byte rates and connection limits, as the answering node applied them (ADR 0148).
+    /// The leader hint is the structure's block of tagged fields, after the limits.
+    /// </summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="LeaderHint">Where to ask instead, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Rates">The byte rates.</param>
+    /// <param name="ConnectionLimits">The open-connection limits.</param>
+    public sealed record DescribeLimits(
+        ErrorCode Error, LeaderHint? LeaderHint, IReadOnlyList<RateEntry> Rates, IReadOnlyList<ConnectionLimitEntry> ConnectionLimits)
+        : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code);
+            w.Array(Rates, (w1, e) =>
+            {
+                w1.String(e.Tenant);
+                PutOptSubject(w1, e.Subject);
+                PutOptU64(w1, e.InBps);
+                PutOptU64(w1, e.OutBps);
+                w1.Bool(e.SetByClusterAdmin).NoTags();
+            });
+            w.Array(ConnectionLimits, (w1, e) =>
+            {
+                PutOptSubject(w1, e.Subject);
+                w1.U32(e.Max).NoTags();
+            });
+            PutHint(w, LeaderHint);
+        }
+
+        internal static DescribeLimits Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            // tenant, subject, in?, out?, flag, no tags
+            List<RateEntry> rates = r.Array(2 + 1 + 1 + 1 + 1 + 1, r1 =>
+            {
+                string tenant = r1.String();
+                SubjectRef? subject = GetOptSubject(r1);
+                ulong? inBps = GetOptU64(r1);
+                ulong? outBps = GetOptU64(r1);
+                var e = new RateEntry(tenant, subject, inBps, outBps, r1.Bool());
+                r1.Tags();
+                return e;
+            });
+            // subject, max, no tags
+            List<ConnectionLimitEntry> limits = r.Array(1 + 4 + 1, r1 =>
+            {
+                SubjectRef? subject = GetOptSubject(r1);
+                var e = new ConnectionLimitEntry(subject, r1.U32());
+                r1.Tags();
+                return e;
+            });
+            return new DescribeLimits(error, GetHint(r), rates, limits);
+        }
+    }
+
+    /// <summary>
+    /// <c>DescribeAudit</c> (74): audit events and where to go on from, from the audit group's leader (ADR 0149). The
+    /// leader hint is the structure's block of tagged fields, after <c>Next</c>.
+    /// </summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="LeaderHint">The audit group's leader, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Records">The matching events.</param>
+    /// <param name="Next">The offset to go on from: past what was read, matching or not.</param>
+    public sealed record DescribeAudit(ErrorCode Error, LeaderHint? LeaderHint, IReadOnlyList<AuditRecord> Records, ulong Next)
+        : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code);
+            w.Array(Records, (w1, e) =>
+            {
+                w1.U64(e.Offset).U64(e.TimeMs).U64(e.Node).String(e.Kind).String(e.Principal);
+                w1.OptString(e.Mechanism).OptString(e.Group);
+                w1.String(e.Tenant).String(e.Action).String(e.Resource).String(e.Before).String(e.After);
+                w1.Bool(e.Outcome is not null).U16(e.Outcome.GetValueOrDefault());
+                w1.String(e.Peer).U32(e.Count);
+                PutOptU64(w1, e.MetaIndex);
+                w1.Bytes(e.PrevHash).Bytes(e.Hash).NoTags();
+            });
+            w.U64(Next);
+            PutHint(w, LeaderHint);
+        }
+
+        internal static DescribeAudit Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            // Three u64, nine strings, two absent strings, the outcome, the count, an absent index, two byte strings,
+            // no tags.
+            List<AuditRecord> records = r.Array(8 * 3 + 2 * 9 + 2 + 3 + 2 + 4 + 1 + 8 + 1, r1 =>
+            {
+                ulong offset = r1.U64();
+                ulong timeMs = r1.U64();
+                ulong node = r1.U64();
+                string kind = r1.String();
+                string principal = r1.String();
+                string? mechanism = r1.OptString();
+                string? group = r1.OptString();
+                string tenant = r1.String();
+                string action = r1.String();
+                string resource = r1.String();
+                string before = r1.String();
+                string after = r1.String();
+                bool some = r1.Bool();
+                ushort code = r1.U16();
+                string peer = r1.String();
+                uint count = r1.U32();
+                ulong? metaIndex = GetOptU64(r1);
+                ByteString prevHash = r1.Bytes();
+                var e = new AuditRecord(offset, timeMs, node, kind, principal, mechanism, group, tenant, action,
+                    resource, before, after, some ? code : (ushort?)null, peer, count, metaIndex, prevHash, r1.Bytes());
+                r1.Tags();
+                return e;
+            });
+            ulong next = r.U64();
+            return new DescribeAudit(error, GetHint(r), records, next);
+        }
+    }
 }

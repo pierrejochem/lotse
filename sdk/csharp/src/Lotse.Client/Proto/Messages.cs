@@ -171,6 +171,9 @@ public static class Messages
 
         /// <summary>Seeing everything, everywhere, and nothing else.</summary>
         public const byte ClusterViewer = 5;
+
+        /// <summary>Reading the audit log, users, bindings and certificates, and what a cluster viewer sees (ADR 0149).</summary>
+        public const byte ClusterAuditor = 6;
     }
 
     /// <summary>Kinds of principals in a <see cref="Response.WhoAmI"/>.</summary>
@@ -884,6 +887,93 @@ public static class Messages
     /// <param name="Full">The limit is full: new data under it is refused.</param>
     /// <param name="UsedBytes">Bytes used at the last count, every replica counted; <c>null</c> before the first count.</param>
     public sealed record QuotaEntry(string Tenant, string Prefix, ulong? Bytes, bool SetByClusterAdmin, bool Full, ulong? UsedBytes);
+
+    /// <summary>A user or an identity provider group a byte rate or connection limit names (ADR 0148).</summary>
+    /// <param name="Group">An identity provider group rather than a user.</param>
+    /// <param name="Name">The user's or group's name.</param>
+    public sealed record SubjectRef(bool Group, string Name);
+
+    internal static void PutOptSubject(Writer w, SubjectRef? s)
+    {
+        w.Bool(s is not null);
+        if (s is not null)
+        {
+            w.Bool(s.Group).String(s.Name);
+        }
+    }
+
+    internal static SubjectRef? GetOptSubject(Reader r)
+    {
+        if (!r.Bool())
+        {
+            return null;
+        }
+        bool group = r.Bool();
+        return new SubjectRef(group, r.String());
+    }
+
+    internal static void PutOptU64(Writer w, ulong? v)
+    {
+        w.Bool(v.HasValue);
+        if (v.HasValue)
+        {
+            w.U64(v.Value);
+        }
+    }
+
+    internal static ulong? GetOptU64(Reader r) => r.Bool() ? r.U64() : null;
+
+    /// <summary>One byte rate in <see cref="Response.DescribeLimits"/> (ADR 0148).</summary>
+    /// <param name="Tenant">The tenant.</param>
+    /// <param name="Subject">The user or group in it; <c>null</c> for the tenant's own rate.</param>
+    /// <param name="InBps">Bytes per second in, on each node; <c>null</c> for no limit that way.</param>
+    /// <param name="OutBps">Bytes per second out, on each node; <c>null</c> for no limit that way.</param>
+    /// <param name="SetByClusterAdmin">A cluster admin set it, so only a cluster admin changes it.</param>
+    public sealed record RateEntry(string Tenant, SubjectRef? Subject, ulong? InBps, ulong? OutBps, bool SetByClusterAdmin);
+
+    /// <summary>One open-connection limit in <see cref="Response.DescribeLimits"/> (ADR 0148).</summary>
+    /// <param name="Subject">The user or group; <c>null</c> for the default of every principal.</param>
+    /// <param name="Max">Connections it may hold open on one node.</param>
+    public sealed record ConnectionLimitEntry(SubjectRef? Subject, uint Max);
+
+    /// <summary>One audit event in <see cref="Response.DescribeAudit"/> (ADR 0149).</summary>
+    /// <param name="Offset">Its offset in the audit log.</param>
+    /// <param name="TimeMs">When, ms since the Unix epoch, by the clock of the node that saw it.</param>
+    /// <param name="Node">The node that saw it.</param>
+    /// <param name="Kind"><c>change</c>, <c>sign_in</c>, <c>sign_in_refused</c>, <c>denied</c>, <c>revoked</c> or <c>dropped</c>.</param>
+    /// <param name="Principal">Who: <c>user:alice</c>, <c>node:3</c>, <c>anonymous</c>.</param>
+    /// <param name="Mechanism">How they signed in, or <c>null</c>.</param>
+    /// <param name="Group">The identity provider group whose binding let them act, or <c>null</c>.</param>
+    /// <param name="Tenant">The tenant it concerns; empty for cluster-wide events.</param>
+    /// <param name="Action">A change's or denied request's name.</param>
+    /// <param name="Resource">The name it concerns.</param>
+    /// <param name="Before">For a change, what it touched as it was, JSON; empty for a create.</param>
+    /// <param name="After">For a change, what it touched after, JSON.</param>
+    /// <param name="Outcome">For refusals and denials, the error code, or <c>null</c>.</param>
+    /// <param name="Peer">The client's address.</param>
+    /// <param name="Count">How many identical events of one round it stands for.</param>
+    /// <param name="MetaIndex">For a change, its index in the metadata log, or <c>null</c>.</param>
+    /// <param name="PrevHash">SHA-256 of the record before.</param>
+    /// <param name="Hash">SHA-256 of this record.</param>
+    public sealed record AuditRecord(
+        ulong Offset,
+        ulong TimeMs,
+        ulong Node,
+        string Kind,
+        string Principal,
+        string? Mechanism,
+        string? Group,
+        string Tenant,
+        string Action,
+        string Resource,
+        string Before,
+        string After,
+        ushort? Outcome,
+        string Peer,
+        uint Count,
+        ulong? MetaIndex,
+        ByteString PrevHash,
+        ByteString Hash);
 
     /// <summary>One client certificate in the cluster's inventory.</summary>
     /// <param name="Issuer">SHA-256 of the issuer's DER name and authority key identifier (ADR 0096) (32 bytes).</param>

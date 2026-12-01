@@ -25,6 +25,8 @@ export const Role = {
   CONSUMER: 3,
   VIEWER: 4,
   CLUSTER_VIEWER: 5,
+  /** Reads the audit log, users, bindings and certificates, and what a cluster viewer sees; from cluster version 0.4 (ADR 0149). */
+  CLUSTER_AUDITOR: 6,
 } as const;
 export const PrincipalKind = { ANONYMOUS: 0, NODE: 1, USER: 2 } as const;
 export const NodeState = { ACTIVE: 0, DRAINING: 1 } as const;
@@ -794,4 +796,88 @@ export interface GroupMetrics {
   readonly epoch: number;
   readonly members: readonly GroupMemberMetrics[];
   readonly offsets: readonly CommittedOffset[];
+}
+
+/** A user or an identity provider group a limit applies to (ADR 0148). */
+export interface SubjectRef {
+  /** An IdP group rather than a user. */
+  readonly group: boolean;
+  readonly name: string;
+}
+
+export function putOptSubject(w: Writer, s: SubjectRef | null): void {
+  if (s === null) {
+    w.u8(0);
+  } else {
+    w.u8(1).u8(s.group ? 1 : 0).string(s.name);
+  }
+}
+
+export function getOptSubject(r: Reader): SubjectRef | null {
+  if (r.u8() === 0) {
+    return null;
+  }
+  const group = r.u8() !== 0;
+  return { group, name: r.string() };
+}
+
+/** One byte rate in `DescribeLimits` (ADR 0148). */
+export interface RateEntry {
+  readonly tenant: string;
+  /** The user or group; `null` for the tenant's own rate. */
+  readonly subject: SubjectRef | null;
+  /** Produced and published bytes per second, or `null` for no limit. */
+  readonly inBps: bigint | null;
+  /** Fetched and delivered bytes per second, or `null` for no limit. */
+  readonly outBps: bigint | null;
+  /** A cluster admin set it, so only a cluster admin changes it. */
+  readonly setByClusterAdmin: boolean;
+}
+
+/** One audit event in `DescribeAudit` (ADR 0149). */
+export interface AuditRecord {
+  /** Its offset in the audit log. */
+  readonly offset: bigint;
+  /** When, ms since the Unix epoch, by the clock of the node that saw it. */
+  readonly timeMs: bigint;
+  /** The node that saw it. */
+  readonly node: bigint;
+  /** `change`, `sign_in`, `sign_in_refused`, `denied`, `revoked` or `dropped`. */
+  readonly kind: string;
+  /** Who: `user:alice`, `node:3`, `anonymous`. */
+  readonly principal: string;
+  /** How they signed in, if known. */
+  readonly mechanism: string | null;
+  /** The identity provider group whose binding let them act, if any. */
+  readonly group: string | null;
+  /** The tenant it concerns; empty for cluster-wide events. */
+  readonly tenant: string;
+  /** A change's or denied request's name. */
+  readonly action: string;
+  /** The name it concerns. */
+  readonly resource: string;
+  /** For a change, what it touched as it was, JSON; empty for a create. */
+  readonly before: string;
+  /** For a change, what it touched after, JSON. */
+  readonly after: string;
+  /** For refusals and denials, the error code. */
+  readonly outcome: number | null;
+  /** The client's address. */
+  readonly peer: string;
+  /** How many identical events of one round it stands for. */
+  readonly count: number;
+  /** For a change, its index in the metadata log. */
+  readonly metaIndex: bigint | null;
+  /** SHA-256 of the record before. */
+  readonly prevHash: Uint8Array;
+  /** SHA-256 of this record. */
+  readonly hash: Uint8Array;
+}
+
+/** One open-connection limit in `DescribeLimits` (ADR 0148). */
+export interface ConnectionLimitEntry {
+  /** The user or group; `null` for the default. */
+  readonly subject: SubjectRef | null;
+  /** Open connections on one node. */
+  readonly max: number;
 }

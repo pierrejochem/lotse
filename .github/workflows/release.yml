@@ -167,6 +167,35 @@ jobs:
         env:
           LOTSE_SIM_SEEDS: "5000"
 
+  # The throttling simulation (ADR 0148): a tenant over its byte rate and
+  # another without one while nodes crash, and the slowed tenant's queue
+  # drained.
+  audit-simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - run: cargo test -p lotse-server --release --test audit
+        env:
+          LOTSE_SIM_SEEDS: "5000"
+
+  throttle-simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - run: cargo test -p lotse-server --release --test throttling
+        env:
+          LOTSE_SIM_SEEDS: "5000"
+
   # The retention simulation (ADR 0046): short limits and small segments
   # under faults.
   retention-simulation:
@@ -231,6 +260,8 @@ jobs:
       - metadata-simulation
       - access-simulation
       - quota-simulation
+      - throttle-simulation
+      - audit-simulation
       - retention-simulation
       - compaction-simulation
       - membership-simulation
@@ -264,6 +295,8 @@ jobs:
       - metadata-simulation
       - access-simulation
       - quota-simulation
+      - throttle-simulation
+      - audit-simulation
       - retention-simulation
       - compaction-simulation
       - membership-simulation

@@ -54,7 +54,7 @@ The record browser reads the records of a stream partition without joining a con
 
 ## Tenants
 
-The tenant page lists tenants and the role bindings that apply to them: who holds which of the six roles, on which name prefix.
+The tenant page lists tenants and the role bindings that apply to them: who holds which of the seven roles, on which name prefix.
 
 ![Tenants](../images/tenants.png)
 
@@ -91,6 +91,10 @@ A token acts as its owner with the roles bound to the owner's own name. Your ide
 You need not be a cluster admin to ask for a certificate in your own name. The tab then lists only your requests, and the dialog fills in your name. Asking again replaces your request that is still waiting, and the key file of the old one will not fit a certificate signed from then on. If no role is bound to your name itself, the page says so: a certificate signs in without your identity provider's groups, so ask a cluster admin to bind a role to your name. Cluster admins see every request, and the tab shows how many wait for the CA holder ([ADR 0119](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0119-users-request-certificates-in-their-own-name.md)).
 
 ![Request a certificate](../images/request-certificate.png)
+
+## Audit log
+
+The *Audit log* page lists who changed what in the cluster, who signed in and who was refused, oldest first ([ADR 0149](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0149-an-audit-log-in-a-replicated-hash-chained-group.md)). It appears in the sidebar for cluster admins, cluster auditors and admins of a whole tenant; a tenant's admin sees that tenant's events only. Filter by principal, tenant and kind; *Details* shows how the principal signed in, from where, and for a change what it touched before and after; *Show more* reads on. On *Tenants*, the selected tenant's events are listed below its panel. Nothing on the page changes the log; see [The audit log](../admin/audit.md).
 
 ## When something is missing
 

@@ -15,6 +15,6 @@ export {
   type TokenCredentials,
   tokenCredentials,
 } from "./credentials.js";
-export { AuthenticationError, ScramError, type ScramErrorKind } from "./errors.js";
+export { AuthenticationError, retriableSignIn, ScramError, type ScramErrorKind } from "./errors.js";
 export { MAX_ITERATIONS, MIN_ITERATIONS, ScramClient } from "./scram-client.js";
 export { SALT_BYTES, ScramCredential } from "./scram-credential.js";

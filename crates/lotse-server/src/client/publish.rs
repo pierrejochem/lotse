@@ -79,6 +79,9 @@ impl Clients {
         let refused = |error| PublishResult { error, routed: Vec::new() };
         let mut response = PublishResponse { throttle_ms: 0, entries: Vec::new() };
         let mut writes = Vec::new();
+        // Each message counts once per tenant it is routed into, not once
+        // per queue (ADR 0148): the client sent it once.
+        let mut charges: Vec<(String, u64)> = Vec::new();
         for (i, e) in req.entries.iter().enumerate() {
             // A transaction publishes by producing to each queue itself.
             if req.txn_id.is_some() {
@@ -107,6 +110,9 @@ impl Clients {
                 continue;
             }
             let mut result = PublishResult { error: ErrorCode::NONE, routed: Vec::new() };
+            let tenants: std::collections::BTreeSet<String> =
+                targets.iter().filter_map(|q| view.tenant_of(*q)).collect();
+            charges.extend(tenants.into_iter().map(|t| (t, e.batch.len() as u64)));
             for q in targets {
                 match view.queues.iter().find(|c| c.resource_id == q) {
                     Some(c) => writes.push((i, q, c.name.clone(), e.batch.clone())),
@@ -121,6 +127,9 @@ impl Clients {
             }
             response.entries.push(result);
         }
+        let now_ms = crate::throttle::millis(view.now);
+        response.throttle_ms = self.throttles.charge(now_ms, view.node.limits, who, &charges, crate::throttle::Dir::In);
+        outbox.pause(crate::throttle::Dir::In, view.now, response.throttle_ms);
         if writes.is_empty() {
             return outbox.push(id, &Response::Publish(response));
         }
