@@ -2,7 +2,7 @@
 ADDR ?= 127.0.0.1:8080
 
 .DEFAULT_GOAL := help
-.PHONY: help dev stop build web test lint fmt check clean release release-tools release-verify sdk-test sdk-csharp-test sdk-node-test sdk-vectors sdk-vectors-check
+.PHONY: help dev stop build web test lint fmt check clean release release-tools release-verify sdk-test sdk-csharp-test sdk-node-test sdk-vectors sdk-vectors-check kafka-messages
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-18s %s\n", $$1, $$2}'
@@ -70,6 +70,9 @@ sdk-csharp-test: ## Test the C# SDK, with and without the codecs (needs the .NET
 
 sdk-node-test: ## Test the Node.js SDK (needs Node.js 20+)
 	cd sdk/node && npm ci && npm test
+
+kafka-messages: ## Regenerate crates/lotse-kafka/src/messages from Kafka's message definitions in crates/lotse-kafka/schema
+	cargo run -q -p lotse-kafka-gen
 
 clean: ## Remove build output of the web app and cargo
 	rm -rf console/web/dist

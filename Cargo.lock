@@ -1168,6 +1168,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lotse-kafka"
+version = "0.5.0"
+dependencies = [
+ "bytes",
+ "thiserror",
+]
+
+[[package]]
+name = "lotse-kafka-gen"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "lotse-log"
 version = "0.5.0"
 dependencies = [

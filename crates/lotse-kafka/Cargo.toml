@@ -1,0 +1,15 @@
+[package]
+name = "lotse-kafka"
+description = "Kafka's wire format: primitives and the request and response types generated from Kafka 4.4.0's message definitions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -30,6 +30,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The checked-in Kafka message codecs must be what the generator writes from the vendored schema.
+      - run: |
+          cargo run -q -p lotse-kafka-gen
+          git diff --exit-code crates/lotse-kafka/src/messages
+          test -z "$(git status --porcelain crates/lotse-kafka/src/messages)"
 
   console-web:
     runs-on: ubuntu-latest
