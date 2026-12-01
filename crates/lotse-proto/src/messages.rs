@@ -3467,6 +3467,9 @@ pub mod role {
     pub const VIEWER: u8 = 4;
     /// Seeing everything, everywhere, and nothing else.
     pub const CLUSTER_VIEWER: u8 = 5;
+    /// Seeing everything, the cluster's users, bindings, certificates and
+    /// audit log, and changing nothing (ADR 0149).
+    pub const CLUSTER_AUDITOR: u8 = 6;
 }
 
 /// A role granted to a user or group, in a tenant, for the resources whose
@@ -3850,6 +3853,195 @@ impl ReportDiskRequest {
         let req = ReportDiskRequest { node_id: r.u32()?, low: r.u8()? != 0 };
         r.tags()?;
         Ok(req)
+    }
+}
+
+/// Internal, from a node to the audit group's leader: audit events, each
+/// in the audit log's own encoding, unchained (ADR 0149). Answered with
+/// [`AdminResponse`] once they are applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendAuditRequest {
+    /// The events.
+    pub events: Vec<Bytes>,
+}
+
+impl AppendAuditRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.events, |w, e| w.bytes(e));
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let events = r.array(4, |r| r.bytes())?;
+        let req = AppendAuditRequest { events };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// Audit events (ADR 0149): from `from` on, at most `limit` (and at most
+/// 1,000 or 1 MiB), those that match every filter given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeAuditRequest {
+    /// The offset to start at; absent for the log's start.
+    pub from: Option<u64>,
+    /// Records at most; 0 for the node's most.
+    pub limit: u32,
+    /// Only events of this tenant.
+    pub tenant: Option<String>,
+    /// Only events of this principal (`user:alice`, `node:3`).
+    pub principal: Option<String>,
+    /// Only events of this kind (`change`, `sign_in`, `sign_in_refused`,
+    /// `denied`, `revoked`, `dropped`).
+    pub kind: Option<String>,
+    /// Only events at or after this ms since the Unix epoch.
+    pub since_ms: Option<u64>,
+    /// Only events before this ms since the Unix epoch.
+    pub until_ms: Option<u64>,
+}
+
+impl DescribeAuditRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        put_opt_u64(w, self.from);
+        w.u32(self.limit);
+        w.opt_string(self.tenant.as_deref());
+        w.opt_string(self.principal.as_deref());
+        w.opt_string(self.kind.as_deref());
+        put_opt_u64(w, self.since_ms);
+        put_opt_u64(w, self.until_ms);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = DescribeAuditRequest {
+            from: get_opt_u64(r)?,
+            limit: r.u32()?,
+            tenant: r.opt_string()?,
+            principal: r.opt_string()?,
+            kind: r.opt_string()?,
+            since_ms: get_opt_u64(r)?,
+            until_ms: get_opt_u64(r)?,
+        };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// One audit event in [`DescribeAuditResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    /// Its offset in the audit log.
+    pub offset: u64,
+    /// When, ms since the Unix epoch, by the clock of the node that saw it.
+    pub time_ms: u64,
+    /// The node that saw it.
+    pub node: u64,
+    /// What happened.
+    pub kind: String,
+    /// Who: `user:alice`, `node:3`, `anonymous`.
+    pub principal: String,
+    /// How they signed in.
+    pub mechanism: Option<String>,
+    /// The identity provider group whose binding let them act.
+    pub group: Option<String>,
+    /// The tenant it concerns; empty for cluster-wide events.
+    pub tenant: String,
+    /// A change's or denied request's name.
+    pub action: String,
+    /// The name it concerns.
+    pub resource: String,
+    /// For a change, what it touched as it was, JSON.
+    pub before: String,
+    /// For a change, what it touched after, JSON.
+    pub after: String,
+    /// For refusals and denials, the error code.
+    pub outcome: Option<u16>,
+    /// The client's address.
+    pub peer: String,
+    /// How many identical events of one round it stands for.
+    pub count: u32,
+    /// For a change, its index in the metadata log.
+    pub meta_index: Option<u64>,
+    /// SHA-256 of the record before.
+    pub prev_hash: Bytes,
+    /// SHA-256 of this record.
+    pub hash: Bytes,
+}
+
+/// [`ApiKey::DESCRIBE_AUDIT`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeAuditResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// The audit group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// The matching events.
+    pub records: Vec<AuditRecord>,
+    /// Where to go on from: past what was read, matching or not.
+    pub next: u64,
+}
+
+impl DescribeAuditResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.array(&self.records, |w, e| {
+            w.u64(e.offset);
+            w.u64(e.time_ms);
+            w.u64(e.node);
+            for s in [&e.kind, &e.principal] {
+                w.string(s);
+            }
+            w.opt_string(e.mechanism.as_deref());
+            w.opt_string(e.group.as_deref());
+            for s in [&e.tenant, &e.action, &e.resource, &e.before, &e.after] {
+                w.string(s);
+            }
+            w.u8(u8::from(e.outcome.is_some()));
+            w.u16(e.outcome.unwrap_or(0));
+            w.string(&e.peer);
+            w.u32(e.count);
+            put_opt_u64(w, e.meta_index);
+            w.bytes(&e.prev_hash);
+            w.bytes(&e.hash);
+            w.no_tags();
+        });
+        w.u64(self.next);
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let error = ErrorCode(r.u16()?);
+        let records = r.array(8 * 3 + 2 * 9 + 2 + 3 + 2 + 4 + 1 + 8 + 1, |r| {
+            let (offset, time_ms, node) = (r.u64()?, r.u64()?, r.u64()?);
+            let (kind, principal) = (r.string()?, r.string()?);
+            let (mechanism, group) = (r.opt_string()?, r.opt_string()?);
+            let (tenant, action, resource, before, after) =
+                (r.string()?, r.string()?, r.string()?, r.string()?, r.string()?);
+            let some = r.u8()? != 0;
+            let code = r.u16()?;
+            let e = AuditRecord {
+                offset,
+                time_ms,
+                node,
+                kind,
+                principal,
+                mechanism,
+                group,
+                tenant,
+                action,
+                resource,
+                before,
+                after,
+                outcome: some.then_some(code),
+                peer: r.string()?,
+                count: r.u32()?,
+                meta_index: get_opt_u64(r)?,
+                prev_hash: r.bytes()?,
+                hash: r.bytes()?,
+            };
+            r.tags()?;
+            Ok(e)
+        })?;
+        let next = r.u64()?;
+        let leader_hint = get_hint(r)?;
+        Ok(DescribeAuditResponse { error, leader_hint, records, next })
     }
 }
 
@@ -5098,6 +5290,201 @@ impl DescribeQuotasResponse {
             Ok(q)
         })?;
         Ok(DescribeQuotasResponse { error, leader_hint: get_hint(r)?, counted_at_ms, quotas })
+    }
+}
+
+/// A user or an identity provider group a limit applies to (ADR 0148).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectRef {
+    /// An IdP group rather than a user.
+    pub group: bool,
+    /// The user's or group's name.
+    pub name: String,
+}
+
+fn put_opt_subject(w: &mut Writer, s: Option<&SubjectRef>) {
+    match s {
+        None => w.u8(0),
+        Some(s) => {
+            w.u8(1);
+            w.u8(u8::from(s.group));
+            w.string(&s.name);
+        }
+    }
+}
+
+fn get_opt_subject(r: &mut Reader) -> Result<Option<SubjectRef>, DecodeError> {
+    if r.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(SubjectRef { group: r.u8()? != 0, name: r.string()? }))
+}
+
+/// `AlterRate` (ADR 0148): sets or removes a byte rate of a tenant
+/// (`subject` absent) or of one user's or IdP group's traffic in it, on
+/// each node, both directions at once. Served by the metadata group's
+/// leader; answered with [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterRateRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// The user or group; absent for the tenant's own rate.
+    pub subject: Option<SubjectRef>,
+    /// Produced and published bytes per second; absent for no limit.
+    pub in_bps: Option<u64>,
+    /// Fetched and delivered bytes per second; absent for no limit. Both
+    /// absent removes the rate.
+    pub out_bps: Option<u64>,
+}
+
+impl AlterRateRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        put_opt_subject(w, self.subject.as_ref());
+        put_opt_u64(w, self.in_bps);
+        put_opt_u64(w, self.out_bps);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = AlterRateRequest {
+            tenant: r.string()?,
+            subject: get_opt_subject(r)?,
+            in_bps: get_opt_u64(r)?,
+            out_bps: get_opt_u64(r)?,
+        };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// `AlterConnectionLimit` (ADR 0148): sets or removes how many connections
+/// a user or IdP group's member (each on their own), or every principal by
+/// default (`subject` absent), may hold open on one node. Served by the
+/// metadata group's leader; answered with [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterConnectionLimitRequest {
+    /// The user or group; absent for the default.
+    pub subject: Option<SubjectRef>,
+    /// The limit; absent removes it.
+    pub max: Option<u32>,
+}
+
+impl AlterConnectionLimitRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        put_opt_subject(w, self.subject.as_ref());
+        w.u8(u8::from(self.max.is_some()));
+        w.u32(self.max.unwrap_or(0));
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let subject = get_opt_subject(r)?;
+        let some = r.u8()? != 0;
+        let max = r.u32()?;
+        let req = AlterConnectionLimitRequest { subject, max: some.then_some(max) };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// `DescribeLimits` (ADR 0148): the rates of the tenants the asker may see
+/// and the connection limits that concern it (all of them for a cluster
+/// admin or viewer). Answered by any node from its applied metadata state;
+/// answered with [`DescribeLimitsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DescribeLimitsRequest {
+    /// Only this tenant's rates; absent for every tenant the asker may see.
+    pub tenant: Option<String>,
+}
+
+impl DescribeLimitsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.opt_string(self.tenant.as_deref());
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = DescribeLimitsRequest { tenant: r.opt_string()? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// One rate in [`DescribeLimitsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateEntry {
+    /// The tenant.
+    pub tenant: String,
+    /// The user or group; absent for the tenant's own rate.
+    pub subject: Option<SubjectRef>,
+    /// Produced and published bytes per second, if limited.
+    pub in_bps: Option<u64>,
+    /// Fetched and delivered bytes per second, if limited.
+    pub out_bps: Option<u64>,
+    /// A cluster admin set it, so only a cluster admin changes it.
+    pub set_by_cluster_admin: bool,
+}
+
+/// One connection limit in [`DescribeLimitsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionLimitEntry {
+    /// The user or group; absent for the default.
+    pub subject: Option<SubjectRef>,
+    /// Open connections on one node.
+    pub max: u32,
+}
+
+/// Answer to [`DescribeLimitsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DescribeLimitsResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// The rates.
+    pub rates: Vec<RateEntry>,
+    /// The connection limits.
+    pub connection_limits: Vec<ConnectionLimitEntry>,
+}
+
+impl DescribeLimitsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.array(&self.rates, |w, e| {
+            w.string(&e.tenant);
+            put_opt_subject(w, e.subject.as_ref());
+            put_opt_u64(w, e.in_bps);
+            put_opt_u64(w, e.out_bps);
+            w.u8(u8::from(e.set_by_cluster_admin));
+            w.no_tags();
+        });
+        w.array(&self.connection_limits, |w, e| {
+            put_opt_subject(w, e.subject.as_ref());
+            w.u32(e.max);
+            w.no_tags();
+        });
+        // The leader hint is the structure's block of tagged fields.
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let error = ErrorCode(r.u16()?);
+        // tenant, subject, in?, out?, flag, no tags.
+        let rates = r.array(2 + 1 + 1 + 1 + 1 + 1, |r| {
+            let e = RateEntry {
+                tenant: r.string()?,
+                subject: get_opt_subject(r)?,
+                in_bps: get_opt_u64(r)?,
+                out_bps: get_opt_u64(r)?,
+                set_by_cluster_admin: r.u8()? != 0,
+            };
+            r.tags()?;
+            Ok(e)
+        })?;
+        // subject, max, no tags.
+        let connection_limits = r.array(1 + 4 + 1, |r| {
+            let e = ConnectionLimitEntry { subject: get_opt_subject(r)?, max: r.u32()? };
+            r.tags()?;
+            Ok(e)
+        })?;
+        Ok(DescribeLimitsResponse { error, leader_hint: get_hint(r)?, rates, connection_limits })
     }
 }
 

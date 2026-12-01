@@ -31,6 +31,7 @@ usage:
   lotse upgrade finalize --config <cluster.toml> [--version <major.minor>] <admin>
   lotse upgrade release  --config <cluster.toml> --node <id> <admin>
   lotse probe <healthz|readyz|safe-to-stop> --config <cluster.toml> --node <id>
+  lotse audit verify --config <cluster.toml> <admin>
   lotse mcp (--config <cluster.toml> | --bootstrap <host:port,...> --ca <file>) [--cert <file> --key <file>]
             [--plaintext-on-loopback]
             [--listen <host:port> [--tls-cert <file> --tls-key <file>] [--allow-origin <origin>]...]
@@ -75,6 +76,10 @@ upgrade shows the cluster version, the turn and each node's release;
        pauses or resumes turns; raises the cluster version once every node
        runs a release with it (--version, by default the newest all of
        them run with); or gives back the turn a node holds.
+audit  verify checks the audit log's hash chain from its start, as a
+       cluster admin or auditor: prints the records checked and the
+       anchor, or the first record whose predecessor's hash does not match
+       (exit 1).
 probe  asks the node's operator endpoint ([[node]] metrics, on loopback)
        for /healthz, /readyz or /safe-to-stop; exit 0 for 200. For exec
        probes in a container without a shell.
@@ -252,6 +257,10 @@ fn main() -> ExitCode {
                 parse(args).and_then(|a| turn(&what, &a))
             }
             _ => Err(format!("lotse turn needs take or release\n\n{USAGE}")),
+        },
+        "audit" => match args.next().as_deref() {
+            Some("verify") => parse(args).and_then(|a| audit_verify(&a)),
+            _ => Err(format!("lotse audit needs verify\n\n{USAGE}")),
         },
         "upgrade" => match args.next().as_deref() {
             Some(what @ ("status" | "hold" | "resume" | "finalize" | "release")) => {
@@ -721,6 +730,30 @@ fn turn(what: &str, a: &Args) -> Result<(), String> {
                 let said = said.lock().expect("said lock");
                 Err(format!("node {id} did not get the restart turn within {}s: {said}", wait.as_secs()))
             }
+        }
+    })
+}
+
+/// `lotse audit verify`: checks the audit log's chain (ADR 0149).
+fn audit_verify(a: &Args) -> Result<(), String> {
+    let file = load(a)?;
+    let (identity, scram) = admin(a)?;
+    let client = lotse_node::admin_client(&file, identity, scram).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    rt.block_on(async {
+        let v = client.verify_audit(None).await.map_err(|e| e.to_string())?;
+        match v.broken_at {
+            None => {
+                println!("checked {} records; the chain holds from anchor {}", v.checked, hex(&v.anchor));
+                Ok(())
+            }
+            Some((offset, before, named)) => Err(format!(
+                "the chain breaks at offset {offset}: the record before has hash {}, this record names {}; checked {} records before it",
+                hex(&before),
+                hex(&named),
+                v.checked
+            )),
         }
     })
 }

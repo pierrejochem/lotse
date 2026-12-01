@@ -25,12 +25,23 @@ pub enum Role {
     /// cluster's own metrics; nothing else. For monitoring, such as the
     /// console's metrics sampler.
     ClusterViewer,
+    /// Seeing everything a cluster viewer sees, and the cluster's users,
+    /// bindings, certificates, sessions, tokens and audit log; changing
+    /// nothing and reading no data (ADR 0149).
+    ClusterAuditor,
 }
 
 impl Role {
     /// Every role, in wire order.
-    pub const ALL: [Role; 6] =
-        [Role::ClusterAdmin, Role::TenantAdmin, Role::Producer, Role::Consumer, Role::Viewer, Role::ClusterViewer];
+    pub const ALL: [Role; 7] = [
+        Role::ClusterAdmin,
+        Role::TenantAdmin,
+        Role::Producer,
+        Role::Consumer,
+        Role::Viewer,
+        Role::ClusterViewer,
+        Role::ClusterAuditor,
+    ];
 
     /// The role's code on the wire.
     pub fn code(self) -> u8 {
@@ -51,13 +62,14 @@ impl Role {
             Role::Consumer => "consumer",
             Role::Viewer => "viewer",
             Role::ClusterViewer => "cluster-viewer",
+            Role::ClusterAuditor => "cluster-auditor",
         }
     }
 
     /// Whether the role holds in every tenant, whatever tenant and prefix
     /// its binding names.
     pub fn cluster_wide(self) -> bool {
-        matches!(self, Role::ClusterAdmin | Role::ClusterViewer)
+        matches!(self, Role::ClusterAdmin | Role::ClusterViewer | Role::ClusterAuditor)
     }
 
     /// Whether the role permits `op` (in its scope).
@@ -68,6 +80,7 @@ impl Role {
             Role::Producer => matches!(op, Operation::Write | Operation::Describe),
             Role::Consumer => matches!(op, Operation::Read | Operation::Describe),
             Role::Viewer | Role::ClusterViewer => op == Operation::Describe,
+            Role::ClusterAuditor => matches!(op, Operation::Describe | Operation::Audit),
         }
     }
 }
@@ -109,6 +122,10 @@ pub enum Operation {
     Admin,
     /// Users, tenants, bindings: cluster-wide administration.
     ClusterAdmin,
+    /// Read the audit log's events of a tenant (ADR 0149): cluster admins
+    /// and auditors everywhere, tenant admins in a tenant they administer
+    /// whole.
+    Audit,
 }
 
 /// A principal as the bindings see it.
@@ -162,6 +179,12 @@ impl Grants {
     /// to a tenant (its own groups and metrics).
     pub fn sees_cluster(&self, who: &Who<'_>) -> bool {
         self.bindings.iter().any(|b| who.is(&b.subject) && b.role.cluster_wide())
+    }
+
+    /// Whether `who` reads the whole audit log and the cluster's users,
+    /// bindings and certificates: a cluster admin or auditor (ADR 0149).
+    pub fn audits_cluster(&self, who: &Who<'_>) -> bool {
+        self.bindings.iter().any(|b| who.is(&b.subject) && matches!(b.role, Role::ClusterAdmin | Role::ClusterAuditor))
     }
 
     /// The bindings that apply to `who`.

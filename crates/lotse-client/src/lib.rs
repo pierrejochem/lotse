@@ -44,7 +44,7 @@ mod publish;
 mod renewal;
 mod zone;
 
-pub use admin::{CreatedToken, RenewedCertificate};
+pub use admin::{AuditVerified, CreatedToken, RenewedCertificate};
 pub use auth::Credentials;
 pub use consumer::{Consumer, Message};
 pub use group::{GroupConfig, GroupConsumer, GroupRecord};
@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -344,6 +344,8 @@ pub struct Client<R: Net + Clock + Spawn + Rng> {
     /// The metadata and coordinator groups' indexes the answers named,
     /// which a zone read asks a node to have applied.
     indexes: zone::Indexes,
+    /// How long requests waited for `throttle_ms`, ms (ADR 0148).
+    throttled: Arc<AtomicU64>,
     /// Resource names by id, for requests that address resources by id.
     names: Mutex<BTreeMap<u64, String>>,
     /// Exchanges by name, for routing published messages, and when they
@@ -352,6 +354,8 @@ pub struct Client<R: Net + Clock + Spawn + Rng> {
     exchanges: Mutex<BTreeMap<String, (lotse_route::Exchange, lotse_rt::Instant)>>,
     /// The metadata group's leader, for admin requests.
     metadata_leader: Mutex<Option<u32>>,
+    /// The audit group's leader, as last heard (ADR 0149).
+    audit_leader: Mutex<Option<u32>>,
     /// Spreads admin requests over brokers while the leader is unknown.
     admin_turn: AtomicU32,
     /// A failed login, until a retry loop reports it or a login succeeds.
@@ -431,9 +435,11 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             not_in_zone: Mutex::new(BTreeSet::new()),
             zone_replica: Mutex::new(BTreeMap::new()),
             indexes: zone::Indexes::default(),
+            throttled: Arc::default(),
             names: Mutex::new(BTreeMap::new()),
             exchanges: Mutex::new(BTreeMap::new()),
             metadata_leader: Mutex::new(None),
+            audit_leader: Mutex::new(None),
             admin_turn: AtomicU32::new(0),
             fatal: Mutex::new(None),
         }
@@ -1418,7 +1424,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                 Some(Err(e)) => return Err(CallError::NotSent(format!("cannot connect to {addr}: {e}"))),
                 None => return Err(CallError::NotSent(format!("connecting to {addr} timed out"))),
             };
-        let conn = Arc::new(Connection::new(raw, self.indexes.clone()));
+        let conn = Arc::new(Connection::new(raw, self.indexes.clone(), self.throttled.clone()));
         // The reader ends when the connection breaks or is closed.
         drop(self.rt.spawn(conn.clone().read_responses()));
         if let Some(creds) = &self.cfg.credentials {
@@ -1456,6 +1462,12 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
 
     /// The credentials work (again): an earlier failed login no longer
     /// holds.
+    /// How long this client's requests have waited because nodes asked it
+    /// to slow down (`throttle_ms`, ADR 0148), ms in all.
+    pub fn throttled_ms_total(&self) -> u64 {
+        self.throttled.load(Ordering::Relaxed)
+    }
+
     fn logged_in(&self) {
         self.fatal.lock().expect("fatal lock").take();
     }
@@ -1548,6 +1560,31 @@ struct Connection<C: Conn> {
     renewing: AtomicBool,
     /// The client's indexes, raised by every answer's `applied`.
     indexes: zone::Indexes,
+    /// When this connection's pause for each direction ends, in then out:
+    /// the node asked for it with `throttle_ms` (ADR 0148).
+    pauses: Mutex<[Option<lotse_rt::Instant>; 2]>,
+    /// The client's total of time waited for those pauses, ms.
+    throttled: Arc<AtomicU64>,
+}
+
+/// The direction of a request a node may slow down (ADR 0148): 0 for
+/// produced and published bytes, 1 for fetched ones.
+fn throttle_direction(req: &Request) -> Option<usize> {
+    match req {
+        Request::Produce(_) | Request::Publish(_) => Some(0),
+        Request::Fetch(_) => Some(1),
+        _ => None,
+    }
+}
+
+/// The `throttle_ms` an answer carries.
+fn throttle_of(resp: &Response) -> u32 {
+    match resp {
+        Response::Produce(r) => r.throttle_ms,
+        Response::Publish(r) => r.throttle_ms,
+        Response::Fetch(r) => r.throttle_ms,
+        _ => 0,
+    }
 }
 
 fn deliver_push(queue: &PushQueue, push: Result<lotse_proto::DeliverPush, String>) {
@@ -1567,7 +1604,7 @@ fn fill(slot: &Slot, value: Result<Bytes, String>) {
 }
 
 impl<C: Conn> Connection<C> {
-    fn new(conn: C, indexes: zone::Indexes) -> Self {
+    fn new(conn: C, indexes: zone::Indexes, throttled: Arc<AtomicU64>) -> Self {
         Connection {
             conn,
             waiting: Mutex::new(Waiting::default()),
@@ -1575,6 +1612,30 @@ impl<C: Conn> Connection<C> {
             session: Mutex::new(None),
             renewing: AtomicBool::new(false),
             indexes,
+            pauses: Mutex::new([None, None]),
+            throttled,
+        }
+    }
+
+    /// Waits out this connection's pause for the direction of `req`, if
+    /// any; the time counts, it is never an error (ADR 0148).
+    async fn wait_for_pause<T: Clock>(&self, req: &Request, clock: &T) {
+        let Some(dir) = throttle_direction(req) else { return };
+        let until = self.pauses.lock().expect("pauses lock")[dir];
+        if let Some(until) = until.filter(|u| *u > clock.now()) {
+            let wait = until.saturating_duration_since(clock.now());
+            clock.sleep(wait).await;
+            self.throttled.fetch_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+    }
+
+    /// Notes the pause an answer asks for in its request's direction.
+    fn note_pause<T: Clock>(&self, req: &Request, resp: &Response, clock: &T) {
+        let (Some(dir), ms) = (throttle_direction(req), throttle_of(resp)) else { return };
+        if ms > 0 {
+            let until = clock.now() + Duration::from_millis(u64::from(ms));
+            let mut p = self.pauses.lock().expect("pauses lock");
+            p[dir] = Some(p[dir].map_or(until, |t| t.max(until)));
         }
     }
 
@@ -1687,6 +1748,7 @@ impl<C: Conn> Connection<C> {
         clock: &T,
         timeout: Duration,
     ) -> Result<Response, CallError> {
+        self.wait_for_pause(req, clock).await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
         let slot: Slot = Arc::new(Mutex::new((None, None)));
         {
@@ -1734,7 +1796,10 @@ impl<C: Conn> Connection<C> {
             // Refused as a whole, with a reason: not carried out, and the
             // same request would be refused again.
             Ok((_, Response::Refused { code, message })) => Err(CallError::Refused(code, message)),
-            Ok((_, resp)) => Ok(resp),
+            Ok((_, resp)) => {
+                self.note_pause(req, &resp, clock);
+                Ok(resp)
+            }
             Err(e) => Err(CallError::Lost(format!("undecodable response: {e}"))),
         }
     }

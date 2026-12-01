@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /**
  * How connections are made: transport security, credentials, timeouts. Immutable; make one with {@link #builder()}.
@@ -23,6 +24,7 @@ public final class ConnectionOptions {
     private final Ticker ticker;
     private final SecureRandom random;
     private final Consumer<List<GroupIndex>> onApplied;
+    private final LongConsumer onThrottled;
 
     private ConnectionOptions(Builder b) {
         this.tls = b.tls;
@@ -33,6 +35,7 @@ public final class ConnectionOptions {
         this.ticker = b.ticker;
         this.random = b.random;
         this.onApplied = b.onApplied;
+        this.onThrottled = b.onThrottled;
     }
 
     /** A builder with the defaults: 10 s request timeout, 10 s connect timeout, the system clock. */
@@ -76,6 +79,11 @@ public final class ConnectionOptions {
         return onApplied;
     }
 
+    /** What hears how long a request waited for {@code throttle_ms}, ms (ADR 0148), or {@code null}. */
+    LongConsumer onThrottled() {
+        return onThrottled;
+    }
+
     /** Builds {@link ConnectionOptions}. */
     public static final class Builder {
         private TlsConfig tls;
@@ -86,6 +94,7 @@ public final class ConnectionOptions {
         private Ticker ticker = Ticker.SYSTEM;
         private SecureRandom random = new SecureRandom();
         private Consumer<List<GroupIndex>> onApplied;
+        private LongConsumer onThrottled;
 
         private Builder() {}
 
@@ -143,6 +152,15 @@ public final class ConnectionOptions {
          */
         public Builder onApplied(Consumer<List<GroupIndex>> listener) {
             this.onApplied = listener;
+            return this;
+        }
+
+        /**
+         * Hears how long a request waited, in ms, because its node asked the connection to slow down with
+         * {@code throttle_ms} (ADR 0148).
+         */
+        public Builder onThrottled(LongConsumer listener) {
+            this.onThrottled = listener;
             return this;
         }
 

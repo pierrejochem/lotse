@@ -305,6 +305,49 @@ fn a_queues_ack_index_survives_a_restart_and_a_snapshot() {
     });
 }
 
+#[test]
+fn the_audit_state_survives_a_restart_and_a_snapshot() {
+    use crate::audit::{AuditState, Event, Kind, chain};
+    Sim::new(12).run(|rt| async move {
+        let open_audit = || async {
+            let cfg = Config::new(1, vec![1]);
+            let options = ReplicaOptions { audit: true, ..ReplicaOptions::default() };
+            let log = LogConfig { segment_bytes: 400, index_interval_bytes: 100 };
+            Replica::open_with(rt.clone(), "a", cfg, Recorder::default(), log, options).await.unwrap()
+        };
+        let mut r = open_audit().await;
+        elect(&mut r).await;
+        let mut leader = AuditState::default();
+        for seq in 1..=3 {
+            let e = Event {
+                time_ms: 1_000,
+                node: 2,
+                kind: Kind::SignIn,
+                actor: Default::default(),
+                tenant: String::new(),
+                action: String::new(),
+                resource: String::new(),
+                before: String::new(),
+                after: String::new(),
+                outcome: None,
+                peer: String::new(),
+                count: 1,
+                meta_index: None,
+                node_seq: Some(seq),
+            };
+            r.propose_internal(chain(&mut leader, vec![e]).pop().unwrap()).unwrap();
+            r.process().await.unwrap();
+            r.process().await.unwrap();
+        }
+        assert_eq!(r.audit(), Some(&leader), "every replica derives what the leader chained");
+        r.compact().await.unwrap();
+        drop(r);
+        rt.crash();
+        let r = open_audit().await;
+        assert_eq!(r.audit(), Some(&leader), "restored from the snapshot");
+    });
+}
+
 const SMALL: LogConfig = LogConfig { segment_bytes: 400, index_interval_bytes: 100 };
 
 async fn open_kept(rt: &SimRuntime, dir: &str, retention: Retention, queue: bool) -> Replica<SimRuntime, Recorder> {
@@ -465,6 +508,85 @@ fn a_state_group_keeps_only_what_its_state_does_not_hold() {
         assert_eq!(r.log().start_offset(), start, "cut inside a segment, and again on open");
         elect(&mut r).await;
         assert_eq!(applied(&r).len(), 30, "the state holds everything");
+    });
+}
+
+/// The metadata group of a cluster with an audit log (ADR 0149) keeps
+/// every record above the last one the audit log holds, whatever its
+/// snapshots say: a change trimmed before it is copied would be lost.
+#[test]
+fn the_metadata_log_waits_for_the_copy() {
+    use crate::metadata::{Change, record};
+    Sim::new(26).run(|rt| async move {
+        let options = ReplicaOptions { audit_hold: true, retention: Retention::State, ..ReplicaOptions::default() };
+        let mut r = Replica::open_with(rt.clone(), "m", Config::new(1, vec![1]), Recorder::default(), SMALL, options)
+            .await
+            .unwrap();
+        elect(&mut r).await;
+        let version = Change::SetClusterVersion { version: crate::version::AUDIT_SINCE };
+        r.propose_internal(record(&version)).unwrap();
+        for i in 0..30 {
+            let c = Change::CreateTenant { name: format!("t{i:02}"), incarnated: true };
+            r.propose_internal(record(&c)).unwrap();
+            r.process().await.unwrap();
+            r.process().await.unwrap();
+        }
+        assert_eq!(r.retain(0).await.unwrap(), None, "nothing copied, nothing goes");
+        let copied = 12;
+        r.propose_internal(record(&Change::AuditCopied { index: copied })).unwrap();
+        r.process().await.unwrap();
+        r.process().await.unwrap();
+        let start = r.retain(0).await.unwrap().expect("whole segments below the copy go");
+        assert!(start <= copied + 1, "the log starts at {start}, past {copied}, which is not copied beyond");
+    });
+}
+
+/// A cut held back by the audit log (ADR 0149) leaves a snapshot whose
+/// state is the state at its own index: a replica that opens it replays
+/// what follows once, so a change that counts (new partitions) is not
+/// applied twice.
+#[test]
+fn a_held_cut_replays_nothing_twice() {
+    use crate::metadata::{Change, StreamSettings, record};
+    Sim::new(27).run(|rt| async move {
+        let options = ReplicaOptions { audit_hold: true, retention: Retention::State, ..ReplicaOptions::default() };
+        let open = || Replica::open_with(rt.clone(), "m", Config::new(1, vec![1]), Recorder::default(), SMALL, options);
+        let mut r = open().await.unwrap();
+        elect(&mut r).await;
+        let write = async |r: &mut Replica<SimRuntime, Recorder>, c: Change| {
+            r.propose_internal(record(&c)).unwrap();
+            r.process().await.unwrap();
+            r.process().await.unwrap();
+        };
+        write(&mut r, Change::SetClusterVersion { version: crate::version::AUDIT_SINCE }).await;
+        let stream = Change::CreateStream {
+            name: "s".into(),
+            tenant: "default".into(),
+            partitions: vec![vec![1]],
+            settings: StreamSettings::default(),
+        };
+        write(&mut r, stream).await;
+        let id = r.metadata().id_of("s").expect("created");
+        for i in 0..10 {
+            write(&mut r, Change::CreateTenant { name: format!("a{i:02}"), incarnated: true }).await;
+        }
+        let copied = r.applied();
+        write(&mut r, Change::AuditCopied { index: copied }).await;
+        // After the copy: two partitions more, then enough for whole segments.
+        write(&mut r, Change::AddPartitions { resource_id: id, partitions: vec![vec![1], vec![1]] }).await;
+        for i in 0..20 {
+            write(&mut r, Change::CreateTenant { name: format!("b{i:02}"), incarnated: true }).await;
+        }
+        let start = r.retain(0).await.unwrap().expect("whole segments below the copy go");
+        assert!(start <= copied, "the log starts at {start}, past the copied index {copied}");
+        let partitions = |r: &Replica<SimRuntime, Recorder>| r.metadata().streams[&id].partitions.len();
+        assert_eq!(partitions(&r), 3);
+        drop(r);
+        rt.crash();
+        let mut r = open().await.unwrap();
+        elect(&mut r).await;
+        r.process().await.unwrap();
+        assert_eq!(partitions(&r), 3, "the partitions added after the cut are added once");
     });
 }
 

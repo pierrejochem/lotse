@@ -1,6 +1,8 @@
 package dev.lotse.kotlin
 
 import dev.lotse.auth.TokenLifetime
+import dev.lotse.client.AuditQuery
+import dev.lotse.client.AuditVerified
 import dev.lotse.client.ClientConfig
 import dev.lotse.client.CreatedToken
 import dev.lotse.client.Fetched
@@ -258,6 +260,33 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
 
     /** The storage limits and usage of [tenant], or of every tenant the caller may see (ADR 0147). See [LotseClient.describeQuotas]. */
     public suspend fun describeQuotas(tenant: String? = null): Response.DescribeQuotas = io { java.describeQuotas(tenant) }
+
+    /**
+     * Sets a byte rate on each node in bytes per second, `null` for no limit that way (ADR 0148): the tenant's own
+     * without a [subject], or a user's or group's traffic in it. See [LotseClient.alterRate].
+     */
+    public suspend fun alterRate(tenant: String, subject: Messages.SubjectRef? = null, inBps: Long?, outBps: Long?): Unit =
+        io { java.alterRate(tenant, subject, inBps, outBps) }
+
+    /** Sets or removes an open-connection limit on each node (ADR 0148). See [LotseClient.alterConnectionLimit]. */
+    public suspend fun alterConnectionLimit(subject: Messages.SubjectRef? = null, max: Long?): Unit =
+        io { java.alterConnectionLimit(subject, max) }
+
+    /** The rates and connection limits the caller may see (ADR 0148). See [LotseClient.describeLimits]. */
+    public suspend fun describeLimits(tenant: String? = null): Response.DescribeLimits = io { java.describeLimits(tenant) }
+
+    /**
+     * Audit events from [query]'s `from` on that match its filters and that the caller may see (ADR 0149); go on from
+     * the answer's `next`. See [LotseClient.describeAudit].
+     */
+    public suspend fun describeAudit(query: AuditQuery = AuditQuery.all()): Response.DescribeAudit =
+        io { java.describeAudit(query) }
+
+    /** Checks the audit log's chain from [from], its start if `null` (ADR 0149). See [LotseClient.verifyAudit]. */
+    public suspend fun verifyAudit(from: Long? = null): AuditVerified = io { java.verifyAudit(from) }
+
+    /** How long requests waited because nodes asked to slow down (`throttle_ms`, ADR 0148), ms. */
+    public val throttledMsTotal: Long get() = java.throttledMsTotal()
 
     /** Adds a certificate to the cluster's revocation list. */
     public suspend fun revokeCertificate(

@@ -163,11 +163,12 @@ public final class ClientConfig {
         return renewCheck;
     }
 
-    ConnectionOptions connectionOptions(Consumer<List<GroupIndex>> onApplied) {
+    ConnectionOptions connectionOptions(Consumer<List<GroupIndex>> onApplied, java.util.function.LongConsumer onThrottled) {
         ConnectionOptions.Builder b = ConnectionOptions.builder()
                 .requestTimeout(requestTimeout)
                 .credentials(credentials)
-                .onApplied(onApplied);
+                .onApplied(onApplied)
+                .onThrottled(onThrottled);
         if (tls != null) {
             b.tls(tls);
         } else if (plaintextOnLoopback) {

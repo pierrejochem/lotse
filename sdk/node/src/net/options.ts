@@ -29,6 +29,11 @@ export interface ConnectionOptions {
    * its zone then asks a node to have applied. What it throws is ignored.
    */
   readonly onApplied?: (applied: readonly GroupIndex[]) => void;
+  /**
+   * Hears how long a request waited, in ms, because its node asked the connection to slow down with `throttle_ms`
+   * (ADR 0148). What it throws is ignored.
+   */
+  readonly onThrottled?: (ms: number) => void;
 }
 
 export interface ResolvedOptions {
@@ -40,6 +45,7 @@ export interface ResolvedOptions {
   readonly ticker: () => bigint;
   readonly random: ((n: number) => Uint8Array) | undefined;
   readonly onApplied: ((applied: readonly GroupIndex[]) => void) | undefined;
+  readonly onThrottled: ((ms: number) => void) | undefined;
 }
 
 export function resolveOptions(o: ConnectionOptions): ResolvedOptions {
@@ -62,5 +68,6 @@ export function resolveOptions(o: ConnectionOptions): ResolvedOptions {
     ticker: o.ticker ?? process.hrtime.bigint,
     random: o.random,
     onApplied: o.onApplied,
+    onThrottled: o.onThrottled,
   };
 }

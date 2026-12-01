@@ -113,6 +113,8 @@ impl<R: Net + Clock + Spawn + Rng> Tools<R> {
             "list_sessions" => look::list_sessions(c).await,
             "describe_upgrade" => look::describe_upgrade(c).await,
             "describe_quotas" => look::describe_quotas(c, a).await,
+            "describe_limits" => look::describe_limits(c, a).await,
+            "describe_audit" => look::describe_audit(c, a).await,
             "read_stream" => data::read_stream(c, a).await,
             "produce" => data::produce(c, a).await,
             "publish" => data::publish(c, a).await,
@@ -125,6 +127,8 @@ impl<R: Net + Clock + Spawn + Rng> Tools<R> {
             "alter_configs" => change::alter_configs(c, a).await,
             "create_partitions" => change::create_partitions(c, a).await,
             "set_quota" => change::set_quota(c, a).await,
+            "set_rate" => change::set_rate(c, a).await,
+            "set_connection_limit" => change::set_connection_limit(c, a).await,
             "delete_resource" => destroy::delete_resource(c, a).await,
             "purge_queue" => destroy::purge_queue(c, a).await,
             "requeue_dead_letters" => destroy::requeue_dead_letters(c, a).await,
@@ -258,6 +262,18 @@ impl Args<'_> {
     }
 
     /// A whole number in `min..=max`.
+    /// The user or IdP group a limit applies to, from `user` or `group`;
+    /// neither for none, both refused.
+    pub(crate) fn subject(&self) -> Result<Option<lotse_auth::roles::Subject>, ToolError> {
+        use lotse_auth::roles::Subject;
+        match (self.opt_str("user")?, self.opt_str("group")?) {
+            (Some(_), Some(_)) => Err(ToolError::invalid("give a user or group, not both")),
+            (Some(u), None) => Ok(Some(Subject::User(u.into()))),
+            (None, Some(g)) => Ok(Some(Subject::Group(g.into()))),
+            (None, None) => Ok(None),
+        }
+    }
+
     pub(crate) fn opt_ranged(&self, key: &str, min: u64, max: u64) -> Result<Option<u64>, ToolError> {
         match self.opt_u64(key)? {
             Some(n) if n < min || n > max => {

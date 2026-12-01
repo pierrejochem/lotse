@@ -58,6 +58,17 @@ function shellAt(path: string) {
 }
 
 describe('Shell', () => {
+  it('lists the audit log only for who may read it', async () => {
+    shellAt('/clusters/demo/nodes');
+    await screen.findByText('upgrading to 0.4.1', { exact: false });
+    expect(screen.queryByRole('link', { name: 'Audit log' })).toBeNull();
+    cleanup();
+    clusters[0] = { ...clusters[0], audit: true } as (typeof clusters)[number];
+    shellAt('/clusters/demo/nodes');
+    expect(await screen.findByRole('link', { name: 'Audit log' })).toBeTruthy();
+    clusters[0] = { ...clusters[0], audit: false } as (typeof clusters)[number];
+  });
+
   it('offers a skip link to the main region and names the page in the title', async () => {
     shellAt('/clusters/demo/users/tokens');
     const skip = await screen.findByRole('link', { name: 'Skip to content' });
