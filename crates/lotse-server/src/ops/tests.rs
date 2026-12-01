@@ -281,3 +281,32 @@ fn throttling_metrics_render() {
         assert!(text.lines().any(|l| l == line), "missing {line:?} in:\n{text}");
     }
 }
+
+#[test]
+fn audit_metrics_are_rendered() {
+    let obs = Observation {
+        node_id: 2,
+        audit_events: vec![("change", 7), ("sign_in", 12), ("denied", 1)],
+        audit_dropped: 3,
+        audit_pump_lag: Some(4),
+        ..Observation::default()
+    };
+    let text = render(&obs);
+    for line in [
+        "# TYPE lotse_audit_events counter",
+        "lotse_audit_events_total{node=\"2\",kind=\"change\"} 7",
+        "lotse_audit_events_total{node=\"2\",kind=\"sign_in\"} 12",
+        "lotse_audit_events_total{node=\"2\",kind=\"denied\"} 1",
+        "# TYPE lotse_audit_dropped counter",
+        "lotse_audit_dropped_total{node=\"2\"} 3",
+        "# TYPE lotse_audit_pump_lag gauge",
+        "lotse_audit_pump_lag{node=\"2\"} 4",
+    ] {
+        assert!(text.lines().any(|l| l == line), "missing {line:?} in:\n{text}");
+    }
+    let follower = Observation { node_id: 3, ..Observation::default() };
+    assert!(
+        !render(&follower).lines().any(|l| l.starts_with("lotse_audit_pump_lag{")),
+        "only the metadata leader pumps"
+    );
+}

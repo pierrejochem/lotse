@@ -62,7 +62,7 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         Kind::ALL.iter().position(|k| *k == self).expect("listed") as u8
     }
 }
@@ -533,6 +533,10 @@ struct SinkInner {
     node: std::sync::atomic::AtomicU64,
     active: std::sync::atomic::AtomicBool,
     pending: std::sync::Mutex<Option<Pending>>,
+    /// Events recorded, by kind, for `/metrics`.
+    counts: [std::sync::atomic::AtomicU64; 6],
+    /// Events dropped because too many waited.
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 impl Sink {
@@ -558,6 +562,7 @@ impl Sink {
             return;
         }
         e.node = self.0.node.load(std::sync::atomic::Ordering::Relaxed);
+        self.count(e.kind, u64::from(e.count));
         tracing::info!(target: "lotse::audit", "{}", json_line(&e));
         let mut p = self.0.pending.lock().expect("audit lock");
         p.get_or_insert_with(|| Pending::new(MAX_PENDING)).push(e);
@@ -566,10 +571,29 @@ impl Sink {
     /// What waits, with a `Dropped` event if any were dropped.
     pub(crate) fn take(&self, now_ms: u64) -> Vec<Event> {
         let node = self.0.node.load(std::sync::atomic::Ordering::Relaxed);
-        match self.0.pending.lock().expect("audit lock").as_mut() {
+        let out = match self.0.pending.lock().expect("audit lock").as_mut() {
             Some(p) if !p.is_empty() => p.take(now_ms, node),
             _ => Vec::new(),
+        };
+        for e in out.iter().filter(|e| e.kind == Kind::Dropped) {
+            self.0.dropped.fetch_add(u64::from(e.count), std::sync::atomic::Ordering::Relaxed);
         }
+        out
+    }
+
+    /// Counts `n` events of `kind` this node recorded.
+    pub(crate) fn count(&self, kind: Kind, n: u64) {
+        self.0.counts[usize::from(kind.code())].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Events recorded by kind, and those dropped, for `/metrics`.
+    pub(crate) fn counted(&self) -> (Vec<(&'static str, u64)>, u64) {
+        let by_kind = Kind::ALL
+            .iter()
+            .filter(|k| **k != Kind::Dropped)
+            .map(|k| (k.name(), self.0.counts[usize::from(k.code())].load(std::sync::atomic::Ordering::Relaxed)))
+            .collect();
+        (by_kind, self.0.dropped.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

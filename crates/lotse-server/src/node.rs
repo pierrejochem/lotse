@@ -1258,6 +1258,7 @@ async fn audit_pump<R: Runtime, S: StateMachine>(
     cfg: &NodeConfig,
     groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     client: &Arc<lotse_client::Client<R>>,
+    sink: &crate::audit::Sink,
     shared: &Arc<Shared>,
     jobs: &Live,
 ) -> Result<(), crate::replica::Error> {
@@ -1307,12 +1308,15 @@ async fn audit_pump<R: Runtime, S: StateMachine>(
     let stop = shared.stop.clone();
     let events: Vec<bytes::Bytes> = scan.events.iter().map(crate::audit::encode_event).collect();
     let last = scan.last;
+    let sink = sink.clone();
     jobs.spawn(rt, async move {
+        let n = events.len() as u64;
         let sent = matches!(race(client.append_audit(events), &[&stop]).await, Some(Ok(())));
         let mut p = slot.lock().expect("pump lock");
         p.in_flight = false;
         if sent {
             p.done_through = Some(last);
+            sink.count(crate::audit::Kind::Change, n);
         }
     });
     Ok(())
@@ -1999,7 +2003,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 }
             }
         }
-        audit_pump(rt, cfg, groups, &marker_client, shared, jobs).await?;
+        audit_pump(rt, cfg, groups, &marker_client, &auth.audit, shared, jobs).await?;
         audit_events(rt, cfg, &known.state, &auth.audit, &marker_client, shared, jobs);
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;

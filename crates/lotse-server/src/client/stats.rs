@@ -425,7 +425,18 @@ impl Clients {
                 l.map(|(s, max)| (crate::throttle::subject_label(s.as_ref()), *max)).collect()
             })
             .unwrap_or_default();
+        let (audit_events, audit_dropped) = self.audit_sink.counted();
+        // On the metadata leader: what applied and is not in the audit log
+        // yet (ADR 0149).
+        let audit_pump_lag = view.admin.metadata.and_then(|g| groups.get(&g)).and_then(|replica| {
+            let leads = replica.raft_ref().role() == lotse_raft::Role::Leader;
+            let on = view.admin.audit.is_some() && replica.metadata().writes(crate::version::AUDIT_SINCE);
+            (leads && on).then(|| replica.applied().saturating_sub(replica.metadata().audit_copied()))
+        });
         crate::ops::Observation {
+            audit_events,
+            audit_dropped,
+            audit_pump_lag,
             rate_limits,
             rates,
             throttle_ms,
