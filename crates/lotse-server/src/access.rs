@@ -127,6 +127,16 @@ impl Access {
         }
     }
 
+    /// Whether `p` reads the whole audit log and the cluster's users,
+    /// bindings and certificates: a cluster admin or auditor (ADR 0149).
+    pub(crate) fn audits_cluster(&self, p: &Principal) -> bool {
+        match p {
+            Principal::Anonymous => true,
+            Principal::Node(_) => false,
+            Principal::User { name, groups } => self.grants.audits_cluster(&Who { name, groups }),
+        }
+    }
+
     /// Whether `p` may see that `tenant` exists.
     pub(crate) fn knows_tenant(&self, p: &Principal, tenant: &str) -> bool {
         match p {
@@ -275,19 +285,25 @@ impl Access {
             // Filtered when answered: the whole list for who sees the
             // cluster, a user's own sessions otherwise (ADR 0121).
             Request::DescribeMetrics(_) | Request::DescribeTenants(_) | Request::DescribeSessions(_) => Ok(()),
+            // An auditor reads who exists, who may do what and which
+            // certificates are out, as a cluster admin does (ADR 0149).
+            Request::DescribeUsers(_) | Request::DescribeRoleBindings(_) | Request::DescribeCertificates(_) => {
+                if self.audits_cluster(p) {
+                    Ok(())
+                } else {
+                    Err(format!("{p} is neither a cluster admin nor a cluster auditor"))
+                }
+            }
             Request::AlterUser(_)
-            | Request::DescribeUsers(_)
             | Request::CreateTenant(_)
             | Request::DeleteTenant(_)
             | Request::AlterRoleBindings(_)
-            | Request::DescribeRoleBindings(_)
             | Request::AddNode(_)
             | Request::RemoveNode(_)
             | Request::MoveLeader(_)
             | Request::ReassignPartition(_)
             | Request::RevokeSessions(_)
             | Request::RevokeCertificate(_)
-            | Request::DescribeCertificates(_)
             | Request::RecordCertificate(_)
             | Request::AlterUpgrade(_) => admin(),
             // A token acts as a user (ADR 0133): any user creates, lists and
@@ -414,5 +430,15 @@ fn verb(op: Operation) -> &'static str {
         Operation::Write => "writing",
         Operation::Admin => "changing",
         Operation::ClusterAdmin => "administering the cluster",
+        Operation::Audit => "reading the audit log",
     }
 }
+
+/// The cluster version a set of bindings needs written: the auditor role
+/// is a format of 0.4 (ADR 0149), which older nodes cannot read.
+pub(crate) fn bindings_need(add: &[RoleBinding]) -> u32 {
+    if add.iter().any(|b| b.role == lotse_auth::roles::Role::ClusterAuditor) { crate::version::AUDIT_SINCE } else { 0 }
+}
+
+#[cfg(test)]
+mod tests;

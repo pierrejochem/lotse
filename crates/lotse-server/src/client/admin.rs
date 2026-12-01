@@ -1185,6 +1185,14 @@ impl Clients {
             Ok(x) => x,
             Err(why) => return outbox.push(id, &admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)),
         };
+        let need = crate::access::bindings_need(&add);
+        if need > 0 && !replica.metadata().writes(need) {
+            let why = format!(
+                "the cluster-auditor role needs cluster version {}; raise it with `lotse upgrade finalize`",
+                crate::version::display(need)
+            );
+            return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
+        }
         let change = Change::SetBindings { add, remove };
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }

@@ -3467,6 +3467,9 @@ pub mod role {
     pub const VIEWER: u8 = 4;
     /// Seeing everything, everywhere, and nothing else.
     pub const CLUSTER_VIEWER: u8 = 5;
+    /// Seeing everything, the cluster's users, bindings, certificates and
+    /// audit log, and changing nothing (ADR 0149).
+    pub const CLUSTER_AUDITOR: u8 = 6;
 }
 
 /// A role granted to a user or group, in a tenant, for the resources whose

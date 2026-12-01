@@ -55,7 +55,8 @@ const USERS: [&str; 4] = ["u0", "u1", "u2", "u3"];
 const TENANTS: [&str; 2] = ["t1", "t2"];
 /// Streams each tenant gets at the start; users may create more.
 const NAMES: [&str; 2] = ["a-", "b-"];
-const ROLES: [Role; 5] = [Role::TenantAdmin, Role::Producer, Role::Consumer, Role::Viewer, Role::ClusterViewer];
+const ROLES: [Role; 6] =
+    [Role::TenantAdmin, Role::Producer, Role::Consumer, Role::Viewer, Role::ClusterViewer, Role::ClusterAuditor];
 
 fn batch(value: &str) -> Bytes {
     let mut b = BatchBuilder::new(BatchOptions::default());
@@ -89,12 +90,13 @@ fn permits(role: Role, op: Operation) -> bool {
             | (Role::Consumer, Describe | Read)
             | (Role::Viewer, Describe)
             | (Role::ClusterViewer, Describe)
+            | (Role::ClusterAuditor, Describe | Audit)
     )
 }
 
 /// The roles that hold in every tenant, whatever the binding names.
 fn everywhere(role: Role) -> bool {
-    matches!(role, Role::ClusterAdmin | Role::ClusterViewer)
+    matches!(role, Role::ClusterAdmin | Role::ClusterViewer | Role::ClusterAuditor)
 }
 
 /// Whether one of `bindings` lets `user` do `op` on `name` in `tenant`.
@@ -337,6 +339,11 @@ async fn admin(
             let (a, r) = if add { (vec![subject(&binding)], vec![]) } else { (vec![], vec![subject(&binding)]) };
             match root.alter_role_bindings(a, r).await {
                 Ok(()) => h.lock().unwrap().asked[at].acked = true,
+                // Before every node reported its release the cluster
+                // version is not 0.4, and the auditor role, a format of
+                // 0.4, is refused without being written (ADR 0149).
+                Err(ClientError::Broker { code: ErrorCode::UNSUPPORTED_VERSION, .. })
+                    if binding.role == Role::ClusterAuditor => {}
                 Err(e) => assert!(expected(&e), "{e}"),
             }
         }
