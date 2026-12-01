@@ -16,6 +16,11 @@ data_dir = "/var/lib/lotse"
 [quotas]
 # check_interval_ms = 10000   # how often storage quotas are counted; a tenant may overshoot by what it writes in about two of these (ADR 0147)
 
+# What each node allows its clients (ADR 0148). New connections per second
+# from one address before the next one waits; 0 for no limit.
+[limits]
+# connections_per_ip_per_s = 100
+
 [[node]]
 id = 1
 peer = "10.0.0.1:7000"

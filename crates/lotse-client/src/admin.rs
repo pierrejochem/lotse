@@ -16,10 +16,11 @@ use bytes::Bytes;
 use lotse_proto::{
     AddNodeRequest, AlterConfigsRequest, AlterRoleBindingsRequest, AlterUserRequest, BindRequest, ConfigEntry,
     CreateQueueRequest, CreateStreamRequest, CreateTenantRequest, DeclareExchangeRequest, DeleteResourceRequest,
-    DeleteTenantRequest, DescribeConfigsRequest, DescribeMetricsRequest, DescribeMetricsResponse, DescribeNodesRequest,
-    DescribeRoleBindingsRequest, DescribeSessionsRequest, DescribeSessionsResponse, DescribeTenantsRequest,
-    DescribeUsersRequest, ErrorCode, GroupIndex, LeaderHint, NodeEntry, RemoveNodeRequest, Request, Response,
-    RoleBindingData, ScramCredentialData, SettleVotersRequest, TenantEntry, UserEntry, WhoAmIRequest, WhoAmIResponse,
+    DeleteTenantRequest, DescribeAuditRequest, DescribeAuditResponse, DescribeConfigsRequest, DescribeMetricsRequest,
+    DescribeMetricsResponse, DescribeNodesRequest, DescribeRoleBindingsRequest, DescribeSessionsRequest,
+    DescribeSessionsResponse, DescribeTenantsRequest, DescribeUsersRequest, ErrorCode, GroupIndex, LeaderHint,
+    NodeEntry, RemoveNodeRequest, Request, Response, RoleBindingData, ScramCredentialData, SettleVotersRequest,
+    TenantEntry, UserEntry, WhoAmIRequest, WhoAmIResponse,
 };
 use lotse_route::ExchangeKind;
 use lotse_rt::{Clock, Net, Rng, Spawn};
@@ -538,6 +539,57 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
+    /// Sets a byte rate on each node (ADR 0148), in and out in bytes per
+    /// second, `None` for no limit that way; both `None` removes it. With
+    /// no `subject` it is the tenant's own, which needs the cluster-admin
+    /// role; with one, a user's or IdP group's traffic in the tenant (each
+    /// member of a group on their own), which an admin of the whole tenant
+    /// may set too, unless a cluster admin set it.
+    pub async fn alter_rate(
+        &self,
+        tenant: &str,
+        subject: Option<lotse_auth::roles::Subject>,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+    ) -> Result<(), ClientError> {
+        let req =
+            lotse_proto::AlterRateRequest { tenant: tenant.into(), subject: subject.map(subject_ref), in_bps, out_bps };
+        self.admin_change(Request::AlterRate(req)).await
+    }
+
+    /// Sets (`Some`) or removes (`None`) how many connections a user, each
+    /// member of an IdP group, or with no `subject` every principal by
+    /// default, may hold open on one node (ADR 0148). Needs the
+    /// cluster-admin role.
+    pub async fn alter_connection_limit(
+        &self,
+        subject: Option<lotse_auth::roles::Subject>,
+        max: Option<u32>,
+    ) -> Result<(), ClientError> {
+        let req = lotse_proto::AlterConnectionLimitRequest { subject: subject.map(subject_ref), max };
+        self.admin_change(Request::AlterConnectionLimit(req)).await
+    }
+
+    /// The rates of `tenant`, or of every tenant the caller may see, and
+    /// the connection limits that concern the caller (every one for a
+    /// cluster admin or viewer), as a node applied them (ADR 0148).
+    pub async fn describe_limits(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<lotse_proto::DescribeLimitsResponse, ClientError> {
+        let req = Request::DescribeLimits(lotse_proto::DescribeLimitsRequest { tenant: tenant.map(str::to_string) });
+        self.retrying(|| async {
+            match self.call_admin(&req).await? {
+                Response::DescribeLimits(d) => {
+                    self.admin_answer(d.error, d.leader_hint)?;
+                    Ok(d)
+                }
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
     /// Revokes one client certificate (ADR 0090): each node ends the
     /// connections that showed it and refuses it from then on, until it
     /// expires at `not_after_ms` (ms since the Unix epoch). `issuer` is the
@@ -1034,7 +1086,18 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// [`Client::call_admin`] with the request header's `read_at_least`;
     /// empty, no tag.
     async fn call_admin_with(&self, req: &Request, read_at_least: &[GroupIndex]) -> Result<Response, Attempt> {
-        let leader = *self.metadata_leader.lock().expect("leader lock");
+        self.call_leader(&self.metadata_leader, req, read_at_least).await
+    }
+
+    /// Sends `req` to the leader `slot` remembers, or to a broker in turn
+    /// while none is known; a broken call forgets the leader.
+    async fn call_leader(
+        &self,
+        slot: &std::sync::Mutex<Option<u32>>,
+        req: &Request,
+        read_at_least: &[GroupIndex],
+    ) -> Result<Response, Attempt> {
+        let leader = *slot.lock().expect("leader lock");
         // A leader whose address this client has not seen (a node added
         // since it last asked): learn the cluster's nodes first, or it
         // keeps asking the others. If the broker that answers does not know
@@ -1064,12 +1127,121 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             Ok(r) => Ok(r),
             Err(e @ (CallError::Denied(_) | CallError::Refused(..))) => Err(e.into()),
             Err(e) => {
-                *self.metadata_leader.lock().expect("leader lock") = None;
+                *slot.lock().expect("leader lock") = None;
                 // The request may have arrived: a retry finds what it did.
                 Err(Attempt::RetryMaybeDone(e.to_string()))
             }
         }
     }
+
+    /// Audit events (ADR 0149): from `req.from` on, those that match its
+    /// filters and that the signed-in principal may see; `next` says where
+    /// to go on from. Read on the audit group's leader.
+    pub async fn describe_audit(&self, req: DescribeAuditRequest) -> Result<DescribeAuditResponse, ClientError> {
+        let req = Request::DescribeAudit(req);
+        self.retrying(|| async {
+            match self.call_leader(&self.audit_leader, &req, &[]).await? {
+                Response::DescribeAudit(d) => match d.error {
+                    ErrorCode::NONE => Ok(d),
+                    code if code.retriable() => {
+                        *self.audit_leader.lock().expect("leader lock") = d.leader_hint.map(|h| h.leader);
+                        Err(Attempt::Retry(code.to_string()))
+                    }
+                    code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+                },
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
+    /// Checks the audit log's chain from `from` (its start if `None`):
+    /// every record must name the hash of the one before. Needs a principal
+    /// that sees every event (cluster admin or auditor); the first record's
+    /// `prev_hash` is the anchor the check starts from.
+    pub async fn verify_audit(&self, from: Option<u64>) -> Result<AuditVerified, ClientError> {
+        let mut out = AuditVerified { checked: 0, anchor: Bytes::new(), broken_at: None };
+        let mut last: Option<Bytes> = None;
+        let mut at = from;
+        loop {
+            let page = self
+                .describe_audit(DescribeAuditRequest {
+                    from: at,
+                    limit: 0,
+                    tenant: None,
+                    principal: None,
+                    kind: None,
+                    since_ms: None,
+                    until_ms: None,
+                })
+                .await?;
+            if !check_chain(&page.records, &mut last, &mut out) {
+                return Ok(out);
+            }
+            if page.records.is_empty() || Some(page.next) == at {
+                return Ok(out);
+            }
+            at = Some(page.next);
+        }
+    }
+
+    /// Internal, for nodes: audit events, in the audit log's encoding, for
+    /// the audit group's leader to chain and append (ADR 0149). `Ok` once
+    /// they are applied; sent again after a lost answer, which the leader
+    /// recognises.
+    pub async fn append_audit(&self, events: Vec<Bytes>) -> Result<(), ClientError> {
+        let req = Request::AppendAudit(lotse_proto::AppendAuditRequest { events });
+        self.retrying(|| async {
+            match self.call_leader(&self.audit_leader, &req, &[]).await? {
+                Response::Admin(a) => match a.error {
+                    ErrorCode::NONE => Ok(()),
+                    code if code.retriable() => {
+                        *self.audit_leader.lock().expect("leader lock") = a.leader_hint.map(|h| h.leader);
+                        Err(Attempt::RetryMaybeDone(code.to_string()))
+                    }
+                    code => Err(Attempt::Fail(ClientError::Broker { code, message: a.error_msg.clone() })),
+                },
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+}
+
+/// Checks that each of `records` names the hash of the one before, `last`
+/// being the hash of the record before them (none at the start); counts
+/// into `out`, notes the anchor and the first break there. `false` once
+/// the chain is broken.
+pub(crate) fn check_chain(
+    records: &[lotse_proto::AuditRecord],
+    last: &mut Option<Bytes>,
+    out: &mut AuditVerified,
+) -> bool {
+    for r in records {
+        match last.as_ref() {
+            None => out.anchor = r.prev_hash.clone(),
+            Some(h) if *h != r.prev_hash => {
+                out.broken_at = Some((r.offset, h.clone(), r.prev_hash.clone()));
+                return false;
+            }
+            Some(_) => {}
+        }
+        *last = Some(r.hash.clone());
+        out.checked += 1;
+    }
+    true
+}
+
+/// What [`Client::verify_audit`] found (ADR 0149).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditVerified {
+    /// Records checked.
+    pub checked: u64,
+    /// The first record's `prev_hash`: where the check started from.
+    pub anchor: Bytes,
+    /// The first break: the record's offset, the hash the record before
+    /// has, and the one this record names.
+    pub broken_at: Option<(u64, Bytes, Bytes)>,
 }
 
 /// A renewed client certificate (ADR 0123).
@@ -1104,5 +1276,12 @@ impl std::fmt::Debug for CreatedToken {
             .field("id", &self.id)
             .field("expires_at_ms", &self.expires_at_ms)
             .finish_non_exhaustive()
+    }
+}
+
+fn subject_ref(s: lotse_auth::roles::Subject) -> lotse_proto::SubjectRef {
+    match s {
+        lotse_auth::roles::Subject::User(name) => lotse_proto::SubjectRef { group: false, name },
+        lotse_auth::roles::Subject::Group(name) => lotse_proto::SubjectRef { group: true, name },
     }
 }

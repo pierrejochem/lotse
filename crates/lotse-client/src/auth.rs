@@ -118,8 +118,20 @@ impl<C: Conn> Connection<C> {
     async fn sasl<R: Clock>(&self, req: Request, rt: &R, timeout: Duration) -> Result<(Bytes, u64), CallError> {
         match self.call(&req, rt, timeout).await? {
             Response::SaslAuthenticate(r) if r.error == ErrorCode::NONE => Ok((r.auth_bytes, r.session_lifetime_ms)),
-            Response::SaslAuthenticate(r) => Err(CallError::Denied(r.error_msg.unwrap_or_else(|| r.error.to_string()))),
+            Response::SaslAuthenticate(r) => Err(sasl_refusal(r)),
             other => Err(CallError::Lost(format!("unexpected response {other:?}"))),
         }
+    }
+}
+
+/// What a refused sign-in means for the caller: over its connection limit
+/// (ADR 0148) it may try again once a connection closed; anything else
+/// stays refused with the same credentials.
+pub(crate) fn sasl_refusal(r: lotse_proto::SaslAuthenticateResponse) -> CallError {
+    let why = r.error_msg.unwrap_or_else(|| r.error.to_string());
+    if r.error == ErrorCode::CONNECTION_LIMIT {
+        CallError::NotSent(format!("{}: {why}", r.error))
+    } else {
+        CallError::Denied(why)
     }
 }

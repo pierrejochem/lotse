@@ -1,6 +1,6 @@
 {
   "name": "@pierrejochem/lotse-client",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Node.js client for Lotse, a message broker with reliable queues and persistent streams.",
   "license": "Apache-2.0",
   "author": "Pierre Jochem",
@@ -33,7 +33,7 @@
   },
   "dependencies": {},
   "devDependencies": {
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.11",
     "typescript": "7.0.2"
   }
 }

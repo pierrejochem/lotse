@@ -216,6 +216,10 @@ async fn a_cluster_from_one_file() {
         "--key",
         clients.join("alice.key").to_str().unwrap().to_string().leak(),
     ];
+    // The audit log's chain checks out (ADR 0149).
+    let out = lotse(&[&["audit", "verify", "--config", c][..], &admin[..]].concat());
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success() && said.contains("checked"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     let out = lotse(&[&["node", "add", "--config", c, "--node", "4"][..], &admin[..]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let file4 = ClusterFile::load(&config).unwrap();

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AccessToken } from "../auth/access-token.js";
-import { AuthenticationError } from "../auth/errors.js";
+import { AuthenticationError, retriableSignIn } from "../auth/errors.js";
 import { tokenLifetimeDays } from "../auth/token-lifetime.js";
 import { ScramCredential } from "../auth/scram-credential.js";
 import { type Address, addressKey, formatAddress } from "../net/address.js";
@@ -29,6 +29,7 @@ import {
   type PublishResult,
   type ResourceMetadata,
   ResourceKind,
+  type SubjectRef,
 } from "../proto/messages.js";
 import type { GroupIndex } from "../proto/frames.js";
 import type { Request } from "../proto/request.js";
@@ -36,6 +37,8 @@ import type {
   DescribeMetricsResponse,
   DescribeSessionsResponse,
   DescribeQuotasResponse,
+  DescribeLimitsResponse,
+  DescribeAuditResponse,
   DescribeUpgradeResponse,
   Response,
   WhoAmIResponse,
@@ -45,6 +48,7 @@ import { RecordFormatError } from "../record/errors.js";
 import type { BatchRecord, Header } from "../record/types.js";
 import { compareU64, U32_MAX, u64ToString } from "../record/unsigned.js";
 import { Attempt, CallFailure } from "./attempt.js";
+import { type AuditQuery, type AuditVerified, checkAuditChain } from "./audit.js";
 import { CreatedToken } from "./created-token.js";
 import { Indexes, leaderHintOf, refused, zoneNode } from "./zone.js";
 import { type ClientConfig, type ClientOptions, resolveClientOptions } from "./config.js";
@@ -211,6 +215,8 @@ export class LotseClient {
   private readonly zoneReplica = new Map<string, number>();
   /** The metadata and coordinator groups' indexes the answers named, which a zone read asks a node to have applied. */
   private readonly indexes = new Indexes();
+  /** How long requests waited for `throttle_ms`, ms (ADR 0148). */
+  private throttled = 0;
   /** The names of the resources this client has looked up, by id, and their newest ids by name. */
   private readonly names = new Map<bigint, string>();
   private readonly idsByName = new Map<string, bigint>();
@@ -229,6 +235,8 @@ export class LotseClient {
   private readonly partitionLocks = new Map<string, Mutex>();
 
   private metadataLeader: number | null = null;
+  /** The audit group's leader, as last heard (ADR 0149). */
+  private auditLeader: number | null = null;
   private adminTurn = 0;
   private fatal: ClientError | null = null;
   private readonly seen = new WeakSet<Connection>();
@@ -237,7 +245,13 @@ export class LotseClient {
   constructor(options: ClientOptions) {
     this.cfg = resolveClientOptions(options);
     // Every answer's applied indexes raise this client's, before the answer reaches its caller.
-    this.pool = new ConnectionPool({ ...this.cfg.connection, onApplied: (applied) => this.indexes.raise(applied) });
+    this.pool = new ConnectionPool({
+      ...this.cfg.connection,
+      onApplied: (applied) => this.indexes.raise(applied),
+      onThrottled: (ms) => {
+        this.throttled += ms;
+      },
+    });
     if (this.cfg.renewCertificate !== null) {
       void this.keepRenewed(this.cfg.renewCertificate.certPemFile, this.cfg.renewCertificate.keyPemFile);
     }
@@ -1365,7 +1379,16 @@ export class LotseClient {
    * header's `read_at_least`; empty, no tag.
    */
   private async callAdmin(req: Request, readAtLeast: readonly GroupIndex[] = []): Promise<Response> {
-    const leader = this.metadataLeader;
+    return this.callLeader("metadata", req, readAtLeast);
+  }
+
+  /** Sends a request to the leader of the metadata or the audit group, or any broker if it is not known. */
+  private async callLeader(
+    slot: "metadata" | "audit",
+    req: Request,
+    readAtLeast: readonly GroupIndex[] = [],
+  ): Promise<Response> {
+    const leader = slot === "metadata" ? this.metadataLeader : this.auditLeader;
     // A leader whose address this client has not seen (a node added since it last asked): learn the cluster's nodes
     // first, or it keeps asking the others. If the broker that answers does not know it either (one that lags), ask the
     // others for its address.
@@ -1399,7 +1422,11 @@ export class LotseClient {
       if (e.kind === "DENIED" || e.kind === "REFUSED") {
         throw e.toAttempt();
       }
-      this.metadataLeader = null;
+      if (slot === "metadata") {
+        this.metadataLeader = null;
+      } else {
+        this.auditLeader = null;
+      }
       // The request may have arrived: a retry finds what it did.
       throw Attempt.retryMaybeDone(e.describe());
     }
@@ -2262,6 +2289,115 @@ export class LotseClient {
   }
 
   /**
+   * Sets a byte rate on each node (ADR 0148), in and out in bytes per second, `null` for no limit that way; both `null`
+   * removes it. With no `subject` it is the tenant's own, which needs the cluster-admin role; with one, a user's or
+   * identity provider group's traffic in the tenant (each member of a group on their own), which an admin of the whole
+   * tenant may set too, unless a cluster admin set it.
+   */
+  async alterRate(
+    tenant: string,
+    subject: SubjectRef | null,
+    inBps: bigint | number | null,
+    outBps: bigint | number | null,
+    options: CallOptions = {},
+  ): Promise<void> {
+    this.checkOpen();
+    const big = (v: bigint | number | null): bigint | null => (v === null ? null : BigInt(v));
+    const req = { type: "AlterRate" as const, tenant, subject, inBps: big(inBps), outBps: big(outBps) };
+    return this.adminChange(req, options.signal);
+  }
+
+  /**
+   * Sets or removes (`null`) how many connections a user, each member of an identity provider group, or with no
+   * `subject` every principal by default, may hold open on one node (ADR 0148). Needs the cluster-admin role.
+   */
+  async alterConnectionLimit(subject: SubjectRef | null, max: number | null, options: CallOptions = {}): Promise<void> {
+    this.checkOpen();
+    return this.adminChange({ type: "AlterConnectionLimit", subject, max }, options.signal);
+  }
+
+  /**
+   * Audit events (ADR 0149) from `query.from` on, those that match its filters and that the caller may see: every event
+   * for a cluster admin or auditor, a tenant's events for an admin of that whole tenant. The answer's `next` says where
+   * to go on from, also when nothing matched. Read on the audit group's leader.
+   */
+  async describeAudit(query: AuditQuery = {}, options: CallOptions = {}): Promise<DescribeAuditResponse> {
+    this.checkOpen();
+    const req: Request = {
+      type: "DescribeAudit",
+      from: query.from ?? null,
+      limit: query.limit ?? 0,
+      tenant: query.tenant ?? null,
+      principal: query.principal ?? null,
+      kind: query.kind ?? null,
+      sinceMs: query.sinceMs ?? null,
+      untilMs: query.untilMs ?? null,
+    };
+    return this.retrying(
+      async () => {
+        const r = await this.callLeader("audit", req);
+        if (r.type !== "DescribeAudit") {
+          throw Attempt.retry(`unexpected response ${r.type}`);
+        }
+        if (r.error === ErrorCode.NONE) {
+          return r;
+        }
+        if (isRetriable(r.error)) {
+          this.auditLeader = r.leaderHint === null ? null : r.leaderHint.leader;
+          throw Attempt.retry(describeError(r.error));
+        }
+        throw Attempt.fail(new BrokerResponseError(r.error, null));
+      },
+      options.signal,
+    );
+  }
+
+  /**
+   * Checks the audit log's chain from `from` (its start if `null`): every record must name the hash of the one before
+   * (ADR 0149). Needs a principal that sees every event, a cluster admin or auditor; the first record's `prevHash` is
+   * the anchor the check starts from.
+   */
+  async verifyAudit(from: bigint | null = null, options: CallOptions = {}): Promise<AuditVerified> {
+    const out: AuditVerified = { checked: 0, anchor: new Uint8Array(0), brokenAt: null };
+    const last: { hash: Uint8Array | null } = { hash: null };
+    let at = from;
+    for (;;) {
+      const page = await this.describeAudit({ from: at }, options);
+      if (!checkAuditChain(page.records, last, out)) {
+        return out;
+      }
+      if (page.records.length === 0 || page.next === at) {
+        return out;
+      }
+      at = page.next;
+    }
+  }
+
+  /**
+   * The rates of `tenant`, or of every tenant the caller may see with `null`, and the connection limits that concern
+   * the caller (every one for a cluster admin or viewer), as a node applied them (ADR 0148).
+   */
+  async describeLimits(tenant: string | null = null, options: CallOptions = {}): Promise<DescribeLimitsResponse> {
+    this.checkOpen();
+    return this.retrying(
+      async () => {
+        const r = await this.callAdmin({ type: "DescribeLimits", tenant });
+        if (r.type !== "DescribeLimits") {
+          throw Attempt.retry(`unexpected response ${r.type}`);
+        }
+        this.adminAnswer(r.error, r.leaderHint, null, false);
+        return r;
+      },
+      options.signal,
+    );
+  }
+
+  /** How long this client's requests have waited because nodes asked it to slow down (`throttle_ms`, ADR 0148), ms. */
+  throttledMsTotal(): number {
+    return this.throttled;
+  }
+
+  /**
    * The storage limits and usage of `tenant`, or of every tenant the caller may see with `null` (ADR 0147), from the
    * metadata leader, which counts the usage.
    */
@@ -2630,6 +2766,10 @@ export class LotseClient {
     } catch (e) {
       if (e instanceof InsecureTransportError) {
         throw e;
+      }
+      // Over the principal's connection limit (ADR 0148): tried again like a request that was not sent.
+      if (e instanceof AuthenticationError && retriableSignIn(e)) {
+        throw CallFailure.notSent(e.message);
       }
       if (e instanceof AuthenticationError) {
         const f = CallFailure.denied(e.message);
