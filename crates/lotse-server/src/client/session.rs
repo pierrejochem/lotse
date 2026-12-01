@@ -68,6 +68,13 @@ pub(super) struct Session<R> {
     /// When that token expires: the connection closes then, also while it
     /// waits.
     token_ends: Option<Instant>,
+    /// Its principal held as many connections here as its limit allows
+    /// when the connection came (ADR 0148): its first request is refused
+    /// with `CONNECTION_LIMIT` and the connection closes.
+    over_limit: bool,
+    /// The name a SCRAM sign-in tried, for the audit log's record of a
+    /// refusal (ADR 0149).
+    tried: Option<String>,
 }
 
 /// What every failed token sign-in says, whatever the reason, so a guesser
@@ -130,9 +137,40 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             expires_ms: 0,
             token_id: None,
             token_ends: None,
+            over_limit: false,
+            tried: None,
         };
+        // A certificate names its principal at once: counted before this
+        // connection is (slots start at 1).
+        session.over_limit = session.principal.as_ref().is_some_and(|p| session.auth.at_connection_limit(p, 0));
+        if session.over_limit {
+            session.auth.refusals.principal();
+        }
         session.slot = session.auth.sessions.open(session.open());
+        // A certificate signs a user in at once (ADR 0149).
+        if let Some(p @ Principal::User { .. }) = &session.principal {
+            let actor = crate::audit::Actor {
+                principal: format!("user:{p}"),
+                mechanism: crate::audit::mechanism_name(session.mechanism),
+                group: None,
+            };
+            let e = crate::audit::node_event(crate::audit::Kind::SignIn, actor, now_ms, &session.peer);
+            session.auth.audit.record(e);
+        }
         session
+    }
+
+    /// Records that a revocation ended this connection (ADR 0149).
+    pub(super) fn record_revoked(&self, now_ms: u64) {
+        let Some(p) = &self.principal else { return };
+        let principal = match p {
+            Principal::User { name, .. } => format!("user:{name}"),
+            Principal::Node(id) => format!("node:{id}"),
+            Principal::Anonymous => "anonymous".into(),
+        };
+        let actor =
+            crate::audit::Actor { principal, mechanism: crate::audit::mechanism_name(self.mechanism), group: None };
+        self.auth.audit.record(crate::audit::node_event(crate::audit::Kind::Revoked, actor, now_ms, &self.peer));
     }
 
     /// The session as `DescribeSessions` lists it (ADR 0121).
@@ -146,6 +184,12 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             expires_ms: self.expires_ms,
             token_id: self.token_id,
         }
+    }
+
+    /// Whether the connection came over its principal's connection limit
+    /// (ADR 0148).
+    pub(super) fn over_limit(&self) -> bool {
+        self.over_limit
     }
 
     /// Who the connection acts as at `now`; `None` before authenticating or
@@ -240,7 +284,45 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         }
     }
 
+    /// One `SaslAuthenticate`, recorded in the audit log when it signs the
+    /// connection in or is refused (ADR 0149).
     pub(super) async fn authenticate(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
+        let mechanism = match &self.sasl {
+            Sasl::Chosen(m) if *m == scram::MECHANISM => {
+                self.tried = crate::audit::scram_name(&req.auth_bytes);
+                Some("scram")
+            }
+            Sasl::Scram(_) => Some("scram"),
+            Sasl::Chosen(m) if *m == token::MECHANISM => Some("token"),
+            Sasl::Chosen(_) => Some("oauth"),
+            Sasl::Idle => None,
+        };
+        let step = self.authenticate_once(rt, req).await;
+        let now = unix_ms(rt);
+        let kind = if step.close {
+            Some(crate::audit::Kind::SignInRefused)
+        } else if step.response.error == ErrorCode::NONE && step.response.session_lifetime_ms > 0 {
+            Some(crate::audit::Kind::SignIn)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let principal = match (&self.sasl_name, kind) {
+                (Some(n), crate::audit::Kind::SignIn) => format!("user:{n}"),
+                (Some(n), _) => n.clone(),
+                (None, _) => self.tried.clone().unwrap_or_default(),
+            };
+            let actor = crate::audit::Actor { principal, mechanism: mechanism.map(str::to_string), group: None };
+            let mut e = crate::audit::node_event(kind, actor, now, &self.peer);
+            if kind == crate::audit::Kind::SignInRefused {
+                e.outcome = Some(step.response.error);
+            }
+            self.auth.audit.record(e);
+        }
+        step
+    }
+
+    async fn authenticate_once(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
         match std::mem::replace(&mut self.sasl, Sasl::Idle) {
             Sasl::Idle => failed("SaslHandshake comes first"),
             Sasl::Chosen(scram::MECHANISM) => {
@@ -264,7 +346,11 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             },
             Sasl::Chosen(token::MECHANISM) => {
                 let step = self.with_token(rt, &req.auth_bytes);
-                self.auth.token_sign_ins.count(!step.close);
+                // A connection-limit refusal is counted as a refusal, not
+                // as a token that failed.
+                if step.response.error != ErrorCode::CONNECTION_LIMIT {
+                    self.auth.token_sign_ins.count(!step.close);
+                }
                 step
             }
             Sasl::Chosen(_) => {
@@ -312,7 +398,9 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             Bytes::new(),
             Some(id),
         );
-        if step.close {
+        // Over the owner's connection limit (ADR 0148) the token is good:
+        // the refusal says so, and clients try again.
+        if step.close && step.response.error != ErrorCode::CONNECTION_LIMIT {
             return failed(TOKEN_FAILED);
         }
         self.token_ends = Some(rt.now() + left);
@@ -350,6 +438,20 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         self.until = Some(rt.now() + lifetime);
         self.sasl_name = Some(name);
         self.since_ms = since_ms;
+        if self.auth.at_connection_limit(&principal, self.slot) {
+            self.auth.refusals.principal();
+            return Step {
+                response: answer(
+                    ErrorCode::CONNECTION_LIMIT,
+                    Some(
+                        "the principal holds as many connections on this node as its limit allows; close one or try again later",
+                    ),
+                    Bytes::new(),
+                    0,
+                ),
+                close: true,
+            };
+        }
         self.principal = Some(principal);
         let ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
         self.mechanism = mechanism;

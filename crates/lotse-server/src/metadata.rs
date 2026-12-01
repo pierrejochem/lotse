@@ -147,6 +147,20 @@ pub(crate) enum Change {
     /// The metadata leader's count found a limit full, or below 95 % of it
     /// again (ADR 0147). Does nothing for a limit that no longer exists.
     QuotaFull { tenant: String, prefix: String, full: bool },
+    /// Sets a byte rate of a tenant (`subject` `None`) or of one user's or
+    /// IdP group's traffic in it (ADR 0148), both directions at once; both
+    /// `None` removes it. Written only from cluster version 0.3.
+    SetRate {
+        tenant: String,
+        subject: Option<Subject>,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+        by_cluster_admin: bool,
+    },
+    /// Sets (`Some`) or removes (`None`) the open-connection limit of a user
+    /// or IdP group, or the default (`subject` `None`) for every principal,
+    /// on each node (ADR 0148). Written only from cluster version 0.3.
+    SetConnectionLimit { subject: Option<Subject>, max: Option<u32> },
     /// An operator places a runtime group on these voters (ADR 0115), like
     /// [`Change::SetVoters`], and the spreading of replicas leaves it there.
     /// No voters releases it.
@@ -203,6 +217,14 @@ pub(crate) enum Change {
     },
     /// An access token was revoked; one that is not there stays absent.
     RevokeToken { id: u64 },
+    /// A change and who made it, with what it touched as it was, and its
+    /// tenant and the name it concerns while that still exists (ADR 0149):
+    /// applied as the change; written only from cluster version 0.4. Never
+    /// nested.
+    Attributed { by: crate::audit::Actor, before: String, tenant: String, resource: String, change: Box<Change> },
+    /// The metadata leader's pump copied every change up to `index` into
+    /// the audit log; the log is trimmed only below it (ADR 0149).
+    AuditCopied { index: u64 },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -519,6 +541,24 @@ pub(crate) struct Quota {
 /// The most prefix limits a tenant holds (ADR 0147).
 pub(crate) const MAX_PREFIX_QUOTAS: usize = 100;
 
+/// A byte rate (ADR 0148): bytes per second on each node, in and out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rate {
+    /// Produced and published bytes per second, if limited.
+    pub(crate) in_bps: Option<u64>,
+    /// Fetched and delivered bytes per second, if limited.
+    pub(crate) out_bps: Option<u64>,
+    /// A cluster admin set it: only a cluster admin changes it.
+    pub(crate) by_cluster_admin: bool,
+}
+
+/// The most rates of users and IdP groups a tenant holds (ADR 0148).
+pub(crate) const MAX_SUBJECT_RATES: usize = 1_000;
+
+/// The most open-connection limits the cluster holds, the default
+/// included (ADR 0148).
+pub(crate) const MAX_CONNECTION_LIMITS: usize = 10_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MetadataState {
     pub(crate) streams: BTreeMap<u64, DynStream>,
@@ -598,6 +638,14 @@ pub(crate) struct MetadataState {
     /// Storage limits (ADR 0147), by tenant and name prefix; the empty
     /// prefix is the tenant's own limit.
     pub(crate) quotas: BTreeMap<(String, String), Quota>,
+    /// Byte rates (ADR 0148), by tenant and subject; no subject is the
+    /// tenant's own rate.
+    pub(crate) rates: BTreeMap<(String, Option<Subject>), Rate>,
+    /// Open-connection limits on each node (ADR 0148), by subject; no
+    /// subject is the default for every principal.
+    pub(crate) connection_limits: BTreeMap<Option<Subject>, u32>,
+    /// Every change up to this index is in the audit log (ADR 0149).
+    pub(crate) audit_copied: u64,
     /// Groups an operator placed (ADR 0115): rebalancing and the
     /// replication factor leave them alone; a drain still moves them.
     pub(crate) placed: BTreeSet<GroupId>,
@@ -658,6 +706,12 @@ impl MetadataState {
     /// Whether a format introduced by cluster version `since` may be
     /// written (ADR 0127): only once the cluster version in force is at
     /// least that, so it is not before every node has reported.
+    /// The last metadata index the audit log holds (ADR 0149).
+    pub(crate) fn audit_copied(&self) -> u64 {
+        self.audit_copied
+    }
+
+    /// Whether a format of cluster version `since` may be written now.
     pub(crate) fn writes(&self, since: u32) -> bool {
         self.cluster_version.is_some_and(|v| v >= since)
     }
@@ -838,9 +892,16 @@ impl MetadataState {
 
     /// Applies a committed `Metadata` record at `index`.
     pub(crate) fn apply(&mut self, index: u64, payload: &[u8]) -> Result<(), String> {
-        let change = decode_change(payload)?;
+        let change = match decode_change(payload)? {
+            Change::Attributed { change, .. } => *change,
+            change => change,
+        };
         let id = resource_id(index);
         match change {
+            Change::Attributed { .. } => return Err("an attributed metadata change inside another".into()),
+            Change::AuditCopied { index } => {
+                self.audit_copied = self.audit_copied.max(index);
+            }
             Change::CreateStream { name, tenant, partitions, settings } => {
                 if self.id_of(&name).is_none() && self.tenant_open(&tenant) {
                     let partitions = partitions
@@ -965,6 +1026,7 @@ impl MetadataState {
                     self.deleted_tenants.insert(name.clone());
                     self.bindings_of_roles.retain(|b| b.role.cluster_wide() || b.tenant != name);
                     self.quotas.retain(|(t, _), _| *t != name);
+                    self.rates.retain(|(t, _), _| *t != name);
                 }
             }
             Change::SetBindings { add, remove } => {
@@ -1040,6 +1102,36 @@ impl MetadataState {
                     q.full = full;
                 }
             }
+            Change::SetRate { tenant, subject, in_bps, out_bps, by_cluster_admin } => {
+                if self.deleted_tenants.contains(&tenant) {
+                    return Ok(());
+                }
+                let key = (tenant, subject);
+                if in_bps.is_none() && out_bps.is_none() {
+                    self.rates.remove(&key);
+                    return Ok(());
+                }
+                let new_subject = key.1.is_some() && !self.rates.contains_key(&key);
+                let held = self.rates.keys().filter(|(t, s)| *t == key.0 && s.is_some()).count();
+                // Checked when proposed; only a race gets here.
+                if new_subject && held >= MAX_SUBJECT_RATES {
+                    return Ok(());
+                }
+                self.rates.insert(key, Rate { in_bps, out_bps, by_cluster_admin });
+            }
+            Change::SetConnectionLimit { subject, max } => match max {
+                None => {
+                    self.connection_limits.remove(&subject);
+                }
+                Some(max) => {
+                    let new = !self.connection_limits.contains_key(&subject);
+                    // Checked when proposed; only a race gets here.
+                    if new && self.connection_limits.len() >= MAX_CONNECTION_LIMITS {
+                        return Ok(());
+                    }
+                    self.connection_limits.insert(subject, max);
+                }
+            },
             Change::SetSegmentMs { resource_id, ms } => {
                 if !self.streams.contains_key(&resource_id) && !self.queues.contains_key(&resource_id) {
                     return Ok(());
@@ -1384,7 +1476,13 @@ impl MetadataState {
             .filter(|q| q.limits.length != lotse_queue::LengthLimit::default())
             .map(|q| (q.resource_id, q.limits.length))
             .collect();
-        let sections = if !self.quotas.is_empty() && self.writes(crate::version::QUOTAS_SINCE) {
+        let sections = if self.audit_copied > 0 && self.writes(crate::version::AUDIT_SINCE) {
+            23
+        } else if (!self.rates.is_empty() || !self.connection_limits.is_empty())
+            && self.writes(crate::version::THROTTLING_SINCE)
+        {
+            22
+        } else if !self.quotas.is_empty() && self.writes(crate::version::QUOTAS_SINCE) {
             21
         } else if !self.segment_ms.is_empty() && self.writes(crate::version::SEGMENT_AGE_SINCE) {
             20
@@ -1606,6 +1704,22 @@ impl MetadataState {
                 b.put_u64_le(q.bytes);
                 b.put_u8(u8::from(q.by_cluster_admin) | u8::from(q.full) << 1);
             }
+        }
+        if sections >= 22 {
+            b.put_u32_le(self.rates.len() as u32);
+            for ((tenant, subject), rate) in &self.rates {
+                put_str(&mut b, tenant);
+                put_opt_subject(&mut b, subject.as_ref());
+                put_rate(&mut b, rate.in_bps, rate.out_bps, rate.by_cluster_admin);
+            }
+            b.put_u32_le(self.connection_limits.len() as u32);
+            for (subject, max) in &self.connection_limits {
+                put_opt_subject(&mut b, subject.as_ref());
+                b.put_u32_le(*max);
+            }
+        }
+        if sections >= 23 {
+            b.put_u64_le(self.audit_copied);
         }
         b.freeze()
     }
@@ -1893,6 +2007,23 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
+            for _ in 0..count(b)? {
+                let tenant = get_str(b)?;
+                let subject = get_opt_subject(b)?;
+                let (in_bps, out_bps, by_cluster_admin) = get_rate(b)?;
+                s.rates.insert((tenant, subject), Rate { in_bps, out_bps, by_cluster_admin });
+            }
+            for _ in 0..count(b)? {
+                let subject = get_opt_subject(b)?;
+                need(b, 4)?;
+                s.connection_limits.insert(subject, b.get_u32_le());
+            }
+        }
+        if b.has_remaining() {
+            need(b, 8)?;
+            s.audit_copied = b.get_u64_le();
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2059,6 +2190,18 @@ fn change_bytes(change: &Change) -> Bytes {
                 b.put_u64_le(*n);
             }
         }
+        Change::SetRate { tenant, subject, in_bps, out_bps, by_cluster_admin } => {
+            b.put_u8(40);
+            put_str(&mut b, tenant);
+            put_opt_subject(&mut b, subject.as_ref());
+            put_rate(&mut b, *in_bps, *out_bps, *by_cluster_admin);
+        }
+        Change::SetConnectionLimit { subject, max } => {
+            b.put_u8(41);
+            put_opt_subject(&mut b, subject.as_ref());
+            b.put_u8(u8::from(max.is_some()));
+            b.put_u32_le(max.unwrap_or(0));
+        }
         Change::QuotaFull { tenant, prefix, full } => {
             b.put_u8(39);
             put_str(&mut b, tenant);
@@ -2129,6 +2272,20 @@ fn change_bytes(change: &Change) -> Bytes {
         Change::RevokeToken { id } => {
             b.put_u8(36);
             b.put_u64_le(*id);
+        }
+        Change::Attributed { by, before, tenant, resource, change } => {
+            b.put_u8(42);
+            put_str(&mut b, &by.principal);
+            put_opt_str(&mut b, by.mechanism.as_deref());
+            put_opt_str(&mut b, by.group.as_deref());
+            put_str(&mut b, before);
+            put_str(&mut b, tenant);
+            put_str(&mut b, resource);
+            put_bytes(&mut b, &change_bytes(change));
+        }
+        Change::AuditCopied { index } => {
+            b.put_u8(43);
+            b.put_u64_le(*index);
         }
         Change::Reassign { group, voters } => {
             b.put_u8(26);
@@ -2222,6 +2379,11 @@ fn change_bytes(change: &Change) -> Bytes {
         }
     }
     b.freeze()
+}
+
+/// The change a metadata record's payload holds.
+pub(crate) fn decode_record(payload: &[u8]) -> Result<Change, String> {
+    decode_change(payload)
 }
 
 fn decode_change(mut b: &[u8]) -> Result<Change, String> {
@@ -2531,6 +2693,40 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             need(b, 1)?;
             Change::QuotaFull { tenant, prefix, full: b.get_u8() != 0 }
         }
+        40 => {
+            let tenant = get_str(b)?;
+            let subject = get_opt_subject(b)?;
+            let (in_bps, out_bps, by_cluster_admin) = get_rate(b)?;
+            Change::SetRate { tenant, subject, in_bps, out_bps, by_cluster_admin }
+        }
+        41 => {
+            let subject = get_opt_subject(b)?;
+            need(b, 5)?;
+            let some = b.get_u8() != 0;
+            let max = b.get_u32_le();
+            Change::SetConnectionLimit { subject, max: some.then_some(max) }
+        }
+        42 => {
+            let principal = get_str(b)?;
+            let (mechanism, group) = (get_audit_opt_str(b)?, get_audit_opt_str(b)?);
+            let before = get_str(b)?;
+            let (tenant, resource) = (get_str(b)?, get_str(b)?);
+            let change = decode_change(&get_bytes(b)?)?;
+            if matches!(change, Change::Attributed { .. }) {
+                return Err("an attributed metadata change inside another".into());
+            }
+            Change::Attributed {
+                by: crate::audit::Actor { principal, mechanism, group },
+                before,
+                tenant,
+                resource,
+                change: Box::new(change),
+            }
+        }
+        43 => {
+            need(b, 8)?;
+            Change::AuditCopied { index: b.get_u64_le() }
+        }
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
@@ -2646,6 +2842,21 @@ fn get_str(b: &mut &[u8]) -> Result<String, String> {
     Ok(s)
 }
 
+fn put_opt_str(b: &mut BytesMut, v: Option<&str>) {
+    match v {
+        Some(v) => {
+            b.put_u8(1);
+            put_str(b, v);
+        }
+        None => b.put_u8(0),
+    }
+}
+
+fn get_audit_opt_str(b: &mut &[u8]) -> Result<Option<String>, String> {
+    need(b, 1)?;
+    if b.get_u8() == 0 { Ok(None) } else { get_str(b).map(Some) }
+}
+
 fn put_bytes(b: &mut BytesMut, v: &[u8]) {
     b.put_u32_le(v.len() as u32);
     b.put_slice(v);
@@ -2657,6 +2868,46 @@ fn get_bytes(b: &mut &[u8]) -> Result<Bytes, String> {
     let v = Bytes::copy_from_slice(&b[..n]);
     b.advance(n);
     Ok(v)
+}
+
+/// A subject that may be absent: a presence byte, then the subject.
+fn put_opt_subject(b: &mut BytesMut, subject: Option<&Subject>) {
+    b.put_u8(u8::from(subject.is_some()));
+    if let Some(subject) = subject {
+        put_subject(b, subject);
+    }
+}
+
+fn get_opt_subject(b: &mut &[u8]) -> Result<Option<Subject>, String> {
+    need(b, 1)?;
+    if b.get_u8() == 0 {
+        return Ok(None);
+    }
+    get_subject(b).map(Some)
+}
+
+/// A rate: flags (1 in, 2 out, 4 set by a cluster admin), then each
+/// direction present.
+fn put_rate(b: &mut BytesMut, in_bps: Option<u64>, out_bps: Option<u64>, by_cluster_admin: bool) {
+    b.put_u8(u8::from(in_bps.is_some()) | u8::from(out_bps.is_some()) << 1 | u8::from(by_cluster_admin) << 2);
+    for n in [in_bps, out_bps].into_iter().flatten() {
+        b.put_u64_le(n);
+    }
+}
+
+fn get_rate(b: &mut &[u8]) -> Result<(Option<u64>, Option<u64>, bool), String> {
+    need(b, 1)?;
+    let flags = b.get_u8();
+    let mut one = |bit: u8| -> Result<Option<u64>, String> {
+        if flags & bit == 0 {
+            return Ok(None);
+        }
+        need(b, 8)?;
+        Ok(Some(b.get_u64_le()))
+    };
+    let in_bps = one(1)?;
+    let out_bps = one(2)?;
+    Ok((in_bps, out_bps, flags & 4 != 0))
 }
 
 fn put_role_bindings<'a>(b: &mut BytesMut, list: impl ExactSizeIterator<Item = &'a RoleBinding>) {

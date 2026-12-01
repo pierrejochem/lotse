@@ -50,6 +50,16 @@ pub const QUOTAS_SINCE: u32 = cluster_version::of(0, 2);
 /// least this (ADR 0127).
 pub const SEGMENT_AGE_SINCE: u32 = cluster_version::of(0, 2);
 
+/// The cluster version that introduced throttling: rates and connection
+/// limits are written only while the cluster version in force is at least
+/// this (ADR 0127).
+pub const THROTTLING_SINCE: u32 = cluster_version::of(0, 3);
+
+/// The cluster version that introduced the audit log: attributed metadata
+/// records, the cluster-auditor role and audit events are written only
+/// while the cluster version in force is at least this (ADR 0149).
+pub const AUDIT_SINCE: u32 = cluster_version::of(0, 4);
+
 // The window of ADR 0127: one minor release back, never more. A release
 // whose window is wrong does not build.
 const _: () = assert!(

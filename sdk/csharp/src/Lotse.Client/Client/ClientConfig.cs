@@ -111,12 +111,14 @@ public sealed class ClientConfig
     /// <summary>How often the client looks whether its certificate may be renewed, when it renews by itself.</summary>
     public TimeSpan RenewCheck { get; }
 
-    internal ConnectionOptions ConnectionOptions(Action<IReadOnlyList<GroupIndex>>? onApplied = null)
+    internal ConnectionOptions ConnectionOptions(
+        Action<IReadOnlyList<GroupIndex>>? onApplied = null, Action<long>? onThrottled = null)
     {
         ConnectionOptions.Builder b = Net.ConnectionOptions.CreateBuilder()
             .WithRequestTimeout(RequestTimeout)
             .WithCredentials(Credentials)
-            .WithAppliedListener(onApplied);
+            .WithAppliedListener(onApplied)
+            .WithThrottledListener(onThrottled);
         if (_tls is not null)
         {
             b.Tls(_tls);

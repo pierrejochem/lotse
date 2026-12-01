@@ -400,6 +400,25 @@ pub fn requests() -> Vec<Request> {
         Request::AlterQuota(AlterQuotaRequest { tenant: "shop".into(), prefix: "orders.".into(), bytes: None }),
         Request::DescribeQuotas(DescribeQuotasRequest { tenant: None }),
         Request::DescribeQuotas(DescribeQuotasRequest { tenant: Some("shop".into()) }),
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(1 << 20),
+            out_bps: None,
+        }),
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: Some(SubjectRef { group: true, name: "ops".into() }),
+            in_bps: Some(1_000),
+            out_bps: Some(2_000),
+        }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest {
+            subject: Some(SubjectRef { group: false, name: "ada".into() }),
+            max: None,
+        }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: None }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: Some("shop".into()) }),
         Request::Publish(PublishRequest {
             txn_id: None,
             timeout_ms: 5_000,
@@ -534,6 +553,35 @@ pub fn requests() -> Vec<Request> {
             }],
             allow_follower: true,
             zone: Some("eu-1".into()),
+        }),
+        // The audit log (ADR 0149): a cluster auditor bound, and reads.
+        Request::AlterRoleBindings(AlterRoleBindingsRequest {
+            add: vec![RoleBindingData {
+                subject_kind: subject_kind::USER,
+                subject: "ida".into(),
+                role: role::CLUSTER_AUDITOR,
+                tenant: String::new(),
+                prefix: String::new(),
+            }],
+            remove: vec![],
+        }),
+        Request::DescribeAudit(DescribeAuditRequest {
+            from: None,
+            limit: 0,
+            tenant: None,
+            principal: None,
+            kind: None,
+            since_ms: None,
+            until_ms: None,
+        }),
+        Request::DescribeAudit(DescribeAuditRequest {
+            from: Some(4_711),
+            limit: 100,
+            tenant: Some("shop".into()),
+            principal: Some("user:ada".into()),
+            kind: Some("change".into()),
+            since_ms: Some(1_764_547_200_000),
+            until_ms: Some(1_764_633_600_000),
         }),
     ]
 }
@@ -1049,6 +1097,54 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
             }),
         ),
         (
+            ApiKey::ALTER_RATE,
+            Response::Admin(AdminResponse {
+                error: ErrorCode::UNAUTHORIZED,
+                error_msg: Some("a cluster admin set this rate".into()),
+                leader_hint: None,
+            }),
+        ),
+        (
+            ApiKey::ALTER_CONNECTION_LIMIT,
+            Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None }),
+        ),
+        (
+            ApiKey::DESCRIBE_LIMITS,
+            Response::DescribeLimits(DescribeLimitsResponse {
+                error: ErrorCode::NONE,
+                leader_hint: None,
+                rates: vec![
+                    RateEntry {
+                        tenant: "shop".into(),
+                        subject: None,
+                        in_bps: Some(1 << 20),
+                        out_bps: None,
+                        set_by_cluster_admin: true,
+                    },
+                    RateEntry {
+                        tenant: "shop".into(),
+                        subject: Some(SubjectRef { group: true, name: "ops".into() }),
+                        in_bps: Some(1_000),
+                        out_bps: Some(2_000),
+                        set_by_cluster_admin: false,
+                    },
+                ],
+                connection_limits: vec![
+                    ConnectionLimitEntry { subject: None, max: 100 },
+                    ConnectionLimitEntry { subject: Some(SubjectRef { group: false, name: "ada".into() }), max: 2 },
+                ],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_LIMITS,
+            Response::DescribeLimits(DescribeLimitsResponse {
+                error: ErrorCode::NOT_LEADER,
+                leader_hint: Some(LeaderHint { leader: 2, term: 7 }),
+                rates: vec![],
+                connection_limits: vec![],
+            }),
+        ),
+        (
             ApiKey::RENEW_CERTIFICATE,
             Response::RenewCertificate(RenewCertificateResponse {
                 error: ErrorCode::NONE,
@@ -1427,6 +1523,65 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 port: 9000,
                 error_msg: None,
                 voters: vec![1, 2, 3],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_AUDIT,
+            Response::DescribeAudit(DescribeAuditResponse {
+                error: ErrorCode::NONE,
+                leader_hint: None,
+                records: vec![
+                    AuditRecord {
+                        offset: 41,
+                        time_ms: 1_764_590_400_000,
+                        node: 1,
+                        kind: "change".into(),
+                        principal: "user:ada".into(),
+                        mechanism: Some("scram".into()),
+                        group: Some("ops".into()),
+                        tenant: "shop".into(),
+                        action: "create_stream".into(),
+                        resource: "orders".into(),
+                        before: String::new(),
+                        after: "{\"partitions\":6}".into(),
+                        outcome: None,
+                        peer: String::new(),
+                        count: 1,
+                        meta_index: Some(4_711),
+                        prev_hash: Bytes::from_static(&[0x11; 32]),
+                        hash: Bytes::from_static(&[0x22; 32]),
+                    },
+                    AuditRecord {
+                        offset: 42,
+                        time_ms: 1_764_590_401_000,
+                        node: 2,
+                        kind: "sign_in_refused".into(),
+                        principal: "user:eve".into(),
+                        mechanism: Some("scram".into()),
+                        group: None,
+                        tenant: String::new(),
+                        action: "sign_in".into(),
+                        resource: String::new(),
+                        before: String::new(),
+                        after: String::new(),
+                        outcome: Some(ErrorCode::UNAUTHORIZED.0),
+                        peer: "10.0.0.9:51234".into(),
+                        count: 17,
+                        meta_index: None,
+                        prev_hash: Bytes::from_static(&[0x22; 32]),
+                        hash: Bytes::from_static(&[0x33; 32]),
+                    },
+                ],
+                next: 43,
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_AUDIT,
+            Response::DescribeAudit(DescribeAuditResponse {
+                error: ErrorCode::NOT_LEADER,
+                leader_hint: Some(LeaderHint { leader: 3, term: 9 }),
+                records: vec![],
+                next: 0,
             }),
         ),
     ]

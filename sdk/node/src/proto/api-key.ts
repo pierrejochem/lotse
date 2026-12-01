@@ -77,6 +77,14 @@ export const ApiKey = {
   ALTER_QUOTA: 69,
   /** The storage limits and usage the asker may see, from the metadata leader (ADR 0147). */
   DESCRIBE_QUOTAS: 70,
+  /** Sets or removes a byte rate of a tenant, or of a user or group in it, on each node (ADR 0148). */
+  ALTER_RATE: 71,
+  /** Sets or removes an open-connection limit of a user, a group or every principal, on each node (ADR 0148). */
+  ALTER_CONNECTION_LIMIT: 72,
+  /** The rates and connection limits the asker may see, from any node (ADR 0148). */
+  DESCRIBE_LIMITS: 73,
+  /** Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149). */
+  DESCRIBE_AUDIT: 74,
   WRITE_TXN_MARKERS: 1000,
 } as const;
 
@@ -145,6 +153,10 @@ export const IMPLEMENTED_KEYS: readonly number[] = [
   ApiKey.REVOKE_TOKEN,
   ApiKey.ALTER_QUOTA,
   ApiKey.DESCRIBE_QUOTAS,
+  ApiKey.ALTER_RATE,
+  ApiKey.ALTER_CONNECTION_LIMIT,
+  ApiKey.DESCRIBE_LIMITS,
+  ApiKey.DESCRIBE_AUDIT,
   ApiKey.PUBLISH,
 ];
 

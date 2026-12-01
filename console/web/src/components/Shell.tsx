@@ -207,6 +207,7 @@ function Nav({ cluster }: { cluster: string }) {
                   ))}
                 </ul>
               </li>
+              {current?.audit && item(`${base}/audit`, 'audit', 'Audit log')}
             </ul>
           </div>
         )}

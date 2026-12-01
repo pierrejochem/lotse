@@ -104,6 +104,30 @@ pub fn set_quota(req: &crate::model::SetQuota) -> String {
     }
 }
 
+/// ` --user …` or ` --group …` for a limit's subject, or nothing.
+fn subject_flag(s: Option<&crate::model::LimitSubject>) -> String {
+    s.map_or_else(String::new, |s| format!(" --{} {}", s.auth, s.name))
+}
+
+/// `lotse-cli rate set …` for a byte rate, or `rate remove`.
+pub fn set_rate(req: &crate::model::SetRate) -> String {
+    let who = subject_flag(req.subject.as_ref());
+    if req.in_bps.is_none() && req.out_bps.is_none() {
+        return format!("lotse-cli rate remove {}{who}", req.tenant);
+    }
+    let way = |flag: &str, v: Option<u64>| v.map_or_else(String::new, |n| format!(" --{flag} {n}"));
+    format!("lotse-cli rate set {}{who}{}{}", req.tenant, way("in", req.in_bps), way("out", req.out_bps))
+}
+
+/// `lotse-cli connection-limit set …`, or `connection-limit remove`.
+pub fn set_connection_limit(req: &crate::model::SetConnectionLimit) -> String {
+    let who = subject_flag(req.subject.as_ref());
+    match req.max {
+        Some(n) => format!("lotse-cli connection-limit set{who} --max {n}"),
+        None => format!("lotse-cli connection-limit remove{who}"),
+    }
+}
+
 /// `lotse-cli replication set …`.
 pub fn set_replication(req: &crate::model::SetReplication) -> String {
     format!("lotse-cli replication set {} --factor {}", req.resource, req.factor)

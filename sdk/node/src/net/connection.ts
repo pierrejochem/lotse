@@ -216,6 +216,8 @@ export class Connection {
   private readonly reader = new FrameReader();
   private lastId = 0;
   private broken: ConnectionError | null = null;
+  /** When this connection's pause for each direction ends, in then out, ms of the ticker (ADR 0148). */
+  private readonly pauses: [number, number] = [0, 0];
   private session: SessionTimes | null = null;
   private expiryTimer: NodeJS.Timeout | undefined;
   private readonly closedPromise: Promise<ConnectionError>;
@@ -368,6 +370,34 @@ export class Connection {
    * those groups. An empty list sends the request as without it.
    */
   send(request: Request, readAtLeast: readonly GroupIndex[] = []): Promise<Response> {
+    // A node that asked this connection to slow down (`throttle_ms`, ADR 0148): its next request that way waits.
+    const dir = throttleDirection(request);
+    const wait = dir === null ? 0 : (this.pauses[dir] ?? 0) - this.nowMs();
+    if (wait > 0) {
+      try {
+        this.options.onThrottled?.(wait);
+      } catch {
+        // A listener's failure is its own.
+      }
+      return new Promise<void>((resolve) => setTimeout(resolve, wait)).then(() => this.sendNow(request, readAtLeast));
+    }
+    return this.sendNow(request, readAtLeast);
+  }
+
+  private nowMs(): number {
+    return Number(this.options.ticker() / 1_000_000n);
+  }
+
+  /** Notes the pause an answer asks for in its request's direction. */
+  private notePause(request: Request, response: Response): void {
+    const dir = throttleDirection(request);
+    const ms = "throttleMs" in response ? response.throttleMs : 0;
+    if (dir !== null && ms > 0) {
+      this.pauses[dir] = Math.max(this.pauses[dir] ?? 0, this.nowMs() + ms);
+    }
+  }
+
+  private sendNow(request: Request, readAtLeast: readonly GroupIndex[]): Promise<Response> {
     if (request.type === "Credit") {
       return Promise.reject(new TypeError("Credit is never answered; use sendOnly"));
     }
@@ -383,7 +413,11 @@ export class Connection {
       return Promise.reject(new ConnectionError(`cannot encode the request: ${describe(e)}`, false, e));
     }
     return new Promise<Response>((resolve, reject) => {
-      const slot: Slot = { key: requestApiKey(request), resolve, reject, timer: undefined };
+      const answered = (r: Response): void => {
+        this.notePause(request, r);
+        resolve(r);
+      };
+      const slot: Slot = { key: requestApiKey(request), resolve: answered, reject, timer: undefined };
       slot.timer = setTimeout(() => {
         if (this.slots.delete(id)) {
           reject(new RequestTimeoutError(this.options.requestTimeoutMs));
@@ -703,5 +737,18 @@ class PushQueue implements PushListener, AsyncIterable<DeliverPush> {
         return Promise.resolve({ value: undefined, done: true });
       },
     };
+  }
+}
+
+/** The direction of a request a node may slow down (ADR 0148): 0 for produced and published bytes, 1 for fetched. */
+function throttleDirection(request: Request): 0 | 1 | null {
+  switch (request.type) {
+    case "Produce":
+    case "Publish":
+      return 0;
+    case "Fetch":
+      return 1;
+    default:
+      return null;
   }
 }

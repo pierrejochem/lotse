@@ -4,7 +4,7 @@
 use lotse_client::Client;
 use lotse_route::ExchangeKind;
 use lotse_rt::{Clock, Net, Rng, Spawn};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{Args, Outcome, ToolError, ToolSpec, done, spec};
 
@@ -125,6 +125,39 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "bytes": {"type": "integer", "minimum": 1, "description": "The limit in bytes; leave out to remove the limit."},
             }),
             &["tenant"],
+            false,
+            false,
+        ),
+        spec(
+            "set_rate",
+            "Sets or removes a byte rate on each node, in bytes per second: a tenant's own (no user or group), \
+             which needs the cluster-admin role, or that of a user's or identity provider group's traffic in the \
+             tenant, each member of a group on their own, which an admin of the whole tenant may set unless a \
+             cluster admin set it. A direction left out is not limited; both left out removes the rate. A client \
+             over its rate is slowed down; nothing is refused or deleted.",
+            json!({
+                "tenant": {"type": "string", "description": "The tenant."},
+                "user": {"type": "string", "description": "A user; leave out with group for the tenant's own rate."},
+                "group": {"type": "string", "description": "An identity provider group, instead of a user."},
+                "in_bytes_per_second": {"type": "integer", "minimum": 1, "description": "Produced and published bytes per second."},
+                "out_bytes_per_second": {"type": "integer", "minimum": 1, "description": "Fetched and delivered bytes per second."},
+            }),
+            &["tenant"],
+            false,
+            false,
+        ),
+        spec(
+            "set_connection_limit",
+            "Sets or removes how many connections a principal may hold open on each node: the default for every \
+             principal (no user or group), a user's, or each member's of an identity provider group. Needs the \
+             cluster-admin role. A sign-in over the limit is refused and may be tried again once a connection \
+             closes.",
+            json!({
+                "user": {"type": "string", "description": "A user; leave out with group for the default."},
+                "group": {"type": "string", "description": "An identity provider group, instead of a user."},
+                "connections": {"type": "integer", "minimum": 1, "description": "Open connections on one node; leave out to remove the limit."},
+            }),
+            &[],
             false,
             false,
         ),
@@ -251,6 +284,51 @@ pub(crate) async fn set_quota<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &A
         None => format!("The storage limit of {what} is removed."),
     };
     done(json!({"tenant": tenant, "prefix": prefix, "bytes": bytes}), text)
+}
+
+/// How a limit's subject reads in an answer.
+fn subject_text(s: Option<&lotse_auth::roles::Subject>) -> String {
+    match s {
+        None => String::new(),
+        Some(lotse_auth::roles::Subject::User(u)) => format!(" of user {u}"),
+        Some(lotse_auth::roles::Subject::Group(g)) => format!(" of each member of group {g}"),
+    }
+}
+
+pub(crate) async fn set_rate<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let tenant = a.str("tenant")?;
+    let subject = a.subject()?;
+    let in_bps = a.opt_ranged("in_bytes_per_second", 1, u64::MAX)?;
+    let out_bps = a.opt_ranged("out_bytes_per_second", 1, u64::MAX)?;
+    c.alter_rate(tenant, subject.clone(), in_bps, out_bps).await?;
+    let who = subject_text(subject.as_ref());
+    let way = |n: Option<u64>| n.map_or("no limit".to_string(), |n| format!("{n} bytes per second"));
+    let text = match (in_bps, out_bps) {
+        (None, None) => format!("The rate{who} in tenant {tenant} is removed."),
+        _ => format!("The rate{who} in tenant {tenant} is {} in and {} out on each node.", way(in_bps), way(out_bps)),
+    };
+    let (user, group) = match &subject {
+        Some(lotse_auth::roles::Subject::User(u)) => (json!(u), Value::Null),
+        Some(lotse_auth::roles::Subject::Group(g)) => (Value::Null, json!(g)),
+        None => (Value::Null, Value::Null),
+    };
+    let data = json!({"tenant": tenant, "user": user, "group": group, "in_bytes_per_second": in_bps, "out_bytes_per_second": out_bps});
+    done(data, text)
+}
+
+pub(crate) async fn set_connection_limit<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let subject = a.subject()?;
+    let max = a.opt_ranged("connections", 1, u64::from(u32::MAX))?.map(|n| n as u32);
+    c.alter_connection_limit(subject.clone(), max).await?;
+    let who = match subject_text(subject.as_ref()) {
+        w if w.is_empty() => " for every principal".to_string(),
+        w => w,
+    };
+    let text = match max {
+        Some(n) => format!("The connection limit{who} is {n} on each node."),
+        None => format!("The connection limit{who} is removed."),
+    };
+    done(json!({"connections": max}), text)
 }
 
 pub(crate) async fn create_partitions<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {

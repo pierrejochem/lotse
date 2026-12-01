@@ -171,6 +171,30 @@ class ProducerTest {
     }
 
     @Test
+    void theClientWaitsForThrottleMsBeforeTheNextProduce() {
+        // ADR 0148: slowed, never refused; the wait counts.
+        serve(n -> new Response.Produce(300, ((Response.Produce) ok()).resources()));
+        LotseClient lotse = client(false);
+        lotse.produce("s", 0, messages(1));
+        long start = System.nanoTime();
+        lotse.produce("s", 0, messages(1));
+        long waited = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(waited >= 280, "waited " + waited + " ms");
+        assertTrue(lotse.throttledMsTotal() >= 250, "counted " + lotse.throttledMsTotal() + " ms");
+    }
+
+    @Test
+    void aConnectionOverItsLimitIsTriedAgain() {
+        // ADR 0148: CONNECTION_LIMIT is retriable; the produce goes through once there is room.
+        serve(n -> n <= 2 ? new Response.Error(ErrorCode.CONNECTION_LIMIT) : ok());
+        LotseClient lotse = client(false);
+        lotse.produce("s", 0, messages(1));
+        assertEquals(3, node.requests(Request.Produce.class).size());
+        assertTrue(ErrorCode.CONNECTION_LIMIT.retriable());
+        assertEquals("CONNECTION_LIMIT", ErrorCode.CONNECTION_LIMIT.codeName());
+    }
+
+    @Test
     void aFullStorageLimitEndsAProduceAtOnce() {
         // ADR 0147: QUOTA_EXCEEDED is not retried; a full tenant usually stays full until someone acts.
         serve(n -> n == 2 ? Fx.produced(STREAM_ID, 0, ErrorCode.QUOTA_EXCEEDED, 0, null) : ok());

@@ -50,12 +50,13 @@ Transactional ids and consumer group ids live in a tenant too ([ADR 0062](https:
 
 ## Roles
 
-Six roles. Four are per tenant; two are cluster-wide.
+Seven roles. Four are per tenant; three are cluster-wide.
 
 | Role | May |
 | --- | --- |
 | `cluster-admin` | Everything, everywhere: users, tenants, role bindings, nodes, pinned leaders, session revocation. |
 | `cluster-viewer` | See every resource and tenant and the cluster's own metrics, in every tenant. Reads no messages, writes nothing, sees neither users nor other principals' bindings ([ADR 0043](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0043-cluster-viewer-role.md)). For monitoring. |
+| `cluster-auditor` | Read the [audit log](audit.md), users, role bindings, certificates, open sessions and tokens (never a token's text), and see what a `cluster-viewer` sees. Reads no messages, changes nothing. Bindable from cluster version 0.4 ([ADR 0149](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0149-an-audit-log-in-a-replicated-hash-chained-group.md)). For auditors. |
 | `tenant-admin` | Create, change, delete and bind resources in the tenant, and what the three roles below may. |
 | `producer` | Write: produce, publish, transactions. |
 | `consumer` | Read: fetch, subscribe, acknowledge, consumer groups and their offsets. |
@@ -67,7 +68,7 @@ What a principal may not see is unknown to it: metadata leaves it out, and `Desc
 
 ### Bindings
 
-A binding gives a role to a user or to a group at the identity provider, in a tenant, for the resources whose names start with a prefix. An empty prefix means all resources of the tenant. The bindings `cluster-admin` and `cluster-viewer` are stored without tenant and prefix.
+A binding gives a role to a user or to a group at the identity provider, in a tenant, for the resources whose names start with a prefix. An empty prefix means all resources of the tenant. The bindings `cluster-admin`, `cluster-viewer` and `cluster-auditor` are stored without tenant and prefix.
 
 Bindings are stored in the metadata group. A cluster admin changes them with `AlterRoleBindings` (`alter_role_bindings` in `lotse-client`) and lists them with `DescribeRoleBindings`. A client asks which bindings apply to it with `WhoAmI`. A removed binding takes effect on each node once that node applies the metadata group.
 
