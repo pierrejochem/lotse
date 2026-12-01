@@ -54,7 +54,7 @@ The record browser reads the records of a stream partition without joining a con
 
 ## Tenants
 
-The tenant page lists tenants and the role bindings that apply to them: who holds which of the six roles, on which name prefix.
+The tenant page lists tenants and the role bindings that apply to them: who holds which of the seven roles, on which name prefix.
 
 ![Tenants](../images/tenants.png)
 
