@@ -173,6 +173,38 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         self.auth.audit.record(crate::audit::node_event(crate::audit::Kind::Revoked, actor, now_ms, &self.peer));
     }
 
+    /// Records a sign-in refused before the session could judge it, as when
+    /// a Kafka listener's tenant does not exist (ADR 0149, ADR 0150), like
+    /// every other refusal: `sasl` holds the SASL message refused, `None`
+    /// for a certificate's sign-in. A SASL exchange under way ends.
+    pub(crate) fn record_refused(&mut self, now_ms: u64, sasl: Option<&[u8]>) {
+        let (principal, mechanism) = match sasl {
+            Some(bytes) => {
+                let (tried, mechanism) = match &self.sasl {
+                    Sasl::Chosen(m) if *m == scram::MECHANISM => (crate::audit::scram_name(bytes), Some("scram")),
+                    Sasl::Scram(_) => (self.tried.clone(), Some("scram")),
+                    Sasl::Chosen(m) if *m == token::MECHANISM => (None, Some("token")),
+                    Sasl::Chosen(_) => (None, Some("oauth")),
+                    Sasl::Idle => (None, None),
+                };
+                (tried.unwrap_or_default(), mechanism.map(str::to_string))
+            }
+            None => {
+                let principal = match &self.principal {
+                    Some(Principal::User { name, .. }) => format!("user:{name}"),
+                    Some(Principal::Node(id)) => format!("node:{id}"),
+                    Some(Principal::Anonymous) | None => "anonymous".into(),
+                };
+                (principal, crate::audit::mechanism_name(self.mechanism))
+            }
+        };
+        self.sasl = Sasl::Idle;
+        let actor = crate::audit::Actor { principal, mechanism, group: None };
+        let mut e = crate::audit::node_event(crate::audit::Kind::SignInRefused, actor, now_ms, &self.peer);
+        e.outcome = Some(ErrorCode::AUTHENTICATION_FAILED);
+        self.auth.audit.record(e);
+    }
+
     /// The session as `DescribeSessions` lists it (ADR 0121).
     fn open(&self) -> OpenSession {
         OpenSession {

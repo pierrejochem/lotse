@@ -171,6 +171,13 @@ impl<R: Runtime> Connection<R> {
         race(self.session.authenticate(&self.rt, req), &[&self.stop]).await
     }
 
+    /// Records a sign-in refused before the session judged it (see
+    /// [`Session::record_refused`]).
+    pub(crate) fn record_refused(&mut self, sasl: Option<&[u8]>) {
+        let now_ms = unix_ms(&self.rt);
+        self.session.record_refused(now_ms, sasl);
+    }
+
     /// Who the connection acts as now, and how it signed in; `None` before
     /// it signed in or after its session ended.
     pub(crate) fn principal(&self) -> Option<(crate::auth::Principal, u8)> {

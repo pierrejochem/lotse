@@ -39,6 +39,7 @@ impl StateMachine for Nothing {
 const TICK: Duration = Duration::from_millis(10);
 const MAX_SESSION: Duration = Duration::from_secs(60);
 const KAFKA_ADDR: &str = "n1:9092";
+const AUDIT: u64 = 3;
 
 /// Kafka's error numbers.
 const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
@@ -48,6 +49,7 @@ const SASL_AUTHENTICATION_FAILED: i16 = 58;
 fn auth() -> AuthConfig {
     let mut users = BTreeMap::new();
     users.insert("alice".to_string(), ScramCredential::new("alice-pw", b"salt-of-alice", 4096));
+    users.insert("bob".to_string(), ScramCredential::new("bob-pw", b"salt-of-bob", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -76,8 +78,8 @@ fn config(tenant: &str) -> NodeConfig {
         id,
         listen: peers[&id].clone(),
         peers,
-        // 1 metadata, 2 coordinator.
-        groups: vec![1, 2],
+        // 1 metadata, 2 coordinator, 3 audit.
+        groups: vec![1, 2, AUDIT],
         tick: TICK,
         election_timeout: TICK * 10,
         heartbeat_interval: TICK * 2,
@@ -102,7 +104,7 @@ fn config(tenant: &str) -> NodeConfig {
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
         kafka: Some(KafkaConfig { port: None, listeners: vec![listener(tenant)] }),
-        audit: lotse_server::AuditConfig::default(),
+        audit: lotse_server::AuditConfig { group: Some(AUDIT), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
         join: false,
@@ -278,7 +280,9 @@ fn sasl_scram_sha_512_signs_in_over_kafka() {
             let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
             assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
             assert_eq!(hs.mechanisms, vec!["SCRAM-SHA-512".to_string()], "SCRAM only: OAUTHBEARER is not set up");
+            assert!(closed(&rt, &conn).await, "a mechanism the node does not offer closes the connection, as in Kafka");
 
+            let conn = connect(&rt, "c1").await;
             let signed = scram(&conn, "alice", "alice-pw").await;
             assert_eq!(signed.error_code, 0, "{:?}", signed.error_message);
             let max = i64::try_from(MAX_SESSION.as_millis()).unwrap();
@@ -329,6 +333,105 @@ fn a_listener_of_a_tenant_not_created_yet_signs_nobody_in() {
             let with_cert = certified(&rt, "c4").await;
             send(&with_cert, 3, 12, 1, 9, &metadata_request()).await;
             let _: MetadataResponse = answer(&with_cert, 1, 12, true).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_client_signs_in_again_on_its_connection() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = connect(&rt, "c1").await;
+            let first = scram(&conn, "alice", "alice-pw").await;
+            assert_eq!(first.error_code, 0, "{:?}", first.error_message);
+            let max = i64::try_from(MAX_SESSION.as_millis()).unwrap();
+            // Two thirds into the session a Kafka client signs in again on the same connection (KIP-368).
+            rt.sleep(MAX_SESSION * 2 / 3).await;
+            let again = scram(&conn, "alice", "alice-pw").await;
+            assert_eq!(again.error_code, 0, "signing in again is taken: {:?}", again.error_message);
+            assert_eq!(again.session_lifetime_ms, max, "the session runs from the new sign-in");
+            // Past the first sign-in's end, inside the second's: still served.
+            rt.sleep(MAX_SESSION * 2 / 3).await;
+            send(&conn, 3, 12, 4, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 4, 12, true).await;
+
+            // Signing in again as someone else is refused, and the connection closes, as in Kafka.
+            let other = scram(&conn, "bob", "bob-pw").await;
+            assert_eq!(other.error_code, SASL_AUTHENTICATION_FAILED);
+            assert!(closed(&rt, &conn).await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_sign_in_refused_for_a_missing_tenant_is_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, "payments").await;
+            let admin = Client::new(
+                rt.node("admin"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new(vec!["n1:9000".into()])
+                },
+            );
+            // Refused sign-ins are audited from cluster version 0.4 (ADR 0149).
+            let mut at_0_4 = false;
+            for _ in 0..600 {
+                let v = admin.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+                if v.is_some_and(|v| v >= lotse_proto::cluster_version::of(0, 4)) {
+                    at_0_4 = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(at_0_4, "the cluster takes version 0.4");
+            let sasl = connect(&rt, "c1").await;
+            assert_eq!(scram(&sasl, "alice", "alice-pw").await.error_code, SASL_AUTHENTICATION_FAILED);
+            let with_cert = certified(&rt, "c2").await;
+            send(&with_cert, 3, 12, 1, 9, &metadata_request()).await;
+            assert!(closed(&rt, &with_cert).await);
+
+            let refused = |log: &[lotse_proto::AuditRecord], principal: &str, host: &str| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in_refused"
+                        && r.principal == principal
+                        && r.peer.starts_with(host)
+                        && r.outcome == Some(lotse_proto::ErrorCode::AUTHENTICATION_FAILED.0)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log.clear();
+                let mut at = None;
+                loop {
+                    let req = lotse_proto::DescribeAuditRequest {
+                        from: at,
+                        limit: 0,
+                        tenant: None,
+                        principal: None,
+                        kind: None,
+                        since_ms: None,
+                        until_ms: None,
+                    };
+                    let page = admin.describe_audit(req).await.expect("the audit log reads");
+                    if page.records.is_empty() {
+                        break;
+                    }
+                    log.extend(page.records);
+                    at = Some(page.next);
+                }
+                if refused(&log, "alice", "c1") && refused(&log, "user:alice", "c2") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(refused(&log, "alice", "c1"), "the SCRAM sign-in is recorded as refused: {log:?}");
+            assert!(refused(&log, "user:alice", "c2"), "and the certificate's: {log:?}");
             stop(node).await;
         })
     });

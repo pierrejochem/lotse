@@ -295,15 +295,15 @@ async fn serve_frame<R: Runtime>(
                 mechanisms: native.mechanisms.into_iter().filter(|m| MECHANISMS.contains(&m.as_str())).collect(),
                 ..Default::default()
             };
+            let chosen = answer.error_code == code::NONE;
             push(&c.outbox, &header, &KafkaResponse::SaslHandshake(answer));
+            // As Kafka: a mechanism the broker does not offer ends the connection after the answer.
+            return Some(chosen);
         }
         KafkaRequest::SaslAuthenticate(req) => {
             // A tenant that does not exist yet has nobody to sign in (Kafka's clients see a failed sign-in); it
             // is created at runtime, so the file could not require it.
-            if !auth.tenant_exists(&listener.tenant) {
-                if auth.note_missing_tenant(&listener.tenant) {
-                    tracing::warn!(tenant = %listener.tenant, "a Kafka listener's tenant does not exist: nobody signs in through it until it is created");
-                }
+            if !tenant_exists(c, listener, auth, Some(&req.auth_bytes)) {
                 let answer = SaslAuthenticateResponse {
                     error_code: code::SASL_AUTHENTICATION_FAILED,
                     error_message: Some("authentication failed: this listener's tenant does not exist yet".into()),
@@ -336,10 +336,7 @@ async fn serve_frame<R: Runtime>(
             }
             let Some((principal, mechanism)) = c.principal() else { return Some(false) };
             // A certificate signs in by itself, so the tenant is checked here too.
-            if !auth.tenant_exists(&listener.tenant) {
-                if auth.note_missing_tenant(&listener.tenant) {
-                    tracing::warn!(tenant = %listener.tenant, "a Kafka listener's tenant does not exist: nobody signs in through it until it is created");
-                }
+            if !tenant_exists(c, listener, auth, None) {
                 return Some(false);
             }
             let dir = direction(&request);
@@ -349,6 +346,25 @@ async fn serve_frame<R: Runtime>(
         }
     }
     Some(true)
+}
+
+/// Whether the listener's tenant exists. If not, the sign-in this connection tries (`sasl`, the SASL message; `None`
+/// for its certificate) is refused: recorded in the audit log like every refused sign-in (ADR 0149), and logged
+/// once until the tenant exists.
+fn tenant_exists<R: Runtime>(
+    c: &mut Connection<R>,
+    listener: &KafkaListener,
+    auth: &Auth<R>,
+    sasl: Option<&[u8]>,
+) -> bool {
+    if auth.tenant_exists(&listener.tenant) {
+        return true;
+    }
+    if auth.note_missing_tenant(&listener.tenant) {
+        tracing::warn!(tenant = %listener.tenant, "a Kafka listener's tenant does not exist: nobody signs in through it until it is created");
+    }
+    c.record_refused(sasl);
+    false
 }
 
 /// The direction a Kafka request's bytes go, if it is one a throttled connection holds (ADR 0148): produces in,
