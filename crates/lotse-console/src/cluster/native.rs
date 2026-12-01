@@ -177,6 +177,8 @@ struct Seat {
     used: Mutex<Instant>,
     /// Whether the principal may see the whole cluster, and since when known.
     admin: Mutex<Option<(Instant, bool)>>,
+    /// Whether the principal may read the audit log, and since when known.
+    auditor: Mutex<Option<(Instant, bool)>>,
 }
 
 impl std::fmt::Debug for Seat {
@@ -230,6 +232,25 @@ impl Seat {
         let me = self.client.who_am_i().await.map_err(failed)?;
         let known = me.kind == principal_kind::ANONYMOUS || me.bindings.iter().any(|b| cluster_wide(b.role));
         *lock(&self.admin) = Some((Instant::now(), known));
+        Ok(known)
+    }
+
+    /// Whether the principal may read the audit log (ADR 0149): a cluster
+    /// admin or auditor, or the admin of a whole tenant (an empty prefix).
+    async fn may_audit(&self) -> ApiResult<bool> {
+        if let Some((at, known)) = *lock(&self.auditor)
+            && at.elapsed() < ADMIN_FRESH
+        {
+            return Ok(known);
+        }
+        let me = self.client.who_am_i().await.map_err(failed)?;
+        let known = me.kind == principal_kind::ANONYMOUS
+            || me.bindings.iter().any(|b| {
+                b.role == role::CLUSTER_ADMIN
+                    || b.role == role::CLUSTER_AUDITOR
+                    || (b.role == role::TENANT_ADMIN && b.prefix.is_empty())
+            });
+        *lock(&self.auditor) = Some((Instant::now(), known));
         Ok(known)
     }
 }
@@ -526,6 +547,7 @@ impl NativeCluster {
                 sampling: tokio::sync::Mutex::new(()),
                 used: Mutex::new(now),
                 admin: Mutex::new(None),
+                auditor: Mutex::new(None),
             })
         });
         *lock(&seat.used) = now;
@@ -672,6 +694,7 @@ impl Cluster for NativeCluster {
                     demo: false,
                     tenants: true,
                     queue_options: true,
+                    audit: false,
                 });
             }
         };
@@ -690,6 +713,7 @@ impl Cluster for NativeCluster {
             demo: false,
             tenants: true,
             queue_options: true,
+            audit: self.seat(who).may_audit().await.unwrap_or(false),
         })
     }
 
@@ -1476,6 +1500,41 @@ impl Cluster for NativeCluster {
         Ok(TokensView { tokens })
     }
 
+    async fn audit(&self, who: &Identity, q: &AuditParams) -> ApiResult<AuditView> {
+        let req = lotse_proto::DescribeAuditRequest {
+            from: q.from,
+            limit: q.limit.unwrap_or(200).clamp(1, 1_000),
+            tenant: q.tenant.clone().filter(|t| !t.is_empty()),
+            principal: q.principal.clone().filter(|p| !p.is_empty()),
+            kind: q.kind.clone().filter(|k| !k.is_empty()),
+            since_ms: q.since_ms,
+            until_ms: q.until_ms,
+        };
+        let page = self.seat(who).client.describe_audit(req).await.map_err(|e| refused("the audit read", e))?;
+        let events = page
+            .records
+            .into_iter()
+            .map(|r| AuditEventRow {
+                offset: r.offset,
+                time_ms: r.time_ms,
+                node: r.node,
+                kind: r.kind,
+                principal: r.principal,
+                mechanism: r.mechanism,
+                group: r.group,
+                tenant: r.tenant,
+                action: r.action,
+                resource: r.resource,
+                before: r.before,
+                after: r.after,
+                outcome: r.outcome.map(|c| ErrorCode(c).name().to_string()),
+                peer: r.peer,
+                count: r.count,
+            })
+            .collect();
+        Ok(AuditView { events, next: page.next })
+    }
+
     async fn create_token(&self, who: &Identity, req: CreateTokenBody) -> ApiResult<CreatedTokenView> {
         let lifetime = req.lifetime()?;
         let made = self
@@ -1514,7 +1573,7 @@ impl Cluster for NativeCluster {
 
 /// Whether a role holds in every tenant.
 fn cluster_wide(r: u8) -> bool {
-    r == role::CLUSTER_ADMIN || r == role::CLUSTER_VIEWER
+    r == role::CLUSTER_ADMIN || r == role::CLUSTER_VIEWER || r == role::CLUSTER_AUDITOR
 }
 
 fn role_name(r: u8) -> &'static str {
@@ -1525,6 +1584,7 @@ fn role_name(r: u8) -> &'static str {
         role::CONSUMER => "consumer",
         role::VIEWER => "viewer",
         role::CLUSTER_VIEWER => "cluster-viewer",
+        role::CLUSTER_AUDITOR => "cluster-auditor",
         _ => "unknown",
     }
 }
@@ -1553,11 +1613,18 @@ fn binding_data(b: &BindingRow) -> ApiResult<RoleBindingData> {
         "group" => subject_kind::GROUP,
         other => return Err(ApiError::BadRequest(format!("\"{other}\" is not a subject kind: use user or group."))),
     };
-    let role =
-        [role::CLUSTER_ADMIN, role::CLUSTER_VIEWER, role::TENANT_ADMIN, role::PRODUCER, role::CONSUMER, role::VIEWER]
-            .into_iter()
-            .find(|r| role_name(*r) == b.role)
-            .ok_or_else(|| ApiError::BadRequest(format!("\"{}\" is not a role.", b.role)))?;
+    let role = [
+        role::CLUSTER_ADMIN,
+        role::CLUSTER_VIEWER,
+        role::CLUSTER_AUDITOR,
+        role::TENANT_ADMIN,
+        role::PRODUCER,
+        role::CONSUMER,
+        role::VIEWER,
+    ]
+    .into_iter()
+    .find(|r| role_name(*r) == b.role)
+    .ok_or_else(|| ApiError::BadRequest(format!("\"{}\" is not a role.", b.role)))?;
     let wide = cluster_wide(role);
     if !wide && b.tenant.is_empty() {
         return Err(ApiError::BadRequest(format!("The role {} needs a tenant.", b.role)));

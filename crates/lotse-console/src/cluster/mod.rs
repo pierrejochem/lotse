@@ -16,10 +16,10 @@ use crate::auth::Identity;
 use crate::error::ApiResult;
 use crate::metrics::{ChartSample, Visibility};
 use crate::model::{
-    BindingRow, BindingsView, CertificateRequestsView, CertificatesView, ClusterRef, CreateQueue, CreateTokenBody,
-    CreatedTokenView, Credential, Isolation, MoveLeader, NodesView, Overview, PlacePartition, QueueDetail, QueueRow,
-    RecordView, SessionsView, SetConnectionLimit, SetQuota, SetRate, SetReplication, StreamDetail, StreamRow,
-    TenantsView, TokensView, UsersView,
+    AuditParams, AuditView, BindingRow, BindingsView, CertificateRequestsView, CertificatesView, ClusterRef,
+    CreateQueue, CreateTokenBody, CreatedTokenView, Credential, Isolation, MoveLeader, NodesView, Overview,
+    PlacePartition, QueueDetail, QueueRow, RecordView, SessionsView, SetConnectionLimit, SetQuota, SetRate,
+    SetReplication, StreamDetail, StreamRow, TenantsView, TokensView, UsersView,
 };
 
 /// One managed cluster.
@@ -135,6 +135,9 @@ pub trait Cluster: Send + Sync + 'static {
     /// The access tokens the user may see: their own, or `owner`'s when the
     /// broker lets them (ADR 0133).
     async fn tokens(&self, who: &Identity, owner: Option<&str>) -> ApiResult<TokensView>;
+
+    /// A page of the audit log, as the signed-in user may see it (ADR 0149).
+    async fn audit(&self, who: &Identity, q: &AuditParams) -> ApiResult<AuditView>;
 
     /// Makes an access token as the user; the text in the answer is the
     /// only copy there will be.

@@ -52,6 +52,9 @@ pub struct ClusterRef {
     /// Whether queues can have priorities, single active consumer, a TTL
     /// and dead-letter queues.
     pub queue_options: bool,
+    /// Whether the signed-in user may read the audit log: a cluster admin
+    /// or auditor, or the admin of a whole tenant (ADR 0149).
+    pub audit: bool,
 }
 
 /// A banner that needs attention.
@@ -944,10 +947,10 @@ pub struct BindingRow {
     pub subject_kind: String,
     /// User name or group name.
     pub subject: String,
-    /// `cluster-admin`, `cluster-viewer`, `tenant-admin`, `producer`,
-    /// `consumer` or `viewer`.
+    /// `cluster-admin`, `cluster-viewer`, `cluster-auditor`,
+    /// `tenant-admin`, `producer`, `consumer` or `viewer`.
     pub role: String,
-    /// Tenant; empty for the two cluster-wide roles.
+    /// Tenant; empty for the three cluster-wide roles.
     pub tenant: String,
     /// Name prefix the binding covers; empty means every name.
     pub prefix: String,
@@ -1114,6 +1117,71 @@ pub struct TokenRow {
 pub struct TokensView {
     /// The tokens still valid, oldest first.
     pub tokens: Vec<TokenRow>,
+}
+
+/// One audit event (ADR 0149).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AuditEventRow {
+    /// Its offset in the audit log.
+    pub offset: u64,
+    /// When, ms since the Unix epoch, by the clock of the node that saw it.
+    pub time_ms: u64,
+    /// The node that saw it.
+    pub node: u64,
+    /// `change`, `sign_in`, `sign_in_refused`, `denied`, `revoked` or
+    /// `dropped`.
+    pub kind: String,
+    /// Who: `user:alice`, `node:3`, `anonymous`.
+    pub principal: String,
+    /// How they signed in, if known.
+    pub mechanism: Option<String>,
+    /// The identity provider group whose binding let them act, if any.
+    pub group: Option<String>,
+    /// The tenant it concerns; empty for cluster-wide events.
+    pub tenant: String,
+    /// A change's or refused request's name.
+    pub action: String,
+    /// The name it concerns.
+    pub resource: String,
+    /// For a change, what it touched as it was, JSON; empty for a create.
+    pub before: String,
+    /// For a change, what it touched after, JSON.
+    pub after: String,
+    /// For refusals, the error's name, such as `UNAUTHORIZED`.
+    pub outcome: Option<String>,
+    /// The client's address.
+    pub peer: String,
+    /// How many identical events of one round it stands for.
+    pub count: u32,
+}
+
+/// A page of the audit log (ADR 0149).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AuditView {
+    /// The events that match, oldest first.
+    pub events: Vec<AuditEventRow>,
+    /// The offset to read on from, also when nothing matched.
+    pub next: u64,
+}
+
+/// What to read of the audit log (ADR 0149); every field is optional.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AuditParams {
+    /// The offset to start at; the log's start if absent.
+    pub from: Option<u64>,
+    /// Events at most, 1 to 1000; 200 if absent.
+    pub limit: Option<u32>,
+    /// Only this tenant's events.
+    pub tenant: Option<String>,
+    /// Only this principal's events, such as `user:alice`.
+    pub principal: Option<String>,
+    /// Only events of this kind.
+    pub kind: Option<String>,
+    /// Only events at or after this time, ms since the Unix epoch.
+    pub since_ms: Option<u64>,
+    /// Only events before this time, ms since the Unix epoch.
+    pub until_ms: Option<u64>,
 }
 
 /// Request to make an access token (ADR 0133).

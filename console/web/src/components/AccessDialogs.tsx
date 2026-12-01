@@ -358,8 +358,8 @@ export function RequestCertificateDialog({ cluster, own, pending }: { cluster: s
   );
 }
 
-export const ROLES = ['cluster-admin', 'cluster-viewer', 'tenant-admin', 'producer', 'consumer', 'viewer'] as const;
-export const clusterWide = (role: string) => role === 'cluster-admin' || role === 'cluster-viewer';
+export const ROLES = ['cluster-admin', 'cluster-viewer', 'cluster-auditor', 'tenant-admin', 'producer', 'consumer', 'viewer'] as const;
+export const clusterWide = (role: string) => role === 'cluster-admin' || role === 'cluster-viewer' || role === 'cluster-auditor';
 
 /** Adds a role binding for a user or an IdP group, in a tenant and for a name prefix. */
 export function BindingDialog({ cluster }: { cluster: string }) {

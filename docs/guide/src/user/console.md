@@ -92,6 +92,10 @@ You need not be a cluster admin to ask for a certificate in your own name. The t
 
 ![Request a certificate](../images/request-certificate.png)
 
+## Audit log
+
+The *Audit log* page lists who changed what in the cluster, who signed in and who was refused, oldest first ([ADR 0149](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0149-an-audit-log-in-a-replicated-hash-chained-group.md)). It appears in the sidebar for cluster admins, cluster auditors and admins of a whole tenant; a tenant's admin sees that tenant's events only. Filter by principal, tenant and kind; *Details* shows how the principal signed in, from where, and for a change what it touched before and after; *Show more* reads on. On *Tenants*, the selected tenant's events are listed below its panel. Nothing on the page changes the log; see [The audit log](../admin/audit.md).
+
 ## When something is missing
 
 If a stream or queue you expect is absent, check the tenant you are looking at and your role bindings first. What a principal may not see is unknown to it, so a missing permission looks like a missing resource.
