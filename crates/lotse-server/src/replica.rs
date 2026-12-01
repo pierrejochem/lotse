@@ -1030,10 +1030,11 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
                 point
             }
         };
-        // A change the audit log does not hold yet stays (ADR 0149).
+        // A change the audit log does not hold yet stays (ADR 0149): the
+        // entry after index `audit_copied` sits at that offset.
         let metadata = &self.state.metadata;
         let held = if self.audit_hold && metadata.writes(crate::version::AUDIT_SINCE) {
-            metadata.audit_copied() + 1
+            metadata.audit_copied()
         } else {
             u64::MAX
         };

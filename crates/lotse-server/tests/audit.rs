@@ -14,10 +14,10 @@ use lotse_proto::{
 };
 use lotse_raft::{NodeId, Role};
 use lotse_record::Batch;
-use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity, Spawn};
+use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity, Rng, Spawn};
 use lotse_server::version::Versions;
 use lotse_server::{Node, NodeConfig, StateMachine};
-use lotse_sim::{Sim, SimRuntime, check_few_seeds};
+use lotse_sim::{Sim, SimRuntime, check_few_seeds, check_seeds};
 
 const TICK: Duration = Duration::from_millis(10);
 
@@ -591,6 +591,119 @@ fn describe_audit_filters_to_whole_tenant_admins() {
             assert_eq!(verified.broken_at, None);
             assert!(verified.checked as usize >= everything.len());
             stop(nodes).await;
+        });
+    });
+}
+
+/// The audit simulation (ADR 0149): two cluster admins create tenants
+/// while nodes crash and come back, links break (also between the audit
+/// group's voters and the metadata leader) and leaders move. Checked,
+/// with an oracle written here:
+/// - every acknowledged creation is in the audit log exactly once, made
+///   by the admin who made it;
+/// - no creation is in it twice, acknowledged or not;
+/// - copied changes follow the metadata log's order;
+/// - every record names the hash of the one before.
+#[test]
+fn audit_records_every_change_once_under_faults() {
+    use std::sync::{Arc, Mutex};
+    check_seeds(20, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut users = BTreeMap::new();
+            for u in ["alice", "bob"] {
+                users.insert(u.to_string(), ScramCredential::new(&format!("{u}-pw"), b"configured-salt", 4096));
+            }
+            let auth = lotse_server::AuthConfig {
+                required: true,
+                scram: true,
+                users,
+                admins: vec!["alice".into(), "bob".into()],
+                ..lotse_server::AuthConfig::none()
+            };
+            let cfg = |id: NodeId| NodeConfig { auth: auth.clone(), ..config(id) };
+            rt.net().verify_peers(true);
+            let hosts: Vec<_> =
+                (1..=3).map(|id| rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))).collect();
+            let mut running: Vec<Option<Node<SimRuntime>>> = Vec::new();
+            for (i, h) in hosts.iter().enumerate() {
+                running.push(Some(Node::start(h.clone(), cfg(i as u64 + 1), |_| Nothing).await.unwrap()));
+            }
+            let alice = signed_in(&rt, "c-alice", "alice", "alice-pw");
+            at_0_4(&rt, &alice).await;
+
+            // Each admin creates its tenants in turn; what was acknowledged.
+            let acked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+            let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+            let mut writers = Vec::new();
+            for user in ["alice", "bob"] {
+                let (rt2, acked, asked) = (rt.clone(), acked.clone(), asked.clone());
+                writers.push(rt.spawn(async move {
+                    let c = signed_in(&rt2, &format!("w-{user}"), user, &format!("{user}-pw"));
+                    for i in 0..20 {
+                        let name = format!("{user}-{i}");
+                        asked.lock().unwrap().push(name.clone());
+                        if c.create_tenant(&name).await.is_ok() {
+                            acked.lock().unwrap().push((name, format!("user:{user}")));
+                        }
+                        rt2.sleep(TICK * (5 + rt2.below(50) as u32)).await;
+                    }
+                }));
+            }
+
+            // Faults while they write.
+            for _ in 0..8 {
+                rt.sleep(TICK * (10 + rt.below(40) as u32)).await;
+                let who = rt.below(3) as usize;
+                match rt.below(3) {
+                    0 => {
+                        // A crash, and back after a while.
+                        if let Some(n) = running[who].take() {
+                            n.handle().stop();
+                            let _ = n.join().await;
+                            hosts[who].crash();
+                            rt.sleep(TICK * (20 + rt.below(60) as u32)).await;
+                            running[who] =
+                                Some(Node::start(hosts[who].clone(), cfg(who as u64 + 1), |_| Nothing).await.unwrap());
+                        }
+                    }
+                    1 => {
+                        rt.net().isolate(&format!("n{}", who + 1));
+                        rt.sleep(TICK * (20 + rt.below(60) as u32)).await;
+                        rt.net().reconnect(&format!("n{}", who + 1));
+                    }
+                    _ => {
+                        let other = (who + 1 + rt.below(2) as usize) % 3;
+                        rt.net().block(&format!("n{}", who + 1), &format!("n{}", other + 1));
+                        rt.sleep(TICK * (20 + rt.below(60) as u32)).await;
+                        rt.net().heal();
+                    }
+                }
+            }
+            rt.net().heal();
+            for w in writers {
+                let _ = w.await;
+            }
+
+            let acked = acked.lock().unwrap().clone();
+            let names: Vec<String> = acked.iter().map(|(n, _)| n.clone()).collect();
+            let log = audit_with(&rt, &alice, &names).await;
+            let changes: Vec<&AuditRecord> = log.iter().filter(|r| r.kind == "change").collect();
+            for (name, by) in &acked {
+                let found: Vec<&&AuditRecord> =
+                    changes.iter().filter(|r| r.action == "create_tenant" && r.resource == *name).collect();
+                assert_eq!(found.len(), 1, "{name}, acknowledged, once in the audit log: {found:?}");
+                assert_eq!(found[0].principal, *by, "{name} made by {by}");
+            }
+            for name in asked.lock().unwrap().iter() {
+                let n = changes.iter().filter(|r| r.action == "create_tenant" && r.resource == *name).count();
+                assert!(n <= 1, "{name} in the audit log {n} times");
+            }
+            let indexes: Vec<u64> = changes.iter().filter_map(|r| r.meta_index).collect();
+            assert!(indexes.windows(2).all(|w| w[0] < w[1]), "changes in metadata order: {indexes:?}");
+            for w in log.windows(2) {
+                assert_eq!(w[1].prev_hash, w[0].hash, "the chain holds at {}", w[1].offset);
+            }
+            stop(running.into_iter().flatten().collect()).await;
         });
     });
 }

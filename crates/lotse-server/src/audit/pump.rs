@@ -68,8 +68,10 @@ pub(crate) fn event(state: &MetadataState, node: NodeId, now_ms: u64, index: u64
     })
 }
 
-/// Reads the applied metadata records after `copied`, at most
-/// [`MAX_RECORDS`]; `None` if there are none.
+/// Reads the applied metadata records after index `copied`, at most
+/// [`MAX_RECORDS`]; `None` if there are none. Indexes are log offsets + 1,
+/// as everywhere in a replica: the entry at offset `applied` is not
+/// applied, and may not even be committed.
 pub(crate) async fn scan<R: lotse_rt::Runtime, S: StateMachine>(
     replica: &Replica<R, S>,
     node: NodeId,
@@ -78,23 +80,24 @@ pub(crate) async fn scan<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> Result<Option<Scan>, Error> {
     let applied = replica.applied();
     let log = replica.log();
-    let mut at = (copied + 1).max(log.start_offset());
-    if at > applied {
+    // The offset of the entry after `copied`.
+    let mut at = copied.max(log.start_offset());
+    if at >= applied {
         return Ok(None);
     }
     let mut scan = Scan { events: Vec::new(), last: copied, more_than_copies: false };
     let mut records = 0;
-    'read: while at <= applied && records < MAX_RECORDS {
+    'read: while at < applied && records < MAX_RECORDS {
         let read = log.read(at, MAX_BYTES).await?;
         if read.is_empty() {
             break;
         }
         for batch in crate::replica::batches(read)? {
-            if batch.base_offset() > applied || records >= MAX_RECORDS {
+            if batch.base_offset() >= applied || records >= MAX_RECORDS {
                 break 'read;
             }
             at = batch.next_offset();
-            scan.last = batch.last_offset();
+            scan.last = batch.last_offset() + 1;
             records += 1;
             let Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::Metadata, payload))) =
                 lotse_record::control(&batch)
@@ -105,7 +108,7 @@ pub(crate) async fn scan<R: lotse_rt::Runtime, S: StateMachine>(
             if !matches!(change, Change::AuditCopied { .. }) {
                 scan.more_than_copies = true;
             }
-            if let Some(e) = event(replica.metadata(), node, now_ms, batch.base_offset(), &change) {
+            if let Some(e) = event(replica.metadata(), node, now_ms, batch.last_offset() + 1, &change) {
                 scan.events.push(e);
             }
         }
