@@ -12,6 +12,8 @@ use lotse_proto::ErrorCode;
 use lotse_raft::NodeId;
 use sha2::{Digest, Sha256};
 
+pub(crate) mod changes;
+
 #[cfg(test)]
 mod tests;
 
@@ -281,6 +283,40 @@ fn get_opt_u64(b: &mut &[u8]) -> Result<Option<u64>, String> {
     } else {
         need(b, 8)?;
         Ok(Some(b.get_u64_le()))
+    }
+}
+
+/// `principal` as the audit log names it: `user:alice`, `node:3` or
+/// `anonymous`, how it signed in, and the identity provider group whose
+/// binding lets it act when no binding names it directly.
+pub(crate) fn actor(principal: &crate::auth::Principal, mechanism: u8, access: &crate::access::Access) -> Actor {
+    use crate::auth::Principal;
+    use lotse_auth::roles::Subject;
+    use lotse_proto::session_mechanism as m;
+    let mechanism = match mechanism {
+        m::CERTIFICATE => Some("certificate"),
+        m::SCRAM_SHA_512 => Some("scram"),
+        m::OAUTHBEARER => Some("oauth"),
+        m::TOKEN => Some("token"),
+        _ => None,
+    }
+    .map(str::to_string);
+    match principal {
+        Principal::Anonymous => Actor { principal: "anonymous".into(), mechanism, group: None },
+        Principal::Node(id) => Actor { principal: format!("node:{id}"), mechanism, group: None },
+        Principal::User { name, groups } => {
+            let direct = access.grants.bindings.iter().any(|b| b.subject == Subject::User(name.clone()))
+                || access.configured.iter().any(|b| b.subject == Subject::User(name.clone()));
+            let group = if direct {
+                None
+            } else {
+                access.grants.bindings.iter().find_map(|b| match &b.subject {
+                    Subject::Group(g) if groups.contains(g) => Some(g.clone()),
+                    _ => None,
+                })
+            };
+            Actor { principal: format!("user:{name}"), mechanism, group }
+        }
     }
 }
 

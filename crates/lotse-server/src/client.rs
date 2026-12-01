@@ -768,6 +768,9 @@ pub(crate) struct Clients {
     stats: stats::Stats,
     /// Metered byte rates (ADR 0148).
     throttles: crate::throttle::Throttles,
+    /// Who the request being handled comes from, as the audit log names
+    /// them (ADR 0149); the changes it proposes are attributed to them.
+    acting: crate::audit::Actor,
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
@@ -839,6 +842,7 @@ impl Clients {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
             return Ok(());
         }
+        self.acting = crate::audit::actor(&principal, mechanism, view.access);
         // From here on, ids are the coordinator's keys (ADR 0062).
         if let Err(why) = ids::scope(&mut request, view.access) {
             outbox.push(id, &Response::Refused { code: ErrorCode::INVALID_REQUEST, message: why });

@@ -510,7 +510,9 @@ impl Clients {
         reply: (Arc<Outbox>, u32),
         then: AdminThen,
     ) {
-        match replica.propose_internal(metadata::record(change)) {
+        // Who made it, from cluster version 0.4 (ADR 0149).
+        let change = crate::audit::changes::attribute(replica.metadata(), &self.acting, change.clone());
+        match replica.propose_internal(metadata::record(&change)) {
             Ok(Proposed { last, term: Some(term), .. }) => {
                 let then = match then {
                     // The id is the record's index: known now.

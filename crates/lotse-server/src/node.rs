@@ -524,8 +524,11 @@ fn membership_pass<R: Runtime, S: StateMachine>(
         return;
     }
     let sizes = shared.sizes.lock().expect("sizes lock").clone();
+    // The node's own changes are attributed to it (ADR 0149).
+    let me = crate::audit::Actor { principal: format!("node:{}", cfg.id), mechanism: None, group: None };
+    let own = |change| crate::metadata::record(&crate::audit::changes::attribute(state, &me, change));
     for change in crate::membership::plan(state, &core, configured_voters, &known.active, &sizes) {
-        let _ = meta.propose_internal(crate::metadata::record(&change));
+        let _ = meta.propose_internal(own(change));
     }
     // Tombstones go once every node the cluster lists has removed their
     // groups' files (ADR 0100); one that has not answered holds them.
@@ -533,7 +536,7 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     let resource_ids = state.forgettable(known.nodes.keys().map(|id| removed.get(id).copied().flatten()));
     if !resource_ids.is_empty() {
         let change = crate::metadata::Change::ForgetDeleted { resource_ids };
-        let _ = meta.propose_internal(crate::metadata::record(&change));
+        let _ = meta.propose_internal(own(change));
     }
     drop(removed);
     // Storage quotas (ADR 0147): what the last poll's sizes make full or
@@ -549,12 +552,14 @@ fn membership_pass<R: Runtime, S: StateMachine>(
             .flat_map(|s| s.partitions.iter().map(|(g, _)| *g))
             .chain(state.queues.values().map(|q| q.group))
             .collect();
-        sizes.retain(|g, _| live.contains(g) || cfg.metadata == Some(*g) || cfg.coordinator == Some(*g));
+        sizes.retain(|g, _| {
+            live.contains(g) || cfg.metadata == Some(*g) || cfg.coordinator == Some(*g) || cfg.audit.group == Some(*g)
+        });
         crate::quota::count(state, &sizes)
     };
     let Some(usage) = usage else { return };
     for change in crate::quota::changes(state, &usage) {
-        let _ = meta.propose_internal(crate::metadata::record(&change));
+        let _ = meta.propose_internal(own(change));
     }
     *shared.quota_usage.lock().expect("usage lock") = Some(Arc::new((at, usage)));
 }

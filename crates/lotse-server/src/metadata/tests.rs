@@ -1365,3 +1365,28 @@ fn throttling_is_not_written_before_0_3() {
     let decoded = MetadataState::decode(&s.encode()).unwrap();
     assert!(decoded.rates.is_empty() && decoded.connection_limits.is_empty(), "a 0.2 node could not read section 22");
 }
+
+#[test]
+fn attributed_records_round_trip_and_apply_their_change() {
+    use crate::audit::Actor;
+    let inner = Change::CreateTenant { name: "shop".into(), incarnated: true };
+    let by = Actor { principal: "user:alice".into(), mechanism: Some("scram".into()), group: Some("ops".into()) };
+    let c = Change::Attributed { by, before: "{}".into(), change: Box::new(inner.clone()) };
+    let bytes = payload(&c);
+    assert_eq!(decode_change(&bytes).unwrap(), c);
+    let mut s = MetadataState::default();
+    s.apply(1, &bytes).unwrap();
+    let mut plain = MetadataState::default();
+    plain.apply(1, &payload(&inner)).unwrap();
+    assert!(s.tenants.contains("shop"));
+    assert_eq!(s.encode(), plain.encode(), "the same state as the plain change");
+
+    s.apply(2, &payload(&Change::AuditCopied { index: 1 })).unwrap();
+    assert_eq!(s.audit_copied(), 1);
+    s.apply(3, &payload(&Change::AuditCopied { index: 0 })).unwrap();
+    assert_eq!(s.audit_copied(), 1, "never goes back");
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    assert_eq!(MetadataState::decode(&s.encode()).unwrap().audit_copied(), 1, "kept in a snapshot from 0.4");
+    s.cluster_version = Some(crate::version::THROTTLING_SINCE);
+    assert_eq!(MetadataState::decode(&s.encode()).unwrap().audit_copied(), 0, "not written before 0.4");
+}
