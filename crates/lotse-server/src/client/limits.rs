@@ -127,7 +127,10 @@ pub(crate) fn alter_connection_limit_change(
 
 /// The answer to a `DescribeLimits` from `who`: the rates of the tenants it
 /// may see, and the connection limits, all of them for a cluster admin or
-/// viewer, else the default and those of its own name and groups.
+/// viewer, else the default and those of its own name and groups. A rate
+/// of another user or group names them, so only those who may list
+/// principals see it: cluster admins and viewers, and of a tenant's rates
+/// the admins of the whole tenant.
 pub(crate) fn describe_limits_answer(
     access: &Access,
     state: &MetadataState,
@@ -141,10 +144,18 @@ pub(crate) fn describe_limits_answer(
     {
         return DescribeLimitsResponse { error: ErrorCode::UNKNOWN_RESOURCE, ..DescribeLimitsResponse::default() };
     }
+    let mine = |s: &Option<Subject>| match (s, who) {
+        (None, _) => true,
+        (Some(Subject::User(n)), Principal::User { name, .. }) => n == name,
+        (Some(Subject::Group(g)), Principal::User { groups, .. }) => groups.contains(g),
+        _ => false,
+    };
+    let lists = |t: &str| whole || access.may(who, Operation::Admin, t, "");
     let rates = state
         .rates
         .iter()
         .filter(|((t, _), _)| visible(t) && req.tenant.as_ref().is_none_or(|x| x == t))
+        .filter(|((t, s), _)| lists(t) || mine(s))
         .map(|((t, s), r)| RateEntry {
             tenant: t.clone(),
             subject: s.as_ref().map(subject_ref),
@@ -153,12 +164,6 @@ pub(crate) fn describe_limits_answer(
             set_by_cluster_admin: r.by_cluster_admin,
         })
         .collect();
-    let mine = |s: &Option<Subject>| match (s, who) {
-        (None, _) => true,
-        (Some(Subject::User(n)), Principal::User { name, .. }) => n == name,
-        (Some(Subject::Group(g)), Principal::User { groups, .. }) => groups.contains(g),
-        _ => false,
-    };
     let connection_limits = state
         .connection_limits
         .iter()

@@ -96,6 +96,9 @@ class AdminTest {
         if (r instanceof Request.DescribeQuotas) {
             return new Response.DescribeQuotas(ErrorCode.NOT_LEADER, hint, null, List.of());
         }
+        if (r instanceof Request.DescribeLimits) {
+            return new Response.DescribeLimits(ErrorCode.NOT_LEADER, hint, List.of(), List.of());
+        }
         if (r instanceof Request.DescribeUpgrade) {
             return new Response.DescribeUpgrade(ErrorCode.NOT_LEADER, hint, null, false, null, List.of());
         }
@@ -292,6 +295,24 @@ class AdminTest {
         assertEquals(1, b.requests(Request.DescribeUpgrade.class).size(), "node 1 pointed to the leader");
         assertEquals(state, got);
         assertEquals(0L, got.clusterVersion(), "version 0.0 is a version, not none");
+    }
+
+    @Test
+    void alterAndDescribeLimitsReachANode() {
+        // ADR 0148: rates and connection limits are set on the metadata leader and read from a node.
+        Messages.SubjectRef ops = new Messages.SubjectRef(true, "ops");
+        Response.DescribeLimits state = new Response.DescribeLimits(
+                ErrorCode.NONE,
+                null,
+                List.of(new Messages.RateEntry("shop", ops, 1_000L, null, true)),
+                List.of(new Messages.ConnectionLimitEntry(null, 100)));
+        serve((n, r) -> r instanceof Request.DescribeLimits ? state : ok());
+        client.alterRate("shop", ops, 1_000L, null);
+        client.alterConnectionLimit(null, 100L);
+        assertEquals(state, client.describeLimits("shop"));
+        assertEquals(List.of(new Request.AlterRate("shop", ops, 1_000L, null)), b.requests(Request.AlterRate.class));
+        assertEquals(
+                List.of(new Request.AlterConnectionLimit(null, 100L)), b.requests(Request.AlterConnectionLimit.class));
     }
 
     @Test

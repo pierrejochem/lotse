@@ -795,3 +795,47 @@ export interface GroupMetrics {
   readonly members: readonly GroupMemberMetrics[];
   readonly offsets: readonly CommittedOffset[];
 }
+
+/** A user or an identity provider group a limit applies to (ADR 0148). */
+export interface SubjectRef {
+  /** An IdP group rather than a user. */
+  readonly group: boolean;
+  readonly name: string;
+}
+
+export function putOptSubject(w: Writer, s: SubjectRef | null): void {
+  if (s === null) {
+    w.u8(0);
+  } else {
+    w.u8(1).u8(s.group ? 1 : 0).string(s.name);
+  }
+}
+
+export function getOptSubject(r: Reader): SubjectRef | null {
+  if (r.u8() === 0) {
+    return null;
+  }
+  const group = r.u8() !== 0;
+  return { group, name: r.string() };
+}
+
+/** One byte rate in `DescribeLimits` (ADR 0148). */
+export interface RateEntry {
+  readonly tenant: string;
+  /** The user or group; `null` for the tenant's own rate. */
+  readonly subject: SubjectRef | null;
+  /** Produced and published bytes per second, or `null` for no limit. */
+  readonly inBps: bigint | null;
+  /** Fetched and delivered bytes per second, or `null` for no limit. */
+  readonly outBps: bigint | null;
+  /** A cluster admin set it, so only a cluster admin changes it. */
+  readonly setByClusterAdmin: boolean;
+}
+
+/** One open-connection limit in `DescribeLimits` (ADR 0148). */
+export interface ConnectionLimitEntry {
+  /** The user or group; `null` for the default. */
+  readonly subject: SubjectRef | null;
+  /** Open connections on one node. */
+  readonly max: number;
+}

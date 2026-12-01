@@ -255,4 +255,30 @@ class LotseTest {
             }
         }
     }
+
+    @Test
+    fun limitsAreSetAndReadFromACoroutine() = runBlocking {
+        val ops = Messages.SubjectRef(true, "ops")
+        val state = Response.DescribeLimits(
+            ErrorCode.NONE, null,
+            listOf(Messages.RateEntry("shop", ops, 1_000L, null, true)),
+            listOf(Messages.ConnectionLimitEntry(null, 100L)),
+        )
+        FakeBroker { r ->
+            when (r) {
+                is Request.AlterRate, is Request.AlterConnectionLimit -> Response.Admin(ErrorCode.NONE, null, null)
+                is Request.DescribeLimits -> state
+                else -> throw AssertionError("unexpected $r")
+            }
+        }.use { b ->
+            client(b).use { lotse ->
+                lotse.alterRate("shop", ops, inBps = 1_000L, outBps = null)
+                lotse.alterConnectionLimit(max = 100L)
+                assertEquals(state, lotse.describeLimits("shop"))
+                assertEquals(listOf(Request.AlterRate("shop", ops, 1_000L, null)), b.requests<Request.AlterRate>())
+                assertEquals(listOf(Request.AlterConnectionLimit(null, 100L)), b.requests<Request.AlterConnectionLimit>())
+                assertEquals(0L, lotse.throttledMsTotal)
+            }
+        }
+    }
 }

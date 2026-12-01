@@ -74,6 +74,8 @@ public sealed class AdminTests : IDisposable
             Request.CreateToken => new Response.CreateToken(ErrorCode.NotLeader, null, 0, 0, hint),
             Request.DescribeTokens => new Response.DescribeTokens(ErrorCode.NotLeader, hint, Array.Empty<Messages.TokenEntry>()),
             Request.DescribeQuotas => new Response.DescribeQuotas(ErrorCode.NotLeader, hint, null, Array.Empty<Messages.QuotaEntry>()),
+            Request.DescribeLimits => new Response.DescribeLimits(
+                ErrorCode.NotLeader, hint, Array.Empty<Messages.RateEntry>(), Array.Empty<Messages.ConnectionLimitEntry>()),
             Request.WhoAmI => new Response.WhoAmI(Messages.PrincipalKind.User, "node 1", Array.Empty<string>(), Array.Empty<Messages.RoleBinding>()),
             _ => new Response.Admin(ErrorCode.NotLeader, null, hint),
         };
@@ -422,6 +424,28 @@ public sealed class AdminTests : IDisposable
         Assert.Equal(nodes, got.Nodes);
         // Node 1 answered NOT_LEADER with a hint to node 2 the first time.
         Assert.Equal(1, _a.Count<Request.DescribeUpgrade>());
+    }
+
+    [Fact]
+    public async Task AlterAndDescribeLimitsReachANode()
+    {
+        // ADR 0148: rates and connection limits are set on the metadata leader and read from a node.
+        var ops = new Messages.SubjectRef(true, "ops");
+        var rates = new[] { new Messages.RateEntry("shop", ops, 1000, null, true) };
+        var limits = new[] { new Messages.ConnectionLimitEntry(null, 100) };
+        Serve((n, r) => r switch
+        {
+            Request.DescribeLimits => new Response.DescribeLimits(ErrorCode.None, null, rates, limits),
+            _ => Ok(),
+        });
+        await _client!.AlterRateAsync("shop", ops, 1000, null);
+        await _client!.AlterConnectionLimitAsync(null, 100);
+        Response.DescribeLimits got = await _client!.DescribeLimitsAsync("shop");
+        Assert.Equal(rates, got.Rates);
+        Assert.Equal(limits, got.ConnectionLimits);
+        Assert.Equal(new[] { new Request.AlterRate("shop", ops, 1000, null) }, _b.Requests<Request.AlterRate>());
+        Assert.Equal(new[] { new Request.AlterConnectionLimit(null, 100) }, _b.Requests<Request.AlterConnectionLimit>());
+        Assert.Equal(new[] { new Request.DescribeLimits("shop") }, _b.Requests<Request.DescribeLimits>());
     }
 
     [Fact]

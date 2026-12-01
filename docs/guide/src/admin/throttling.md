@@ -24,7 +24,7 @@ Throttling keeps one tenant, or one runaway client, from taking a node's bandwid
 ## Connection limits
 
 - **Open connections:** a cluster admin sets a default for every principal and overrides per user or IdP group (each member on their own), counted on each node. A sign-in over the limit is refused with `CONNECTION_LIMIT`; clients try again, and succeed once one of the principal's connections closes.
-- **New connections per address:** `[limits] connections_per_ip_per_s` in the [cluster file](cluster-file.md#limits), 100 by default. A connection over the rate waits for the next second, and closes if it is still over after 10 s. This protects a node from a client reconnecting in a loop.
+- **New connections per address:** `[limits] connections_per_ip_per_s` in the [cluster file](cluster-file.md#limits), 100 by default. A connection over the rate waits for the next second, and closes if it is still over after 10 s; at most as many from one address wait at a time as the rate, and the rest close at once. This protects a node from a client reconnecting in a loop. The check comes after the TLS handshake, so the handshakes themselves still cost the node.
 - **Not counted:** other nodes, and, on a cluster without sign-in, anonymous clients per principal.
 
 ## Setting and reading limits
@@ -32,10 +32,16 @@ Throttling keeps one tenant, or one runaway client, from taking a node's bandwid
 | With | Set | Read |
 | --- | --- | --- |
 | Rust client | `alter_rate`, `alter_connection_limit` | `describe_limits` |
+| Java SDK | `alterRate`, `alterConnectionLimit` | `describeLimits` |
+| Kotlin layer | `alterRate`, `alterConnectionLimit` (`suspend`) | `describeLimits` |
+| C# SDK | `AlterRateAsync`, `AlterConnectionLimitAsync` | `DescribeLimitsAsync` |
+| Node.js SDK | `alterRate`, `alterConnectionLimit` | `describeLimits` |
 | `lotse mcp` | `set_rate`, `set_connection_limit` | `describe_limits` |
-| Console | the tenants page and the people page | the same |
+| Console | *Tenants*, *Byte rates* in a tenant's panel, in MB/s; *People*, the *Sessions* tab, *Connection limits* | the same |
 
-`describe_limits` lists the rates of the tenants you may see, and the connection limits that concern you; a cluster admin or viewer sees every one.
+Every client counts how long a node made it wait: `throttled_ms_total` in Rust, `throttledMsTotal` in Java, Kotlin and Node.js, `ThrottledMsTotal` in C#.
+
+`describe_limits` lists the rates of the tenants you may see, and the connection limits that concern you; a cluster admin or viewer sees every one. The rates of other users and groups go only to cluster admins and viewers and to admins of the whole tenant; anyone else sees the tenant's own rate and their own.
 
 ## Watching it
 

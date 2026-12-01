@@ -230,6 +230,14 @@ export interface DescribeTokensResponse {
   readonly leaderHint: m.LeaderHint | null;
   readonly tokens: readonly m.TokenEntry[];
 }
+/** `DescribeLimits` (key 73): rates and connection limits, from any node (ADR 0148). */
+export interface DescribeLimitsResponse {
+  readonly type: "DescribeLimits";
+  readonly error: ErrorCodeValue;
+  readonly leaderHint: m.LeaderHint | null;
+  readonly rates: readonly m.RateEntry[];
+  readonly connectionLimits: readonly m.ConnectionLimitEntry[];
+}
 /** `DescribeQuotas` (key 70): storage limits and usage, from the metadata leader (ADR 0147). */
 export interface DescribeQuotasResponse {
   readonly type: "DescribeQuotas";
@@ -336,6 +344,7 @@ export type Response =
   | CreateTokenResponse
   | DescribeTokensResponse
   | DescribeQuotasResponse
+  | DescribeLimitsResponse
   | RenewCertificateResponse
   | DescribeCertificateRequestsResponse
   | DescribeTenantsResponse
@@ -638,6 +647,21 @@ export function writeResponse(w: Writer, res: Response): void {
       });
       m.putHint(w, res.leaderHint);
       return;
+    case "DescribeLimits":
+      w.u16(res.error);
+      w.array(res.rates, (w1, e) => {
+        w1.string(e.tenant);
+        m.putOptSubject(w1, e.subject);
+        putOptU64(w1, e.inBps);
+        putOptU64(w1, e.outBps);
+        w1.u8(e.setByClusterAdmin ? 1 : 0).noTags();
+      });
+      w.array(res.connectionLimits, (w1, e) => {
+        m.putOptSubject(w1, e.subject);
+        w1.u32(e.max).noTags();
+      });
+      m.putHint(w, res.leaderHint);
+      return;
     case "DescribeTokens":
       w.u16(res.error);
       w.array(res.tokens, (w1, t) => {
@@ -935,6 +959,8 @@ export function readResponse(apiKey: number, r: Reader): Response {
     case ApiKey.ALTER_UPGRADE:
     case ApiKey.REVOKE_TOKEN:
     case ApiKey.ALTER_QUOTA:
+    case ApiKey.ALTER_RATE:
+    case ApiKey.ALTER_CONNECTION_LIMIT:
       return { type: "Admin", error: r.u16(), errorMsg: r.optString(), leaderHint: m.getHint(r) };
     case ApiKey.DESCRIBE_NODES: {
       const error = r.u16();
@@ -1040,6 +1066,26 @@ export function readResponse(apiKey: number, r: Reader): Response {
         return t;
       });
       return { type: "DescribeTokens", error, leaderHint: m.getHint(r), tokens };
+    }
+    case ApiKey.DESCRIBE_LIMITS: {
+      const error = r.u16();
+      // tenant, subject, in?, out?, flag, no tags.
+      const rates = r.array(2 + 1 + 1 + 1 + 1 + 1, (r1) => {
+        const tenant = r1.string();
+        const subject = m.getOptSubject(r1);
+        const inBps = getOptU64(r1);
+        const e = { tenant, subject, inBps, outBps: getOptU64(r1), setByClusterAdmin: r1.u8() !== 0 };
+        r1.tags();
+        return e;
+      });
+      // subject, max, no tags.
+      const connectionLimits = r.array(1 + 4 + 1, (r1) => {
+        const subject = m.getOptSubject(r1);
+        const e = { subject, max: r1.u32() };
+        r1.tags();
+        return e;
+      });
+      return { type: "DescribeLimits", error, leaderHint: m.getHint(r), rates, connectionLimits };
     }
     case ApiKey.DESCRIBE_QUOTAS: {
       const error = r.u16();

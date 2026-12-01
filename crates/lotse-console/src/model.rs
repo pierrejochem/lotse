@@ -641,6 +641,9 @@ pub struct SessionsView {
     pub unreachable: Vec<String>,
     /// Whether the user sees every session or only their own.
     pub everyone: bool,
+    /// Open-connection limits on each node (ADR 0148): every one for a
+    /// cluster admin or viewer, those that concern the user otherwise.
+    pub connection_limits: Vec<ConnectionLimit>,
 }
 
 /// Result of a write, with the CLI command that does the same.
@@ -744,6 +747,10 @@ pub struct Tenant {
     pub quota_full: bool,
     /// Limits on name prefixes inside the tenant (ADR 0147).
     pub prefix_quotas: Vec<PrefixQuota>,
+    /// Byte rates on each node (ADR 0148): the tenant's own first, then
+    /// its users' and groups'; empty where the cluster has none or the
+    /// user may not see them.
+    pub rates: Vec<RateLimit>,
     /// Streams.
     pub streams: u32,
     /// Queues.
@@ -767,6 +774,68 @@ pub struct PrefixQuota {
     pub full: bool,
     /// A cluster admin set it, so only a cluster admin changes it.
     pub set_by_cluster_admin: bool,
+}
+
+/// A user or an identity provider group a byte rate or connection limit
+/// names (ADR 0148).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+pub struct LimitSubject {
+    /// `user` or `group`.
+    pub auth: String,
+    /// The user's or group's name.
+    pub name: String,
+}
+
+/// A byte rate on each node (ADR 0148).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RateLimit {
+    /// The user or group; absent for the tenant's own rate.
+    pub subject: Option<LimitSubject>,
+    /// Bytes per second in (produced and published) on each node; absent
+    /// for no limit that way.
+    pub in_bps: Option<u64>,
+    /// Bytes per second out (fetched and delivered) on each node; absent
+    /// for no limit that way.
+    pub out_bps: Option<u64>,
+    /// A cluster admin set it, so only a cluster admin changes it.
+    pub set_by_cluster_admin: bool,
+}
+
+/// How many connections a principal may hold open on one node (ADR 0148).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ConnectionLimit {
+    /// The user or group; absent for the default of every principal.
+    pub subject: Option<LimitSubject>,
+    /// Open connections on one node.
+    pub max: u32,
+}
+
+/// Request to set or remove a byte rate (ADR 0148).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct SetRate {
+    /// The tenant.
+    pub tenant: String,
+    /// A user or group in it; absent for the tenant's own rate.
+    #[serde(default)]
+    pub subject: Option<LimitSubject>,
+    /// Bytes per second in; absent or `null` for no limit that way.
+    #[serde(default)]
+    pub in_bps: Option<u64>,
+    /// Bytes per second out; absent or `null` for no limit that way. Both
+    /// absent removes the rate.
+    #[serde(default)]
+    pub out_bps: Option<u64>,
+}
+
+/// Request to set or remove a connection limit (ADR 0148).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct SetConnectionLimit {
+    /// A user or group; absent for the default of every principal.
+    #[serde(default)]
+    pub subject: Option<LimitSubject>,
+    /// Open connections on one node; absent or `null` removes the limit.
+    #[serde(default)]
+    pub max: Option<u32>,
 }
 
 /// Request to set or remove a storage limit (ADR 0147).

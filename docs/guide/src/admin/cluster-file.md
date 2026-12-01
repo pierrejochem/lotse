@@ -134,7 +134,7 @@ What each node allows its clients ([ADR 0148](https://github.com/pierrejochem/lo
 
 | Key | Type, unit | Default | Meaning |
 | --- | --- | --- | --- |
-| `connections_per_ip_per_s` | integer, connections per second | 100 | New client connections a node takes from one address per second; the next one waits for the following second, and closes if it is still over after 10 s. 0 for no limit, at most 100000. |
+| `connections_per_ip_per_s` | integer, connections per second | 100 | New client connections a node takes from one address per second; the next one waits for the following second, and closes if it is still over after 10 s; as many as the rate wait at a time, the rest close at once. 0 for no limit, at most 100000. |
 
 ## `[producers]`
 

@@ -20,7 +20,7 @@ Kafka limits bytes per second per user or client id, counted on each broker, and
   - A user's or IdP group's rate in a tenant: also by an admin of the whole tenant (binding prefix empty), but not one a cluster admin set.
   - Both apply, the tighter wins. A group's rate applies to each member on their own; a user's own rate, per direction, wins over their groups'; of several groups' rates the most generous applies.
 - **Open connections:** a cluster-wide default and overrides per user or IdP group, each a count of one principal's connections on one node, resolved the same way. Set by a cluster admin.
-- **New connections per address:** `[limits] connections_per_ip_per_s`, 100 by default, 0 for none, at most 100,000; a node setting, not in the metadata state.
+- **New connections per address:** `[limits] connections_per_ip_per_s`, 100 by default, 0 for none, at most 100,000; a node setting, not in the metadata state. A connection over the rate waits for the next second, and closes if it is still over after 10 s; at most as many of one address wait at a time as the rate admits in a second, and the rest close at once. The node checks after the TLS handshake, which the runtime does before it hands a connection over.
 - **Who is not limited:** traffic between nodes (`Principal::Node`), and anonymous sessions per principal; the per-address rate still applies to them.
 - **Lifetime:** rates and connection limits live in the metadata state (`SetRate`, change tag 40; `SetConnectionLimit`, tag 41; snapshot section 22), at most 1,000 user and group rates per tenant and 10,000 connection limits; a deleted tenant drops its rates. Written only from cluster version 0.3 ([ADR 0127](0127-rolling-upgrades-with-a-cluster-version-and-restart-turns.md)), the first in release 0.3.0.
 
@@ -47,14 +47,14 @@ Kafka limits bytes per second per user or client id, counted on each broker, and
 ### Requests and around it
 
 - **`AlterRate`** (71) and **`AlterConnectionLimit`** (72), answered with an `AdminResponse`, refused with `UNSUPPORTED_VERSION` before cluster version 0.3; any node judges the role, the metadata leader whether a cluster admin set a rate.
-- **`DescribeLimits`** (73): any node answers from its applied state, a zone read ([ADR 0141](0141-reads-in-the-client-s-zone-with-read-your-writes.md)): the rates of the tenants the asker may see, and every connection limit for a cluster admin or viewer, else the default and their own.
+- **`DescribeLimits`** (73): any node answers from its applied state, a zone read ([ADR 0141](0141-reads-in-the-client-s-zone-with-read-your-writes.md)): the rates of the tenants the asker may see, and every connection limit for a cluster admin or viewer, else the default and their own. A rate of another user or group names them, so it goes only to cluster admins and viewers and, of a tenant's rates, to admins of the whole tenant; anyone else sees the tenant's own rate and those of their name and groups.
 - **`/metrics`:** `lotse_rate_limit_bytes_per_second`, `lotse_rate_bytes_per_second`, `lotse_throttle_ms_total`, `lotse_connection_limit`, `lotse_connections_refused_total`.
 - **`lotse mcp`:** `describe_limits`, `set_rate` and `set_connection_limit`.
 - **Clients:** the Rust client has `alter_rate`, `alter_connection_limit`, `describe_limits` and `throttled_ms_total`; the SDKs follow.
 
 ## Consequences
 
-- **A noisy tenant no longer slows the others on a node**, and a reconnect storm costs a node little.
+- **A noisy tenant no longer slows the others on a node**, and a reconnect storm costs a node its handshakes but not its sign-ins or sessions, nor sockets held open for long. Admitting a connection before its handshake needs a hook in the runtime seam; it is a known gap.
 - **Per node, not per cluster:** a tenant's total grows with the nodes its partitions sit on, and a new leader meters afresh, so a failover lets a window's worth through again.
 - **Publishes are limited only on the node the client sends them to:** that node writes each queue as itself, which is traffic between nodes. A queue leader is not protected from published traffic.
 - **A connection that mixes tenants** is paused for all of them in the paused direction.

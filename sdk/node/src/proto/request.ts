@@ -327,6 +327,31 @@ export interface AlterQuotaRequest {
   /** The limit in bytes, every replica counted; `null` removes it. */
   readonly bytes: bigint | null;
 }
+/** `AlterRate` (key 71): sets or removes a byte rate on each node, both directions at once (ADR 0148). */
+export interface AlterRateRequest {
+  readonly type: "AlterRate";
+  readonly tenant: string;
+  /** The user or group; `null` for the tenant's own rate. */
+  readonly subject: m.SubjectRef | null;
+  /** Bytes per second in, or `null` for no limit; both `null` removes the rate. */
+  readonly inBps: bigint | null;
+  /** Bytes per second out, or `null` for no limit. */
+  readonly outBps: bigint | null;
+}
+/** `AlterConnectionLimit` (key 72): sets or removes an open-connection limit on each node (ADR 0148). */
+export interface AlterConnectionLimitRequest {
+  readonly type: "AlterConnectionLimit";
+  /** The user or group; `null` for the default. */
+  readonly subject: m.SubjectRef | null;
+  /** The limit; `null` removes it. */
+  readonly max: number | null;
+}
+/** `DescribeLimits` (key 73): the rates and connection limits the asker may see (ADR 0148). */
+export interface DescribeLimitsRequest {
+  readonly type: "DescribeLimits";
+  /** Only this tenant's rates, or `null` for every tenant the asker may see. */
+  readonly tenant: string | null;
+}
 /** `DescribeQuotas` (key 70): the storage limits and usage the asker may see (ADR 0147). */
 export interface DescribeQuotasRequest {
   readonly type: "DescribeQuotas";
@@ -477,6 +502,9 @@ export type Request =
   | RevokeTokenRequest
   | AlterQuotaRequest
   | DescribeQuotasRequest
+  | AlterRateRequest
+  | AlterConnectionLimitRequest
+  | DescribeLimitsRequest
   | RenewCertificateRequest
   | RecordCertificatesRequest
   | RequestCertificateRequest
@@ -540,6 +568,9 @@ const KEYS: { readonly [T in Request["type"]]: number } = {
   RevokeToken: ApiKey.REVOKE_TOKEN,
   AlterQuota: ApiKey.ALTER_QUOTA,
   DescribeQuotas: ApiKey.DESCRIBE_QUOTAS,
+  AlterRate: ApiKey.ALTER_RATE,
+  AlterConnectionLimit: ApiKey.ALTER_CONNECTION_LIMIT,
+  DescribeLimits: ApiKey.DESCRIBE_LIMITS,
   RenewCertificate: ApiKey.RENEW_CERTIFICATE,
   RecordCertificates: ApiKey.RECORD_CERTIFICATES,
   RequestCertificate: ApiKey.REQUEST_CERTIFICATE,
@@ -855,6 +886,20 @@ export function writeRequest(w: Writer, req: Request): void {
       w.noTags();
       return;
     case "DescribeQuotas":
+      w.optString(req.tenant).noTags();
+      return;
+    case "AlterRate":
+      w.string(req.tenant);
+      m.putOptSubject(w, req.subject);
+      putOptU64(w, req.inBps);
+      putOptU64(w, req.outBps);
+      w.noTags();
+      return;
+    case "AlterConnectionLimit":
+      m.putOptSubject(w, req.subject);
+      w.u8(req.max === null ? 0 : 1).u32(req.max ?? 0).noTags();
+      return;
+    case "DescribeLimits":
       w.optString(req.tenant).noTags();
       return;
     case "RevokeCertificate":
@@ -1293,6 +1338,27 @@ export function readRequest(apiKey: number, r: Reader): Request {
       r.tags();
       return x;
     }
+    case ApiKey.ALTER_RATE: {
+      const tenant = r.string();
+      const subject = m.getOptSubject(r);
+      const inBps = getOptU64(r);
+      const x: AlterRateRequest = { type: "AlterRate", tenant, subject, inBps, outBps: getOptU64(r) };
+      r.tags();
+      return x;
+    }
+    case ApiKey.ALTER_CONNECTION_LIMIT: {
+      const subject = m.getOptSubject(r);
+      const some = r.u8() !== 0;
+      const max = r.u32();
+      const x: AlterConnectionLimitRequest = { type: "AlterConnectionLimit", subject, max: some ? max : null };
+      r.tags();
+      return x;
+    }
+    case ApiKey.DESCRIBE_LIMITS: {
+      const x: DescribeLimitsRequest = { type: "DescribeLimits", tenant: r.optString() };
+      r.tags();
+      return x;
+    }
     case ApiKey.REVOKE_CERTIFICATE: {
       const x: RevokeCertificateRequest = {
         type: "RevokeCertificate",
@@ -1478,4 +1544,16 @@ export function readRequest(apiKey: number, r: Reader): Request {
     default:
       throw new Error("checked against the implemented keys");
   }
+}
+
+function putOptU64(w: Writer, v: bigint | null): void {
+  if (v === null) {
+    w.u8(0);
+  } else {
+    w.u8(1).u64(v);
+  }
+}
+
+function getOptU64(r: Reader): bigint | null {
+  return r.u8() === 0 ? null : r.u64();
 }

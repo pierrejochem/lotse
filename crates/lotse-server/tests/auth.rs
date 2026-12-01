@@ -2135,6 +2135,66 @@ fn a_user_at_their_connection_limit_signs_in_again_once_one_closes() {
     });
 }
 
+/// An access token over its owner's connection limit (ADR 0148) is refused
+/// with CONNECTION_LIMIT, which clients retry, not as a failed token, and
+/// counts as neither a token sign-in nor a failed one.
+#[test]
+fn a_token_over_its_owners_connection_limit_is_refused_with_connection_limit() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = token_cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_at_least(&rt, &admin, lotse_server::version::THROTTLING_SINCE).await;
+            let mut root = AsUser::new("admin", "admin-pw");
+            let bobs = root.create_with(&rt, "bob", "for-bob", 1, secret_hash(2)).await;
+            assert_eq!(bobs.error, ErrorCode::NONE, "{:?}", bobs.error_msg);
+            let bob = lotse_auth::roles::Subject::User("bob".into());
+            admin.alter_connection_limit(Some(bob), Some(1)).await.expect("a limit of one");
+            rt.sleep(TICK * 50).await;
+            let text = token_text(bobs.id, 2);
+            let (_first, _) = signed_in(&rt, "t1", 1, &text).await;
+            let before = sign_ins(&nodes).await;
+            let second = raw(&rt, "t2").await;
+            let r = token_sign_in(&rt, &second, &text).await;
+            assert_eq!(r.error, ErrorCode::CONNECTION_LIMIT, "{r:?}");
+            assert!(conn_closed(&rt, &second).await, "and the connection closes");
+            assert_eq!(sign_ins(&nodes).await, before, "neither a sign-in nor a failed token");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// New connections from one address over its rate (ADR 0148) wait for
+/// the next second, but no more of them than the rate: the rest of a storm
+/// closes at once instead of holding a socket for seconds.
+#[test]
+fn a_connection_storm_from_one_address_is_closed_at_once() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let mut nodes = Vec::new();
+            for id in 1..=3 {
+                let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+                let config = NodeConfig { connections_per_ip_per_s: 2, ..config(id, auth()) };
+                nodes.push(Node::start(host, config, |_| Nothing).await.unwrap());
+            }
+            let mut storm = Vec::new();
+            for _ in 0..10 {
+                storm.push(rt.node("storm").connect("n1:9000", Link::Client).await.unwrap());
+            }
+            let mut closed = 0;
+            for conn in &storm {
+                if closed_at(&rt, conn, Duration::from_millis(300)).await.is_some() {
+                    closed += 1;
+                }
+            }
+            // Two served and two waiting in each second at most.
+            assert!(closed >= 4, "{closed} of 10 closed at once");
+            stop(nodes).await;
+        });
+    });
+}
+
 /// A client that ignores `throttle_ms` (ADR 0148) is held anyway: its next
 /// produce on the connection is served only once the pause ends, while a
 /// request of another kind is answered at once.

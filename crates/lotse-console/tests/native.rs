@@ -537,6 +537,40 @@ async fn the_console_shows_a_real_cluster() {
     assert_eq!(default["prefix_quotas"][0]["prefix"], "work", "{default}");
     assert_eq!(default["prefix_quotas"][0]["bytes"], 500_000_000u64, "{default}");
 
+    // rates_show_on_tenants (ADR 0148): a rate set through the console shows
+    // on the tenants page, and a connection limit on the sessions page.
+    let rate = json!({"tenant": "default", "subject": {"auth": "group", "name": "ops"}, "in_bps": 1_000_000u64});
+    let (status, done) = call(&app, "POST", "/api/v1/clusters/local/rates", Some(rate)).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["cli"], "lotse-cli rate set default --group ops --in 1000000", "{done}");
+    for bad in [
+        json!({"tenant": "default", "in_bps": 0}),
+        json!({"tenant": "default", "subject": {"auth": "role", "name": "ops"}, "in_bps": 1}),
+    ] {
+        let (status, err) = call(&app, "POST", "/api/v1/clusters/local/rates", Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    }
+    let (status, done) =
+        call(&app, "POST", "/api/v1/clusters/local/connection-limits", Some(json!({"max": 500}))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["cli"], "lotse-cli connection-limit set --max 500", "{done}");
+    let (status, err) = call(&app, "POST", "/api/v1/clusters/local/connection-limits", Some(json!({"max": 0}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    let (status, v) = get(&app, "/api/v1/clusters/local/tenants").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let default = v["tenants"].as_array().unwrap().iter().find(|t| t["name"] == "default").expect("default").clone();
+    assert_eq!(default["rates"][0]["subject"], json!({"auth": "group", "name": "ops"}), "{default}");
+    assert_eq!(default["rates"][0]["in_bps"], 1_000_000u64, "{default}");
+    assert!(default["rates"][0]["out_bps"].is_null(), "{default}");
+    let (status, v) = get(&app, "/api/v1/clusters/local/sessions").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["connection_limits"], json!([{"subject": null, "max": 500}]), "{v}");
+    let (status, done) = call(&app, "POST", "/api/v1/clusters/local/connection-limits", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["cli"], "lotse-cli connection-limit remove", "{done}");
+    let (_, v) = get(&app, "/api/v1/clusters/local/sessions").await;
+    assert_eq!(v["connection_limits"], json!([]), "{v}");
+
     // Open sessions (ADR 0121): the console's own connections, and, on a
     // cluster without authentication, everyone's.
     let (status, v) = get(&app, "/api/v1/clusters/local/sessions").await;

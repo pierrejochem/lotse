@@ -1535,4 +1535,62 @@ public abstract record Response
             return new DescribeQuotas(error, GetHint(r), countedAtMs, quotas);
         }
     }
+
+    /// <summary>
+    /// <c>DescribeLimits</c> (73): byte rates and connection limits, as the answering node applied them (ADR 0148).
+    /// The leader hint is the structure's block of tagged fields, after the limits.
+    /// </summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="LeaderHint">Where to ask instead, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Rates">The byte rates.</param>
+    /// <param name="ConnectionLimits">The open-connection limits.</param>
+    public sealed record DescribeLimits(
+        ErrorCode Error, LeaderHint? LeaderHint, IReadOnlyList<RateEntry> Rates, IReadOnlyList<ConnectionLimitEntry> ConnectionLimits)
+        : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code);
+            w.Array(Rates, (w1, e) =>
+            {
+                w1.String(e.Tenant);
+                PutOptSubject(w1, e.Subject);
+                PutOptU64(w1, e.InBps);
+                PutOptU64(w1, e.OutBps);
+                w1.Bool(e.SetByClusterAdmin).NoTags();
+            });
+            w.Array(ConnectionLimits, (w1, e) =>
+            {
+                PutOptSubject(w1, e.Subject);
+                w1.U32(e.Max).NoTags();
+            });
+            PutHint(w, LeaderHint);
+        }
+
+        internal static DescribeLimits Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            // tenant, subject, in?, out?, flag, no tags
+            List<RateEntry> rates = r.Array(2 + 1 + 1 + 1 + 1 + 1, r1 =>
+            {
+                string tenant = r1.String();
+                SubjectRef? subject = GetOptSubject(r1);
+                ulong? inBps = GetOptU64(r1);
+                ulong? outBps = GetOptU64(r1);
+                var e = new RateEntry(tenant, subject, inBps, outBps, r1.Bool());
+                r1.Tags();
+                return e;
+            });
+            // subject, max, no tags
+            List<ConnectionLimitEntry> limits = r.Array(1 + 4 + 1, r1 =>
+            {
+                SubjectRef? subject = GetOptSubject(r1);
+                var e = new ConnectionLimitEntry(subject, r1.U32());
+                r1.Tags();
+                return e;
+            });
+            return new DescribeLimits(error, GetHint(r), rates, limits);
+        }
+    }
 }
