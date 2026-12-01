@@ -131,6 +131,12 @@ pub struct NodeConfig {
     /// default. A tenant may overshoot its limit by what it writes in about
     /// two of these.
     pub quota_check_interval: Duration,
+    /// New client connections per second a node takes from one address
+    /// before it makes the next one wait (ADR 0148); 0 is no limit.
+    /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
+    pub connections_per_ip_per_s: u32,
+    /// The audit log (ADR 0149): its group and retention.
+    pub audit: AuditConfig,
     /// This node's release and the cluster versions it runs with (ADR
     /// 0127); the build's own by default. Simulations give nodes others.
     pub versions: crate::version::Versions,
@@ -193,6 +199,33 @@ pub const DEFAULT_SEGMENT_MS: u64 = 3_600_000;
 /// How often the metadata leader counts group sizes unless the node says
 /// otherwise (ADR 0147): ten seconds, as the size poll always ran.
 pub const DEFAULT_QUOTA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// New client connections per second a node takes from one address by
+/// default (ADR 0148): enough for any ordinary client, not for a reconnect
+/// storm.
+pub const DEFAULT_CONNECTIONS_PER_IP_PER_S: u32 = 100;
+
+/// How long the audit log keeps its records by default: a year.
+pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 365 * 24 * 3_600_000;
+
+/// The audit log (ADR 0149): a group configured on every node, like the
+/// coordinator group, kept by age and size from the cluster file only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditConfig {
+    /// The audit group, one of `groups`; `None`: no audit log.
+    pub group: Option<GroupId>,
+    /// Records are kept this many ms.
+    pub retention_ms: u64,
+    /// The log keeps at least this many bytes before old records go;
+    /// `None`: no limit by size.
+    pub retention_bytes: Option<u64>,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        AuditConfig { group: None, retention_ms: DEFAULT_AUDIT_RETENTION_MS, retention_bytes: None }
+    }
+}
 
 /// What a compaction sweep's map may take unless the node says otherwise:
 /// 64 MiB, about 1.4 million keys.
@@ -263,7 +296,7 @@ const MEMBERSHIP_EVERY_TICKS: u32 = 20;
 /// The groups whose membership follows the metadata group (ADR 0048): the
 /// metadata and coordinator groups, and every runtime group.
 fn core_groups(cfg: &NodeConfig) -> Vec<GroupId> {
-    cfg.metadata.into_iter().chain(cfg.coordinator).collect()
+    cfg.metadata.into_iter().chain(cfg.coordinator).chain(cfg.audit.group).collect()
 }
 
 /// What the membership passes remember between rounds.
@@ -491,8 +524,11 @@ fn membership_pass<R: Runtime, S: StateMachine>(
         return;
     }
     let sizes = shared.sizes.lock().expect("sizes lock").clone();
+    // The node's own changes are attributed to it (ADR 0149).
+    let me = crate::audit::Actor { principal: format!("node:{}", cfg.id), mechanism: None, group: None };
+    let own = |change| crate::metadata::record(&crate::audit::changes::attribute(state, &me, change));
     for change in crate::membership::plan(state, &core, configured_voters, &known.active, &sizes) {
-        let _ = meta.propose_internal(crate::metadata::record(&change));
+        let _ = meta.propose_internal(own(change));
     }
     // Tombstones go once every node the cluster lists has removed their
     // groups' files (ADR 0100); one that has not answered holds them.
@@ -500,7 +536,7 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     let resource_ids = state.forgettable(known.nodes.keys().map(|id| removed.get(id).copied().flatten()));
     if !resource_ids.is_empty() {
         let change = crate::metadata::Change::ForgetDeleted { resource_ids };
-        let _ = meta.propose_internal(crate::metadata::record(&change));
+        let _ = meta.propose_internal(own(change));
     }
     drop(removed);
     // Storage quotas (ADR 0147): what the last poll's sizes make full or
@@ -516,12 +552,14 @@ fn membership_pass<R: Runtime, S: StateMachine>(
             .flat_map(|s| s.partitions.iter().map(|(g, _)| *g))
             .chain(state.queues.values().map(|q| q.group))
             .collect();
-        sizes.retain(|g, _| live.contains(g) || cfg.metadata == Some(*g) || cfg.coordinator == Some(*g));
+        sizes.retain(|g, _| {
+            live.contains(g) || cfg.metadata == Some(*g) || cfg.coordinator == Some(*g) || cfg.audit.group == Some(*g)
+        });
         crate::quota::count(state, &sizes)
     };
     let Some(usage) = usage else { return };
     for change in crate::quota::changes(state, &usage) {
-        let _ = meta.propose_internal(crate::metadata::record(&change));
+        let _ = meta.propose_internal(own(change));
     }
     *shared.quota_usage.lock().expect("usage lock") = Some(Arc::new((at, usage)));
 }
@@ -710,6 +748,8 @@ const REPORT_AGAIN: Duration = Duration::from_secs(1);
 fn retention_of(cfg: &NodeConfig, g: GroupId, queue: bool) -> Retention {
     if cfg.metadata == Some(g) || cfg.coordinator == Some(g) {
         Retention::State
+    } else if cfg.audit.group == Some(g) {
+        Retention::Stream { ms: Some(cfg.audit.retention_ms), bytes: cfg.audit.retention_bytes, compact: None }
     } else if queue {
         Retention::Queue
     } else {
@@ -851,6 +891,10 @@ struct Shared {
     quota_usage: Mutex<Option<Arc<(u64, crate::quota::Usage)>>>,
     /// When the last size poll finished, ms since the Unix epoch.
     sized_at: Mutex<Option<u64>>,
+    /// The metadata leader's copy into the audit log (ADR 0149).
+    audit_pump: crate::audit::pump::PumpSlot,
+    /// This node's own events on their way to the audit log (ADR 0149).
+    audit_events: Arc<Mutex<NodeEvents>>,
     /// On the metadata leader: the metadata index through which each node
     /// that answered has removed the files of deleted resources (ADR 0100).
     removed_through: Mutex<BTreeMap<NodeId, Option<u64>>>,
@@ -1042,8 +1086,13 @@ impl<R: Runtime> Node<R> {
         for &g in &cfg.groups {
             let raft = cfg.raft(rt.next_u64(), voters.clone());
             let queue = cfg.queues.iter().any(|q| q.group == g);
-            let options =
-                ReplicaOptions { max_producers: cfg.max_producers, queue, retention: retention_of(&cfg, g, queue) };
+            let options = ReplicaOptions {
+                max_producers: cfg.max_producers,
+                queue,
+                audit: cfg.audit.group == Some(g),
+                audit_hold: cfg.audit.group.is_some() && cfg.metadata == Some(g),
+                retention: retention_of(&cfg, g, queue),
+            };
             let mut replica =
                 Replica::open_with(rt.clone(), group_dir(g), raft, state_machine(g), cfg.log, options).await?;
             // A group of one voter has nobody to wait for: it elects itself
@@ -1109,13 +1158,15 @@ async fn run<R: Runtime, S: StateMachine>(
     shared: Arc<Shared>,
 ) -> Result<(), Error> {
     let auth = Auth::new(rt.clone(), cfg.auth.clone());
+    auth.audit.set_node(cfg.id);
     let mut tasks = Vec::new();
     let jobs = Live::default();
     let mut links = Links { peers: BTreeMap::new() };
     links.follow(&rt, cfg.id, &cfg.peers, &shared, &jobs, cfg.tick);
     tasks.push(rt.spawn(accept(rt.clone(), listener, shared.clone(), cfg.metadata)));
     if let Some(l) = client_listener {
-        tasks.push(rt.spawn(accept_clients(rt.clone(), l, shared.clone(), auth.clone())));
+        let rate = cfg.connections_per_ip_per_s;
+        tasks.push(rt.spawn(accept_clients(rt.clone(), l, shared.clone(), auth.clone(), rate)));
     }
     let around = Around { links: &mut links, shared: &shared, jobs: &jobs, auth: &auth };
     let result = main_loop(&rt, &cfg, &first, &mut groups, &factory, around).await;
@@ -1129,6 +1180,149 @@ async fn run<R: Runtime, S: StateMachine>(
     }
     jobs.wait().await;
     result
+}
+
+/// A node's events on their way to the audit log.
+#[derive(Default)]
+struct NodeEvents {
+    /// A write is under way.
+    in_flight: bool,
+    /// Events numbered and sent, not yet taken: sent again first, with the
+    /// same numbers, so the audit leader drops what it holds already.
+    unsent: Vec<crate::audit::Event>,
+    /// The next event's number: from this run's start time, in ms, shifted
+    /// past any number an earlier run of the node could have used.
+    next_seq: u64,
+}
+
+/// Each round, one write at most of this node's sign-ins, refusals,
+/// revocations and denials to the audit leader, once the cluster runs at
+/// 0.4 (ADR 0149). A write that fails is sent again; meanwhile new events
+/// wait, folded, in the sink.
+fn audit_events<R: Runtime>(
+    rt: &R,
+    cfg: &NodeConfig,
+    state: &crate::metadata::MetadataState,
+    sink: &crate::audit::Sink,
+    client: &Arc<lotse_client::Client<R>>,
+    shared: &Arc<Shared>,
+    jobs: &Live,
+) {
+    let on = cfg.audit.group.is_some() && state.writes(crate::version::AUDIT_SINCE);
+    sink.set_active(on);
+    if !on {
+        return;
+    }
+    let slot = shared.audit_events.clone();
+    let now_ms = rt.unix_time().as_millis() as u64;
+    let events = {
+        let mut s = slot.lock().expect("events lock");
+        if s.in_flight {
+            return;
+        }
+        if s.unsent.is_empty() {
+            let mut fresh = sink.take(now_ms);
+            if fresh.is_empty() {
+                return;
+            }
+            if s.next_seq == 0 {
+                s.next_seq = now_ms << 20;
+            }
+            for e in &mut fresh {
+                e.node_seq = Some(s.next_seq);
+                s.next_seq += 1;
+            }
+            s.unsent = fresh;
+        }
+        s.in_flight = true;
+        // At most a write's bytes; the rest go next, in their order.
+        let n = crate::audit::write_len(&s.unsent);
+        s.unsent[..n].to_vec()
+    };
+    let client = client.clone();
+    let stop = shared.stop.clone();
+    jobs.spawn(rt, async move {
+        let n = events.len();
+        let bytes = events.iter().map(crate::audit::encode_event).collect();
+        let sent = matches!(race(client.append_audit(bytes), &[&stop]).await, Some(Ok(())));
+        let mut s = slot.lock().expect("events lock");
+        s.in_flight = false;
+        if sent {
+            s.unsent.drain(..n);
+        }
+    });
+}
+
+/// The metadata leader copies what applied since the last copy into the
+/// audit log, one copy at a time, and records each copy the audit leader
+/// took (ADR 0149).
+async fn audit_pump<R: Runtime, S: StateMachine>(
+    rt: &R,
+    cfg: &NodeConfig,
+    groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+    client: &Arc<lotse_client::Client<R>>,
+    sink: &crate::audit::Sink,
+    shared: &Arc<Shared>,
+    jobs: &Live,
+) -> Result<(), crate::replica::Error> {
+    if cfg.audit.group.is_none() {
+        return Ok(());
+    }
+    let Some(meta) = cfg.metadata.and_then(|g| groups.get_mut(&g)) else { return Ok(()) };
+    let raft = meta.raft_ref();
+    let leads = raft.role() == Role::Leader && raft.log().term_at(meta.applied()) == Some(raft.term());
+    if !leads || !meta.metadata().writes(crate::version::AUDIT_SINCE) {
+        return Ok(());
+    }
+    let copied = meta.metadata().audit_copied();
+    let term = raft.term();
+    let slot = shared.audit_pump.clone();
+    let done = {
+        let mut p = slot.lock().expect("pump lock");
+        if p.in_flight || p.recorded.is_some_and(|(t, i)| t == term && copied < i) {
+            return Ok(());
+        }
+        p.recorded = None;
+        p.done_through.take()
+    };
+    let record = |meta: &mut Replica<R, S>, index: u64| {
+        let change = crate::metadata::Change::AuditCopied { index };
+        if meta.propose_internal(crate::metadata::record(&change)).is_ok() {
+            slot.lock().expect("pump lock").recorded = Some((term, index));
+        }
+    };
+    if let Some(through) = done.filter(|t| *t > copied) {
+        record(meta, through);
+        return Ok(());
+    }
+    let now_ms = rt.unix_time().as_millis() as u64;
+    let Some(scan) = crate::audit::pump::scan(meta, cfg.id, now_ms, copied).await? else { return Ok(()) };
+    if !scan.more_than_copies {
+        return Ok(());
+    }
+    if scan.events.is_empty() {
+        // Nothing attributed to copy (records from before 0.4): only the
+        // mark moves on.
+        record(meta, scan.last);
+        return Ok(());
+    }
+    slot.lock().expect("pump lock").in_flight = true;
+    let client = client.clone();
+    let stop = shared.stop.clone();
+    let events: Vec<bytes::Bytes> = scan.events.iter().map(crate::audit::encode_event).collect();
+    let copied = scan.events;
+    let last = scan.last;
+    let sink = sink.clone();
+    jobs.spawn(rt, async move {
+        let sent = matches!(race(client.append_audit(events), &[&stop]).await, Some(Ok(())));
+        let mut p = slot.lock().expect("pump lock");
+        p.in_flight = false;
+        if sent {
+            p.done_through = Some(last);
+            sink.copied(&copied);
+        }
+    });
+    Ok(())
 }
 
 /// Tasks that come and go (marker jobs), counted so that the node can wait
@@ -1347,6 +1541,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
     // five election timeouts when those are longer.
     let retry_for = (cfg.tick * 100).max(election * 5);
     let mut clients = Clients::default();
+    clients.audit_sink = auth.audit.clone();
     clients.random = Some(Box::new({
         let rt = rt.clone();
         move || rt.next_u64()
@@ -1567,6 +1762,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             group_heartbeat: cfg.group_heartbeat_interval,
             admin: AdminView {
                 metadata: cfg.metadata,
+                audit: cfg.audit.group,
                 nodes: &known.active,
                 configured_groups: cfg.groups.len(),
                 voters: &known.voters,
@@ -1582,15 +1778,18 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             coordinator: cfg.coordinator,
             node: NodeView {
                 id: cfg.id,
+                verifies_peers: rt.verifies_peers(),
                 started,
                 net: &shared.net,
                 host,
                 sessions: &auth.sessions,
                 token_sign_ins: &auth.token_sign_ins,
+                refusals: &auth.refusals,
                 disk: disk.metrics(),
                 disk_low: &disk_low,
                 quotas_full: &quotas_full,
                 quota_usage: quota_usage.as_deref(),
+                limits: &known.limits,
             },
             now: rt.now(),
             unix_ms: rt.unix_time().as_millis() as u64,
@@ -1808,6 +2007,8 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 }
             }
         }
+        audit_pump(rt, cfg, groups, &marker_client, &auth.audit, shared, jobs).await?;
+        audit_events(rt, cfg, &known.state, &auth.audit, &marker_client, shared, jobs);
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;
             membership_pass(rt, cfg, groups, &known, &configured_voters, &mut moves, &marker_client, shared, jobs);
@@ -2028,7 +2229,14 @@ async fn accept<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Shared>, m
     }
 }
 
-async fn accept_clients<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Shared>, auth: Arc<Auth<R>>) {
+async fn accept_clients<R: Runtime>(
+    rt: R,
+    listener: R::Listener,
+    shared: Arc<Shared>,
+    auth: Arc<Auth<R>>,
+    per_ip_per_s: u32,
+) {
+    let rate = Arc::new(Mutex::new(crate::throttle::AddressRate::new(per_ip_per_s)));
     let to_main = shared.clone();
     let commands: Arc<dyn Fn(ClientRequest) + std::marker::Send + Sync> = Arc::new(move |req| {
         to_main.commands.lock().expect("commands lock").push_back(Command::Client(req));
@@ -2043,10 +2251,46 @@ async fn accept_clients<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Sh
         let (rt2, commands, stop, live) = (rt.clone(), commands.clone(), shared.stop.clone(), live.clone());
         let auth = auth.clone();
         let net = shared.net.clone();
+        let rate = rate.clone();
         // Dropping the handle detaches the task; `live` tracks it.
         drop(rt.spawn(async move {
             net.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+            // Too many new connections from one address wait their turn, in
+            // their own task so others are not held up; one still over the
+            // rate after the longest throttle closes (ADR 0148).
+            let came = rt2.now();
+            let mut queued = false;
+            let served = loop {
+                let wait = {
+                    let mut rate = rate.lock().expect("rate lock");
+                    let wait = rate.wait_ms(&peer, crate::throttle::millis(rt2.now()));
+                    // Beyond as many waiting as the rate admits, a storm's
+                    // connections close at once.
+                    if wait > 0 && !queued && !rate.may_wait(&peer) {
+                        break false;
+                    }
+                    queued |= wait > 0;
+                    wait
+                };
+                if wait == 0 {
+                    break true;
+                }
+                let waited = rt2.now().saturating_duration_since(came);
+                if waited >= Duration::from_millis(u64::from(crate::throttle::MAX_THROTTLE_MS)) {
+                    break false;
+                }
+                if race(rt2.sleep(Duration::from_millis(wait)), &[&stop]).await.is_none() {
+                    break false;
+                }
+            };
+            if queued {
+                rate.lock().expect("rate lock").done_waiting(&peer);
+            }
+            if served {
+                crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+            } else if !stop.is_set() {
+                auth.refusals.address();
+            }
             net.connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let mut n = live.0.lock().expect("live lock");
             *n -= 1;
@@ -2190,6 +2434,8 @@ struct Known {
     /// The metadata group's applied index these were built from.
     applied: u64,
     /// Who may do what.
+    /// Rates and connection limits of the state (ADR 0148).
+    limits: crate::throttle::Limits,
     access: Access,
     /// The cluster's nodes: those from the configuration and those added
     /// since, without those gone; `(peer, client)` addresses.
@@ -2216,6 +2462,7 @@ impl Known {
             forgotten: BTreeSet::new(),
             applied: 0,
             access: Access::build(&cfg.auth, &configured_ids(cfg), &MetadataState::default()),
+            limits: crate::throttle::Limits::NONE,
             nodes: cfg
                 .peers
                 .iter()
@@ -2254,6 +2501,8 @@ impl Known {
         auth.set_tokens(&state.tokens);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
+        known.limits = crate::throttle::Limits::of(&state);
+        auth.set_limits(&known.limits);
         known.applied = self.applied;
         known.removed = std::mem::take(&mut self.removed);
         known.forgotten = std::mem::take(&mut self.forgotten);
@@ -2372,8 +2621,13 @@ impl Known {
             {
                 let first = state.initial_voters(g).unwrap_or(voters).to_vec();
                 let raft = cfg.raft(rt.next_u64(), first);
-                let options =
-                    ReplicaOptions { max_producers: cfg.max_producers, queue, retention: retention_of(cfg, g, queue) };
+                let options = ReplicaOptions {
+                    max_producers: cfg.max_producers,
+                    queue,
+                    audit: cfg.audit.group == Some(g),
+                    audit_hold: cfg.audit.group.is_some() && cfg.metadata == Some(g),
+                    retention: retention_of(cfg, g, queue),
+                };
                 let mut replica =
                     Replica::open_with(rt.clone(), group_dir(g), raft, factory(g), cfg.log, options).await?;
                 // A new group's first leader is its preferred node (ADR 0095):

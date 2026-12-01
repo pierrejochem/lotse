@@ -85,6 +85,9 @@ public final class Connection implements AutoCloseable {
     private final TreeMap<Long, List<Frames.DeliverPush>> orphans = new TreeMap<>();
     private long lastId;
     private ConnectionException broken;
+    /** When this connection's pause for each direction ends, in then out, ticker nanos; guarded by lock (ADR 0148). */
+    private final long[] pauses = new long[2];
+    private final boolean[] paused = new boolean[2];
     private volatile SessionTimes session;
 
     private Connection(Address address, Socket socket, boolean secure, ConnectionOptions options) throws IOException {
@@ -278,12 +281,82 @@ public final class Connection implements AutoCloseable {
         if (request.apiKey().equals(ApiKey.CREDIT)) {
             throw new IllegalArgumentException("Credit is never answered; use sendOnly");
         }
+        // A node that asked this connection to slow down (throttle_ms, ADR 0148): its next request that way waits.
+        int dir = throttleDirection(request);
+        long waitNanos = 0;
+        if (dir >= 0) {
+            synchronized (lock) {
+                if (paused[dir]) {
+                    waitNanos = pauses[dir] - options.ticker().nanos();
+                }
+            }
+        }
+        if (waitNanos > 0) {
+            java.util.function.LongConsumer listener = options.onThrottled();
+            if (listener != null) {
+                try {
+                    listener.accept(waitNanos / 1_000_000);
+                } catch (RuntimeException e) {
+                    // A listener's failure is its own.
+                }
+            }
+            CompletableFuture<Response> later = new CompletableFuture<>();
+            Timers.after(waitNanos, () -> sendNow(request, readAtLeast).whenComplete((r, e) -> {
+                if (e != null) {
+                    later.completeExceptionally(e);
+                } else {
+                    later.complete(r);
+                }
+            }));
+            return later;
+        }
+        return sendNow(request, readAtLeast);
+    }
+
+    /** The direction of a request a node may slow down (ADR 0148): 0 in, 1 out, -1 neither. */
+    private static int throttleDirection(Request request) {
+        if (request instanceof Request.Produce || request instanceof Request.Publish) {
+            return 0;
+        }
+        return request instanceof Request.Fetch ? 1 : -1;
+    }
+
+    /** Notes the pause an answer asks for in its request's direction. */
+    private void notePause(Request request, Response response) {
+        int dir = throttleDirection(request);
+        long ms = 0;
+        if (response instanceof Response.Produce p) {
+            ms = p.throttleMs();
+        } else if (response instanceof Response.Publish p) {
+            ms = p.throttleMs();
+        } else if (response instanceof Response.Fetch f) {
+            ms = f.throttleMs();
+        }
+        if (dir >= 0 && ms > 0) {
+            long until = options.ticker().nanos() + ms * 1_000_000;
+            synchronized (lock) {
+                pauses[dir] = paused[dir] ? Math.max(pauses[dir], until) : until;
+                paused[dir] = true;
+            }
+        }
+    }
+
+    private CompletableFuture<Response> sendNow(Request request, List<GroupIndex> readAtLeast) {
+        CompletableFuture<Response> answered = new CompletableFuture<>();
         CompletableFuture<Response> future = new CompletableFuture<>();
+        future.whenComplete((r, e) -> {
+            if (e != null) {
+                answered.completeExceptionally(e);
+            } else {
+                notePause(request, r);
+                answered.complete(r);
+            }
+        });
         long id;
         synchronized (lock) {
             if (broken != null) {
                 future.completeExceptionally(notSent(broken));
-                return future;
+                return answered;
             }
             id = nextId();
         }
@@ -292,12 +365,12 @@ public final class Connection implements AutoCloseable {
             wire = Frames.withLengthPrefix(Frames.encodeRequest(id, readAtLeast, request));
         } catch (RuntimeException e) {
             future.completeExceptionally(new ConnectionException("cannot encode the request: " + e.getMessage(), false, e));
-            return future;
+            return answered;
         }
         synchronized (lock) {
             if (broken != null) {
                 future.completeExceptionally(notSent(broken));
-                return future;
+                return answered;
             }
             slots.put(id, new Slot(request.apiKey(), future));
         }
@@ -323,7 +396,7 @@ public final class Connection implements AutoCloseable {
         } catch (IOException e) {
             fail(new ConnectionException("send failed: " + describe(e), true, e));
         }
-        return future;
+        return answered;
     }
 
     /**

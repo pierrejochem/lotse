@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.0"
+    "version": "0.4.0"
   },
   "paths": {
     "/api/v1/clusters": {
@@ -25,6 +25,127 @@
                   "items": {
                     "$ref": "#/components/schemas/ClusterRef"
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/audit": {
+      "get": {
+        "tags": [],
+        "summary": "A page of the audit log, as the signed-in user may see it (ADR 0149):\nevery event for a cluster admin or auditor, a tenant's events for an\nadmin of that whole tenant. Read on from `next`.",
+        "operationId": "audit",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "The offset to start at; the log's start if absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Events at most, 1 to 1000; 200 if absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "Only this tenant's events.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "principal",
+            "in": "query",
+            "description": "Only this principal's events, such as `user:alice`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only events of this kind.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since_ms",
+            "in": "query",
+            "description": "Only events at or after this time, ms since the Unix epoch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "until_ms",
+            "in": "query",
+            "description": "Only events before this time, ms since the Unix epoch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not read the audit log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The cluster does not keep an audit log yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -375,6 +496,76 @@
           },
           "403": {
             "description": "The signed-in user may not do this.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/connection-limits": {
+      "post": {
+        "tags": [],
+        "summary": "Sets or removes how many connections a user, a group or every principal\nmay hold open on one node, as the signed-in user (ADR 0148).",
+        "operationId": "set_connection_limit",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetConnectionLimit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not do this.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such cluster.",
             "content": {
               "application/json": {
                 "schema": {
@@ -983,6 +1174,76 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SetQuota"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not do this.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such cluster or tenant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/rates": {
+      "post": {
+        "tags": [],
+        "summary": "Sets or removes a byte rate of a tenant, or of a user or group in it,\non each node, as the signed-in user (ADR 0148).",
+        "operationId": "set_rate",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetRate"
               }
             }
           },
@@ -2082,6 +2343,126 @@
           }
         }
       },
+      "AuditEventRow": {
+        "type": "object",
+        "description": "One audit event (ADR 0149).",
+        "required": [
+          "offset",
+          "time_ms",
+          "node",
+          "kind",
+          "principal",
+          "tenant",
+          "action",
+          "resource",
+          "before",
+          "after",
+          "peer",
+          "count"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "A change's or refused request's name."
+          },
+          "after": {
+            "type": "string",
+            "description": "For a change, what it touched after, JSON."
+          },
+          "before": {
+            "type": "string",
+            "description": "For a change, what it touched as it was, JSON; empty for a create."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many identical events of one round it stands for.",
+            "minimum": 0
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The identity provider group whose binding let them act, if any."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`change`, `sign_in`, `sign_in_refused`, `denied`, `revoked` or\n`dropped`."
+          },
+          "mechanism": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How they signed in, if known."
+          },
+          "node": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The node that saw it.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its offset in the audit log.",
+            "minimum": 0
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For refusals, the error's name, such as `UNAUTHORIZED`."
+          },
+          "peer": {
+            "type": "string",
+            "description": "The client's address."
+          },
+          "principal": {
+            "type": "string",
+            "description": "Who: `user:alice`, `node:3`, `anonymous`."
+          },
+          "resource": {
+            "type": "string",
+            "description": "The name it concerns."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant it concerns; empty for cluster-wide events."
+          },
+          "time_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When, ms since the Unix epoch, by the clock of the node that saw it.",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditView": {
+        "type": "object",
+        "description": "A page of the audit log (ADR 0149).",
+        "required": [
+          "events",
+          "next"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEventRow"
+            },
+            "description": "The events that match, oldest first."
+          },
+          "next": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The offset to read on from, also when nothing matched.",
+            "minimum": 0
+          }
+        }
+      },
       "BindingRow": {
         "type": "object",
         "description": "A role binding with its tenant, prefix and where it comes from.",
@@ -2099,7 +2480,7 @@
           },
           "role": {
             "type": "string",
-            "description": "`cluster-admin`, `cluster-viewer`, `tenant-admin`, `producer`,\n`consumer` or `viewer`."
+            "description": "`cluster-admin`, `cluster-viewer`, `cluster-auditor`,\n`tenant-admin`, `producer`, `consumer` or `viewer`."
           },
           "source": {
             "type": "string",
@@ -2115,7 +2496,7 @@
           },
           "tenant": {
             "type": "string",
-            "description": "Tenant; empty for the two cluster-wide roles."
+            "description": "Tenant; empty for the three cluster-wide roles."
           }
         }
       },
@@ -2363,9 +2744,14 @@
           "tone",
           "demo",
           "tenants",
-          "queue_options"
+          "queue_options",
+          "audit"
         ],
         "properties": {
+          "audit": {
+            "type": "boolean",
+            "description": "Whether the signed-in user may read the audit log: a cluster admin\nor auditor, or the admin of a whole tenant (ADR 0149)."
+          },
           "demo": {
             "type": "boolean",
             "description": "`true` when served by the built-in demo cluster."
@@ -2395,6 +2781,32 @@
           "tone": {
             "$ref": "#/components/schemas/Tone",
             "description": "Colour of the status."
+          }
+        }
+      },
+      "ConnectionLimit": {
+        "type": "object",
+        "description": "How many connections a principal may hold open on one node (ADR 0148).",
+        "required": [
+          "max"
+        ],
+        "properties": {
+          "max": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open connections on one node.",
+            "minimum": 0
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "The user or group; absent for the default of every principal."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -2759,6 +3171,24 @@
           "uncommitted",
           "committed"
         ]
+      },
+      "LimitSubject": {
+        "type": "object",
+        "description": "A user or an identity provider group a byte rate or connection limit\nnames (ADR 0148).",
+        "required": [
+          "auth",
+          "name"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string",
+            "description": "`user` or `group`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The user's or group's name."
+          }
+        }
       },
       "Me": {
         "type": "object",
@@ -3616,6 +4046,48 @@
           "24h"
         ]
       },
+      "RateLimit": {
+        "type": "object",
+        "description": "A byte rate on each node (ADR 0148).",
+        "required": [
+          "set_by_cluster_admin"
+        ],
+        "properties": {
+          "in_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second in (produced and published) on each node; absent\nfor no limit that way.",
+            "minimum": 0
+          },
+          "out_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second out (fetched and delivered) on each node; absent\nfor no limit that way.",
+            "minimum": 0
+          },
+          "set_by_cluster_admin": {
+            "type": "boolean",
+            "description": "A cluster admin set it, so only a cluster admin changes it."
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "The user or group; absent for the tenant's own rate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "RecordHeader": {
         "type": "object",
         "description": "A record header.",
@@ -3995,9 +4467,17 @@
         "required": [
           "sessions",
           "unreachable",
-          "everyone"
+          "everyone",
+          "connection_limits"
         ],
         "properties": {
+          "connection_limits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionLimit"
+            },
+            "description": "Open-connection limits on each node (ADR 0148): every one for a\ncluster admin or viewer, those that concern the user otherwise."
+          },
           "everyone": {
             "type": "boolean",
             "description": "Whether the user sees every session or only their own."
@@ -4015,6 +4495,32 @@
               "type": "string"
             },
             "description": "Nodes that did not answer."
+          }
+        }
+      },
+      "SetConnectionLimit": {
+        "type": "object",
+        "description": "Request to set or remove a connection limit (ADR 0148).",
+        "properties": {
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Open connections on one node; absent or `null` removes the limit.",
+            "minimum": 0
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "A user or group; absent for the default of every principal."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -4037,6 +4543,48 @@
           "prefix": {
             "type": "string",
             "description": "A name prefix; empty for the tenant's own limit."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant."
+          }
+        }
+      },
+      "SetRate": {
+        "type": "object",
+        "description": "Request to set or remove a byte rate (ADR 0148).",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "in_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second in; absent or `null` for no limit that way.",
+            "minimum": 0
+          },
+          "out_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second out; absent or `null` for no limit that way. Both\nabsent removes the rate.",
+            "minimum": 0
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "A user or group in it; absent for the tenant's own rate."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tenant": {
             "type": "string",
@@ -4257,6 +4805,7 @@
           "used_bytes",
           "quota_full",
           "prefix_quotas",
+          "rates",
           "streams",
           "queues",
           "principals",
@@ -4298,6 +4847,13 @@
           "quota_full": {
             "type": "boolean",
             "description": "The tenant's own limit is full: new data is refused (ADR 0147)."
+          },
+          "rates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RateLimit"
+            },
+            "description": "Byte rates on each node (ADR 0148): the tenant's own first, then\nits users' and groups'; empty where the cluster has none or the\nuser may not see them."
           },
           "state": {
             "$ref": "#/components/schemas/Chip",

@@ -33,6 +33,7 @@ lotse-rt-tokio = { workspace = true, features = ["dev-certs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 rcgen.workspace = true
 x509-parser.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

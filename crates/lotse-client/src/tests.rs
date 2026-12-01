@@ -1120,3 +1120,55 @@ mod zone_reads {
         }
     }
 }
+
+mod throttling;
+
+mod audit_chain {
+    use bytes::Bytes;
+    use lotse_proto::AuditRecord;
+
+    use crate::admin::{AuditVerified, check_chain};
+
+    fn record(offset: u64, prev: u8, hash: u8) -> AuditRecord {
+        AuditRecord {
+            offset,
+            time_ms: 0,
+            node: 1,
+            kind: "change".into(),
+            principal: String::new(),
+            mechanism: None,
+            group: None,
+            tenant: String::new(),
+            action: String::new(),
+            resource: String::new(),
+            before: String::new(),
+            after: String::new(),
+            outcome: None,
+            peer: String::new(),
+            count: 1,
+            meta_index: None,
+            prev_hash: Bytes::from(vec![prev; 32]),
+            hash: Bytes::from(vec![hash; 32]),
+        }
+    }
+
+    #[test]
+    fn a_whole_chain_verifies_across_pages() {
+        let mut out = AuditVerified { checked: 0, anchor: Bytes::new(), broken_at: None };
+        let mut last = None;
+        assert!(check_chain(&[record(1, 0, 1), record(2, 1, 2)], &mut last, &mut out));
+        assert!(check_chain(&[record(3, 2, 3)], &mut last, &mut out), "the next page goes on from the last");
+        assert_eq!((out.checked, out.anchor.clone(), out.broken_at), (3, Bytes::from(vec![0; 32]), None));
+    }
+
+    #[test]
+    fn a_changed_record_breaks_the_chain_at_the_next() {
+        let mut out = AuditVerified { checked: 0, anchor: Bytes::new(), broken_at: None };
+        let mut last = None;
+        // Record 2 was changed: its hash is no longer what record 3 names.
+        let ok = check_chain(&[record(1, 0, 1), record(2, 1, 9), record(3, 2, 3)], &mut last, &mut out);
+        assert!(!ok);
+        assert_eq!(out.broken_at, Some((3, Bytes::from(vec![9; 32]), Bytes::from(vec![2; 32]))));
+        assert_eq!(out.checked, 2);
+    }
+}

@@ -22,6 +22,7 @@ import { useToast } from '../components/toast';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { RowMenu } from '../components/RowMenu';
 import { Tokens } from './Tokens';
+import { ConnectionLimits } from './ConnectionLimits';
 import { Chip, Failed, Loading, Select, TableWrap } from '../components/ui';
 
 const failure = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
@@ -317,6 +318,7 @@ function Sessions({ cluster }: { cluster: string }) {
   return (
     <div className="stack" style={{ gap: 32 }}>
       <OpenSessions cluster={cluster} />
+      <ConnectionLimits cluster={cluster} />
       <details>
         <summary className="disclosure">Revoke the sessions of a user or group by name</summary>
         <div style={{ paddingTop: 16 }}><RevokeByName cluster={cluster} /></div>

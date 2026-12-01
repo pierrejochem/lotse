@@ -46,7 +46,7 @@ fn a_cluster_file_becomes_each_nodes_configuration() {
     assert_eq!(c.peers.len(), 3);
     assert_eq!(c.client_listen.as_deref(), Some("10.0.0.1:9000"));
     assert_eq!(c.client_addrs[&2], "broker-2.example:9000");
-    assert_eq!(c.groups, vec![METADATA_GROUP, COORDINATOR_GROUP]);
+    assert_eq!(c.groups, vec![METADATA_GROUP, COORDINATOR_GROUP, AUDIT_GROUP]);
     assert_eq!((c.metadata, c.coordinator), (Some(METADATA_GROUP), Some(COORDINATOR_GROUP)));
     assert!(c.streams.is_empty() && c.queues.is_empty() && c.exchanges.is_empty(), "resources come at runtime");
     assert_eq!(c.tick, Duration::from_millis(10));
@@ -232,4 +232,31 @@ fn check_interval_ms_is_read_and_bounded() {
         assert!(err(&text).contains("quotas.check_interval_ms"), "{}", err(&text));
     }
     assert!(ClusterFile::parse(&format!("{THREE}\n[quotas]\ninterval = 1\n"), "t").is_err(), "an unknown key");
+}
+
+#[test]
+fn connections_per_ip_per_s_has_a_default_and_bounds() {
+    let c = ClusterFile::parse(THREE, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.connections_per_ip_per_s, 100, "a hundred by default");
+    let set = format!("{THREE}\n[limits]\nconnections_per_ip_per_s = 0\n");
+    let c = ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.connections_per_ip_per_s, 0, "no limit");
+    let text = format!("{THREE}\n[limits]\nconnections_per_ip_per_s = 100001\n");
+    assert!(err(&text).contains("limits.connections_per_ip_per_s"), "{}", err(&text));
+    assert!(ClusterFile::parse(&format!("{THREE}\n[limits]\nper_ip = 1\n"), "t").is_err(), "an unknown key");
+}
+
+#[test]
+fn audit_section_parses_and_defaults() {
+    let c = ClusterFile::parse(THREE, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.audit.group, Some(AUDIT_GROUP), "the audit group is group 3");
+    assert!(c.groups.contains(&AUDIT_GROUP));
+    assert_eq!(c.audit.retention_ms, 365 * 24 * 3_600_000, "a year by default");
+    assert_eq!(c.audit.retention_bytes, None);
+    let set = format!("{THREE}\n[audit]\nretention_days = 30\nretention_bytes = 1000000\n");
+    let c = ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap();
+    assert_eq!((c.audit.retention_ms, c.audit.retention_bytes), (30 * 24 * 3_600_000, Some(1_000_000)));
+    let text = format!("{THREE}\n[audit]\nretention_days = 0\n");
+    assert!(err(&text).contains("audit.retention_days"), "{}", err(&text));
+    assert!(ClusterFile::parse(&format!("{THREE}\n[audit]\ndays = 1\n"), "t").is_err(), "an unknown key");
 }

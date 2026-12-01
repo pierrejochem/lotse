@@ -41,6 +41,11 @@ export const ErrorCode = {
    * or the node is not one of the cluster (ADR 0127). Not retriable as such; wait and ask again.
    */
   TURN_UNAVAILABLE: 35,
+  /**
+   * The principal holds as many connections on the node as its limit allows (ADR 0148): the sign-in is refused and the
+   * connection closes. Retriable once one of its connections closes.
+   */
+  CONNECTION_LIMIT: 36,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */
@@ -66,6 +71,7 @@ export function isRetriable(code: ErrorCodeValue): boolean {
     case ErrorCode.CONCURRENT_GROUP_CHANGE:
     case ErrorCode.PRODUCER_LIMIT:
     case ErrorCode.STORAGE_FULL:
+    case ErrorCode.CONNECTION_LIMIT:
       return true;
     default:
       return false;

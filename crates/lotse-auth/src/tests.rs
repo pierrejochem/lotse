@@ -242,6 +242,8 @@ mod roles {
                 bind(user("c"), Role::Consumer, "shop", ""),
                 bind(user("v"), Role::Viewer, "shop", ""),
                 bind(user("mon"), Role::ClusterViewer, "", ""),
+                bind(user("aud"), Role::ClusterAuditor, "", ""),
+                bind(user("ta-orders"), Role::TenantAdmin, "shop", "orders."),
                 bind(Subject::Group("ops".into()), Role::Consumer, "logs", ""),
             ]
             .into_iter()
@@ -285,6 +287,36 @@ mod roles {
     }
 
     #[test]
+    fn an_auditor_describes_and_audits_but_changes_nothing() {
+        use Operation::*;
+        for t in ["shop", "logs"] {
+            assert!(may("aud", &[], Describe, t, "x"), "an auditor sees every tenant");
+            assert!(may("aud", &[], Audit, t, ""), "and reads its audit events");
+            for op in [Read, Write, Admin, ClusterAdmin] {
+                assert!(!may("aud", &[], op, t, "x"), "and does nothing else: {op:?}");
+            }
+        }
+        let g = grants();
+        let w = |n| Who { name: n, groups: &[] };
+        assert!(g.sees_cluster(&w("aud")) && g.audits_cluster(&w("aud")));
+        assert!(g.audits_cluster(&w("root")), "a cluster admin reads the audit log too");
+        assert!(!g.audits_cluster(&w("mon")), "a cluster viewer does not");
+        assert!(may("ta", &[], Audit, "shop", ""), "an admin of the whole tenant reads its events");
+        assert!(!may("ta-orders", &[], Audit, "shop", ""), "an admin of some names does not");
+        assert!(!may("ta", &[], Audit, "logs", ""), "nor of another tenant");
+        assert!(!may("v", &[], Audit, "shop", ""), "nor a viewer");
+    }
+
+    #[test]
+    fn role_6_round_trips() {
+        assert_eq!(Role::from_code(6), Some(Role::ClusterAuditor));
+        assert_eq!(Role::ClusterAuditor.code(), 6);
+        assert_eq!(Role::ClusterAuditor.name(), "cluster-auditor");
+        assert!(Role::ClusterAuditor.cluster_wide());
+        assert_eq!(Role::from_code(7), None);
+    }
+
+    #[test]
     fn tenants_are_known_through_any_role() {
         let g = grants();
         let w = |n: &'static str| Who { name: n, groups: &[] };
@@ -297,7 +329,7 @@ mod roles {
         for r in Role::ALL {
             assert_eq!(Role::from_code(r.code()), Some(r));
         }
-        assert_eq!(Role::from_code(6), None);
+        assert_eq!(Role::from_code(7), None);
     }
 }
 

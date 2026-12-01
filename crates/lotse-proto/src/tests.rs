@@ -817,3 +817,121 @@ fn quota_exceeded_is_not_retriable() {
     assert!(!ErrorCode::QUOTA_EXCEEDED.retriable());
     assert_eq!(ErrorCode::QUOTA_EXCEEDED.0, 10);
 }
+
+#[test]
+fn connection_limit_is_retriable() {
+    assert_eq!(ErrorCode::CONNECTION_LIMIT, ErrorCode(36));
+    assert!(ErrorCode::CONNECTION_LIMIT.retriable());
+    assert_eq!(ErrorCode::CONNECTION_LIMIT.name(), "CONNECTION_LIMIT");
+}
+
+/// Rates and connection limits (ADR 0148) round-trip; their samples join
+/// the conformance vectors with the SDKs that decode them.
+#[test]
+fn limit_requests_and_answers_round_trip() {
+    let ada = || Some(SubjectRef { group: false, name: "ada".into() });
+    let ops = || Some(SubjectRef { group: true, name: "ops".into() });
+    for req in [
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(1 << 20),
+            out_bps: None,
+        }),
+        Request::AlterRate(AlterRateRequest { tenant: "shop".into(), subject: ops(), in_bps: None, out_bps: Some(5) }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: ada(), max: None }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: None }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: Some("shop".into()) }),
+    ] {
+        assert_eq!(decode_request(encode_request(3, &req)).unwrap().1, req);
+    }
+    let resp = Response::DescribeLimits(DescribeLimitsResponse {
+        error: ErrorCode::NONE,
+        leader_hint: None,
+        rates: vec![
+            RateEntry {
+                tenant: "shop".into(),
+                subject: None,
+                in_bps: Some(1),
+                out_bps: None,
+                set_by_cluster_admin: true,
+            },
+            RateEntry {
+                tenant: "shop".into(),
+                subject: ada(),
+                in_bps: None,
+                out_bps: Some(2),
+                set_by_cluster_admin: false,
+            },
+        ],
+        connection_limits: vec![
+            ConnectionLimitEntry { subject: None, max: 100 },
+            ConnectionLimitEntry { subject: ops(), max: 5 },
+        ],
+    });
+    assert_eq!(decode_response(encode_response(4, &resp), ApiKey::DESCRIBE_LIMITS).unwrap(), (4, resp));
+    let admin = Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None });
+    for key in [ApiKey::ALTER_RATE, ApiKey::ALTER_CONNECTION_LIMIT] {
+        assert_eq!(decode_response(encode_response(5, &admin), key).unwrap(), (5, admin.clone()));
+    }
+    assert_eq!((ApiKey::ALTER_RATE.0, ApiKey::ALTER_CONNECTION_LIMIT.0, ApiKey::DESCRIBE_LIMITS.0), (71, 72, 73));
+}
+
+#[test]
+fn append_audit_round_trips() {
+    let req = Request::AppendAudit(AppendAuditRequest {
+        events: vec![Bytes::from_static(b"\x01event"), Bytes::from_static(b"\x01another")],
+    });
+    assert_eq!(req.api_key(), ApiKey::APPEND_AUDIT);
+    assert_eq!(ApiKey::APPEND_AUDIT.0, 75);
+    let (header, back) = decode_request(encode_request(7, &req)).unwrap();
+    assert_eq!((back, header.api_key), (req, ApiKey::APPEND_AUDIT));
+    assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::APPEND_AUDIT), "advertised");
+    let answer = Response::Admin(AdminResponse { error: ErrorCode::NOT_LEADER, error_msg: None, leader_hint: None });
+    let bytes = encode_response(7, &answer);
+    assert_eq!(decode_response(bytes, ApiKey::APPEND_AUDIT).unwrap().1, answer);
+}
+
+#[test]
+fn describe_audit_round_trips() {
+    let req = Request::DescribeAudit(DescribeAuditRequest {
+        from: Some(10),
+        limit: 500,
+        tenant: Some("shop".into()),
+        principal: None,
+        kind: Some("change".into()),
+        since_ms: Some(1),
+        until_ms: None,
+    });
+    assert_eq!((req.api_key(), ApiKey::DESCRIBE_AUDIT.0), (ApiKey::DESCRIBE_AUDIT, 74));
+    let (header, back) = decode_request(encode_request(3, &req)).unwrap();
+    assert_eq!((back, header.api_key), (req, ApiKey::DESCRIBE_AUDIT));
+    assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::DESCRIBE_AUDIT), "advertised");
+    let answer = Response::DescribeAudit(DescribeAuditResponse {
+        error: ErrorCode::NONE,
+        leader_hint: None,
+        records: vec![AuditRecord {
+            offset: 7,
+            time_ms: 1_000,
+            node: 2,
+            kind: "change".into(),
+            principal: "user:alice".into(),
+            mechanism: Some("scram".into()),
+            group: None,
+            tenant: "shop".into(),
+            action: "create_queue".into(),
+            resource: "jobs".into(),
+            before: String::new(),
+            after: "{}".into(),
+            outcome: None,
+            peer: String::new(),
+            count: 1,
+            meta_index: Some(42),
+            prev_hash: Bytes::from(vec![1; 32]),
+            hash: Bytes::from(vec![2; 32]),
+        }],
+        next: 8,
+    });
+    assert_eq!(decode_response(encode_response(3, &answer), ApiKey::DESCRIBE_AUDIT).unwrap().1, answer);
+}

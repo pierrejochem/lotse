@@ -44,6 +44,8 @@ use crate::model::*;
         move_leader,
         set_replication,
         set_quota,
+        set_rate,
+        set_connection_limit,
         place_partition,
         sessions,
         users,
@@ -55,6 +57,7 @@ use crate::model::*;
         remove_binding,
         revoke_sessions,
         tokens,
+        audit,
         create_token,
         revoke_token,
         revoke_certificate,
@@ -367,6 +370,68 @@ pub async fn set_quota(
     Ok(Json(Done { message, cli: cli::set_quota(&req) }))
 }
 
+/// Sets or removes a byte rate of a tenant, or of a user or group in it,
+/// on each node, as the signed-in user (ADR 0148).
+#[utoipa::path(post, path = "/api/v1/clusters/{cluster}/rates",
+    params(("cluster" = String, Path, description = "Cluster ID")),
+    request_body = SetRate,
+    responses((status = 200, description = "Success.", body = Done), (status = 400, description = "The request is not valid.", body = ErrorBody), (status = 403, description = "The signed-in user may not do this.", body = ErrorBody), (status = 404, description = "No such cluster or tenant.", body = ErrorBody)))]
+pub async fn set_rate(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Json(req): Json<SetRate>,
+) -> ApiResult<Json<Done>> {
+    if req.in_bps == Some(0) || req.out_bps == Some(0) {
+        return Err(ApiError::BadRequest(
+            "A rate is at least 1 byte per second; leave a direction out for no limit that way.".into(),
+        ));
+    }
+    cluster(&st, &id)?.set_rate(&who, &req).await?;
+    tracing::info!(principal = %who.principal, cluster = %id, tenant = %req.tenant, subject = ?req.subject, in_bps = ?req.in_bps, out_bps = ?req.out_bps, "rate set");
+    let what = match &req.subject {
+        Some(s) => format!("{} {} in tenant {}", s.auth, s.name, req.tenant),
+        None => format!("tenant {}", req.tenant),
+    };
+    let way = |v: Option<u64>| v.map_or_else(|| "no limit".to_string(), |n| format!("{n} bytes per second"));
+    let message = if req.in_bps.is_none() && req.out_bps.is_none() {
+        format!("The rate of {what} is removed.")
+    } else {
+        format!("The rate of {what} is {} in and {} out on each node.", way(req.in_bps), way(req.out_bps))
+    };
+    Ok(Json(Done { message, cli: cli::set_rate(&req) }))
+}
+
+/// Sets or removes how many connections a user, a group or every principal
+/// may hold open on one node, as the signed-in user (ADR 0148).
+#[utoipa::path(post, path = "/api/v1/clusters/{cluster}/connection-limits",
+    params(("cluster" = String, Path, description = "Cluster ID")),
+    request_body = SetConnectionLimit,
+    responses((status = 200, description = "Success.", body = Done), (status = 400, description = "The request is not valid.", body = ErrorBody), (status = 403, description = "The signed-in user may not do this.", body = ErrorBody), (status = 404, description = "No such cluster.", body = ErrorBody)))]
+pub async fn set_connection_limit(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Json(req): Json<SetConnectionLimit>,
+) -> ApiResult<Json<Done>> {
+    if req.max == Some(0) {
+        return Err(ApiError::BadRequest("A connection limit is at least 1; leave it out to remove the limit.".into()));
+    }
+    cluster(&st, &id)?.set_connection_limit(&who, &req).await?;
+    tracing::info!(principal = %who.principal, cluster = %id, subject = ?req.subject, max = ?req.max, "connection limit set");
+    let what = match &req.subject {
+        Some(s) => format!("{} {}", s.auth, s.name),
+        None => "every principal by default".to_string(),
+    };
+    let message = match req.max {
+        Some(n) => {
+            format!("The connection limit of {what} is {n} on each node. Open connections stay; new ones are refused.")
+        }
+        None => format!("The connection limit of {what} is removed."),
+    };
+    Ok(Json(Done { message, cli: cli::set_connection_limit(&req) }))
+}
+
 /// Places a partition's replicas on named nodes, or releases it to the
 /// planner with no nodes (ADR 0115).
 #[utoipa::path(post, path = "/api/v1/clusters/{cluster}/placements",
@@ -579,6 +644,21 @@ pub struct TokensParams {
     /// A user whose tokens to list. Only cluster admins and viewers see
     /// anyone's but their own; for everyone else the list is empty.
     pub owner: Option<String>,
+}
+
+/// A page of the audit log, as the signed-in user may see it (ADR 0149):
+/// every event for a cluster admin or auditor, a tenant's events for an
+/// admin of that whole tenant. Read on from `next`.
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/audit",
+    params(("cluster" = String, Path, description = "Cluster ID"), AuditParams),
+    responses((status = 200, description = "Success.", body = AuditView), (status = 403, description = "The signed-in user may not read the audit log.", body = ErrorBody), (status = 409, description = "The cluster does not keep an audit log yet.", body = ErrorBody)))]
+pub async fn audit(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Query(q): Query<AuditParams>,
+) -> ApiResult<Json<AuditView>> {
+    Ok(Json(cluster(&st, &id)?.audit(&who, &q).await?))
 }
 
 /// The access tokens of the signed-in user, or of `owner`. Never the text.
