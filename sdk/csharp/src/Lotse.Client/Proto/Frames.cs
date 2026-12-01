@@ -268,6 +268,7 @@ public static class Frames
             71 => Request.AlterRate.Read(r),
             72 => Request.AlterConnectionLimit.Read(r),
             73 => Request.DescribeLimits.Read(r),
+            74 => Request.DescribeAudit.Read(r),
             60 => Request.RenewCertificate.Read(r),
             _ => throw new InvalidOperationException("checked against the implemented keys"),
         };
@@ -360,6 +361,7 @@ public static class Frames
             67 => Response.DescribeTokens.Read(r),
             70 => Response.DescribeQuotas.Read(r),
             73 => Response.DescribeLimits.Read(r),
+            74 => Response.DescribeAudit.Read(r),
             60 => Response.RenewCertificate.Read(r),
             56 => Response.DescribeCertificateRequests.Read(r),
             36 => Response.DescribeTenants.Read(r),

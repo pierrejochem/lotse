@@ -216,6 +216,9 @@ public readonly record struct ApiKey(ushort Id)
     /// <summary>The rates and connection limits the asker may see, from any node (ADR 0148).</summary>
     public static readonly ApiKey DescribeLimits = new(73);
 
+    /// <summary>Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149).</summary>
+    public static readonly ApiKey DescribeAudit = new(74);
+
     /// <summary>Node to node, not for clients: the coordinator asks a partition leader to write a transaction marker.</summary>
     public static readonly ApiKey WriteTxnMarkers = new(1000);
 
@@ -241,7 +244,7 @@ public readonly record struct ApiKey(ushort Id)
         Range(RequestCertificate), Range(DescribeCertificateRequests), Range(RecordCertificate), Range(ReassignPartition), Range(DescribeSessions), Range(RenewCertificate),
         Range(AlterUpgrade), Range(DescribeUpgrade), Range(CreateToken), Range(DescribeTokens), Range(RevokeToken),
         Range(AlterQuota), Range(DescribeQuotas), Range(AlterRate), Range(AlterConnectionLimit),
-        Range(DescribeLimits), Range(Publish),
+        Range(DescribeLimits), Range(DescribeAudit), Range(Publish),
     };
 
     private static ApiVersionRange Range(ApiKey key) => new(key, 0, 0);

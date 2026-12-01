@@ -664,6 +664,67 @@ public sealed partial class LotseClient
     }
 
     /// <summary>
+    /// Audit events (ADR 0149) from <paramref name="query"/>'s <c>From</c> on, those that match its filters and that the
+    /// caller may see: every event for a cluster admin or auditor, a tenant's events for an admin of that whole tenant.
+    /// The answer's <c>Next</c> says where to go on from, also when nothing matched. Read on the audit group's leader.
+    /// </summary>
+    /// <param name="query">What to read; <see cref="AuditQuery.All"/> if <c>null</c>.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public async Task<Response.DescribeAudit> DescribeAuditAsync(AuditQuery? query = null, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        AuditQuery q = query ?? AuditQuery.All;
+        var req = new Request.DescribeAudit(q.From, q.Limit, q.Tenant, q.Principal, q.Kind, q.SinceMs, q.UntilMs);
+        return await RetryingAsync<Response.DescribeAudit>(
+            async () =>
+            {
+                Response r = await CallLeaderAsync(true, req, Array.Empty<GroupIndex>(), cancellationToken).ConfigureAwait(false);
+                if (r is not Response.DescribeAudit d)
+                {
+                    throw Attempt.Retry("unexpected response " + r);
+                }
+                if (d.Error.IsOk)
+                {
+                    return d;
+                }
+                if (d.Error.Retriable)
+                {
+                    Interlocked.Exchange(ref _auditLeader, d.LeaderHint is null ? -1 : d.LeaderHint.Leader);
+                    throw Attempt.Retry(d.Error.ToString());
+                }
+                throw Attempt.Fail(new BrokerErrorException(d.Error, null));
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Checks the audit log's chain from <paramref name="from"/> (its start if <c>null</c>): every record must name the
+    /// hash of the one before (ADR 0149). Needs a principal that sees every event, a cluster admin or auditor; the first
+    /// record's <c>PrevHash</c> is the anchor the check starts from.
+    /// </summary>
+    /// <param name="from">The offset to start at, or <c>null</c> for the log's start.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public async Task<AuditVerified> VerifyAuditAsync(ulong? from = null, CancellationToken cancellationToken = default)
+    {
+        var check = new AuditVerified.Check();
+        ulong? at = from;
+        while (true)
+        {
+            Response.DescribeAudit page = await DescribeAuditAsync(AuditQuery.All with { From = at }, cancellationToken)
+                .ConfigureAwait(false);
+            if (!check.Add(page.Records))
+            {
+                return check.Result();
+            }
+            if (page.Records.Count == 0 || page.Next == at)
+            {
+                return check.Result();
+            }
+            at = page.Next;
+        }
+    }
+
+    /// <summary>
     /// How long this client's requests have waited because nodes asked it to slow down (<c>throttle_ms</c>, ADR 0148),
     /// in ms.
     /// </summary>
