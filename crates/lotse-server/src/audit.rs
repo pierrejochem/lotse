@@ -408,3 +408,114 @@ impl Pending {
         out
     }
 }
+
+/// What every replica of the audit group derives from the records it has
+/// applied: where the chain ends and what is in already, so a new leader
+/// chains on and drops what a sender sends again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AuditState {
+    /// The highest metadata index copied.
+    pub(crate) last_meta_index: u64,
+    /// Each node's highest event sequence written.
+    pub(crate) node_seqs: BTreeMap<NodeId, u64>,
+    /// The hash of the last record.
+    pub(crate) last_hash: [u8; 32],
+    /// Records applied.
+    pub(crate) records: u64,
+}
+
+impl AuditState {
+    /// Takes in a batch of the audit group: every record one chained event.
+    pub(crate) fn apply(&mut self, batch: &lotse_record::Batch) -> Result<(), String> {
+        if batch.attributes().control {
+            return Ok(());
+        }
+        for r in batch.records().map_err(|e| e.to_string())? {
+            let Some(value) = r.value else { continue };
+            let c = Chained::decode(&value)?;
+            self.note(&c);
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, c: &Chained) {
+        if let Some(i) = c.event.meta_index {
+            self.last_meta_index = self.last_meta_index.max(i);
+        }
+        if let Some(seq) = c.event.node_seq {
+            let held = self.node_seqs.entry(c.event.node).or_default();
+            *held = (*held).max(seq);
+        }
+        self.last_hash = c.hash();
+        self.records += 1;
+    }
+
+    /// Whether `e` is in already: a change at or below the last index
+    /// copied, or a node's event at or below its last sequence.
+    fn has(&self, e: &Event) -> bool {
+        match (e.meta_index, e.node_seq) {
+            (Some(i), _) => i <= self.last_meta_index,
+            (None, Some(seq)) => self.node_seqs.get(&e.node).is_some_and(|held| seq <= *held),
+            (None, None) => false,
+        }
+    }
+
+    /// The state's bytes, for the replica's snapshot.
+    pub(crate) fn encode(&self) -> Bytes {
+        let mut b = BytesMut::new();
+        b.put_u64_le(self.last_meta_index);
+        b.put_u32_le(self.node_seqs.len() as u32);
+        for (node, seq) in &self.node_seqs {
+            b.put_u64_le(*node);
+            b.put_u64_le(*seq);
+        }
+        b.put_slice(&self.last_hash);
+        b.put_u64_le(self.records);
+        b.freeze()
+    }
+
+    /// Reads [`AuditState::encode`]'s bytes; empty bytes are an empty state.
+    pub(crate) fn decode(mut b: &[u8]) -> Result<AuditState, String> {
+        let b = &mut b;
+        if b.is_empty() {
+            return Ok(AuditState::default());
+        }
+        need(b, 12)?;
+        let last_meta_index = b.get_u64_le();
+        let mut node_seqs = BTreeMap::new();
+        for _ in 0..b.get_u32_le() {
+            need(b, 16)?;
+            node_seqs.insert(b.get_u64_le(), b.get_u64_le());
+        }
+        need(b, 40)?;
+        let mut last_hash = [0; 32];
+        b.copy_to_slice(&mut last_hash);
+        let records = b.get_u64_le();
+        if b.has_remaining() {
+            return Err("audit state has trailing bytes".into());
+        }
+        Ok(AuditState { last_meta_index, node_seqs, last_hash, records })
+    }
+}
+
+/// The audit leader's batch of `events`: those not in yet (by `state`, the
+/// leader's own copy, moved on past what it proposed), each chained to the
+/// one before and stamped with its event's time; `None` if all were in.
+pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Option<Bytes> {
+    let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+    let mut any = false;
+    for e in events {
+        if state.has(&e) {
+            continue;
+        }
+        let c = Chained { event: e, prev_hash: state.last_hash };
+        state.note(&c);
+        let time = i64::try_from(c.event.time_ms).unwrap_or(i64::MAX);
+        b.push(time, None, Some(&c.encode()), &[]);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    Some(b.finish().expect("audit records fit a batch"))
+}

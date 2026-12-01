@@ -1082,8 +1082,12 @@ impl<R: Runtime> Node<R> {
         for &g in &cfg.groups {
             let raft = cfg.raft(rt.next_u64(), voters.clone());
             let queue = cfg.queues.iter().any(|q| q.group == g);
-            let options =
-                ReplicaOptions { max_producers: cfg.max_producers, queue, retention: retention_of(&cfg, g, queue) };
+            let options = ReplicaOptions {
+                max_producers: cfg.max_producers,
+                queue,
+                audit: cfg.audit.group == Some(g),
+                retention: retention_of(&cfg, g, queue),
+            };
             let mut replica =
                 Replica::open_with(rt.clone(), group_dir(g), raft, state_machine(g), cfg.log, options).await?;
             // A group of one voter has nobody to wait for: it elects itself
@@ -2449,8 +2453,12 @@ impl Known {
             {
                 let first = state.initial_voters(g).unwrap_or(voters).to_vec();
                 let raft = cfg.raft(rt.next_u64(), first);
-                let options =
-                    ReplicaOptions { max_producers: cfg.max_producers, queue, retention: retention_of(cfg, g, queue) };
+                let options = ReplicaOptions {
+                    max_producers: cfg.max_producers,
+                    queue,
+                    audit: cfg.audit.group == Some(g),
+                    retention: retention_of(cfg, g, queue),
+                };
                 let mut replica =
                     Replica::open_with(rt.clone(), group_dir(g), raft, factory(g), cfg.log, options).await?;
                 // A new group's first leader is its preferred node (ADR 0095):

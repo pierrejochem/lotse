@@ -305,6 +305,49 @@ fn a_queues_ack_index_survives_a_restart_and_a_snapshot() {
     });
 }
 
+#[test]
+fn the_audit_state_survives_a_restart_and_a_snapshot() {
+    use crate::audit::{AuditState, Event, Kind, chain};
+    Sim::new(12).run(|rt| async move {
+        let open_audit = || async {
+            let cfg = Config::new(1, vec![1]);
+            let options = ReplicaOptions { audit: true, ..ReplicaOptions::default() };
+            let log = LogConfig { segment_bytes: 400, index_interval_bytes: 100 };
+            Replica::open_with(rt.clone(), "a", cfg, Recorder::default(), log, options).await.unwrap()
+        };
+        let mut r = open_audit().await;
+        elect(&mut r).await;
+        let mut leader = AuditState::default();
+        for seq in 1..=3 {
+            let e = Event {
+                time_ms: 1_000,
+                node: 2,
+                kind: Kind::SignIn,
+                actor: Default::default(),
+                tenant: String::new(),
+                action: String::new(),
+                resource: String::new(),
+                before: String::new(),
+                after: String::new(),
+                outcome: None,
+                peer: String::new(),
+                count: 1,
+                meta_index: None,
+                node_seq: Some(seq),
+            };
+            r.propose_internal(chain(&mut leader, vec![e]).unwrap()).unwrap();
+            r.process().await.unwrap();
+            r.process().await.unwrap();
+        }
+        assert_eq!(r.audit(), Some(&leader), "every replica derives what the leader chained");
+        r.compact().await.unwrap();
+        drop(r);
+        rt.crash();
+        let r = open_audit().await;
+        assert_eq!(r.audit(), Some(&leader), "restored from the snapshot");
+    });
+}
+
 const SMALL: LogConfig = LogConfig { segment_bytes: 400, index_interval_bytes: 100 };
 
 async fn open_kept(rt: &SimRuntime, dir: &str, retention: Retention, queue: bool) -> Replica<SimRuntime, Recorder> {

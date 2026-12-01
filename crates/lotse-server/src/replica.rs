@@ -153,13 +153,15 @@ pub struct ReplicaOptions {
     pub max_producers: usize,
     /// The group is a queue: keep its ack index.
     pub queue: bool,
+    /// The group is the audit log: keep where its chain ends (ADR 0149).
+    pub audit: bool,
     /// What [`Replica::retain`] may delete.
     pub retention: Retention,
 }
 
 impl Default for ReplicaOptions {
     fn default() -> Self {
-        ReplicaOptions { max_producers: DEFAULT_MAX_PRODUCERS, queue: false, retention: Retention::Keep }
+        ReplicaOptions { max_producers: DEFAULT_MAX_PRODUCERS, queue: false, audit: false, retention: Retention::Keep }
     }
 }
 
@@ -216,6 +218,8 @@ struct PartitionState {
     coordinator: CoordinatorState,
     queue: Option<QueueLog>,
     metadata: MetadataState,
+    /// The audit group's chain and what is in it (ADR 0149).
+    audit: Option<crate::audit::AuditState>,
 }
 
 impl PartitionState {
@@ -235,6 +239,9 @@ impl PartitionState {
         if let Some(q) = &mut self.queue {
             q.apply(batch)?;
         }
+        if let Some(a) = &mut self.audit {
+            a.apply(batch).map_err(Error::Corrupt)?;
+        }
         if let Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::Metadata, payload))) =
             lotse_record::control(batch)
         {
@@ -244,12 +251,15 @@ impl PartitionState {
     }
 
     /// Snapshot data: the five states (the queue's empty outside a queue
-    /// group), then the state machine's.
+    /// group), the audit group's sixth, then the state machine's.
     fn snapshot(&self, sm: &[u8]) -> Bytes {
         let mut b = BytesMut::new();
         let queue = self.queue.as_ref().map(QueueLog::encode).unwrap_or_default();
+        let audit = self.audit.as_ref().map(crate::audit::AuditState::encode);
         for part in
             [self.producers.encode(), self.txns.encode(), self.coordinator.encode(), queue, self.metadata.encode()]
+                .into_iter()
+                .chain(audit)
         {
             b.put_u32_le(part.len() as u32);
             b.put_slice(&part);
@@ -264,7 +274,8 @@ impl PartitionState {
         let short = || Error::Corrupt("snapshot data is truncated".into());
         let mut at = 0;
         let mut parts = Vec::new();
-        for _ in 0..5 {
+        // Only the audit group's snapshots have a sixth part.
+        for _ in 0..(5 + usize::from(self.audit.is_some())) {
             let len = data.get(at..at + 4).ok_or_else(short)?;
             let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
             parts.push(data.get(at + 4..at + 4 + len).ok_or_else(short)?.to_vec());
@@ -277,6 +288,9 @@ impl PartitionState {
             *q = QueueLog::decode(Bytes::from(parts[3].clone())).map_err(Error::Corrupt)?;
         }
         self.metadata = MetadataState::decode(&parts[4]).map_err(Error::Corrupt)?;
+        if let Some(a) = &mut self.audit {
+            *a = crate::audit::AuditState::decode(&parts[5]).map_err(Error::Corrupt)?;
+        }
         Ok(data.slice(at..))
     }
 }
@@ -403,6 +417,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             coordinator: CoordinatorState::default(),
             queue: options.queue.then(QueueLog::new),
             metadata: MetadataState::default(),
+            audit: options.audit.then(crate::audit::AuditState::default),
         };
         disk.create_dir_all(&dir).await?;
         let snapshot = match read_file(&disk, &dir.join(SNAPSHOT)).await? {
@@ -728,6 +743,12 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// metadata group).
     pub(crate) fn metadata(&self) -> &MetadataState {
         &self.state.metadata
+    }
+
+    /// The audit group's chain, on its replicas (ADR 0149).
+    #[allow(dead_code)] // the audit leader reads it (audit plan, Task 6)
+    pub(crate) fn audit(&self) -> Option<&crate::audit::AuditState> {
+        self.state.audit.as_ref()
     }
 
     /// The queue's ack index, as applied (`None` outside a queue group).

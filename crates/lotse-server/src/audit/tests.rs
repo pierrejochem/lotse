@@ -129,3 +129,68 @@ fn json_line_names_every_field() {
     assert_eq!(v["outcome"], "AUTHENTICATION_FAILED");
     assert!(!line.contains('\n'));
 }
+
+fn node_event(node: NodeId, seq: u64) -> Event {
+    Event { node, node_seq: Some(seq), kind: Kind::SignIn, ..event() }
+}
+
+fn change_event(meta_index: u64) -> Event {
+    Event { kind: Kind::Change, meta_index: Some(meta_index), node: 1, ..event() }
+}
+
+fn parse(bytes: &Bytes) -> lotse_record::Batch {
+    lotse_record::Batch::parse(bytes).unwrap().0
+}
+
+fn chained(batch: &lotse_record::Batch) -> Vec<Chained> {
+    batch.records().unwrap().iter().map(|r| Chained::decode(r.value.as_ref().unwrap()).unwrap()).collect()
+}
+
+#[test]
+fn a_new_leader_chains_from_the_last_record() {
+    let mut applied = AuditState::default();
+    let mut leader = applied.clone();
+    let mut last = [0u8; 32];
+    for round in 0..3u64 {
+        let b = chain(&mut leader, vec![node_event(2, round + 1), change_event(round + 10)]).unwrap();
+        let batch = parse(&b);
+        let records = chained(&batch);
+        assert_eq!(records[0].prev_hash, last, "round {round} chains from the record before");
+        assert_eq!(records[1].prev_hash, records[0].hash());
+        last = records[1].hash();
+        applied.apply(&batch).unwrap();
+    }
+    assert_eq!(applied.last_hash, last);
+    // A new leader starts from a snapshot of what it applied.
+    let mut new_leader = AuditState::decode(&applied.encode()).unwrap();
+    assert_eq!(new_leader, applied);
+    let b = chain(&mut new_leader, vec![node_event(3, 1)]).unwrap();
+    assert_eq!(chained(&parse(&b))[0].prev_hash, last);
+}
+
+#[test]
+fn duplicates_are_dropped_by_index_and_sequence() {
+    let mut s = AuditState::default();
+    let b = chain(&mut s, vec![change_event(5), node_event(2, 7)]).unwrap();
+    let mut applied = AuditState::default();
+    applied.apply(&parse(&b)).unwrap();
+    assert_eq!((applied.last_meta_index, applied.node_seqs[&2]), (5, 7));
+    let mut leader = applied.clone();
+    assert!(chain(&mut leader, vec![change_event(4), change_event(5), node_event(2, 6), node_event(2, 7)]).is_none());
+    let b = chain(&mut leader, vec![change_event(5), change_event(6), node_event(2, 8)]).unwrap();
+    let kept: Vec<(Option<u64>, Option<u64>)> =
+        chained(&parse(&b)).iter().map(|c| (c.event.meta_index, c.event.node_seq)).collect();
+    assert_eq!(kept, [(Some(6), None), (None, Some(8))]);
+}
+
+#[test]
+fn two_batches_in_one_round_chain() {
+    let mut leader = AuditState::default();
+    let first = chain(&mut leader, vec![node_event(2, 1)]).unwrap();
+    let second = chain(&mut leader, vec![node_event(3, 1)]).unwrap();
+    let a = chained(&parse(&first));
+    let b = chained(&parse(&second));
+    assert_eq!(b[0].prev_hash, a[0].hash(), "the second chains from the first before either applied");
+    let ts = parse(&first).records().unwrap()[0].timestamp;
+    assert_eq!(ts, 1_000, "records carry their event's time, which retention goes by");
+}
