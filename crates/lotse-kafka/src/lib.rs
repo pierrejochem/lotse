@@ -7,6 +7,7 @@
 
 #![warn(missing_docs)]
 
+pub mod frame;
 pub mod messages;
 pub mod wire;
 

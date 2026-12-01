@@ -1,0 +1,182 @@
+use bytes::{BufMut, Bytes, BytesMut};
+
+use super::*;
+use crate::messages::{
+    ApiVersionsResponse, DescribeClusterRequest, FetchRequest, MetadataRequest, MetadataResponse, ProduceRequest,
+    SaslAuthenticateRequest, SaslHandshakeRequest, metadata_request::MetadataRequestTopic,
+};
+use crate::wire::{Decode, Encode, WireError};
+
+/// A request frame as a client writes it: the fixed header, the client id, tags when `tagged`, then the body.
+fn frame(api_key: i16, version: i16, correlation_id: i32, client_id: Option<&str>, tagged: bool, body: &[u8]) -> Bytes {
+    let mut out = BytesMut::new();
+    out.put_i16(api_key);
+    out.put_i16(version);
+    out.put_i32(correlation_id);
+    match client_id {
+        Some(id) => {
+            out.put_i16(id.len() as i16);
+            out.put_slice(id.as_bytes());
+        }
+        None => out.put_i16(-1),
+    }
+    if tagged {
+        out.put_u8(0);
+    }
+    out.put_slice(body);
+    out.freeze()
+}
+
+fn body_of(request: &impl Encode, version: i16) -> BytesMut {
+    let mut out = BytesMut::new();
+    request.encode(&mut out, version);
+    out
+}
+
+type Body = fn(i16) -> BytesMut;
+
+fn metadata_request() -> MetadataRequest {
+    MetadataRequest {
+        topics: Some(vec![MetadataRequestTopic { name: Some("orders".into()), ..Default::default() }]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn request_header_v2_for_flexible_versions() {
+    let request = metadata_request();
+    let v12 = frame(3, 12, 7, Some("client"), true, &body_of(&request, 12));
+    let Decoded::Request(header, KafkaRequest::Metadata(got)) = decode_request(v12).unwrap() else {
+        panic!("not a metadata request");
+    };
+    assert_eq!(
+        header,
+        RequestHeader { api_key: 3, api_version: 12, correlation_id: 7, client_id: Some("client".into()) }
+    );
+    assert_eq!(got, request);
+
+    let v8 = frame(3, 8, -2, None, false, &body_of(&request, 8));
+    let Decoded::Request(header, KafkaRequest::Metadata(_)) = decode_request(v8).unwrap() else {
+        panic!("not a metadata request");
+    };
+    assert_eq!((header.api_version, header.correlation_id, header.client_id), (8, -2, None));
+}
+
+#[test]
+fn every_present_api_decodes_at_its_lowest_and_highest_version() {
+    let cases: [(i16, (i16, i16), Body); 5] = [
+        (18, (0, 5), |v| body_of(&crate::messages::ApiVersionsRequest::default(), v)),
+        (17, (1, 1), |v| body_of(&SaslHandshakeRequest::default(), v)),
+        (36, (0, 2), |v| body_of(&SaslAuthenticateRequest::default(), v)),
+        (3, (0, 13), |v| body_of(&metadata_request(), v)),
+        (60, (0, 2), |v| body_of(&DescribeClusterRequest::default(), v)),
+    ];
+    for (key, (lowest, highest), body) in cases {
+        for version in [lowest, highest] {
+            let flexible = match key {
+                18 => version >= 3,
+                17 => false,
+                36 => version >= 2,
+                3 => version >= 9,
+                _ => true,
+            };
+            let bytes = frame(key, version, 1, Some("c"), flexible, &body(version));
+            match decode_request(bytes).unwrap() {
+                Decoded::Request(header, _) => assert_eq!((header.api_key, header.api_version), (key, version)),
+                other => panic!("key {key} v{version}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn api_versions_answers_with_header_v0() {
+    let header = RequestHeader { api_key: 18, api_version: 3, correlation_id: 9, client_id: None };
+    let response = ApiVersionsResponse { api_keys: api_versions_table(), ..Default::default() };
+    let mut expected = BytesMut::new();
+    expected.put_i32(9);
+    response.encode(&mut expected, 3);
+    let got = encode_response(&header, &KafkaResponse::ApiVersions(response));
+    assert_eq!(got, expected.freeze(), "no tag byte between the correlation id and the body");
+
+    // Every other flexible response has a response header v1: the empty tags after the correlation id.
+    let header = RequestHeader { api_key: 3, api_version: 12, correlation_id: 9, client_id: None };
+    let response = MetadataResponse::default();
+    let mut expected = BytesMut::new();
+    expected.put_i32(9);
+    expected.put_u8(0);
+    response.encode(&mut expected, 12);
+    assert_eq!(encode_response(&header, &KafkaResponse::Metadata(response.clone())), expected.freeze());
+
+    // And a version that is not flexible has none.
+    let header = RequestHeader { api_key: 3, api_version: 8, correlation_id: 9, client_id: None };
+    let mut expected = BytesMut::new();
+    expected.put_i32(9);
+    response.encode(&mut expected, 8);
+    assert_eq!(encode_response(&header, &KafkaResponse::Metadata(response)), expected.freeze());
+}
+
+#[test]
+fn an_unknown_version_of_api_versions_gets_v0_and_the_table() {
+    let bytes = frame(18, 9, 41, Some("old"), true, b"whatever a newer client adds");
+    let Decoded::UnsupportedApiVersions(header) = decode_request(bytes).unwrap() else {
+        panic!("not refused as unsupported ApiVersions");
+    };
+    assert_eq!((header.api_key, header.api_version, header.correlation_id), (18, 9, 41));
+
+    let answer = unsupported_api_versions(&header);
+    assert_eq!(&answer[..4], &41i32.to_be_bytes(), "correlation id, then a v0 body");
+    let mut body = answer.slice(4..);
+    let response = ApiVersionsResponse::decode(&mut body, 0).unwrap();
+    assert!(body.is_empty());
+    assert_eq!(response.error_code, 35);
+    assert_eq!(response.api_keys, api_versions_table());
+}
+
+#[test]
+fn an_unknown_api_key_or_version_is_unsupported() {
+    for (key, version) in [(999, 0), (-1, 0), (3, 99), (3, -1), (0, 99), (17, 0), (18, -1)] {
+        let bytes = frame(key, version, 5, Some("c"), false, b"");
+        let decoded = decode_request(bytes).unwrap();
+        match (key, decoded) {
+            (18, Decoded::UnsupportedApiVersions(h)) | (_, Decoded::Unsupported(h)) => {
+                assert_eq!((h.api_key, h.api_version, h.correlation_id), (key, version, 5));
+            }
+            (_, other) => panic!("key {key} v{version}: {other:?}"),
+        }
+    }
+    // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
+    let produce = frame(0, 9, 5, None, true, b"");
+    assert!(matches!(decode_request(produce).unwrap(), Decoded::Unsupported(_)));
+}
+
+#[test]
+fn the_table_lists_kafka_s_stable_ranges() {
+    let table = api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(3), Some((0, 13)), "Metadata");
+    assert_eq!(range(18), Some((0, 5)), "ApiVersions");
+    assert_eq!(range(17), Some((1, 1)), "SaslHandshake");
+    assert_eq!(range(36), Some(crate::messages::SaslAuthenticateRequest::VERSIONS), "SaslAuthenticate");
+    assert_eq!(range(60), Some(crate::messages::DescribeClusterRequest::VERSIONS), "DescribeCluster");
+    let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
+    assert_eq!(keys, [3, 17, 18, 36, 60], "only what is answered, in key order");
+    assert!(table.iter().all(|a| a.unknown_tags.is_empty()));
+
+    // Produce and Fetch enter the table when their handlers do; the ranges they will list are Kafka's.
+    assert_eq!((ProduceRequest::API_KEY, ProduceRequest::VERSIONS), (0, (3, 13)));
+    assert_eq!((FetchRequest::API_KEY, FetchRequest::VERSIONS), (1, (4, 18)));
+    assert_eq!(range(0), None);
+    assert_eq!(range(1), None);
+}
+
+#[test]
+fn a_request_with_bytes_after_its_body_or_a_cut_header_is_an_error() {
+    let mut body = body_of(&metadata_request(), 8);
+    body.put_u8(0);
+    assert!(matches!(decode_request(frame(3, 8, 1, None, false, &body)), Err(WireError::Invalid(_))));
+    let whole = frame(3, 8, 1, Some("client"), false, &body_of(&metadata_request(), 8));
+    for cut in [0, 3, 7, 9, whole.len() - 1] {
+        assert!(decode_request(whole.slice(..cut)).is_err(), "cut at {cut}");
+    }
+}
