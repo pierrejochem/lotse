@@ -11,6 +11,7 @@ import { useClusters } from './api/queries';
 import { Shell, type Handle } from './components/Shell';
 import { ToastProvider } from './components/toast';
 import { Failed, Loading } from './components/ui';
+import { Audit } from './pages/Audit';
 import { Messages } from './pages/Messages';
 import { Nodes } from './pages/Nodes';
 import { Overview } from './pages/Overview';
@@ -74,6 +75,7 @@ const router = createBrowserRouter([
       },
       { path: 'messages', element: <Messages />, handle: h((p) => [{ label: p.cluster ?? '', to: c(p), mono: true }, { label: 'Record browser' }]) },
       { path: 'tenants', element: <Tenants />, handle: h((p) => [{ label: p.cluster ?? '', to: c(p), mono: true }, { label: 'Tenants' }]) },
+      { path: 'audit', element: <Audit />, handle: h((p) => [{ label: p.cluster ?? '', to: c(p), mono: true }, { label: 'Audit log' }]) },
       {
         path: 'users/:tab?',
         element: <UsersAccess />,

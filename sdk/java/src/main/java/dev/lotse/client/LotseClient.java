@@ -133,6 +133,8 @@ public final class LotseClient implements AutoCloseable {
     private final Map<PartitionKey, Long> zoneReplica = new HashMap<>();
     /** The metadata and coordinator groups' indexes the answers named, which a zone read asks a node to have applied. */
     private final Zone.Indexes indexes = new Zone.Indexes();
+    /** How long requests waited for {@code throttle_ms}, ms (ADR 0148). */
+    private final java.util.concurrent.atomic.AtomicLong throttled = new java.util.concurrent.atomic.AtomicLong();
     private final Map<Long, String> names = new HashMap<>();
     /** Exchanges by name, and when metadata said so ({@link System#nanoTime}). Guarded by {@link #state}. */
     private final Map<String, Exchange> exchanges = new HashMap<>();
@@ -150,6 +152,8 @@ public final class LotseClient implements AutoCloseable {
     private final Map<PartitionKey, ReentrantLock> partitionLocks = new ConcurrentHashMap<>();
 
     private volatile Long metadataLeader;
+    /** The audit group's leader, as last heard (ADR 0149). */
+    private volatile Long auditLeader;
     private final AtomicInteger adminTurn = new AtomicInteger();
     private final AtomicReference<ClientException> fatal = new AtomicReference<>();
     private final Set<Connection> seen = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
@@ -157,7 +161,7 @@ public final class LotseClient implements AutoCloseable {
     /** Creates a client. It connects on first use. */
     public LotseClient(ClientConfig config) {
         this.cfg = config;
-        this.pool = new ConnectionPool(config.connectionOptions(indexes::raise));
+        this.pool = new ConnectionPool(config.connectionOptions(indexes::raise, throttled::addAndGet));
         this.executor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "lotse-client");
             t.setDaemon(true);
@@ -1865,6 +1869,49 @@ public final class LotseClient implements AutoCloseable {
     }
 
     /**
+     * Sets a byte rate on each node (ADR 0148), in and out in bytes per second, {@code null} for no limit that way;
+     * both {@code null} removes it. With no {@code subject} it is the tenant's own, which needs the cluster-admin
+     * role; with one, a user's or identity provider group's traffic in the tenant (each member of a group on their
+     * own), which an admin of the whole tenant may set too, unless a cluster admin set it.
+     */
+    public void alterRate(String tenant, Messages.SubjectRef subject, Long inBps, Long outBps) {
+        checkOpen();
+        adminChange(new Request.AlterRate(tenant, subject, inBps, outBps));
+    }
+
+    /**
+     * Sets or removes ({@code null}) how many connections a user, each member of an identity provider group, or
+     * with no {@code subject} every principal by default, may hold open on one node (ADR 0148). Needs the
+     * cluster-admin role.
+     */
+    public void alterConnectionLimit(Messages.SubjectRef subject, Long max) {
+        checkOpen();
+        adminChange(new Request.AlterConnectionLimit(subject, max));
+    }
+
+    /**
+     * The rates of {@code tenant}, or of every tenant the caller may see with {@code null}, and the connection
+     * limits that concern the caller (every one for a cluster admin or viewer), as a node applied them (ADR 0148).
+     */
+    public Response.DescribeLimits describeLimits(String tenant) {
+        checkOpen();
+        Request req = new Request.DescribeLimits(tenant);
+        return retrying(() -> {
+            Response r = callAdmin(req);
+            if (!(r instanceof Response.DescribeLimits d)) {
+                throw Attempt.retry("unexpected response " + r);
+            }
+            adminAnswer(d.error(), d.leaderHint(), null);
+            return d;
+        });
+    }
+
+    /** How long this client's requests have waited because nodes asked it to slow down ({@code throttle_ms}), ms. */
+    public long throttledMsTotal() {
+        return throttled.get();
+    }
+
+    /**
      * The storage limits and usage of {@code tenant}, or of every tenant the caller may see with {@code null}
      * (ADR 0147), from the metadata leader, which counts the usage.
      */
@@ -1879,6 +1926,51 @@ public final class LotseClient implements AutoCloseable {
             adminAnswer(d.error(), d.leaderHint(), null);
             return d;
         });
+    }
+
+    /**
+     * Audit events (ADR 0149) from {@code query.from()} on, those that match its filters and that the caller may see:
+     * every event for a cluster admin or auditor, a tenant's events for an admin of that whole tenant. The answer's
+     * {@code next} says where to go on from, also when nothing matched. Read on the audit group's leader.
+     */
+    public Response.DescribeAudit describeAudit(AuditQuery query) {
+        checkOpen();
+        Request req = new Request.DescribeAudit(query.from(), query.limit(), query.tenant(), query.principal(),
+                query.kind(), query.sinceMs(), query.untilMs());
+        return retrying(() -> {
+            Response r = callLeader(true, req, List.of());
+            if (!(r instanceof Response.DescribeAudit d)) {
+                throw Attempt.retry("unexpected response " + r);
+            }
+            if (d.error().isOk()) {
+                return d;
+            }
+            if (d.error().retriable()) {
+                auditLeader = d.leaderHint() == null ? null : d.leaderHint().leader();
+                throw Attempt.retry(d.error().toString());
+            }
+            throw Attempt.fail(new ClientException.Broker(d.error(), null));
+        });
+    }
+
+    /**
+     * Checks the audit log's chain from {@code from} (its start if {@code null}): every record must name the hash of
+     * the one before (ADR 0149). Needs a principal that sees every event, a cluster admin or auditor; the first
+     * record's {@code prevHash} is the anchor the check starts from.
+     */
+    public AuditVerified verifyAudit(Long from) {
+        AuditVerified.Check check = new AuditVerified.Check();
+        Long at = from;
+        while (true) {
+            Response.DescribeAudit page = describeAudit(AuditQuery.all().withFrom(at));
+            if (!check.add(page.records())) {
+                return check.result();
+            }
+            if (page.records().isEmpty() || (at != null && page.next() == at)) {
+                return check.result();
+            }
+            at = page.next();
+        }
     }
 
     /**
@@ -2250,7 +2342,12 @@ public final class LotseClient implements AutoCloseable {
 
     /** {@link #callAdmin(Request)} with the request header's {@code read_at_least}; empty, no tag. */
     private Response callAdmin(Request req, List<GroupIndex> readAtLeast) {
-        Long leader = metadataLeader;
+        return callLeader(false, req, readAtLeast);
+    }
+
+    /** Sends a request to the leader of the metadata or, with {@code audit}, the audit group, or any broker. */
+    private Response callLeader(boolean audit, Request req, List<GroupIndex> readAtLeast) {
+        Long leader = audit ? auditLeader : metadataLeader;
         // A leader whose address this client has not seen (a node added since it last asked): learn the cluster's
         // nodes first, or it keeps asking the others. If the broker that answers does not know it either (one that
         // lags), ask the others for its address.
@@ -2278,7 +2375,11 @@ public final class LotseClient implements AutoCloseable {
             if (e.kind == CallFailure.Kind.DENIED || e.kind == CallFailure.Kind.REFUSED) {
                 throw e.toAttempt();
             }
-            metadataLeader = null;
+            if (audit) {
+                auditLeader = null;
+            } else {
+                metadataLeader = null;
+            }
             // The request may have arrived: a retry finds what it did.
             throw Attempt.retryMaybeDone(e.describe());
         }
@@ -2329,6 +2430,10 @@ public final class LotseClient implements AutoCloseable {
         } catch (InsecureTransportException e) {
             throw e;
         } catch (AuthenticationException e) {
+            // Over the principal's connection limit (ADR 0148): tried again like a request that was not sent.
+            if (ErrorCode.CONNECTION_LIMIT.equals(e.code())) {
+                throw CallFailure.notSent(e.getMessage());
+            }
             CallFailure f = CallFailure.denied(e.getMessage());
             noteFatal(f);
             throw f;

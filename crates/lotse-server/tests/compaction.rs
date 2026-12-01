@@ -146,6 +146,8 @@ impl World {
                         disk_free_limit: lotse_server::FreeLimit::default(),
                         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
                         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
+                        connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+                        audit: lotse_server::AuditConfig::default(),
                         versions: Default::default(),
                         // Half the runs map 6 to 12 keys per sweep (ADR 0098),
                         // fewer than the run writes now and then, so a
@@ -563,6 +565,8 @@ fn returned_config(id: NodeId, log: LogConfig) -> NodeConfig {
         disk_free_limit: lotse_server::FreeLimit::default(),
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
+        connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        audit: lotse_server::AuditConfig::default(),
         versions: Default::default(),
         retention: RetentionConfig::keep(),
         join: id > 3,

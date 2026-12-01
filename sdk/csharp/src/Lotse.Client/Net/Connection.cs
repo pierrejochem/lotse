@@ -52,6 +52,10 @@ public sealed class Connection : IAsyncDisposable, IDisposable
     private readonly ConnectionOptions _options;
     private readonly Ticker _ticker;
     private readonly object _lock = new();
+
+    // When this connection's pause for each direction ends, in then out, by the ticker; guarded by _lock (ADR 0148).
+    private readonly long[] _pauses = new long[2];
+    private readonly bool[] _paused = new bool[2];
     private readonly Dictionary<uint, Slot> _slots = new();
     private readonly Dictionary<uint, IPushListener> _subscriptions = new();
     private readonly SortedDictionary<uint, List<Frames.DeliverPush>> _orphans = new();
@@ -319,6 +323,73 @@ public sealed class Connection : IAsyncDisposable, IDisposable
         Request request, IReadOnlyList<GroupIndex> readAtLeast, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        // A node that asked this connection to slow down (throttle_ms, ADR 0148): its next request that way waits.
+        int dir = ThrottleDirection(request);
+        if (dir < 0)
+        {
+            return SendNowAsync(request, readAtLeast, cancellationToken);
+        }
+        long waitNanos;
+        lock (_lock)
+        {
+            waitNanos = _paused[dir] ? _pauses[dir] - _ticker() : 0;
+        }
+        return waitNanos > 0
+            ? SendLaterAsync(request, readAtLeast, dir, waitNanos, cancellationToken)
+            : SendNotingPauseAsync(request, readAtLeast, dir, cancellationToken);
+    }
+
+    /// <summary>The direction of a request a node may slow down (ADR 0148): 0 in, 1 out, -1 neither.</summary>
+    private static int ThrottleDirection(Request request) => request switch
+    {
+        Request.Produce or Request.Publish => 0,
+        Request.Fetch => 1,
+        _ => -1,
+    };
+
+    private async Task<Response> SendLaterAsync(
+        Request request, IReadOnlyList<GroupIndex> readAtLeast, int dir, long waitNanos, CancellationToken cancellationToken)
+    {
+        if (_options.OnThrottled is { } listener)
+        {
+            try
+            {
+                listener(waitNanos / 1_000_000);
+            }
+            catch (Exception)
+            {
+                // A listener's failure is its own.
+            }
+        }
+        await Task.Delay(TimeSpan.FromTicks(waitNanos / 100), _options.Time, cancellationToken).ConfigureAwait(false);
+        return await SendNotingPauseAsync(request, readAtLeast, dir, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<Response> SendNotingPauseAsync(
+        Request request, IReadOnlyList<GroupIndex> readAtLeast, int dir, CancellationToken cancellationToken)
+    {
+        Response response = await SendNowAsync(request, readAtLeast, cancellationToken).ConfigureAwait(false);
+        uint ms = response switch
+        {
+            Response.Produce p => p.ThrottleMs,
+            Response.Publish p => p.ThrottleMs,
+            Response.Fetch f => f.ThrottleMs,
+            _ => 0,
+        };
+        if (ms > 0)
+        {
+            long until = _ticker() + (long)ms * 1_000_000;
+            lock (_lock)
+            {
+                _pauses[dir] = _paused[dir] ? Math.Max(_pauses[dir], until) : until;
+                _paused[dir] = true;
+            }
+        }
+        return response;
+    }
+
+    private Task<Response> SendNowAsync(Request request, IReadOnlyList<GroupIndex> readAtLeast, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(readAtLeast);
         if (request.ApiKey.Equals(ApiKey.Credit))
         {

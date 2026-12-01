@@ -74,6 +74,9 @@ public sealed class AdminTests : IDisposable
             Request.CreateToken => new Response.CreateToken(ErrorCode.NotLeader, null, 0, 0, hint),
             Request.DescribeTokens => new Response.DescribeTokens(ErrorCode.NotLeader, hint, Array.Empty<Messages.TokenEntry>()),
             Request.DescribeQuotas => new Response.DescribeQuotas(ErrorCode.NotLeader, hint, null, Array.Empty<Messages.QuotaEntry>()),
+            Request.DescribeLimits => new Response.DescribeLimits(
+                ErrorCode.NotLeader, hint, Array.Empty<Messages.RateEntry>(), Array.Empty<Messages.ConnectionLimitEntry>()),
+            Request.DescribeAudit => new Response.DescribeAudit(ErrorCode.NotLeader, hint, Array.Empty<Messages.AuditRecord>(), 0),
             Request.WhoAmI => new Response.WhoAmI(Messages.PrincipalKind.User, "node 1", Array.Empty<string>(), Array.Empty<Messages.RoleBinding>()),
             _ => new Response.Admin(ErrorCode.NotLeader, null, hint),
         };
@@ -423,6 +426,96 @@ public sealed class AdminTests : IDisposable
         // Node 1 answered NOT_LEADER with a hint to node 2 the first time.
         Assert.Equal(1, _a.Count<Request.DescribeUpgrade>());
     }
+
+    [Fact]
+    public async Task AlterAndDescribeLimitsReachANode()
+    {
+        // ADR 0148: rates and connection limits are set on the metadata leader and read from a node.
+        var ops = new Messages.SubjectRef(true, "ops");
+        var rates = new[] { new Messages.RateEntry("shop", ops, 1000, null, true) };
+        var limits = new[] { new Messages.ConnectionLimitEntry(null, 100) };
+        Serve((n, r) => r switch
+        {
+            Request.DescribeLimits => new Response.DescribeLimits(ErrorCode.None, null, rates, limits),
+            _ => Ok(),
+        });
+        await _client!.AlterRateAsync("shop", ops, 1000, null);
+        await _client!.AlterConnectionLimitAsync(null, 100);
+        Response.DescribeLimits got = await _client!.DescribeLimitsAsync("shop");
+        Assert.Equal(rates, got.Rates);
+        Assert.Equal(limits, got.ConnectionLimits);
+        Assert.Equal(new[] { new Request.AlterRate("shop", ops, 1000, null) }, _b.Requests<Request.AlterRate>());
+        Assert.Equal(new[] { new Request.AlterConnectionLimit(null, 100) }, _b.Requests<Request.AlterConnectionLimit>());
+        Assert.Equal(new[] { new Request.DescribeLimits("shop") }, _b.Requests<Request.DescribeLimits>());
+    }
+
+    private static ByteString Hash(byte b) => ByteString.CopyOf(Enumerable.Repeat(b, 32).ToArray());
+
+    private static Messages.AuditRecord Audit(ulong offset, byte prev, byte hash) => new(
+        offset, 1_764_590_400_000UL + offset, 1, "change", "user:ada", "scram", null, "shop", "create_stream",
+        "s" + offset, string.Empty, "{}", null, string.Empty, 1, offset + 100, Hash(prev), Hash(hash));
+
+    private static Response.DescribeAudit Page(ulong next, params Messages.AuditRecord[] records) =>
+        new(ErrorCode.None, null, records, next);
+
+    [Fact]
+    public async Task DescribeAuditFollowsTheHintToTheAuditLeaderAndSendsTheFilters()
+    {
+        // ADR 0149: audit reads go to the audit group's leader, which the client remembers.
+        Response.DescribeAudit answer = Page(5, Audit(4, 1, 2));
+        Serve((n, r) => answer);
+        var q = new AuditQuery(From: 4, Limit: 10, Tenant: "shop", Principal: "user:ada", Kind: "change", SinceMs: 1, UntilMs: 2);
+        Response.DescribeAudit got = await _client!.DescribeAuditAsync(q);
+        Assert.Equal(answer.Records, got.Records);
+        Assert.Equal(5UL, got.Next);
+        await _client!.DescribeAuditAsync();
+        Assert.Equal(
+            new[]
+            {
+                new Request.DescribeAudit(4, 10, "shop", "user:ada", "change", 1, 2),
+                new Request.DescribeAudit(null, 0, null, null, null, null, null),
+            },
+            _b.Requests<Request.DescribeAudit>());
+        // The leader is remembered: node 1 was asked once.
+        Assert.Equal(1, _a.Count<Request.DescribeAudit>());
+    }
+
+    [Fact]
+    public async Task DescribeAuditFailsAtOnceOnARefusal()
+    {
+        Serve((n, r) => new Response.DescribeAudit(ErrorCode.UnsupportedVersion, null, Array.Empty<Messages.AuditRecord>(), 0));
+        BrokerErrorException e = await Assert.ThrowsAsync<BrokerErrorException>(() => _client!.DescribeAuditAsync());
+        Assert.Equal(ErrorCode.UnsupportedVersion, e.Code);
+    }
+
+    [Fact]
+    public async Task VerifyAuditReadsEveryPageFromNextAndChecksTheChainAcrossThem()
+    {
+        Serve((n, r) => ((Request.DescribeAudit)r).From switch
+        {
+            null => Page(2, Audit(0, 9, 1), Audit(1, 1, 2)),
+            2 => Page(3, Audit(2, 2, 3)),
+            _ => Page(3),
+        });
+        AuditVerified v = await _client!.VerifyAuditAsync();
+        Assert.Equal(new AuditVerified(3, Hash(9), null), v);
+        Assert.True(v.Holds);
+        Assert.Equal(new ulong?[] { null, 2, 3 }, _b.Requests<Request.DescribeAudit>().Select(r => r.From));
+    }
+
+    [Fact]
+    public async Task VerifyAuditNamesTheFirstBreakAlsoAcrossPages()
+    {
+        Serve((n, r) => ((Request.DescribeAudit)r).From is null
+            ? Page(2, Audit(0, 9, 1), Audit(1, 1, 2))
+            : Page(3, Audit(2, 7, 3)));
+        AuditVerified v = await _client!.VerifyAuditAsync();
+        Assert.Equal(new AuditVerified(2, Hash(9), new AuditVerified.Break(2, Hash(2), Hash(7))), v);
+        Assert.False(v.Holds);
+    }
+
+    [Fact]
+    public void TheClusterAuditorRoleIsWireValueSix() => Assert.Equal(6, Messages.Role.ClusterAuditor);
 
     [Fact]
     public async Task AlterAndDescribeQuotasReachTheMetadataLeader()

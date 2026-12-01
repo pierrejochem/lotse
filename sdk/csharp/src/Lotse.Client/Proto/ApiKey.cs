@@ -207,6 +207,18 @@ public readonly record struct ApiKey(ushort Id)
     /// <summary>The storage limits and usage the asker may see, from the metadata leader (ADR 0147).</summary>
     public static readonly ApiKey DescribeQuotas = new(70);
 
+    /// <summary>Sets or removes a byte rate of a tenant, or of a user or group in it, on each node (ADR 0148).</summary>
+    public static readonly ApiKey AlterRate = new(71);
+
+    /// <summary>Sets or removes an open-connection limit of a user, a group or every principal, on each node (ADR 0148).</summary>
+    public static readonly ApiKey AlterConnectionLimit = new(72);
+
+    /// <summary>The rates and connection limits the asker may see, from any node (ADR 0148).</summary>
+    public static readonly ApiKey DescribeLimits = new(73);
+
+    /// <summary>Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149).</summary>
+    public static readonly ApiKey DescribeAudit = new(74);
+
     /// <summary>Node to node, not for clients: the coordinator asks a partition leader to write a transaction marker.</summary>
     public static readonly ApiKey WriteTxnMarkers = new(1000);
 
@@ -231,7 +243,8 @@ public readonly record struct ApiKey(ushort Id)
         Range(CreatePartitions), Range(RevokeCertificate), Range(DescribeCertificates), Range(RecordCertificates),
         Range(RequestCertificate), Range(DescribeCertificateRequests), Range(RecordCertificate), Range(ReassignPartition), Range(DescribeSessions), Range(RenewCertificate),
         Range(AlterUpgrade), Range(DescribeUpgrade), Range(CreateToken), Range(DescribeTokens), Range(RevokeToken),
-        Range(AlterQuota), Range(DescribeQuotas), Range(Publish),
+        Range(AlterQuota), Range(DescribeQuotas), Range(AlterRate), Range(AlterConnectionLimit),
+        Range(DescribeLimits), Range(DescribeAudit), Range(Publish),
     };
 
     private static ApiVersionRange Range(ApiKey key) => new(key, 0, 0);

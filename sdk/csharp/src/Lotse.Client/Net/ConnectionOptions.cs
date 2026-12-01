@@ -27,6 +27,7 @@ public sealed class ConnectionOptions
         Random = b.RandomValue;
         Time = b.TimeValue;
         OnApplied = b.OnAppliedValue;
+        OnThrottled = b.OnThrottledValue;
     }
 
     internal TlsConfig? Tls { get; }
@@ -51,6 +52,9 @@ public sealed class ConnectionOptions
     /// <summary>What hears every answer's <c>applied</c> indexes, or <c>null</c>.</summary>
     internal Action<IReadOnlyList<GroupIndex>>? OnApplied { get; }
 
+    /// <summary>What hears how long a request waited for <c>throttle_ms</c>, in ms (ADR 0148), or <c>null</c>.</summary>
+    internal Action<long>? OnThrottled { get; }
+
     /// <summary>A builder with the defaults: 10 s request timeout, 10 s connect timeout, the system clock.</summary>
     public static Builder CreateBuilder() => new();
 
@@ -66,6 +70,7 @@ public sealed class ConnectionOptions
         internal Action<byte[]> RandomValue = b => RandomNumberGenerator.Fill(b);
         internal TimeProvider TimeValue = TimeProvider.System;
         internal Action<IReadOnlyList<GroupIndex>>? OnAppliedValue;
+        internal Action<long>? OnThrottledValue;
 
         internal Builder()
         {
@@ -140,6 +145,16 @@ public sealed class ConnectionOptions
         public Builder WithAppliedListener(Action<IReadOnlyList<GroupIndex>>? listener)
         {
             OnAppliedValue = listener;
+            return this;
+        }
+
+        /// <summary>
+        /// Hears how long a request waited, in ms, because its node asked the connection to slow down with
+        /// <c>throttle_ms</c> (ADR 0148).
+        /// </summary>
+        public Builder WithThrottledListener(Action<long>? listener)
+        {
+            OnThrottledValue = listener;
             return this;
         }
 

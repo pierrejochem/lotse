@@ -61,6 +61,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct AdminView<'a> {
     /// The metadata group, if there is one.
     pub(crate) metadata: Option<GroupId>,
+    /// The audit group, if there is one (ADR 0149).
+    pub(crate) audit: Option<GroupId>,
     /// Every node.
     pub(crate) nodes: &'a [NodeId],
     /// Groups every node hosts from the configuration.
@@ -92,6 +94,7 @@ impl Default for AdminView<'_> {
     fn default() -> Self {
         AdminView {
             metadata: None,
+            audit: None,
             nodes: &[],
             configured_groups: 0,
             voters: &NO_VOTERS,
@@ -510,7 +513,9 @@ impl Clients {
         reply: (Arc<Outbox>, u32),
         then: AdminThen,
     ) {
-        match replica.propose_internal(metadata::record(change)) {
+        // Who made it, from cluster version 0.4 (ADR 0149).
+        let change = crate::audit::changes::attribute(replica.metadata(), &self.acting, change.clone());
+        match replica.propose_internal(metadata::record(&change)) {
             Ok(Proposed { last, term: Some(term), .. }) => {
                 let then = match then {
                     // The id is the record's index: known now.
@@ -543,6 +548,11 @@ impl Clients {
     ) -> Option<&'a mut Replica<R, S>> {
         if name.is_empty() {
             outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some("a name is needed"), None));
+            return None;
+        }
+        if name == crate::audit::NAME {
+            let why = format!("{} is the audit log's name (ADR 0149)", crate::audit::NAME);
+            outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
             return None;
         }
         if let Some(r) = replication
@@ -1185,6 +1195,14 @@ impl Clients {
             Ok(x) => x,
             Err(why) => return outbox.push(id, &admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)),
         };
+        let need = crate::access::bindings_need(&add);
+        if need > 0 && !replica.metadata().writes(need) {
+            let why = format!(
+                "the cluster-auditor role needs cluster version {}; raise it with `lotse upgrade finalize`",
+                crate::version::display(need)
+            );
+            return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
+        }
         let change = Change::SetBindings { add, remove };
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }

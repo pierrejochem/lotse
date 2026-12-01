@@ -64,6 +64,9 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     // The metadata and coordinator groups' indexes the answers named, which a zone read asks a node to have applied.
     private readonly Zone.Indexes _indexes = new();
 
+    // How long requests waited for throttle_ms, in ms (ADR 0148).
+    private long _throttledMs;
+
     // Exchanges by name, and when metadata said so (Stopwatch ticks). Guarded by _state.
     private readonly Dictionary<string, (Exchange Exchange, long At)> _exchanges = new();
 
@@ -75,6 +78,8 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     private readonly ConcurrentDictionary<PartitionKey, SemaphoreSlim> _partitionLocks = new();
 
     private long _metadataLeader = -1;
+    // The audit group's leader, as last heard (ADR 0149); -1 if not known.
+    private long _auditLeader = -1;
     private int _adminTurn;
     private ClientException? _fatal;
     private readonly ConditionalWeakTable<Connection, object> _seen = new();
@@ -114,7 +119,7 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     public LotseClient(ClientConfig config)
     {
         _cfg = config ?? throw new ArgumentNullException(nameof(config));
-        _pool = new ConnectionPool(config.ConnectionOptions(_indexes.Raise));
+        _pool = new ConnectionPool(config.ConnectionOptions(_indexes.Raise, ms => Interlocked.Add(ref _throttledMs, ms)));
         if (config.RenewCertificateFiles is { } files)
         {
             CancellationToken stop = _stopRenewing.Token;
@@ -1395,9 +1400,16 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     /// <see cref="CallAdminAsync(Request, CancellationToken)"/> with the request header's <c>read_at_least</c>; empty,
     /// no tag.
     /// </summary>
-    private async Task<Response> CallAdminAsync(Request req, IReadOnlyList<GroupIndex> readAtLeast, CancellationToken ct)
+    private Task<Response> CallAdminAsync(Request req, IReadOnlyList<GroupIndex> readAtLeast, CancellationToken ct) =>
+        CallLeaderAsync(false, req, readAtLeast, ct);
+
+    /// <summary>
+    /// Sends a request to the leader of the metadata or, with <paramref name="audit"/>, the audit group, or any broker
+    /// if it is not known.
+    /// </summary>
+    private async Task<Response> CallLeaderAsync(bool audit, Request req, IReadOnlyList<GroupIndex> readAtLeast, CancellationToken ct)
     {
-        long leader = Interlocked.Read(ref _metadataLeader);
+        long leader = audit ? Interlocked.Read(ref _auditLeader) : Interlocked.Read(ref _metadataLeader);
         // A leader whose address this client has not seen (a node added since it last asked): learn the cluster's
         // nodes first, or it keeps asking the others. If the broker that answers does not know it either (one that
         // lags), ask the others for its address.
@@ -1437,7 +1449,14 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
             {
                 throw e.ToAttempt();
             }
-            Interlocked.Exchange(ref _metadataLeader, -1);
+            if (audit)
+            {
+                Interlocked.Exchange(ref _auditLeader, -1);
+            }
+            else
+            {
+                Interlocked.Exchange(ref _metadataLeader, -1);
+            }
             // The request may have arrived: a retry finds what it did.
             throw Attempt.RetryMaybeDone(e.Describe());
         }
@@ -1496,6 +1515,11 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
         catch (InsecureTransportException)
         {
             throw;
+        }
+        catch (AuthenticationException e) when (ErrorCode.ConnectionLimit.Equals(e.Code))
+        {
+            // Over the principal's connection limit (ADR 0148): tried again like a request that was not sent.
+            throw CallFailure.NotSent(e.Message);
         }
         catch (AuthenticationException e)
         {

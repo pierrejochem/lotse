@@ -115,6 +115,38 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
             true,
             false,
         ),
+        spec(
+            "describe_limits",
+            "Byte rates and connection limits: the rates of the tenants you may see, a tenant's own and those of \
+             users and identity provider groups in it, in bytes per second on each node; and the open-connection \
+             limits that concern you, every one for a cluster admin or viewer. A node over a rate slows the client \
+             down with throttle_ms; nothing is refused for it.",
+            json!({
+                "tenant": {"type": "string", "description": "Only this tenant's rates."},
+            }),
+            &[],
+            true,
+            false,
+        ),
+        spec(
+            "describe_audit",
+            "The audit log: every change to the cluster's metadata (who made it, through which group, what it \
+             touched before and after), sign-ins, refused sign-ins, revocations and refused requests, from a \
+             position on. Everything for a cluster admin or auditor, a tenant's events for an admin of that whole \
+             tenant. Go on from `next` to read further; at most 100 events a call.",
+            json!({
+                "from": {"type": "integer", "minimum": 0, "description": "The offset to start at; the log's start if absent."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Events at most (default 100)."},
+                "tenant": {"type": "string", "description": "Only this tenant's events."},
+                "principal": {"type": "string", "description": "Only this principal's events, such as user:alice."},
+                "kind": {"type": "string", "enum": ["change", "sign_in", "sign_in_refused", "denied", "revoked", "dropped"], "description": "Only events of this kind."},
+                "since_ms": {"type": "integer", "minimum": 0, "description": "Only events at or after this time, ms since the Unix epoch."},
+                "until_ms": {"type": "integer", "minimum": 0, "description": "Only events before this time, ms since the Unix epoch."},
+            }),
+            &[],
+            true,
+            false,
+        ),
     ]
 }
 
@@ -714,6 +746,86 @@ pub(crate) async fn describe_quotas<R: Net + Clock + Spawn + Rng>(c: &Client<R>,
         None => format!("{limits} storage limits, {full} full; usage is not counted yet."),
     };
     done(json!({"quotas": quotas, "counted_at_ms": d.counted_at_ms}), text)
+}
+
+/// A limit's subject as JSON fields: `user` or `group`, each `null` when
+/// absent.
+fn subject_fields(s: Option<&lotse_proto::SubjectRef>) -> (Value, Value) {
+    match s {
+        None => (Value::Null, Value::Null),
+        Some(s) if s.group => (Value::Null, json!(s.name)),
+        Some(s) => (json!(s.name), Value::Null),
+    }
+}
+
+pub(crate) async fn describe_limits<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let d = c.describe_limits(a.opt_str("tenant")?).await?;
+    let rates: Vec<Value> = d
+        .rates
+        .iter()
+        .map(|r| {
+            let (user, group) = subject_fields(r.subject.as_ref());
+            json!({
+                "tenant": r.tenant,
+                "user": user,
+                "group": group,
+                "in_bytes_per_second": r.in_bps,
+                "out_bytes_per_second": r.out_bps,
+                "set_by_cluster_admin": r.set_by_cluster_admin,
+            })
+        })
+        .collect();
+    let connections: Vec<Value> = d
+        .connection_limits
+        .iter()
+        .map(|l| {
+            let (user, group) = subject_fields(l.subject.as_ref());
+            json!({"user": user, "group": group, "connections": l.max})
+        })
+        .collect();
+    let text = format!("{} byte rates, {} connection limits.", rates.len(), connections.len());
+    done(json!({"rates": rates, "connection_limits": connections}), text)
+}
+
+pub(crate) async fn describe_audit<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let req = lotse_proto::DescribeAuditRequest {
+        from: a.opt_u64("from")?,
+        limit: a.opt_ranged("limit", 1, 100)?.unwrap_or(100) as u32,
+        tenant: a.opt_str("tenant")?.map(str::to_string),
+        principal: a.opt_str("principal")?.map(str::to_string),
+        kind: a.opt_str("kind")?.map(str::to_string),
+        since_ms: a.opt_u64("since_ms")?,
+        until_ms: a.opt_u64("until_ms")?,
+    };
+    let d = c.describe_audit(req).await?;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let events: Vec<Value> = d
+        .records
+        .iter()
+        .map(|r| {
+            json!({
+                "offset": r.offset,
+                "time_ms": r.time_ms,
+                "node": r.node,
+                "kind": r.kind,
+                "principal": r.principal,
+                "mechanism": r.mechanism,
+                "group": r.group,
+                "tenant": r.tenant,
+                "action": r.action,
+                "resource": r.resource,
+                "before": r.before,
+                "after": r.after,
+                "outcome": r.outcome.map(|c| lotse_proto::ErrorCode(c).name()),
+                "peer": r.peer,
+                "count": r.count,
+                "meta_index": r.meta_index,
+                "hash": hex(&r.hash),
+            })
+        })
+        .collect();
+    let text = format!("{} audit events; go on from {}.", events.len(), d.next);
+    done(json!({"events": events, "next": d.next}), text)
 }
 
 pub(crate) async fn describe_upgrade<R: Net + Clock + Spawn + Rng>(c: &Client<R>) -> Outcome {
