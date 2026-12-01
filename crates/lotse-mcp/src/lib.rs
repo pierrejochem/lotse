@@ -114,6 +114,7 @@ impl<R: Net + Clock + Spawn + Rng> Tools<R> {
             "describe_upgrade" => look::describe_upgrade(c).await,
             "describe_quotas" => look::describe_quotas(c, a).await,
             "describe_limits" => look::describe_limits(c, a).await,
+            "describe_audit" => look::describe_audit(c, a).await,
             "read_stream" => data::read_stream(c, a).await,
             "produce" => data::produce(c, a).await,
             "publish" => data::publish(c, a).await,

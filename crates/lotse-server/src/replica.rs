@@ -153,13 +153,25 @@ pub struct ReplicaOptions {
     pub max_producers: usize,
     /// The group is a queue: keep its ack index.
     pub queue: bool,
+    /// The group is the audit log: keep where its chain ends (ADR 0149).
+    pub audit: bool,
+    /// The metadata group of a cluster with an audit log: from cluster
+    /// version 0.4 keep every record above the last one the audit log holds
+    /// (ADR 0149).
+    pub audit_hold: bool,
     /// What [`Replica::retain`] may delete.
     pub retention: Retention,
 }
 
 impl Default for ReplicaOptions {
     fn default() -> Self {
-        ReplicaOptions { max_producers: DEFAULT_MAX_PRODUCERS, queue: false, retention: Retention::Keep }
+        ReplicaOptions {
+            max_producers: DEFAULT_MAX_PRODUCERS,
+            queue: false,
+            audit: false,
+            audit_hold: false,
+            retention: Retention::Keep,
+        }
     }
 }
 
@@ -216,6 +228,8 @@ struct PartitionState {
     coordinator: CoordinatorState,
     queue: Option<QueueLog>,
     metadata: MetadataState,
+    /// The audit group's chain and what is in it (ADR 0149).
+    audit: Option<crate::audit::AuditState>,
 }
 
 impl PartitionState {
@@ -235,6 +249,9 @@ impl PartitionState {
         if let Some(q) = &mut self.queue {
             q.apply(batch)?;
         }
+        if let Some(a) = &mut self.audit {
+            a.apply(batch).map_err(Error::Corrupt)?;
+        }
         if let Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::Metadata, payload))) =
             lotse_record::control(batch)
         {
@@ -244,12 +261,15 @@ impl PartitionState {
     }
 
     /// Snapshot data: the five states (the queue's empty outside a queue
-    /// group), then the state machine's.
+    /// group), the audit group's sixth, then the state machine's.
     fn snapshot(&self, sm: &[u8]) -> Bytes {
         let mut b = BytesMut::new();
         let queue = self.queue.as_ref().map(QueueLog::encode).unwrap_or_default();
+        let audit = self.audit.as_ref().map(crate::audit::AuditState::encode);
         for part in
             [self.producers.encode(), self.txns.encode(), self.coordinator.encode(), queue, self.metadata.encode()]
+                .into_iter()
+                .chain(audit)
         {
             b.put_u32_le(part.len() as u32);
             b.put_slice(&part);
@@ -264,7 +284,8 @@ impl PartitionState {
         let short = || Error::Corrupt("snapshot data is truncated".into());
         let mut at = 0;
         let mut parts = Vec::new();
-        for _ in 0..5 {
+        // Only the audit group's snapshots have a sixth part.
+        for _ in 0..(5 + usize::from(self.audit.is_some())) {
             let len = data.get(at..at + 4).ok_or_else(short)?;
             let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
             parts.push(data.get(at + 4..at + 4 + len).ok_or_else(short)?.to_vec());
@@ -277,6 +298,9 @@ impl PartitionState {
             *q = QueueLog::decode(Bytes::from(parts[3].clone())).map_err(Error::Corrupt)?;
         }
         self.metadata = MetadataState::decode(&parts[4]).map_err(Error::Corrupt)?;
+        if let Some(a) = &mut self.audit {
+            *a = crate::audit::AuditState::decode(&parts[5]).map_err(Error::Corrupt)?;
+        }
         Ok(data.slice(at..))
     }
 }
@@ -327,6 +351,8 @@ pub struct Replica<D: Disk, S> {
     /// The file the chunks of a snapshot being received go to.
     incoming: Option<D::File>,
     retention: Retention,
+    /// Hold the log for the audit log's copy (ADR 0149).
+    audit_hold: bool,
     /// Close the active segment once it is this many ms old (ADR 0146);
     /// `None` closes it by size only.
     segment_ms: Option<u64>,
@@ -403,6 +429,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             coordinator: CoordinatorState::default(),
             queue: options.queue.then(QueueLog::new),
             metadata: MetadataState::default(),
+            audit: options.audit.then(crate::audit::AuditState::default),
         };
         disk.create_dir_all(&dir).await?;
         let snapshot = match read_file(&disk, &dir.join(SNAPSHOT)).await? {
@@ -481,6 +508,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             boundaries: std::collections::BTreeMap::new(),
             incoming: None,
             retention: options.retention,
+            audit_hold: options.audit_hold,
             segment_ms: None,
             active_since: None,
             compactor: compaction::Compactor::default(),
@@ -730,6 +758,11 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.state.metadata
     }
 
+    /// The audit group's chain, on its replicas (ADR 0149).
+    pub(crate) fn audit(&self) -> Option<&crate::audit::AuditState> {
+        self.state.audit.as_ref()
+    }
+
     /// The queue's ack index, as applied (`None` outside a queue group).
     pub(crate) fn queue(&self) -> Option<&QueueLog> {
         self.state.queue.as_ref()
@@ -874,7 +907,11 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// if a segment begins there, the state as it is now (index `offset`)
     /// is a place retention can cut.
     async fn note_boundary(&mut self, offset: u64) -> Result<(), Error> {
-        let cuts = matches!(self.retention, Retention::Stream { .. } | Retention::Queue);
+        // The metadata group under the audit hold (ADR 0149) cuts at
+        // boundaries too, when the hold keeps it below what it applied: a
+        // snapshot taken now would hold changes past its own index.
+        let cuts = matches!(self.retention, Retention::Stream { .. } | Retention::Queue)
+            || (self.retention == Retention::State && self.audit_hold);
         if !cuts || offset <= self.raft.log().snapshot_index() {
             return Ok(());
         }
@@ -997,7 +1034,15 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
                 point
             }
         };
-        Some(point.min(lso).min(applied))
+        // A change the audit log does not hold yet stays (ADR 0149): the
+        // entry after index `audit_copied` sits at that offset.
+        let metadata = &self.state.metadata;
+        let held = if self.audit_hold && metadata.writes(crate::version::AUDIT_SINCE) {
+            metadata.audit_copied()
+        } else {
+            u64::MAX
+        };
+        Some(point.min(lso).min(applied).min(held))
     }
 
     /// Deletes what [`Retention`] lets go: up to the newest place at or
@@ -1017,7 +1062,9 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         }
         let Some(point) = self.retention_point(now_ms) else { return Ok(None) };
         let current = self.raft.log().snapshot_index();
-        let cut = if self.retention == Retention::State {
+        // A snapshot of the state now is one at `applied`; held below it, the
+        // cut goes to a boundary taken where applying reached that place.
+        let cut = if self.retention == Retention::State && point >= self.applied {
             // Worth a snapshot only once a whole segment can go.
             let active = self.log.segments().last().map_or(0, |s| s.base_offset);
             if !self.log.segments().any(|s| s.base_offset != active && s.next_offset <= point) {

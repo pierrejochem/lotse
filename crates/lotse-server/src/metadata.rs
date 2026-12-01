@@ -217,6 +217,14 @@ pub(crate) enum Change {
     },
     /// An access token was revoked; one that is not there stays absent.
     RevokeToken { id: u64 },
+    /// A change and who made it, with what it touched as it was, and its
+    /// tenant and the name it concerns while that still exists (ADR 0149):
+    /// applied as the change; written only from cluster version 0.4. Never
+    /// nested.
+    Attributed { by: crate::audit::Actor, before: String, tenant: String, resource: String, change: Box<Change> },
+    /// The metadata leader's pump copied every change up to `index` into
+    /// the audit log; the log is trimmed only below it (ADR 0149).
+    AuditCopied { index: u64 },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -636,6 +644,8 @@ pub(crate) struct MetadataState {
     /// Open-connection limits on each node (ADR 0148), by subject; no
     /// subject is the default for every principal.
     pub(crate) connection_limits: BTreeMap<Option<Subject>, u32>,
+    /// Every change up to this index is in the audit log (ADR 0149).
+    pub(crate) audit_copied: u64,
     /// Groups an operator placed (ADR 0115): rebalancing and the
     /// replication factor leave them alone; a drain still moves them.
     pub(crate) placed: BTreeSet<GroupId>,
@@ -696,6 +706,12 @@ impl MetadataState {
     /// Whether a format introduced by cluster version `since` may be
     /// written (ADR 0127): only once the cluster version in force is at
     /// least that, so it is not before every node has reported.
+    /// The last metadata index the audit log holds (ADR 0149).
+    pub(crate) fn audit_copied(&self) -> u64 {
+        self.audit_copied
+    }
+
+    /// Whether a format of cluster version `since` may be written now.
     pub(crate) fn writes(&self, since: u32) -> bool {
         self.cluster_version.is_some_and(|v| v >= since)
     }
@@ -876,9 +892,16 @@ impl MetadataState {
 
     /// Applies a committed `Metadata` record at `index`.
     pub(crate) fn apply(&mut self, index: u64, payload: &[u8]) -> Result<(), String> {
-        let change = decode_change(payload)?;
+        let change = match decode_change(payload)? {
+            Change::Attributed { change, .. } => *change,
+            change => change,
+        };
         let id = resource_id(index);
         match change {
+            Change::Attributed { .. } => return Err("an attributed metadata change inside another".into()),
+            Change::AuditCopied { index } => {
+                self.audit_copied = self.audit_copied.max(index);
+            }
             Change::CreateStream { name, tenant, partitions, settings } => {
                 if self.id_of(&name).is_none() && self.tenant_open(&tenant) {
                     let partitions = partitions
@@ -1453,7 +1476,9 @@ impl MetadataState {
             .filter(|q| q.limits.length != lotse_queue::LengthLimit::default())
             .map(|q| (q.resource_id, q.limits.length))
             .collect();
-        let sections = if (!self.rates.is_empty() || !self.connection_limits.is_empty())
+        let sections = if self.audit_copied > 0 && self.writes(crate::version::AUDIT_SINCE) {
+            23
+        } else if (!self.rates.is_empty() || !self.connection_limits.is_empty())
             && self.writes(crate::version::THROTTLING_SINCE)
         {
             22
@@ -1692,6 +1717,9 @@ impl MetadataState {
                 put_opt_subject(&mut b, subject.as_ref());
                 b.put_u32_le(*max);
             }
+        }
+        if sections >= 23 {
+            b.put_u64_le(self.audit_copied);
         }
         b.freeze()
     }
@@ -1992,6 +2020,10 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
+            need(b, 8)?;
+            s.audit_copied = b.get_u64_le();
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2241,6 +2273,20 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(36);
             b.put_u64_le(*id);
         }
+        Change::Attributed { by, before, tenant, resource, change } => {
+            b.put_u8(42);
+            put_str(&mut b, &by.principal);
+            put_opt_str(&mut b, by.mechanism.as_deref());
+            put_opt_str(&mut b, by.group.as_deref());
+            put_str(&mut b, before);
+            put_str(&mut b, tenant);
+            put_str(&mut b, resource);
+            put_bytes(&mut b, &change_bytes(change));
+        }
+        Change::AuditCopied { index } => {
+            b.put_u8(43);
+            b.put_u64_le(*index);
+        }
         Change::Reassign { group, voters } => {
             b.put_u8(26);
             b.put_u64_le(*group);
@@ -2333,6 +2379,11 @@ fn change_bytes(change: &Change) -> Bytes {
         }
     }
     b.freeze()
+}
+
+/// The change a metadata record's payload holds.
+pub(crate) fn decode_record(payload: &[u8]) -> Result<Change, String> {
+    decode_change(payload)
 }
 
 fn decode_change(mut b: &[u8]) -> Result<Change, String> {
@@ -2655,6 +2706,27 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             let max = b.get_u32_le();
             Change::SetConnectionLimit { subject, max: some.then_some(max) }
         }
+        42 => {
+            let principal = get_str(b)?;
+            let (mechanism, group) = (get_audit_opt_str(b)?, get_audit_opt_str(b)?);
+            let before = get_str(b)?;
+            let (tenant, resource) = (get_str(b)?, get_str(b)?);
+            let change = decode_change(&get_bytes(b)?)?;
+            if matches!(change, Change::Attributed { .. }) {
+                return Err("an attributed metadata change inside another".into());
+            }
+            Change::Attributed {
+                by: crate::audit::Actor { principal, mechanism, group },
+                before,
+                tenant,
+                resource,
+                change: Box::new(change),
+            }
+        }
+        43 => {
+            need(b, 8)?;
+            Change::AuditCopied { index: b.get_u64_le() }
+        }
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
@@ -2768,6 +2840,21 @@ fn get_str(b: &mut &[u8]) -> Result<String, String> {
     let s = String::from_utf8(b[..n].to_vec()).map_err(|_| "a name is not UTF-8".to_string())?;
     b.advance(n);
     Ok(s)
+}
+
+fn put_opt_str(b: &mut BytesMut, v: Option<&str>) {
+    match v {
+        Some(v) => {
+            b.put_u8(1);
+            put_str(b, v);
+        }
+        None => b.put_u8(0),
+    }
+}
+
+fn get_audit_opt_str(b: &mut &[u8]) -> Result<Option<String>, String> {
+    need(b, 1)?;
+    if b.get_u8() == 0 { Ok(None) } else { get_str(b).map(Some) }
 }
 
 fn put_bytes(b: &mut BytesMut, v: &[u8]) {

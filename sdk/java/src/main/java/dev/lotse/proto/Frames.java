@@ -242,6 +242,7 @@ public final class Frames {
             case 71 -> request = Request.AlterRate.read(r);
             case 72 -> request = Request.AlterConnectionLimit.read(r);
             case 73 -> request = Request.DescribeLimits.read(r);
+            case 74 -> request = Request.DescribeAudit.read(r);
             case 9 -> request = Request.Publish.read(r);
             default -> throw new IllegalStateException("checked against the implemented keys");
         }
@@ -328,6 +329,7 @@ public final class Frames {
             case 67 -> response = Response.DescribeTokens.read(r);
             case 70 -> response = Response.DescribeQuotas.read(r);
             case 73 -> response = Response.DescribeLimits.read(r);
+            case 74 -> response = Response.DescribeAudit.read(r);
             case 56 -> response = Response.DescribeCertificateRequests.read(r);
             case 36 -> response = Response.DescribeTenants.read(r);
             case 38 -> response = Response.DescribeRoleBindings.read(r);

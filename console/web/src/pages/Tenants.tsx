@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { useTenants } from '../api/queries';
+import { useClusters, useTenants } from '../api/queries';
 import { mbps, QuotaButton, RateButton, subjectText } from '../components/Actions';
 import { Banner, Bar, Chip, Failed, Loading, TableWrap } from '../components/ui';
+import { AuditLog } from './Audit';
 import { bytes, count } from '../format';
 
 export function Tenants() {
   const { cluster = '' } = useParams();
   const q = useTenants(cluster);
+  const audit = useClusters().data?.find((c) => c.id === cluster)?.audit === true;
   const [picked, setPicked] = useState<string | null>(null);
   if (q.isPending) return <main className="page"><Loading /></main>;
   if (q.isError) return <main className="page"><Failed error={q.error} retry={() => q.refetch()} /></main>;
@@ -114,6 +116,13 @@ export function Tenants() {
           </p>
         </aside>
       </div>
+      {audit && current && (
+        <section className="card stack" aria-labelledby="tenant-audit-title">
+          <h2 id="tenant-audit-title" className="h2">Audit log of <span className="mono">{current}</span></h2>
+          <p className="sub" style={{ margin: 0 }}>Changes, sign-ins and refused requests that concern this tenant, oldest first.</p>
+          <AuditLog key={current} cluster={cluster} tenant={current} />
+        </section>
+      )}
     </main>
   );
 }

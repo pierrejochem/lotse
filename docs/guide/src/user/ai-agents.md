@@ -82,6 +82,7 @@ Each tool takes and returns JSON. A result carries `structuredContent` and a sho
 | `describe_upgrade` | The cluster version, the restart turn and each node's release; needs cluster-admin or cluster-viewer |
 | `describe_quotas` | Storage limits of the tenants you may see, whether each is full, and the usage at the last count |
 | `describe_limits` | Byte rates of the tenants you may see, and the connection limits that concern you |
+| `describe_audit` | The [audit log](../admin/audit.md) from an offset, at most 100 events a call, filtered by tenant, principal, kind and time; `next` to go on. All of it for a cluster admin or auditor, a tenant's events for an admin of that whole tenant |
 
 `lag` is to the last stable offset, which is what a `read_committed` group can read; `lag_against` says so, and `lag_to_high_watermark` sits beside it. Both count offsets.
 

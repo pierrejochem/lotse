@@ -63,6 +63,8 @@ use crate::wire::GroupId;
 
 mod actions;
 mod admin;
+mod audit;
+use audit::describe_audit;
 pub(crate) mod certs;
 mod coord;
 mod empty;
@@ -229,7 +231,9 @@ pub(crate) async fn serve<R: Runtime>(
         // A revoked session ends the connection, also while it waits
         // (ADR 0070); the client then authenticates afresh.
         let changed = session.revocations_changed();
-        if session.revoked(u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX)) {
+        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
+        if session.revoked(now_ms) {
+            session.record_revoked(now_ms);
             break;
         }
         // A session signed in with an access token ends with the token,
@@ -273,9 +277,12 @@ pub(crate) async fn serve<R: Runtime>(
         // The wall clock may have stepped past the token's expiry while the
         // connection waited, less than a `TOKEN_RECHECK` ago: such a frame
         // is not served.
-        if session.revoked(u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX))
-            || session.closes_at().is_some_and(|t| rt.now() >= t)
-        {
+        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
+        if session.revoked(now_ms) {
+            session.record_revoked(now_ms);
+            break;
+        }
+        if session.closes_at().is_some_and(|t| rt.now() >= t) {
             break;
         }
         NetStats::add(&net.client_in, frame.len());
@@ -582,6 +589,31 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
     }
 }
 
+/// A request's name for the audit log: its variant, `CreateTenant`.
+fn request_name(request: &Request) -> String {
+    let debug = format!("{request:?}");
+    debug.split(['(', ' ', '{']).next().unwrap_or_default().to_string()
+}
+
+/// The name a request concerns and its tenant, where it names one, for
+/// the audit log.
+fn request_resource(request: &Request, access: &crate::access::Access) -> (String, String) {
+    let by_id = |id: u64| access.resources.get(&id).cloned().unwrap_or_default();
+    match request {
+        Request::CreateStream(r) => (r.name.clone(), r.tenant.clone()),
+        Request::CreateQueue(r) => (r.name.clone(), r.tenant.clone()),
+        Request::DeclareExchange(r) => (r.name.clone(), r.tenant.clone()),
+        Request::CreateTenant(r) => (r.name.clone(), r.name.clone()),
+        Request::DeleteTenant(r) => (r.name.clone(), r.name.clone()),
+        Request::AlterUser(r) => (r.user.clone(), String::new()),
+        Request::DeleteResource(r) => by_id(r.resource_id),
+        Request::AlterConfigs(r) => by_id(r.resource_id),
+        Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        _ => (String::new(), String::new()),
+    }
+}
+
 /// The groups among the metadata and coordinator groups whose replicas
 /// answer `request` here: its answer carries what each has applied, so a
 /// client can ask a follower for no less (zone reads design, section 2).
@@ -635,6 +667,7 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::AlterRate(_)
         | Request::AlterConnectionLimit(_)
         | Request::DescribeLimits(_) => [metadata, None],
+        Request::AppendAudit(_) | Request::DescribeAudit(_) => [None, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
         | Request::VerifyTxn(_)
@@ -768,6 +801,14 @@ pub(crate) struct Clients {
     stats: stats::Stats,
     /// Metered byte rates (ADR 0148).
     throttles: crate::throttle::Throttles,
+    /// The audit group's leader: its own copy of the chain and the batches
+    /// waiting to apply (ADR 0149).
+    audit: audit::AuditLeader,
+    /// Where denials go for the audit log (ADR 0149); set by the node.
+    pub(crate) audit_sink: crate::audit::Sink,
+    /// Who the request being handled comes from, as the audit log names
+    /// them (ADR 0149); the changes it proposes are attributed to them.
+    acting: crate::audit::Actor,
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
@@ -811,6 +852,19 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
+        let served = self.handle_one(req, view, groups).await;
+        // What the node proposes later, outside a request, is its own
+        // (ADR 0149): a deferred change carries who asked with it.
+        self.acting = crate::audit::node_actor(view.node.id);
+        served
+    }
+
+    async fn handle_one<R: Runtime, S: StateMachine>(
+        &mut self,
+        req: ClientRequest,
+        view: &ClusterView<'_>,
+        groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+    ) -> Result<(), Error> {
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least } = req;
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
@@ -837,8 +891,20 @@ impl Clients {
         };
         if !behind && let Err(why) = view.access.check(&principal, &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
+            // Recorded in the audit log (ADR 0149).
+            let mut e = crate::audit::node_event(
+                crate::audit::Kind::Denied,
+                crate::audit::actor(&principal, mechanism, view.access),
+                view.unix_ms,
+                &outbox.peer,
+            );
+            e.action = request_name(&request);
+            (e.resource, e.tenant) = request_resource(&request, view.access);
+            e.outcome = Some(ErrorCode::UNAUTHORIZED);
+            self.audit_sink.record(e);
             return Ok(());
         }
+        self.acting = crate::audit::actor(&principal, mechanism, view.access);
         // From here on, ids are the coordinator's keys (ADR 0062).
         if let Err(why) = ids::scope(&mut request, view.access) {
             outbox.push(id, &Response::Refused { code: ErrorCode::INVALID_REQUEST, message: why });
@@ -930,6 +996,8 @@ impl Clients {
                 self.alter_connection_limit(outbox, id, req, &principal, view, groups)
             }
             Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
+            Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
+            Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
             // Answered by the connection's own task, never forwarded.
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
@@ -1126,6 +1194,7 @@ impl Clients {
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
         self.settle_admin(view, groups);
+        self.settle_audit(view, groups);
         self.settle_queue_writes(view.now, groups);
         self.serve_queues(view, groups).await?;
         self.replay_nacks(view, groups);

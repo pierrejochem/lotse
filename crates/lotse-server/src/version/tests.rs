@@ -43,9 +43,9 @@ fn the_token_format_waits_for_cluster_version_0_1() {
 }
 
 #[test]
-fn release_0_3_runs_beside_0_2() {
-    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 2));
-    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 3));
+fn release_0_4_runs_beside_0_3() {
+    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 3));
+    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 4));
 }
 
 #[test]
@@ -66,4 +66,13 @@ fn quota_formats_wait_for_0_2() {
     state.cluster_version = Some(cluster_version::of(0, 2));
     assert!(state.writes(QUOTAS_SINCE));
     assert!(state.writes(SEGMENT_AGE_SINCE));
+}
+
+#[test]
+fn audit_formats_wait_for_0_4() {
+    use crate::metadata::MetadataState;
+    let mut state = MetadataState { cluster_version: Some(cluster_version::of(0, 3)), ..Default::default() };
+    assert!(!state.writes(AUDIT_SINCE), "the previous release's version");
+    state.cluster_version = Some(cluster_version::of(0, 4));
+    assert!(state.writes(AUDIT_SINCE));
 }

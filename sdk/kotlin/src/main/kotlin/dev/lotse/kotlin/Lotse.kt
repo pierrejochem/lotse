@@ -1,6 +1,8 @@
 package dev.lotse.kotlin
 
 import dev.lotse.auth.TokenLifetime
+import dev.lotse.client.AuditQuery
+import dev.lotse.client.AuditVerified
 import dev.lotse.client.ClientConfig
 import dev.lotse.client.CreatedToken
 import dev.lotse.client.Fetched
@@ -272,6 +274,16 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
 
     /** The rates and connection limits the caller may see (ADR 0148). See [LotseClient.describeLimits]. */
     public suspend fun describeLimits(tenant: String? = null): Response.DescribeLimits = io { java.describeLimits(tenant) }
+
+    /**
+     * Audit events from [query]'s `from` on that match its filters and that the caller may see (ADR 0149); go on from
+     * the answer's `next`. See [LotseClient.describeAudit].
+     */
+    public suspend fun describeAudit(query: AuditQuery = AuditQuery.all()): Response.DescribeAudit =
+        io { java.describeAudit(query) }
+
+    /** Checks the audit log's chain from [from], its start if `null` (ADR 0149). See [LotseClient.verifyAudit]. */
+    public suspend fun verifyAudit(from: Long? = null): AuditVerified = io { java.verifyAudit(from) }
 
     /** How long requests waited because nodes asked to slow down (`throttle_ms`, ADR 0148), ms. */
     public val throttledMsTotal: Long get() = java.throttledMsTotal()

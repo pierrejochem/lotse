@@ -85,7 +85,65 @@ struct State {
 /// Users the demo cluster starts with, as `(name, configured)`.
 const SAMPLE_USERS: [(&str, bool); 3] = [("pierre", true), ("ingest-service", false), ("billing-reader", false)];
 
-const ROLES: [&str; 6] = ["cluster-admin", "cluster-viewer", "tenant-admin", "producer", "consumer", "viewer"];
+const ROLES: [&str; 7] =
+    ["cluster-admin", "cluster-viewer", "cluster-auditor", "tenant-admin", "producer", "consumer", "viewer"];
+
+/// The demo's audit log (ADR 0149): a few of each kind, the newest a
+/// minute before `now_ms`.
+fn sample_audit(now_ms: u64) -> Vec<AuditEventRow> {
+    let minute = 60_000;
+    let row = |offset: u64, ago: u64, kind: &str, principal: &str, tenant: &str, action: &str, resource: &str| {
+        AuditEventRow {
+            offset,
+            time_ms: now_ms.saturating_sub(ago * minute),
+            node: 1 + offset % 3,
+            kind: kind.into(),
+            principal: principal.into(),
+            mechanism: Some("oauthbearer".into()),
+            group: None,
+            tenant: tenant.into(),
+            action: action.into(),
+            resource: resource.into(),
+            before: String::new(),
+            after: String::new(),
+            outcome: None,
+            peer: String::new(),
+            count: 1,
+        }
+    };
+    vec![
+        AuditEventRow {
+            after: r#"{"partitions":12,"replication":3}"#.into(),
+            ..row(0, 300, "change", "user:pierre", "payments", "create_stream", "payments.events")
+        },
+        AuditEventRow {
+            after: r#"{"add":[{"subject":"ingest-service","role":"producer","prefix":"events."}],"remove":[]}"#.into(),
+            ..row(1, 290, "change", "user:pierre", "payments", "set_bindings", "ingest-service")
+        },
+        AuditEventRow {
+            peer: "10.0.4.17:51234".into(),
+            ..row(2, 120, "sign_in", "user:ingest-service", "", "sign_in", "")
+        },
+        AuditEventRow {
+            mechanism: Some("scram".into()),
+            outcome: Some("UNAUTHORIZED".into()),
+            peer: "10.0.9.3:40112".into(),
+            count: 14,
+            ..row(3, 45, "sign_in_refused", "user:billing", "", "sign_in", "")
+        },
+        AuditEventRow {
+            outcome: Some("UNAUTHORIZED".into()),
+            peer: "10.0.4.17:51234".into(),
+            ..row(4, 20, "denied", "user:ingest-service", "payments", "DeleteResource", "payments.events")
+        },
+        AuditEventRow {
+            group: Some("platform-team".into()),
+            before: r#"{"retention.ms":"604800000"}"#.into(),
+            after: r#"{"retention.ms":"1209600000"}"#.into(),
+            ..row(5, 1, "change", "user:pierre", "payments", "alter_configs", "payments.events")
+        },
+    ]
+}
 
 fn binding(kind: &str, subject: &str, role: &str, tenant: &str, prefix: &str, source: &str) -> BindingRow {
     BindingRow {
@@ -443,6 +501,7 @@ impl Cluster for DemoCluster {
             demo: true,
             tenants: true,
             queue_options: true,
+            audit: true,
         })
     }
 
@@ -1486,6 +1545,26 @@ impl Cluster for DemoCluster {
         let owner = owner.unwrap_or(&who.principal);
         let tokens = self.lock().tokens.iter().filter(|t| t.owner == owner && t.expires_ms > now).cloned().collect();
         Ok(TokensView { tokens })
+    }
+
+    async fn audit(&self, _who: &Identity, q: &AuditParams) -> ApiResult<AuditView> {
+        // The demo user is a cluster admin: every event shows.
+        let all = sample_audit(crate::time::now_ms());
+        let next = all.len() as u64;
+        let limit = q.limit.unwrap_or(200).clamp(1, 1_000) as usize;
+        let given = |f: &Option<String>| f.clone().filter(|v| !v.is_empty());
+        let (tenant, principal, kind) = (given(&q.tenant), given(&q.principal), given(&q.kind));
+        let events: Vec<AuditEventRow> = all
+            .into_iter()
+            .filter(|e| e.offset >= q.from.unwrap_or(0))
+            .filter(|e| tenant.as_ref().is_none_or(|t| *t == e.tenant))
+            .filter(|e| principal.as_ref().is_none_or(|p| *p == e.principal))
+            .filter(|e| kind.as_ref().is_none_or(|k| *k == e.kind))
+            .filter(|e| q.since_ms.is_none_or(|t| e.time_ms >= t) && q.until_ms.is_none_or(|t| e.time_ms < t))
+            .take(limit)
+            .collect();
+        let next = events.last().map_or(next, |e| if events.len() == limit { e.offset + 1 } else { next });
+        Ok(AuditView { events, next })
     }
 
     async fn create_token(&self, who: &Identity, req: CreateTokenBody) -> ApiResult<CreatedTokenView> {

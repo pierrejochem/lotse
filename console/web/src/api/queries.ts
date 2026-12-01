@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, unwrap, type S } from './client';
 import { useLive } from './live';
 
@@ -20,6 +20,7 @@ export const keys = {
   certificateRequests: (c: string) => ['certificate-requests', c] as const,
   sessions: (c: string) => ['sessions', c] as const,
   tokens: (c: string, owner: string) => ['tokens', c, owner] as const,
+  audit: (c: string, f: AuditFilter) => ['audit', c, f] as const,
   metrics: (c: string, s: string, r: Range) => ['metrics', c, s, r] as const,
 };
 
@@ -362,6 +363,40 @@ export function useRevokeSessions(cluster: string) {
     onSuccess: () => void qc.invalidateQueries({ queryKey: keys.sessions(cluster) }),
   });
 }
+
+/** What the audit log is narrowed to; empty strings are no filter. */
+export type AuditFilter = { tenant: string; principal: string; kind: string };
+
+/** Events a page of the audit log asks for. */
+export const AUDIT_PAGE = 100;
+
+/**
+ * The audit log as the signed-in user may see it (ADR 0149), page by page: each page reads on from the last one's
+ * `next`. A node reads at most 1 MiB a time and leaves out what the user may not see, so a short page, even an empty
+ * one, may have more behind it; the end is where `next` stops moving.
+ */
+export const useAudit = (cluster: string, f: AuditFilter) =>
+  useInfiniteQuery({
+    queryKey: keys.audit(cluster, f),
+    initialPageParam: undefined as number | undefined,
+    queryFn: ({ pageParam }) =>
+      unwrap(
+        api.GET('/api/v1/clusters/{cluster}/audit', {
+          params: {
+            path: { cluster },
+            query: {
+              limit: AUDIT_PAGE,
+              ...(pageParam === undefined ? {} : { from: pageParam }),
+              ...(f.tenant ? { tenant: f.tenant } : {}),
+              ...(f.principal ? { principal: f.principal } : {}),
+              ...(f.kind ? { kind: f.kind } : {}),
+            },
+          },
+        }),
+      ),
+    getNextPageParam: (last: S['AuditView'], _pages: S['AuditView'][], from: number | undefined) =>
+      last.next === (from ?? 0) ? undefined : last.next,
+  });
 
 /** The access tokens of the signed-in user, or of `owner` for a cluster admin or viewer (ADR 0133). Never the text. */
 export const useTokens = (cluster: string, owner: string) =>

@@ -22,11 +22,19 @@ const tenant = (name: string, over: Record<string, unknown>) => ({
 });
 
 let client: QueryClient;
+let audit = false;
 beforeEach(() => {
   get.mockReset();
   post.mockReset();
-  get.mockImplementation(() =>
-    ok({
+  audit = false;
+  get.mockImplementation((url: string, opts?: { params?: { query?: { tenant?: string } } }) =>
+    url === '/api/v1/clusters'
+      ? ok([{ id: 'c1', nodes: 3, status: 'all answering', tone: 'ok', demo: false, tenants: true, queue_options: true, audit }])
+      : url.endsWith('/audit')
+        ? ok({ events: [{ offset: 4, time_ms: 0, node: 1, kind: 'change', principal: 'user:ana', mechanism: null, group: null,
+            tenant: opts?.params?.query?.tenant ?? '', action: 'create_stream', resource: 'orders', before: '', after: '{}',
+            outcome: null, peer: '', count: 1 }], next: 5 })
+        : ok({
       tenants: [
         tenant('payments', {
           used_bytes: 85 * GIB, quota_bytes: 100 * GIB,
@@ -158,5 +166,20 @@ describe('Tenants byte rates', () => {
     expect(post).toHaveBeenLastCalledWith('/api/v1/clusters/{cluster}/rates', expect.objectContaining({
       body: { tenant: 'payments', subject: { auth: 'user', name: 'etl' }, in_bps: 10_000_000, out_bps: null },
     }));
+  });
+});
+
+describe('Tenants audit log', () => {
+  it('shows the tenant audit log only to who may read the audit log', async () => {
+    view();
+    await screen.findAllByRole('table');
+    expect(screen.queryByRole('region', { name: /audit log of/i })).toBeNull();
+    cleanup();
+    audit = true;
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    view();
+    const section = await screen.findByRole('region', { name: /audit log of payments/i });
+    await within(section).findByText('orders');
+    expect(get.mock.calls.some(([u, o]) => String(u).endsWith('/audit') && o?.params?.query?.tenant === 'payments')).toBe(true);
   });
 });

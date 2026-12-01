@@ -1705,6 +1705,72 @@ public sealed interface Response {
     }
 
     /**
+     * {@code DescribeAudit} (74): audit events and where to go on from, from the audit group's leader (ADR 0149). The
+     * leader hint is the structure's block of tagged fields, after {@code next}.
+     *
+     * @param error the outcome
+     * @param leaderHint the audit group's leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     * @param records the matching events
+     * @param next the offset to go on from: past what was read, matching or not
+     */
+    record DescribeAudit(ErrorCode error, LeaderHint leaderHint, List<Messages.AuditRecord> records, long next)
+            implements Response {
+        /** Creates the response. */
+        public DescribeAudit {
+            records = List.copyOf(records);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code());
+            w.array(records, (w1, e) -> {
+                w1.u64(e.offset()).u64(e.timeMs()).u64(e.node()).string(e.kind()).string(e.principal());
+                w1.optString(e.mechanism()).optString(e.group());
+                w1.string(e.tenant()).string(e.action()).string(e.resource()).string(e.before()).string(e.after());
+                w1.bool(e.outcome() != null).u16(e.outcome() == null ? 0 : e.outcome());
+                w1.string(e.peer()).u32(e.count());
+                Messages.putOptU64(w1, e.metaIndex());
+                w1.bytes(e.prevHash()).bytes(e.hash()).noTags();
+            });
+            w.u64(next);
+            Messages.putHint(w, leaderHint);
+        }
+
+        static DescribeAudit read(Reader r) {
+            ErrorCode error = new ErrorCode(r.u16());
+            // Three u64, nine strings, two absent strings, the outcome, the count, an absent index, two byte
+            // strings, no tags.
+            List<Messages.AuditRecord> records = r.array(8 * 3 + 2 * 9 + 2 + 3 + 2 + 4 + 1 + 8 + 1, r1 -> {
+                long offset = r1.u64();
+                long timeMs = r1.u64();
+                long node = r1.u64();
+                String kind = r1.string();
+                String principal = r1.string();
+                String mechanism = r1.optString();
+                String group = r1.optString();
+                String tenant = r1.string();
+                String action = r1.string();
+                String resource = r1.string();
+                String before = r1.string();
+                String after = r1.string();
+                boolean some = r1.bool();
+                int code = r1.u16();
+                String peer = r1.string();
+                long count = r1.u32();
+                Long metaIndex = Messages.getOptU64(r1);
+                ByteString prevHash = r1.bytes();
+                Messages.AuditRecord e = new Messages.AuditRecord(offset, timeMs, node, kind, principal, mechanism,
+                        group, tenant, action, resource, before, after, some ? code : null, peer, count, metaIndex,
+                        prevHash, r1.bytes());
+                r1.tags();
+                return e;
+            });
+            long next = r.u64();
+            return new DescribeAudit(error, Messages.getHint(r), records, next);
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): storage limits and usage, from the metadata leader (ADR 0147). The leader hint is
      * the structure's block of tagged fields, after the limits.
      *

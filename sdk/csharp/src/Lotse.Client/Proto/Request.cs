@@ -1250,6 +1250,47 @@ public abstract record Request
     }
 
     /// <summary>
+    /// <c>DescribeAudit</c> (74): audit events from <c>From</c> on, at most <c>Limit</c> (and at most 1,000 or 1 MiB),
+    /// those that match every filter given (ADR 0149). Answered with <see cref="Response.DescribeAudit"/>.
+    /// </summary>
+    /// <param name="From">The offset to start at, or <c>null</c> for the log's start.</param>
+    /// <param name="Limit">Records at most; 0 for the node's most.</param>
+    /// <param name="Tenant">Only events of this tenant, or <c>null</c>.</param>
+    /// <param name="Principal">Only events of this principal (<c>user:alice</c>), or <c>null</c>.</param>
+    /// <param name="Kind">Only events of this kind (<c>change</c>, <c>sign_in</c>, ...), or <c>null</c>.</param>
+    /// <param name="SinceMs">Only events at or after this time, ms since the Unix epoch, or <c>null</c>.</param>
+    /// <param name="UntilMs">Only events before this time, ms since the Unix epoch, or <c>null</c>.</param>
+    public sealed record DescribeAudit(
+        ulong? From, uint Limit, string? Tenant, string? Principal, string? Kind, ulong? SinceMs, ulong? UntilMs) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DescribeAudit;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            PutOptU64(w, From);
+            w.U32(Limit).OptString(Tenant).OptString(Principal).OptString(Kind);
+            PutOptU64(w, SinceMs);
+            PutOptU64(w, UntilMs);
+            w.NoTags();
+        }
+
+        internal static DescribeAudit Read(Reader r)
+        {
+            ulong? from = GetOptU64(r);
+            uint limit = r.U32();
+            string? tenant = r.OptString();
+            string? principal = r.OptString();
+            string? kind = r.OptString();
+            ulong? sinceMs = GetOptU64(r);
+            var x = new DescribeAudit(from, limit, tenant, principal, kind, sinceMs, GetOptU64(r));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
     /// <c>DescribeLimits</c> (73): the rates and connection limits the asker may see, from any node (ADR 0148).
     /// Answered with <see cref="Response.DescribeLimits"/>.
     /// </summary>

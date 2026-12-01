@@ -99,6 +99,9 @@ class AdminTest {
         if (r instanceof Request.DescribeLimits) {
             return new Response.DescribeLimits(ErrorCode.NOT_LEADER, hint, List.of(), List.of());
         }
+        if (r instanceof Request.DescribeAudit) {
+            return new Response.DescribeAudit(ErrorCode.NOT_LEADER, hint, List.of(), 0);
+        }
         if (r instanceof Request.DescribeUpgrade) {
             return new Response.DescribeUpgrade(ErrorCode.NOT_LEADER, hint, null, false, null, List.of());
         }
@@ -328,6 +331,82 @@ class AdminTest {
                 List.of(new Request.AlterQuota("shop", "orders.", 10L), new Request.AlterQuota("shop", "orders.", null)),
                 b.requests(Request.AlterQuota.class));
         assertEquals(List.of(new Request.DescribeQuotas("shop")), b.requests(Request.DescribeQuotas.class));
+    }
+
+    private static ByteString hash(int b) {
+        byte[] h = new byte[32];
+        java.util.Arrays.fill(h, (byte) b);
+        return ByteString.copyOf(h);
+    }
+
+    private static Messages.AuditRecord audit(long offset, int prev, int hash) {
+        return new Messages.AuditRecord(offset, 1_764_590_400_000L + offset, 1, "change", "user:ada", "scram", null,
+                "shop", "create_stream", "s" + offset, "", "{}", null, "", 1, offset + 100, hash(prev), hash(hash));
+    }
+
+    private static Response.DescribeAudit page(long next, Messages.AuditRecord... records) {
+        return new Response.DescribeAudit(ErrorCode.NONE, null, List.of(records), next);
+    }
+
+    @Test
+    void describeAuditFollowsTheHintToTheAuditLeaderAndSendsTheFilters() {
+        // ADR 0149: audit reads go to the audit group's leader, which the client remembers.
+        Response.DescribeAudit answer = page(5, audit(4, 1, 2));
+        serve((n, r) -> answer);
+        AuditQuery q = AuditQuery.all()
+                .withFrom(4L)
+                .withLimit(10)
+                .withTenant("shop")
+                .withPrincipal("user:ada")
+                .withKind("change")
+                .withTime(1L, 2L);
+        assertEquals(answer, client.describeAudit(q));
+        client.describeAudit(AuditQuery.all());
+        assertEquals(
+                List.of(
+                        new Request.DescribeAudit(4L, 10, "shop", "user:ada", "change", 1L, 2L),
+                        new Request.DescribeAudit(null, 0, null, null, null, null, null)),
+                b.requests(Request.DescribeAudit.class));
+        assertEquals(1, a.requests(Request.DescribeAudit.class).size(), "the leader is remembered: node 1 asked once");
+    }
+
+    @Test
+    void describeAuditFailsAtOnceOnARefusal() {
+        serve((n, r) -> new Response.DescribeAudit(ErrorCode.UNSUPPORTED_VERSION, null, List.of(), 0));
+        ClientException.Broker e = assertThrows(ClientException.Broker.class, () -> client.describeAudit(AuditQuery.all()));
+        assertEquals(ErrorCode.UNSUPPORTED_VERSION, e.code());
+    }
+
+    @Test
+    void verifyAuditReadsEveryPageFromNextAndChecksTheChainAcrossThem() {
+        serve((n, r) -> {
+            Long from = ((Request.DescribeAudit) r).from();
+            if (from == null) {
+                return page(2, audit(0, 9, 1), audit(1, 1, 2));
+            }
+            return from == 2 ? page(3, audit(2, 2, 3)) : page(3);
+        });
+        AuditVerified v = client.verifyAudit(null);
+        assertEquals(new AuditVerified(3, hash(9), null), v);
+        assertTrue(v.holds());
+        assertEquals(
+                java.util.Arrays.asList(null, 2L, 3L),
+                b.requests(Request.DescribeAudit.class).stream().map(Request.DescribeAudit::from).toList());
+    }
+
+    @Test
+    void verifyAuditNamesTheFirstBreakAlsoAcrossPages() {
+        serve((n, r) -> ((Request.DescribeAudit) r).from() == null
+                ? page(2, audit(0, 9, 1), audit(1, 1, 2))
+                : page(3, audit(2, 7, 3)));
+        AuditVerified v = client.verifyAudit(null);
+        assertEquals(new AuditVerified(2, hash(9), new AuditVerified.Break(2, hash(2), hash(7))), v);
+        assertFalse(v.holds());
+    }
+
+    @Test
+    void theClusterAuditorRoleIsWireValueSix() {
+        assertEquals(6, Messages.Role.CLUSTER_AUDITOR);
     }
 
     @Test

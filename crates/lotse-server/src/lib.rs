@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 mod access;
+mod audit;
 mod auth;
 mod client;
 mod coordinator;
@@ -35,8 +36,8 @@ pub use client::{QueueConfig, StreamConfig};
 pub use disk::FreeLimit;
 pub use metadata::{DYNAMIC_BASE, MAX_PARTITIONS};
 pub use node::{
-    DEFAULT_COMPACTION_MAP_BYTES, DEFAULT_CONNECTIONS_PER_IP_PER_S, DEFAULT_QUOTA_CHECK_INTERVAL, DEFAULT_SEGMENT_MS,
-    GroupStatus, Node, NodeConfig, NodeHandle, RetentionConfig,
+    AuditConfig, DEFAULT_AUDIT_RETENTION_MS, DEFAULT_COMPACTION_MAP_BYTES, DEFAULT_CONNECTIONS_PER_IP_PER_S,
+    DEFAULT_QUOTA_CHECK_INTERVAL, DEFAULT_SEGMENT_MS, GroupStatus, Node, NodeConfig, NodeHandle, RetentionConfig,
 };
 pub use producers::{DEFAULT_MAX_PRODUCERS, DEFAULT_PRODUCER_EXPIRATION};
 

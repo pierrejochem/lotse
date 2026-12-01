@@ -1696,6 +1696,48 @@ public sealed interface Request {
     }
 
     /**
+     * {@code DescribeAudit} (74): audit events from {@code from} on, at most {@code limit} (and at most 1,000 or
+     * 1 MiB), those that match every filter given (ADR 0149). Answered with {@link Response.DescribeAudit}.
+     *
+     * @param from the offset to start at, or {@code null} for the log's start
+     * @param limit records at most; 0 for the node's most
+     * @param tenant only events of this tenant, or {@code null}
+     * @param principal only events of this principal ({@code user:alice}), or {@code null}
+     * @param kind only events of this kind ({@code change}, {@code sign_in}, ...), or {@code null}
+     * @param sinceMs only events at or after this time, ms since the Unix epoch, or {@code null}
+     * @param untilMs only events before this time, ms since the Unix epoch, or {@code null}
+     */
+    record DescribeAudit(
+            Long from, long limit, String tenant, String principal, String kind, Long sinceMs, Long untilMs)
+            implements Request {
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DESCRIBE_AUDIT;
+        }
+
+        @Override
+        public void write(Writer w) {
+            Messages.putOptU64(w, from);
+            w.u32(limit).optString(tenant).optString(principal).optString(kind);
+            Messages.putOptU64(w, sinceMs);
+            Messages.putOptU64(w, untilMs);
+            w.noTags();
+        }
+
+        static DescribeAudit read(Reader r) {
+            Long from = Messages.getOptU64(r);
+            long limit = r.u32();
+            String tenant = r.optString();
+            String principal = r.optString();
+            String kind = r.optString();
+            Long sinceMs = Messages.getOptU64(r);
+            DescribeAudit x = new DescribeAudit(from, limit, tenant, principal, kind, sinceMs, Messages.getOptU64(r));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): the storage limits and usage the asker may see (ADR 0147). Answered with
      * {@link Response.DescribeQuotas}.
      *

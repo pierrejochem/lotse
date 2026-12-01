@@ -57,6 +57,7 @@ use crate::model::*;
         remove_binding,
         revoke_sessions,
         tokens,
+        audit,
         create_token,
         revoke_token,
         revoke_certificate,
@@ -643,6 +644,21 @@ pub struct TokensParams {
     /// A user whose tokens to list. Only cluster admins and viewers see
     /// anyone's but their own; for everyone else the list is empty.
     pub owner: Option<String>,
+}
+
+/// A page of the audit log, as the signed-in user may see it (ADR 0149):
+/// every event for a cluster admin or auditor, a tenant's events for an
+/// admin of that whole tenant. Read on from `next`.
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/audit",
+    params(("cluster" = String, Path, description = "Cluster ID"), AuditParams),
+    responses((status = 200, description = "Success.", body = AuditView), (status = 403, description = "The signed-in user may not read the audit log.", body = ErrorBody), (status = 409, description = "The cluster does not keep an audit log yet.", body = ErrorBody)))]
+pub async fn audit(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Query(q): Query<AuditParams>,
+) -> ApiResult<Json<AuditView>> {
+    Ok(Json(cluster(&st, &id)?.audit(&who, &q).await?))
 }
 
 /// The access tokens of the signed-in user, or of `owner`. Never the text.

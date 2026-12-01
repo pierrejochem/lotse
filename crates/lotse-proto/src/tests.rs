@@ -877,3 +877,61 @@ fn limit_requests_and_answers_round_trip() {
     }
     assert_eq!((ApiKey::ALTER_RATE.0, ApiKey::ALTER_CONNECTION_LIMIT.0, ApiKey::DESCRIBE_LIMITS.0), (71, 72, 73));
 }
+
+#[test]
+fn append_audit_round_trips() {
+    let req = Request::AppendAudit(AppendAuditRequest {
+        events: vec![Bytes::from_static(b"\x01event"), Bytes::from_static(b"\x01another")],
+    });
+    assert_eq!(req.api_key(), ApiKey::APPEND_AUDIT);
+    assert_eq!(ApiKey::APPEND_AUDIT.0, 75);
+    let (header, back) = decode_request(encode_request(7, &req)).unwrap();
+    assert_eq!((back, header.api_key), (req, ApiKey::APPEND_AUDIT));
+    assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::APPEND_AUDIT), "advertised");
+    let answer = Response::Admin(AdminResponse { error: ErrorCode::NOT_LEADER, error_msg: None, leader_hint: None });
+    let bytes = encode_response(7, &answer);
+    assert_eq!(decode_response(bytes, ApiKey::APPEND_AUDIT).unwrap().1, answer);
+}
+
+#[test]
+fn describe_audit_round_trips() {
+    let req = Request::DescribeAudit(DescribeAuditRequest {
+        from: Some(10),
+        limit: 500,
+        tenant: Some("shop".into()),
+        principal: None,
+        kind: Some("change".into()),
+        since_ms: Some(1),
+        until_ms: None,
+    });
+    assert_eq!((req.api_key(), ApiKey::DESCRIBE_AUDIT.0), (ApiKey::DESCRIBE_AUDIT, 74));
+    let (header, back) = decode_request(encode_request(3, &req)).unwrap();
+    assert_eq!((back, header.api_key), (req, ApiKey::DESCRIBE_AUDIT));
+    assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::DESCRIBE_AUDIT), "advertised");
+    let answer = Response::DescribeAudit(DescribeAuditResponse {
+        error: ErrorCode::NONE,
+        leader_hint: None,
+        records: vec![AuditRecord {
+            offset: 7,
+            time_ms: 1_000,
+            node: 2,
+            kind: "change".into(),
+            principal: "user:alice".into(),
+            mechanism: Some("scram".into()),
+            group: None,
+            tenant: "shop".into(),
+            action: "create_queue".into(),
+            resource: "jobs".into(),
+            before: String::new(),
+            after: "{}".into(),
+            outcome: None,
+            peer: String::new(),
+            count: 1,
+            meta_index: Some(42),
+            prev_hash: Bytes::from(vec![1; 32]),
+            hash: Bytes::from(vec![2; 32]),
+        }],
+        next: 8,
+    });
+    assert_eq!(decode_response(encode_response(3, &answer), ApiKey::DESCRIBE_AUDIT).unwrap().1, answer);
+}

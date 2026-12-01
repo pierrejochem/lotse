@@ -143,6 +143,13 @@ pub struct Observation {
     pub connections_refused_principal: u64,
     /// Connections this node closed for their address's rate.
     pub connections_refused_address: u64,
+    /// Audit events this node recorded, by kind (ADR 0149).
+    pub audit_events: Vec<(&'static str, u64)>,
+    /// Audit events this node dropped because too many waited.
+    pub audit_dropped: u64,
+    /// On the metadata leader, metadata records applied and not yet in the
+    /// audit log; `None` elsewhere.
+    pub audit_pump_lag: Option<u64>,
 }
 
 /// One byte rate on `/metrics` (ADR 0148).
@@ -369,6 +376,16 @@ pub fn render(obs: &Observation) -> String {
             &[("node", obs.node_id.to_string()), ("reason", reason.into())],
             n,
         );
+    }
+    out.family("lotse_audit_events", "counter", "Audit events this node recorded, by kind.", "");
+    for (kind, n) in &obs.audit_events {
+        out.sample("lotse_audit_events_total", &[("node", obs.node_id.to_string()), ("kind", (*kind).into())], *n);
+    }
+    out.family("lotse_audit_dropped", "counter", "Audit events this node dropped because too many waited.", "");
+    out.sample("lotse_audit_dropped_total", &[("node", obs.node_id.to_string())], obs.audit_dropped);
+    if let Some(lag) = obs.audit_pump_lag {
+        out.family("lotse_audit_pump_lag", "gauge", "Metadata records applied and not yet in the audit log.", "");
+        out.sample("lotse_audit_pump_lag", &[("node", obs.node_id.to_string())], lag);
     }
     out.family("lotse_token_sign_ins", "counter", "Sign-ins with an access token on this node, by result.", "");
     for (result, n) in [("ok", obs.token_sign_ins_ok), ("failed", obs.token_sign_ins_failed)] {

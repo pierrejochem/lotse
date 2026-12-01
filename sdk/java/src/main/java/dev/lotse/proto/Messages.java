@@ -110,6 +110,8 @@ public final class Messages {
         public static final int VIEWER = 4;
         /** Seeing everything, everywhere, and nothing else. */
         public static final int CLUSTER_VIEWER = 5;
+        /** Reading the audit log, users, bindings and certificates, and what a cluster viewer sees (ADR 0149). */
+        public static final int CLUSTER_AUDITOR = 6;
 
         private Role() {}
     }
@@ -1393,4 +1395,47 @@ public final class Messages {
      * @param max open connections on one node
      */
     public record ConnectionLimitEntry(SubjectRef subject, long max) {}
+
+    /**
+     * One audit event in {@link Response.DescribeAudit} (ADR 0149).
+     *
+     * @param offset its offset in the audit log
+     * @param timeMs when, ms since the Unix epoch, by the clock of the node that saw it
+     * @param node the node that saw it
+     * @param kind {@code change}, {@code sign_in}, {@code sign_in_refused}, {@code denied}, {@code revoked} or
+     *     {@code dropped}
+     * @param principal who: {@code user:alice}, {@code node:3}, {@code anonymous}
+     * @param mechanism how they signed in, or {@code null}
+     * @param group the identity provider group whose binding let them act, or {@code null}
+     * @param tenant the tenant it concerns; empty for cluster-wide events
+     * @param action a change's or denied request's name
+     * @param resource the name it concerns
+     * @param before for a change, what it touched as it was, JSON; empty for a create
+     * @param after for a change, what it touched after, JSON
+     * @param outcome for refusals and denials, the error code, or {@code null}
+     * @param peer the client's address
+     * @param count how many identical events of one round it stands for
+     * @param metaIndex for a change, its index in the metadata log, or {@code null}
+     * @param prevHash SHA-256 of the record before
+     * @param hash SHA-256 of this record
+     */
+    public record AuditRecord(
+            long offset,
+            long timeMs,
+            long node,
+            String kind,
+            String principal,
+            String mechanism,
+            String group,
+            String tenant,
+            String action,
+            String resource,
+            String before,
+            String after,
+            Integer outcome,
+            String peer,
+            long count,
+            Long metaIndex,
+            ByteString prevHash,
+            ByteString hash) {}
 }
