@@ -39,6 +39,9 @@ pub struct DemoCluster {
     state: Mutex<State>,
 }
 
+/// A byte rate in and out, bytes per second, `None` for no limit that way.
+type InOut = (Option<u64>, Option<u64>);
+
 #[derive(Debug, Default)]
 struct State {
     created: BTreeMap<String, (CreateQueue, String)>,
@@ -56,6 +59,10 @@ struct State {
     /// Storage limits set here, by tenant and prefix; `None` removed one
     /// (ADR 0147).
     quotas: BTreeMap<(String, String), Option<u64>>,
+    /// Byte rates set in this session, by tenant and subject (ADR 0148).
+    rates: BTreeMap<(String, Option<LimitSubject>), InOut>,
+    /// Connection limits set in this session, by subject (ADR 0148).
+    connection_limits: BTreeMap<Option<LimitSubject>, u32>,
     /// Users created or changed here, by name, with their iterations; the
     /// demo's sample users are `SAMPLE_USERS`. Deleted names are in `gone`.
     users: BTreeMap<String, u32>,
@@ -952,6 +959,7 @@ impl Cluster for DemoCluster {
 
     async fn tenants(&self, _who: &Identity) -> ApiResult<TenantsView> {
         let set = self.lock().quotas.clone();
+        let rates = self.lock().rates.clone();
         let t = |name: &str, used: u64, quota: u64, streams, queues, principals| {
             let quota = match set.get(&(name.to_string(), String::new())) {
                 Some(changed) => *changed,
@@ -982,12 +990,23 @@ impl Cluster for DemoCluster {
                     })
                 })
                 .collect();
+            let rates = rates
+                .iter()
+                .filter(|((t, _), _)| t == name)
+                .map(|((_, subject), (in_bps, out_bps))| RateLimit {
+                    subject: subject.clone(),
+                    in_bps: *in_bps,
+                    out_bps: *out_bps,
+                    set_by_cluster_admin: true,
+                })
+                .collect();
             Tenant {
                 name: name.into(),
                 used_bytes: used,
                 quota_bytes: quota,
                 quota_full: quota.is_some_and(|q| used >= q),
                 prefix_quotas,
+                rates,
                 streams,
                 queues,
                 principals,
@@ -1110,6 +1129,26 @@ impl Cluster for DemoCluster {
             }
         }
     }
+    async fn set_rate(&self, _who: &Identity, req: &SetRate) -> ApiResult<()> {
+        let key = (req.tenant.clone(), req.subject.clone());
+        let mut st = self.lock();
+        if req.in_bps.is_none() && req.out_bps.is_none() {
+            st.rates.remove(&key);
+        } else {
+            st.rates.insert(key, (req.in_bps, req.out_bps));
+        }
+        Ok(())
+    }
+
+    async fn set_connection_limit(&self, _who: &Identity, req: &SetConnectionLimit) -> ApiResult<()> {
+        let mut st = self.lock();
+        match req.max {
+            Some(max) => st.connection_limits.insert(req.subject.clone(), max),
+            None => st.connection_limits.remove(&req.subject),
+        };
+        Ok(())
+    }
+
     async fn set_quota(&self, _who: &Identity, req: &SetQuota) -> ApiResult<()> {
         if req.bytes == Some(0) {
             return Err(ApiError::BadRequest("The cluster refused the limit: a limit is at least 1 byte.".into()));
@@ -1188,7 +1227,12 @@ impl Cluster for DemoCluster {
             !st.revoked.contains(&(false, s.principal.clone()))
                 && !s.groups.iter().any(|g| st.revoked.contains(&(true, g.clone())))
         });
-        Ok(SessionsView { sessions, unreachable: Vec::new(), everyone: true })
+        let connection_limits = st
+            .connection_limits
+            .iter()
+            .map(|(subject, max)| ConnectionLimit { subject: subject.clone(), max: *max })
+            .collect();
+        Ok(SessionsView { sessions, unreachable: Vec::new(), everyone: true, connection_limits })
     }
 
     async fn users(&self, _who: &Identity) -> ApiResult<UsersView> {

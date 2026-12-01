@@ -386,6 +386,76 @@
         }
       }
     },
+    "/api/v1/clusters/{cluster}/connection-limits": {
+      "post": {
+        "tags": [],
+        "summary": "Sets or removes how many connections a user, a group or every principal\nmay hold open on one node, as the signed-in user (ADR 0148).",
+        "operationId": "set_connection_limit",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetConnectionLimit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not do this.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such cluster.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clusters/{cluster}/leaders": {
       "post": {
         "tags": [],
@@ -983,6 +1053,76 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SetQuota"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not do this.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such cluster or tenant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/rates": {
+      "post": {
+        "tags": [],
+        "summary": "Sets or removes a byte rate of a tenant, or of a user or group in it,\non each node, as the signed-in user (ADR 0148).",
+        "operationId": "set_rate",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetRate"
               }
             }
           },
@@ -2398,6 +2538,32 @@
           }
         }
       },
+      "ConnectionLimit": {
+        "type": "object",
+        "description": "How many connections a principal may hold open on one node (ADR 0148).",
+        "required": [
+          "max"
+        ],
+        "properties": {
+          "max": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open connections on one node.",
+            "minimum": 0
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "The user or group; absent for the default of every principal."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "CreateQueue": {
         "type": "object",
         "description": "Request to create a queue.",
@@ -2759,6 +2925,24 @@
           "uncommitted",
           "committed"
         ]
+      },
+      "LimitSubject": {
+        "type": "object",
+        "description": "A user or an identity provider group a byte rate or connection limit\nnames (ADR 0148).",
+        "required": [
+          "auth",
+          "name"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string",
+            "description": "`user` or `group`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The user's or group's name."
+          }
+        }
       },
       "Me": {
         "type": "object",
@@ -3616,6 +3800,48 @@
           "24h"
         ]
       },
+      "RateLimit": {
+        "type": "object",
+        "description": "A byte rate on each node (ADR 0148).",
+        "required": [
+          "set_by_cluster_admin"
+        ],
+        "properties": {
+          "in_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second in (produced and published) on each node; absent\nfor no limit that way.",
+            "minimum": 0
+          },
+          "out_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second out (fetched and delivered) on each node; absent\nfor no limit that way.",
+            "minimum": 0
+          },
+          "set_by_cluster_admin": {
+            "type": "boolean",
+            "description": "A cluster admin set it, so only a cluster admin changes it."
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "The user or group; absent for the tenant's own rate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "RecordHeader": {
         "type": "object",
         "description": "A record header.",
@@ -3995,9 +4221,17 @@
         "required": [
           "sessions",
           "unreachable",
-          "everyone"
+          "everyone",
+          "connection_limits"
         ],
         "properties": {
+          "connection_limits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionLimit"
+            },
+            "description": "Open-connection limits on each node (ADR 0148): every one for a\ncluster admin or viewer, those that concern the user otherwise."
+          },
           "everyone": {
             "type": "boolean",
             "description": "Whether the user sees every session or only their own."
@@ -4015,6 +4249,32 @@
               "type": "string"
             },
             "description": "Nodes that did not answer."
+          }
+        }
+      },
+      "SetConnectionLimit": {
+        "type": "object",
+        "description": "Request to set or remove a connection limit (ADR 0148).",
+        "properties": {
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Open connections on one node; absent or `null` removes the limit.",
+            "minimum": 0
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "A user or group; absent for the default of every principal."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -4037,6 +4297,48 @@
           "prefix": {
             "type": "string",
             "description": "A name prefix; empty for the tenant's own limit."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant."
+          }
+        }
+      },
+      "SetRate": {
+        "type": "object",
+        "description": "Request to set or remove a byte rate (ADR 0148).",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "in_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second in; absent or `null` for no limit that way.",
+            "minimum": 0
+          },
+          "out_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second out; absent or `null` for no limit that way. Both\nabsent removes the rate.",
+            "minimum": 0
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSubject",
+                "description": "A user or group in it; absent for the tenant's own rate."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tenant": {
             "type": "string",
@@ -4257,6 +4559,7 @@
           "used_bytes",
           "quota_full",
           "prefix_quotas",
+          "rates",
           "streams",
           "queues",
           "principals",
@@ -4298,6 +4601,13 @@
           "quota_full": {
             "type": "boolean",
             "description": "The tenant's own limit is full: new data is refused (ADR 0147)."
+          },
+          "rates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RateLimit"
+            },
+            "description": "Byte rates on each node (ADR 0148): the tenant's own first, then\nits users' and groups'; empty where the cluster has none or the\nuser may not see them."
           },
           "state": {
             "$ref": "#/components/schemas/Chip",

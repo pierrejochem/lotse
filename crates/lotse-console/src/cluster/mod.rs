@@ -18,7 +18,8 @@ use crate::metrics::{ChartSample, Visibility};
 use crate::model::{
     BindingRow, BindingsView, CertificateRequestsView, CertificatesView, ClusterRef, CreateQueue, CreateTokenBody,
     CreatedTokenView, Credential, Isolation, MoveLeader, NodesView, Overview, PlacePartition, QueueDetail, QueueRow,
-    RecordView, SessionsView, SetQuota, SetReplication, StreamDetail, StreamRow, TenantsView, TokensView, UsersView,
+    RecordView, SessionsView, SetConnectionLimit, SetQuota, SetRate, SetReplication, StreamDetail, StreamRow,
+    TenantsView, TokensView, UsersView,
 };
 
 /// One managed cluster.
@@ -66,6 +67,12 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Sets or removes a storage limit as `who` (ADR 0147).
     async fn set_quota(&self, who: &Identity, req: &SetQuota) -> ApiResult<()>;
+
+    /// Sets or removes a byte rate as `who` (ADR 0148).
+    async fn set_rate(&self, who: &Identity, req: &SetRate) -> ApiResult<()>;
+
+    /// Sets or removes a connection limit as `who` (ADR 0148).
+    async fn set_connection_limit(&self, who: &Identity, req: &SetConnectionLimit) -> ApiResult<()>;
 
     /// Places a partition on named nodes, or releases it (ADR 0115).
     async fn place_partition(&self, who: &Identity, req: &PlacePartition) -> ApiResult<()>;

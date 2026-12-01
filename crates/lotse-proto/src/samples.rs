@@ -400,6 +400,25 @@ pub fn requests() -> Vec<Request> {
         Request::AlterQuota(AlterQuotaRequest { tenant: "shop".into(), prefix: "orders.".into(), bytes: None }),
         Request::DescribeQuotas(DescribeQuotasRequest { tenant: None }),
         Request::DescribeQuotas(DescribeQuotasRequest { tenant: Some("shop".into()) }),
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(1 << 20),
+            out_bps: None,
+        }),
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: Some(SubjectRef { group: true, name: "ops".into() }),
+            in_bps: Some(1_000),
+            out_bps: Some(2_000),
+        }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
+        Request::AlterConnectionLimit(AlterConnectionLimitRequest {
+            subject: Some(SubjectRef { group: false, name: "ada".into() }),
+            max: None,
+        }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: None }),
+        Request::DescribeLimits(DescribeLimitsRequest { tenant: Some("shop".into()) }),
         Request::Publish(PublishRequest {
             txn_id: None,
             timeout_ms: 5_000,
@@ -1046,6 +1065,54 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 leader_hint: Some(LeaderHint { leader: 2, term: 7 }),
                 counted_at_ms: None,
                 quotas: vec![],
+            }),
+        ),
+        (
+            ApiKey::ALTER_RATE,
+            Response::Admin(AdminResponse {
+                error: ErrorCode::UNAUTHORIZED,
+                error_msg: Some("a cluster admin set this rate".into()),
+                leader_hint: None,
+            }),
+        ),
+        (
+            ApiKey::ALTER_CONNECTION_LIMIT,
+            Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None }),
+        ),
+        (
+            ApiKey::DESCRIBE_LIMITS,
+            Response::DescribeLimits(DescribeLimitsResponse {
+                error: ErrorCode::NONE,
+                leader_hint: None,
+                rates: vec![
+                    RateEntry {
+                        tenant: "shop".into(),
+                        subject: None,
+                        in_bps: Some(1 << 20),
+                        out_bps: None,
+                        set_by_cluster_admin: true,
+                    },
+                    RateEntry {
+                        tenant: "shop".into(),
+                        subject: Some(SubjectRef { group: true, name: "ops".into() }),
+                        in_bps: Some(1_000),
+                        out_bps: Some(2_000),
+                        set_by_cluster_admin: false,
+                    },
+                ],
+                connection_limits: vec![
+                    ConnectionLimitEntry { subject: None, max: 100 },
+                    ConnectionLimitEntry { subject: Some(SubjectRef { group: false, name: "ada".into() }), max: 2 },
+                ],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_LIMITS,
+            Response::DescribeLimits(DescribeLimitsResponse {
+                error: ErrorCode::NOT_LEADER,
+                leader_hint: Some(LeaderHint { leader: 2, term: 7 }),
+                rates: vec![],
+                connection_limits: vec![],
             }),
         ),
         (

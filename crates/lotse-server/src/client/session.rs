@@ -281,7 +281,11 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             },
             Sasl::Chosen(token::MECHANISM) => {
                 let step = self.with_token(rt, &req.auth_bytes);
-                self.auth.token_sign_ins.count(!step.close);
+                // A connection-limit refusal is counted as a refusal, not
+                // as a token that failed.
+                if step.response.error != ErrorCode::CONNECTION_LIMIT {
+                    self.auth.token_sign_ins.count(!step.close);
+                }
                 step
             }
             Sasl::Chosen(_) => {
@@ -329,7 +333,9 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             Bytes::new(),
             Some(id),
         );
-        if step.close {
+        // Over the owner's connection limit (ADR 0148) the token is good:
+        // the refusal says so, and clients try again.
+        if step.close && step.response.error != ErrorCode::CONNECTION_LIMIT {
             return failed(TOKEN_FAILED);
         }
         self.token_ends = Some(rt.now() + left);

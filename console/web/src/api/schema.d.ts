@@ -109,6 +109,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/clusters/{cluster}/connection-limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sets or removes how many connections a user, a group or every principal
+         *     may hold open on one node, as the signed-in user (ADR 0148).
+         */
+        post: operations["set_connection_limit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/clusters/{cluster}/leaders": {
         parameters: {
             query?: never;
@@ -290,6 +310,26 @@ export interface paths {
          *     the signed-in user (ADR 0147).
          */
         post: operations["set_quota"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clusters/{cluster}/rates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sets or removes a byte rate of a tenant, or of a user or group in it,
+         *     on each node, as the signed-in user (ADR 0148).
+         */
+        post: operations["set_rate"];
         delete?: never;
         options?: never;
         head?: never;
@@ -801,6 +841,15 @@ export interface components {
             /** @description Colour of the status. */
             tone: components["schemas"]["Tone"];
         };
+        /** @description How many connections a principal may hold open on one node (ADR 0148). */
+        ConnectionLimit: {
+            /**
+             * Format: int32
+             * @description Open connections on one node.
+             */
+            max: number;
+            subject?: components["schemas"]["LimitSubject"] | null;
+        };
         /** @description Request to create a queue. */
         CreateQueue: {
             /** @description Create the DLQ if missing. */
@@ -965,6 +1014,16 @@ export interface components {
          * @enum {string}
          */
         Isolation: "uncommitted" | "committed";
+        /**
+         * @description A user or an identity provider group a byte rate or connection limit
+         *     names (ADR 0148).
+         */
+        LimitSubject: {
+            /** @description `user` or `group`. */
+            auth: string;
+            /** @description The user's or group's name. */
+            name: string;
+        };
         /** @description The signed-in user, as the cluster sees them. */
         Me: {
             /** @description `dev` or `oidc`. */
@@ -1388,6 +1447,24 @@ export interface components {
          * @enum {string}
          */
         Range: "15m" | "1h" | "6h" | "24h";
+        /** @description A byte rate on each node (ADR 0148). */
+        RateLimit: {
+            /**
+             * Format: int64
+             * @description Bytes per second in (produced and published) on each node; absent
+             *     for no limit that way.
+             */
+            in_bps?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes per second out (fetched and delivered) on each node; absent
+             *     for no limit that way.
+             */
+            out_bps?: number | null;
+            /** @description A cluster admin set it, so only a cluster admin changes it. */
+            set_by_cluster_admin: boolean;
+            subject?: components["schemas"]["LimitSubject"] | null;
+        };
         /** @description A record header. */
         RecordHeader: {
             /** @description Name. */
@@ -1583,12 +1660,26 @@ export interface components {
          *     a cluster admin or viewer, their own otherwise (ADR 0121).
          */
         SessionsView: {
+            /**
+             * @description Open-connection limits on each node (ADR 0148): every one for a
+             *     cluster admin or viewer, those that concern the user otherwise.
+             */
+            connection_limits: components["schemas"]["ConnectionLimit"][];
             /** @description Whether the user sees every session or only their own. */
             everyone: boolean;
             /** @description The sessions, by node and then oldest first. */
             sessions: components["schemas"]["SessionRow"][];
             /** @description Nodes that did not answer. */
             unreachable: string[];
+        };
+        /** @description Request to set or remove a connection limit (ADR 0148). */
+        SetConnectionLimit: {
+            /**
+             * Format: int32
+             * @description Open connections on one node; absent or `null` removes the limit.
+             */
+            max?: number | null;
+            subject?: components["schemas"]["LimitSubject"] | null;
         };
         /** @description Request to set or remove a storage limit (ADR 0147). */
         SetQuota: {
@@ -1599,6 +1690,23 @@ export interface components {
             bytes?: number | null;
             /** @description A name prefix; empty for the tenant's own limit. */
             prefix?: string;
+            /** @description The tenant. */
+            tenant: string;
+        };
+        /** @description Request to set or remove a byte rate (ADR 0148). */
+        SetRate: {
+            /**
+             * Format: int64
+             * @description Bytes per second in; absent or `null` for no limit that way.
+             */
+            in_bps?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes per second out; absent or `null` for no limit that way. Both
+             *     absent removes the rate.
+             */
+            out_bps?: number | null;
+            subject?: components["schemas"]["LimitSubject"] | null;
             /** @description The tenant. */
             tenant: string;
         };
@@ -1725,6 +1833,12 @@ export interface components {
             quota_bytes?: number | null;
             /** @description The tenant's own limit is full: new data is refused (ADR 0147). */
             quota_full: boolean;
+            /**
+             * @description Byte rates on each node (ADR 0148): the tenant's own first, then
+             *     its users' and groups'; empty where the cluster has none or the
+             *     user may not see them.
+             */
+            rates: components["schemas"]["RateLimit"][];
             /** @description State chip. */
             state: components["schemas"]["Chip"];
             /**
@@ -2224,6 +2338,60 @@ export interface operations {
             };
         };
     };
+    set_connection_limit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID */
+                cluster: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetConnectionLimit"];
+            };
+        };
+        responses: {
+            /** @description Success. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description The request is not valid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The signed-in user may not do this. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description No such cluster. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     move_leader: {
         parameters: {
             query?: never;
@@ -2665,6 +2833,60 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SetQuota"];
+            };
+        };
+        responses: {
+            /** @description Success. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description The request is not valid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The signed-in user may not do this. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description No such cluster or tenant. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_rate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID */
+                cluster: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetRate"];
             };
         };
         responses: {

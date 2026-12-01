@@ -425,6 +425,35 @@ fn failed(e: ClientError) -> ApiError {
 
 /// An action's error as the console reports it: refusals with the broker's
 /// reason, unknown names as not found, the rest as `failed`.
+/// The subject of a rate or connection limit as the cluster names it.
+fn auth_subject(s: &LimitSubject) -> ApiResult<lotse_auth::roles::Subject> {
+    match s.auth.as_str() {
+        "user" => Ok(lotse_auth::roles::Subject::User(s.name.clone())),
+        "group" => Ok(lotse_auth::roles::Subject::Group(s.name.clone())),
+        other => Err(ApiError::BadRequest(format!("A limit names a user or a group, not {other:?}."))),
+    }
+}
+
+fn limit_subject(s: lotse_proto::SubjectRef) -> LimitSubject {
+    LimitSubject { auth: if s.group { "group" } else { "user" }.into(), name: s.name }
+}
+
+/// A tenant's byte rates, its own first, then its users' and groups' by name.
+fn rates_of(all: &[lotse_proto::RateEntry], tenant: &str) -> Vec<RateLimit> {
+    let mut rates: Vec<RateLimit> = all
+        .iter()
+        .filter(|r| r.tenant == tenant)
+        .map(|r| RateLimit {
+            subject: r.subject.clone().map(limit_subject),
+            in_bps: r.in_bps,
+            out_bps: r.out_bps,
+            set_by_cluster_admin: r.set_by_cluster_admin,
+        })
+        .collect();
+    rates.sort_by(|a, b| a.subject.cmp(&b.subject));
+    rates
+}
+
 fn refused(what: &str, e: ClientError) -> ApiError {
     match e {
         ClientError::Broker { code: ErrorCode::INVALID_REQUEST, message } => ApiError::BadRequest(format!(
@@ -1062,6 +1091,24 @@ impl Cluster for NativeCluster {
             .map_err(|e| refused("the limit", e))
     }
 
+    async fn set_rate(&self, who: &Identity, req: &SetRate) -> ApiResult<()> {
+        let subject = req.subject.as_ref().map(auth_subject).transpose()?;
+        self.seat(who)
+            .client
+            .alter_rate(&req.tenant, subject, req.in_bps, req.out_bps)
+            .await
+            .map_err(|e| refused("the rate", e))
+    }
+
+    async fn set_connection_limit(&self, who: &Identity, req: &SetConnectionLimit) -> ApiResult<()> {
+        let subject = req.subject.as_ref().map(auth_subject).transpose()?;
+        self.seat(who)
+            .client
+            .alter_connection_limit(subject, req.max)
+            .await
+            .map_err(|e| refused("the connection limit", e))
+    }
+
     async fn place_partition(&self, who: &Identity, req: &PlacePartition) -> ApiResult<()> {
         let nodes = req.nodes.iter().map(|n| node_id(&self.id, n)).collect::<ApiResult<Vec<u64>>>()?;
         let seat = self.seat(who);
@@ -1082,7 +1129,19 @@ impl Cluster for NativeCluster {
                 Err(_) => unreachable.push(node_name(node)),
             }
         }
-        Ok(SessionsView { sessions, unreachable, everyone: seat.sees_cluster().await? })
+        let connection_limits = seat
+            .client
+            .describe_limits(None)
+            .await
+            .ok()
+            .map(|d| {
+                d.connection_limits
+                    .into_iter()
+                    .map(|c| ConnectionLimit { subject: c.subject.map(limit_subject), max: c.max })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(SessionsView { sessions, unreachable, everyone: seat.sees_cluster().await?, connection_limits })
     }
 
     async fn read(
@@ -1161,6 +1220,8 @@ impl Cluster for NativeCluster {
         // Storage limits (ADR 0147), from the metadata leader, which counts
         // the usage; a cluster without them (before 0.2) shows none.
         let quotas = seat.client.describe_quotas(None).await.ok().map(|d| d.quotas).unwrap_or_default();
+        // Byte rates (ADR 0148), as a node applied them; none before 0.3.
+        let limits = seat.client.describe_limits(None).await.ok().map(|d| d.rates).unwrap_or_default();
         let rows = tenants
             .iter()
             .map(|t| {
@@ -1193,6 +1254,7 @@ impl Cluster for NativeCluster {
                     quota_bytes: own.and_then(|q| q.bytes),
                     quota_full: own.is_some_and(|q| q.full),
                     prefix_quotas,
+                    rates: rates_of(&limits, &t.name),
                     streams: mine.iter().filter(|r| r.kind == kind::STREAM).count() as u32,
                     queues: mine.iter().filter(|r| r.kind == kind::QUEUE).count() as u32,
                     principals: subjects.len() as u32,

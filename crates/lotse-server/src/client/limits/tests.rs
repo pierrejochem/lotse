@@ -151,6 +151,48 @@ fn describe_shows_only_what_the_principal_may_see() {
     assert_eq!(lab.error, ErrorCode::UNKNOWN_RESOURCE);
 }
 
+/// The rates of other users and groups name them: only those who may list
+/// principals (cluster admins and viewers, admins of the whole tenant) see
+/// them; anyone else sees the tenant's own rate and their own.
+#[test]
+fn describe_names_other_principals_only_to_their_admins() {
+    let (mut s, access) = world(V);
+    let group = |g: &str| Some(SubjectRef { group: true, name: g.into() });
+    let changes = [
+        alter_rate_change(&access, &s, &user("root"), &rate("shop", None, Some(1_000))).unwrap(),
+        alter_rate_change(&access, &s, &user("root"), &rate("shop", ada(), Some(10))).unwrap(),
+        alter_rate_change(&access, &s, &user("root"), &rate("shop", group("oncall"), Some(20))).unwrap(),
+        alter_rate_change(&access, &s, &user("root"), &rate("shop", group("readers"), Some(30))).unwrap(),
+        alter_rate_change(
+            &access,
+            &s,
+            &user("root"),
+            &rate("shop", Some(SubjectRef { group: false, name: "v".into() }), Some(40)),
+        )
+        .unwrap(),
+    ];
+    for (i, c) in changes.iter().enumerate() {
+        apply(&mut s, 10 + i as u64, c);
+    }
+    let names = |who: &Principal| -> Vec<Option<String>> {
+        describe_limits_answer(&access, &s, who, &DescribeLimitsRequest { tenant: Some("shop".into()) })
+            .rates
+            .iter()
+            .map(|r| r.subject.as_ref().map(|x| x.name.clone()))
+            .collect()
+    };
+    for admin in ["root", "cv", "whole"] {
+        assert_eq!(names(&user(admin)).len(), 5, "{admin} sees every rate");
+    }
+    let v = Principal::User { name: "v".into(), groups: vec!["readers".into()] };
+    assert_eq!(
+        names(&v),
+        [None, Some("v".to_string()), Some("readers".to_string())],
+        "the tenant's own, their group's and their own, not ada's or oncall's"
+    );
+    assert_eq!(names(&user("ta")), [None], "an admin of some names in the tenant does not list principals");
+}
+
 #[test]
 fn refused_before_0_3() {
     let (s, access) = world(crate::version::QUOTAS_SINCE);

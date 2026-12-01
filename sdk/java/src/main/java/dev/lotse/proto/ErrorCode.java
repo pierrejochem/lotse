@@ -89,6 +89,11 @@ public record ErrorCode(int code) {
      * quorum, or the node is not one of the cluster (ADR 0127). Not retriable as such; wait and ask again.
      */
     public static final ErrorCode TURN_UNAVAILABLE = new ErrorCode(35);
+    /**
+     * The principal holds as many connections on the node as its limit allows (ADR 0148): the sign-in is refused and
+     * the connection closes. Retriable once one of its connections closes.
+     */
+    public static final ErrorCode CONNECTION_LIMIT = new ErrorCode(36);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -99,7 +104,7 @@ public record ErrorCode(int code) {
             "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
             "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-            "QUEUE_FULL", "TURN_UNAVAILABLE");
+            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT");
 
     /** Creates a code. */
     public ErrorCode {
@@ -124,7 +129,7 @@ public record ErrorCode(int code) {
      */
     public boolean retriable() {
         return switch (code) {
-            case 1, 2, 5, 6, 11, 18, 19, 24, 25, 33 -> true;
+            case 1, 2, 5, 6, 11, 18, 19, 24, 25, 33, 36 -> true;
             default -> false;
         };
     }

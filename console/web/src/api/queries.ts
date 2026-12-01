@@ -213,6 +213,29 @@ export function useSetQuota(cluster: string) {
   });
 }
 
+/** Sets or removes a byte rate of a tenant, or of a user or group in it, on each node (ADR 0148). */
+export function useSetRate(cluster: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: S['SetRate']) => unwrap(api.POST('/api/v1/clusters/{cluster}/rates', { ...path(cluster), body })),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.tenants(cluster) });
+    },
+  });
+}
+
+/** Sets or removes how many connections a user, a group or every principal may hold open on one node (ADR 0148). */
+export function useSetConnectionLimit(cluster: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: S['SetConnectionLimit']) =>
+      unwrap(api.POST('/api/v1/clusters/{cluster}/connection-limits', { ...path(cluster), body })),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.sessions(cluster) });
+    },
+  });
+}
+
 /** Places a partition on named nodes, or releases it with none (ADR 0115). */
 export function usePlacePartition(cluster: string) {
   const qc = useQueryClient();

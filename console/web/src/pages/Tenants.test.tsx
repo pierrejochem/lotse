@@ -17,7 +17,7 @@ import { Tenants } from './Tenants';
 const GIB = 1024 ** 3;
 const ok = (data: unknown) => Promise.resolve({ data, response: { ok: true, status: 200 } });
 const tenant = (name: string, over: Record<string, unknown>) => ({
-  name, streams: 1, queues: 1, principals: 1, used_bytes: 0, quota_bytes: null, quota_full: false, prefix_quotas: [],
+  name, streams: 1, queues: 1, principals: 1, used_bytes: 0, quota_bytes: null, quota_full: false, prefix_quotas: [], rates: [],
   state: 'Healthy', tone: 'ok', ...over,
 });
 
@@ -33,6 +33,10 @@ beforeEach(() => {
           prefix_quotas: [
             { prefix: 'orders.', bytes: 10 * GIB, used_bytes: 10 * GIB, full: true, set_by_cluster_admin: true },
             { prefix: 'audit.', bytes: 20 * GIB, used_bytes: null, full: false, set_by_cluster_admin: false },
+          ],
+          rates: [
+            { subject: null, in_bps: 1_000_000, out_bps: null, set_by_cluster_admin: true },
+            { subject: { auth: 'group', name: 'ops' }, in_bps: 500_000, out_bps: 2_000_000, set_by_cluster_admin: false },
           ],
         }),
         tenant('ledger', { used_bytes: 40 * GIB, quota_bytes: 50 * GIB, quota_full: true }),
@@ -106,5 +110,53 @@ describe('Tenants storage limits', () => {
     await user.type(await screen.findByLabelText('Name prefix'), 'billing.');
     await user.type(screen.getByLabelText('Limit, GiB'), '0');
     expect((screen.getByRole('button', { name: 'Set limit' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('Tenants byte rates', () => {
+  it('shows the tenant rate and its users and groups in MB/s', async () => {
+    view();
+    const section = within(await screen.findByRole('region', { name: 'Byte rates' }));
+    expect(section.getByText('1 MB/s in, no limit out on each node for the whole tenant.')).toBeTruthy();
+    const [ops] = section.getAllByRole('listitem').map((li) => li.textContent ?? '');
+    expect(ops).toContain('ops');
+    expect(ops).toContain('group');
+    expect(ops).toContain('0.5 MB/s in, 2 MB/s out');
+  });
+
+  it('sets a tenant rate in MB/s and removes a group rate', async () => {
+    const user = userEvent.setup();
+    view();
+    const section = within(await screen.findByRole('region', { name: 'Byte rates' }));
+    await user.click(section.getByRole('button', { name: 'Change rate' }));
+    await user.type(await screen.findByLabelText('Out, MB/s'), '2.5');
+    await user.click(screen.getByRole('button', { name: 'Set rate' }));
+    expect(post).toHaveBeenLastCalledWith('/api/v1/clusters/{cluster}/rates', expect.objectContaining({
+      body: { tenant: 'payments', subject: null, in_bps: 1_000_000, out_bps: 2_500_000 },
+    }));
+
+    await user.click(section.getByRole('button', { name: 'Change' }));
+    await user.click(await screen.findByRole('button', { name: 'Remove rate' }));
+    expect(post).toHaveBeenLastCalledWith('/api/v1/clusters/{cluster}/rates', expect.objectContaining({
+      body: { tenant: 'payments', subject: { auth: 'group', name: 'ops' }, in_bps: null, out_bps: null },
+    }));
+  });
+
+  it('adds a user rate and does not set a rate of nothing', async () => {
+    const user = userEvent.setup();
+    view();
+    const section = within(await screen.findByRole('region', { name: 'Byte rates' }));
+    await user.click(section.getByRole('button', { name: 'Add user or group rate' }));
+    await user.type(await screen.findByLabelText('User name'), 'etl');
+    const set = screen.getByRole('button', { name: 'Set rate' }) as HTMLButtonElement;
+    expect(set.disabled).toBe(true);
+    await user.type(screen.getByLabelText('In, MB/s'), '0');
+    expect(set.disabled).toBe(true);
+    await user.clear(screen.getByLabelText('In, MB/s'));
+    await user.type(screen.getByLabelText('In, MB/s'), '10');
+    await user.click(set);
+    expect(post).toHaveBeenLastCalledWith('/api/v1/clusters/{cluster}/rates', expect.objectContaining({
+      body: { tenant: 'payments', subject: { auth: 'user', name: 'etl' }, in_bps: 10_000_000, out_bps: null },
+    }));
   });
 });

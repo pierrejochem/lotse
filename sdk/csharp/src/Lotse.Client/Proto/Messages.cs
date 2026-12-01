@@ -885,6 +885,54 @@ public static class Messages
     /// <param name="UsedBytes">Bytes used at the last count, every replica counted; <c>null</c> before the first count.</param>
     public sealed record QuotaEntry(string Tenant, string Prefix, ulong? Bytes, bool SetByClusterAdmin, bool Full, ulong? UsedBytes);
 
+    /// <summary>A user or an identity provider group a byte rate or connection limit names (ADR 0148).</summary>
+    /// <param name="Group">An identity provider group rather than a user.</param>
+    /// <param name="Name">The user's or group's name.</param>
+    public sealed record SubjectRef(bool Group, string Name);
+
+    internal static void PutOptSubject(Writer w, SubjectRef? s)
+    {
+        w.Bool(s is not null);
+        if (s is not null)
+        {
+            w.Bool(s.Group).String(s.Name);
+        }
+    }
+
+    internal static SubjectRef? GetOptSubject(Reader r)
+    {
+        if (!r.Bool())
+        {
+            return null;
+        }
+        bool group = r.Bool();
+        return new SubjectRef(group, r.String());
+    }
+
+    internal static void PutOptU64(Writer w, ulong? v)
+    {
+        w.Bool(v.HasValue);
+        if (v.HasValue)
+        {
+            w.U64(v.Value);
+        }
+    }
+
+    internal static ulong? GetOptU64(Reader r) => r.Bool() ? r.U64() : null;
+
+    /// <summary>One byte rate in <see cref="Response.DescribeLimits"/> (ADR 0148).</summary>
+    /// <param name="Tenant">The tenant.</param>
+    /// <param name="Subject">The user or group in it; <c>null</c> for the tenant's own rate.</param>
+    /// <param name="InBps">Bytes per second in, on each node; <c>null</c> for no limit that way.</param>
+    /// <param name="OutBps">Bytes per second out, on each node; <c>null</c> for no limit that way.</param>
+    /// <param name="SetByClusterAdmin">A cluster admin set it, so only a cluster admin changes it.</param>
+    public sealed record RateEntry(string Tenant, SubjectRef? Subject, ulong? InBps, ulong? OutBps, bool SetByClusterAdmin);
+
+    /// <summary>One open-connection limit in <see cref="Response.DescribeLimits"/> (ADR 0148).</summary>
+    /// <param name="Subject">The user or group; <c>null</c> for the default of every principal.</param>
+    /// <param name="Max">Connections it may hold open on one node.</param>
+    public sealed record ConnectionLimitEntry(SubjectRef? Subject, uint Max);
+
     /// <summary>One client certificate in the cluster's inventory.</summary>
     /// <param name="Issuer">SHA-256 of the issuer's DER name and authority key identifier (ADR 0096) (32 bytes).</param>
     /// <param name="Serial">The serial number, big-endian.</param>

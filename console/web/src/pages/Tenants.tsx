@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useTenants } from '../api/queries';
-import { QuotaButton } from '../components/Actions';
+import { mbps, QuotaButton, RateButton, subjectText } from '../components/Actions';
 import { Banner, Bar, Chip, Failed, Loading, TableWrap } from '../components/ui';
 import { bytes, count } from '../format';
 
@@ -90,6 +90,7 @@ export function Tenants() {
             <h2 id="tenant-title" className="mono" style={{ fontSize: 20, lineHeight: '28px', marginTop: 2 }}>{current}</h2>
           </div>
           <TenantLimits cluster={cluster} tenant={v.tenants.find((t) => t.name === current)} />
+          <TenantRates cluster={cluster} tenant={v.tenants.find((t) => t.name === current)} />
           <h3 className="h3">Role bindings</h3>
           {bindings?.length === 0 ? (
             <p className="muted" style={{ margin: 0 }}>No role bindings in this tenant.</p>
@@ -154,6 +155,45 @@ function TenantLimits({ cluster, tenant }: { cluster: string; tenant: TenantRow 
       <div>
         <QuotaButton cluster={cluster} tenant={tenant.name} bytes={null} label="Add prefix limit" />
       </div>
+    </section>
+  );
+}
+
+/** A tenant's byte rates on each node (ADR 0148): its own and its users' and groups'. */
+function TenantRates({ cluster, tenant }: { cluster: string; tenant: TenantRow | undefined }) {
+  if (!tenant) return null;
+  const own = tenant.rates.find((r) => !r.subject);
+  const others = tenant.rates.filter((r) => r.subject);
+  return (
+    <section className="stack" aria-labelledby="rates-title" style={{ '--gap': '10px' } as React.CSSProperties}>
+      <div className="between">
+        <h3 id="rates-title" className="h3">Byte rates</h3>
+        <RateButton cluster={cluster} tenant={tenant.name} subject={null} inBps={own?.in_bps ?? null} outBps={own?.out_bps ?? null} label={own ? 'Change rate' : 'Set rate'} />
+      </div>
+      <p className="small muted" style={{ margin: 0 }}>
+        {own ? `${mbps(own.in_bps)} in, ${mbps(own.out_bps)} out on each node for the whole tenant.` : 'No rate for the whole tenant.'}
+      </p>
+      {others.length > 0 && (
+        <ul style={{ margin: 0, padding: 0, listStyle: 'none' }}>
+          {others.map((r) => r.subject && (
+            <li key={subjectText(r.subject)} className="between" style={{ padding: '10px 0', borderTop: '1px solid var(--line)', gap: 12 }}>
+              <div style={{ minWidth: 0 }}>
+                <span className="mono">{r.subject.name}</span> <span className="tag" style={{ padding: '0 6px', fontSize: 12 }}>{r.subject.auth}</span>
+                <div className="small muted">
+                  {mbps(r.in_bps)} in, {mbps(r.out_bps)} out{r.set_by_cluster_admin ? ', set by a cluster admin' : ''}
+                </div>
+              </div>
+              <RateButton cluster={cluster} tenant={tenant.name} subject={r.subject} inBps={r.in_bps ?? null} outBps={r.out_bps ?? null} label="Change" />
+            </li>
+          ))}
+        </ul>
+      )}
+      <div>
+        <RateButton cluster={cluster} tenant={tenant.name} inBps={null} outBps={null} label="Add user or group rate" />
+      </div>
+      <p className="small muted" style={{ margin: 0 }}>
+        Clients over a rate are slowed, not refused. A user's own rate wins over their groups'; of several groups, the most generous counts.
+      </p>
     </section>
   );
 }

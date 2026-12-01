@@ -133,6 +133,8 @@ public final class LotseClient implements AutoCloseable {
     private final Map<PartitionKey, Long> zoneReplica = new HashMap<>();
     /** The metadata and coordinator groups' indexes the answers named, which a zone read asks a node to have applied. */
     private final Zone.Indexes indexes = new Zone.Indexes();
+    /** How long requests waited for {@code throttle_ms}, ms (ADR 0148). */
+    private final java.util.concurrent.atomic.AtomicLong throttled = new java.util.concurrent.atomic.AtomicLong();
     private final Map<Long, String> names = new HashMap<>();
     /** Exchanges by name, and when metadata said so ({@link System#nanoTime}). Guarded by {@link #state}. */
     private final Map<String, Exchange> exchanges = new HashMap<>();
@@ -157,7 +159,7 @@ public final class LotseClient implements AutoCloseable {
     /** Creates a client. It connects on first use. */
     public LotseClient(ClientConfig config) {
         this.cfg = config;
-        this.pool = new ConnectionPool(config.connectionOptions(indexes::raise));
+        this.pool = new ConnectionPool(config.connectionOptions(indexes::raise, throttled::addAndGet));
         this.executor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "lotse-client");
             t.setDaemon(true);
@@ -1865,6 +1867,49 @@ public final class LotseClient implements AutoCloseable {
     }
 
     /**
+     * Sets a byte rate on each node (ADR 0148), in and out in bytes per second, {@code null} for no limit that way;
+     * both {@code null} removes it. With no {@code subject} it is the tenant's own, which needs the cluster-admin
+     * role; with one, a user's or identity provider group's traffic in the tenant (each member of a group on their
+     * own), which an admin of the whole tenant may set too, unless a cluster admin set it.
+     */
+    public void alterRate(String tenant, Messages.SubjectRef subject, Long inBps, Long outBps) {
+        checkOpen();
+        adminChange(new Request.AlterRate(tenant, subject, inBps, outBps));
+    }
+
+    /**
+     * Sets or removes ({@code null}) how many connections a user, each member of an identity provider group, or
+     * with no {@code subject} every principal by default, may hold open on one node (ADR 0148). Needs the
+     * cluster-admin role.
+     */
+    public void alterConnectionLimit(Messages.SubjectRef subject, Long max) {
+        checkOpen();
+        adminChange(new Request.AlterConnectionLimit(subject, max));
+    }
+
+    /**
+     * The rates of {@code tenant}, or of every tenant the caller may see with {@code null}, and the connection
+     * limits that concern the caller (every one for a cluster admin or viewer), as a node applied them (ADR 0148).
+     */
+    public Response.DescribeLimits describeLimits(String tenant) {
+        checkOpen();
+        Request req = new Request.DescribeLimits(tenant);
+        return retrying(() -> {
+            Response r = callAdmin(req);
+            if (!(r instanceof Response.DescribeLimits d)) {
+                throw Attempt.retry("unexpected response " + r);
+            }
+            adminAnswer(d.error(), d.leaderHint(), null);
+            return d;
+        });
+    }
+
+    /** How long this client's requests have waited because nodes asked it to slow down ({@code throttle_ms}), ms. */
+    public long throttledMsTotal() {
+        return throttled.get();
+    }
+
+    /**
      * The storage limits and usage of {@code tenant}, or of every tenant the caller may see with {@code null}
      * (ADR 0147), from the metadata leader, which counts the usage.
      */
@@ -2329,6 +2374,10 @@ public final class LotseClient implements AutoCloseable {
         } catch (InsecureTransportException e) {
             throw e;
         } catch (AuthenticationException e) {
+            // Over the principal's connection limit (ADR 0148): tried again like a request that was not sent.
+            if (ErrorCode.CONNECTION_LIMIT.equals(e.code())) {
+                throw CallFailure.notSent(e.getMessage());
+            }
             CallFailure f = CallFailure.denied(e.getMessage());
             noteFatal(f);
             throw f;
