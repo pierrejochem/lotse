@@ -1396,3 +1396,19 @@ fn attributed_records_round_trip_and_apply_their_change() {
     s.cluster_version = Some(crate::version::THROTTLING_SINCE);
     assert_eq!(MetadataState::decode(&s.encode()).unwrap().audit_copied(), 0, "not written before 0.4");
 }
+
+#[test]
+fn the_audit_lag_leaves_out_the_record_of_the_copy() {
+    // Idle, the pump's own AuditCopied record is all that follows the copy:
+    // the audit log waits for nothing.
+    let mut s = MetadataState { cluster_version: Some(crate::version::AUDIT_SINCE), ..MetadataState::default() };
+    s.apply(1, &payload(&Change::CreateTenant { name: "shop".into(), incarnated: true })).unwrap();
+    assert_eq!(s.audit_lag(1), 1);
+    s.apply(2, &payload(&Change::AuditCopied { index: 1 })).unwrap();
+    assert_eq!(s.audit_lag(2), 0, "only the record of the copy follows it");
+    s.apply(3, &payload(&Change::CreateTenant { name: "lab".into(), incarnated: true })).unwrap();
+    assert_eq!(s.audit_lag(3), 1);
+    let back = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(back.audit_lag(3), 1, "the copy's own record is known after a snapshot too");
+    assert_eq!(MetadataState::decode(&s.encode()).unwrap().audit_lag(2), 0);
+}

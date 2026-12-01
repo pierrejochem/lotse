@@ -435,7 +435,7 @@ impl Clients {
         let audit_pump_lag = view.admin.metadata.and_then(|g| groups.get(&g)).and_then(|replica| {
             let leads = replica.raft_ref().role() == lotse_raft::Role::Leader;
             let on = view.admin.audit.is_some() && replica.metadata().writes(crate::version::AUDIT_SINCE);
-            (leads && on).then(|| replica.applied().saturating_sub(replica.metadata().audit_copied()))
+            (leads && on).then(|| replica.metadata().audit_lag(replica.applied()))
         });
         crate::ops::Observation {
             audit_events,

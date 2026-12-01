@@ -591,8 +591,32 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
 
 /// A request's name for the audit log: its variant, `CreateTenant`.
 fn request_name(request: &Request) -> String {
-    let debug = format!("{request:?}");
-    debug.split(['(', ' ', '{']).next().unwrap_or_default().to_string()
+    debug_head(request)
+}
+
+/// What `value`'s derived `Debug` writes before its first field: a
+/// variant's name. Formatting stops there, so a denied request of many
+/// MiB is not formatted whole on the node loop just to be named.
+fn debug_head(value: &dyn std::fmt::Debug) -> String {
+    struct Head(String);
+    impl std::fmt::Write for Head {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            match s.find(['(', ' ', '{']) {
+                Some(at) => {
+                    self.0.push_str(&s[..at]);
+                    Err(std::fmt::Error)
+                }
+                None => {
+                    self.0.push_str(s);
+                    Ok(())
+                }
+            }
+        }
+    }
+    let mut head = Head(String::new());
+    // The error is the writer stopping at the first field.
+    let _ = std::fmt::write(&mut head, format_args!("{value:?}"));
+    head.0
 }
 
 /// The name a request concerns and its tenant, where it names one, for

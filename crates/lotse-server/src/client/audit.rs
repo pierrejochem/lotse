@@ -32,6 +32,8 @@ pub(crate) struct AuditLeader {
     copy: Option<(u64, AuditState)>,
     /// Batches proposed and not yet answered.
     writes: Vec<AuditWrite>,
+    /// Nodes warned about in this term, for numbers from an earlier start.
+    warned: std::collections::BTreeSet<lotse_raft::NodeId>,
 }
 
 struct AuditWrite {
@@ -101,8 +103,20 @@ impl super::Clients {
                 return outbox.push(id, &answer(ErrorCode::NOT_LEADER, Some("the audit leader is catching up"), None));
             }
             self.audit.copy = Some((term, replica.audit().cloned().unwrap_or_default()));
+            self.audit.warned.clear();
         }
         let (_, copy) = self.audit.copy.as_mut().expect("taken above");
+        if let Some(e) = events.iter().find(|e| copy.numbered_from_an_earlier_start(e)) {
+            // Each node once per term: enough to be seen, not a flood.
+            if self.audit.warned.insert(e.node) {
+                tracing::warn!(
+                    target: "lotse::audit",
+                    node = e.node,
+                    "node {} numbers its audit events from an earlier start than the audit log holds: its clock went back, and its events are dropped as had until the clock catches up",
+                    e.node
+                );
+            }
+        }
         let before = copy.clone();
         let batches = chain(copy, events);
         if batches.is_empty() {

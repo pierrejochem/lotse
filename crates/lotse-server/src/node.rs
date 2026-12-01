@@ -1226,7 +1226,7 @@ fn audit_events<R: Runtime>(
                 return;
             }
             if s.next_seq == 0 {
-                s.next_seq = now_ms << 20;
+                s.next_seq = now_ms << crate::audit::NODE_SEQ_SHIFT;
             }
             for e in &mut fresh {
                 e.node_seq = Some(s.next_seq);
