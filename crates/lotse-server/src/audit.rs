@@ -18,6 +18,9 @@ pub(crate) mod pump;
 #[cfg(test)]
 mod tests;
 
+/// The audit log's name: no stream, queue or exchange may take it.
+pub(crate) const NAME: &str = "__audit";
+
 /// The version of an event's canonical encoding.
 const VERSION: u8 = 1;
 

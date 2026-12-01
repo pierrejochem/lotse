@@ -550,6 +550,11 @@ impl Clients {
             outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some("a name is needed"), None));
             return None;
         }
+        if name == crate::audit::NAME {
+            let why = format!("{} is the audit log's name (ADR 0149)", crate::audit::NAME);
+            outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
+            return None;
+        }
         if let Some(r) = replication
             && (r == 0 || usize::from(r) > view.admin.nodes.len())
         {

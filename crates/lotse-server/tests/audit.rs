@@ -513,3 +513,29 @@ fn events_wait_while_the_audit_group_is_down() {
         });
     });
 }
+
+/// Nobody writes to the audit log through the API: its name cannot be
+/// taken by a stream, queue or exchange, and the cluster's metadata does
+/// not list it, so no request finds an id to write to.
+#[test]
+fn the_audit_log_refuses_every_write() {
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let c = client(&rt, "c");
+            c.create_tenant("default").await.ok();
+            let refused = |r: Result<u64, ClientError>| {
+                matches!(r, Err(ClientError::Broker { code: ErrorCode::INVALID_REQUEST, .. }))
+            };
+            assert!(refused(c.create_stream("__audit", 1, 1).await), "a stream named __audit");
+            assert!(refused(c.create_queue("__audit", 1, None).await), "a queue named __audit");
+            assert!(
+                refused(c.declare_exchange("__audit", lotse_route::ExchangeKind::Fanout).await),
+                "an exchange named __audit"
+            );
+            let m = c.metadata(&[]).await.expect("metadata");
+            assert!(!m.resources.iter().any(|r| r.name == "__audit"), "not listed");
+            stop(nodes).await;
+        });
+    });
+}
