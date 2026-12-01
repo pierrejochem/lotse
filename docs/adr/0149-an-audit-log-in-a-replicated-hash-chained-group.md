@@ -53,7 +53,7 @@ Only the audit leader assigns `prev_hash`. It keeps a copy of the chain per term
 
 ### Logs and metrics
 
-Every event a node records is logged at once as one JSON line at `info` on target `lotse::audit`, changes by the metadata leader once the audit leader took them. `/metrics` has `lotse_audit_events_total{kind}`, `lotse_audit_dropped_total` and, on the metadata leader, `lotse_audit_pump_lag` (applied metadata index minus copied index). Nodes open no connections to a SIEM: a forwarder reads the JSON lines or `DescribeAudit`.
+Every event a node records is logged at once as one JSON line at `info` on target `lotse::audit`, changes by the metadata leader once the audit leader took them. `/metrics` has `lotse_audit_events_total{kind}`, `lotse_audit_dropped_total` and, on the metadata leader, `lotse_audit_pump_lag` (metadata records applied and not yet copied, the record of the copy itself left out, so an idle cluster reads 0). Nodes open no connections to a SIEM: a forwarder reads the JSON lines or `DescribeAudit`.
 
 ### Not recorded in this cut
 

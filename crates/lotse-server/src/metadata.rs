@@ -646,6 +646,9 @@ pub(crate) struct MetadataState {
     pub(crate) connection_limits: BTreeMap<Option<Subject>, u32>,
     /// Every change up to this index is in the audit log (ADR 0149).
     pub(crate) audit_copied: u64,
+    /// The index of the `AuditCopied` record that said so: itself nothing
+    /// the audit log waits for.
+    pub(crate) audit_copied_at: u64,
     /// Groups an operator placed (ADR 0115): rebalancing and the
     /// replication factor leave them alone; a drain still moves them.
     pub(crate) placed: BTreeSet<GroupId>,
@@ -703,15 +706,21 @@ pub(crate) struct Turn {
 const VERSION: u8 = 4;
 
 impl MetadataState {
-    /// Whether a format introduced by cluster version `since` may be
-    /// written (ADR 0127): only once the cluster version in force is at
-    /// least that, so it is not before every node has reported.
     /// The last metadata index the audit log holds (ADR 0149).
     pub(crate) fn audit_copied(&self) -> u64 {
         self.audit_copied
     }
 
-    /// Whether a format of cluster version `since` may be written now.
+    /// Records applied up to `applied` that the audit log still waits for:
+    /// those after the copied index, but for the record of the copy itself.
+    pub(crate) fn audit_lag(&self, applied: u64) -> u64 {
+        let own = u64::from(self.audit_copied_at > self.audit_copied && self.audit_copied_at <= applied);
+        applied.saturating_sub(self.audit_copied).saturating_sub(own)
+    }
+
+    /// Whether a format introduced by cluster version `since` may be
+    /// written (ADR 0127): only once the cluster version in force is at
+    /// least that, so it is not before every node has reported.
     pub(crate) fn writes(&self, since: u32) -> bool {
         self.cluster_version.is_some_and(|v| v >= since)
     }
@@ -899,8 +908,11 @@ impl MetadataState {
         let id = resource_id(index);
         match change {
             Change::Attributed { .. } => return Err("an attributed metadata change inside another".into()),
-            Change::AuditCopied { index } => {
-                self.audit_copied = self.audit_copied.max(index);
+            Change::AuditCopied { index: copied } => {
+                if copied >= self.audit_copied {
+                    self.audit_copied = copied;
+                    self.audit_copied_at = index;
+                }
             }
             Change::CreateStream { name, tenant, partitions, settings } => {
                 if self.id_of(&name).is_none() && self.tenant_open(&tenant) {
@@ -1720,6 +1732,7 @@ impl MetadataState {
         }
         if sections >= 23 {
             b.put_u64_le(self.audit_copied);
+            b.put_u64_le(self.audit_copied_at);
         }
         b.freeze()
     }
@@ -2020,8 +2033,9 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
-            need(b, 8)?;
+            need(b, 16)?;
             s.audit_copied = b.get_u64_le();
+            s.audit_copied_at = b.get_u64_le();
         }
         if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());

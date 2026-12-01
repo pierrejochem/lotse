@@ -276,3 +276,17 @@ fn a_recorded_event_keeps_at_most_a_kibibyte_of_each_field() {
     let e = &s.take(0)[0];
     assert!(e.actor.principal.len() <= 1024 && e.peer.len() <= 1024, "{} {}", e.actor.principal.len(), e.peer.len());
 }
+
+#[test]
+fn numbers_numbered_from_an_earlier_start_are_told_apart_from_a_retry() {
+    let start = |ms: u64, n: u64| (ms << NODE_SEQ_SHIFT) + n;
+    let mut s = AuditState::default();
+    s.note(&Chained { event: node_event(2, start(1_000, 5)), prev_hash: [0; 32] });
+    // A retry of the same process: held already, nothing to say.
+    assert!(!s.numbered_from_an_earlier_start(&node_event(2, start(1_000, 3))));
+    // A process that started at an earlier millisecond: its clock went back.
+    assert!(s.numbered_from_an_earlier_start(&node_event(2, start(999, 9))));
+    // Another node, or a change, says nothing about node 2.
+    assert!(!s.numbered_from_an_earlier_start(&node_event(3, start(1, 1))));
+    assert!(!s.numbered_from_an_earlier_start(&change_event(4)));
+}
