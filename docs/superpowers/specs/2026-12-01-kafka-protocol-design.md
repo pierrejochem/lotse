@@ -19,7 +19,7 @@ Each is a project of its own, with its own design, plan and pull requests, in th
 5. MQTT 3.1.1 and 5.
 6. STOMP.
 7. The RabbitMQ Streams protocol.
-8. Kafka migration: a Lotse cluster follows a running Kafka cluster live (topics, offsets, consumer groups, ACLs) and takes over without clients noticing.
+8. Kafka migration: a Lotse cluster follows a running Kafka cluster live (topics, consumer groups, ACLs) as MirrorMaker 2 does, translating committed offsets; clients reconnect to Lotse at cutover (decided). So this project needs no offset mapping layer: Lotse's own offsets, topic ids and Raft terms are what Kafka clients see.
 9. RabbitMQ migration (proposed by Claude, not yet confirmed): import definitions and move messages across.
 
 ## Goals
@@ -117,8 +117,7 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 
 ## Open for the maintainer
 
-1. Migration (project 8): whether clients must notice nothing, so that Lotse keeps Kafka's offsets, topic ids and leader epochs exactly (an offset mapping layer, stored topic ids and an epoch offset in this project's formats from the start), or migrate as MirrorMaker 2 does, translating committed offsets, with clients reconnecting at cutover.
-2. Releases: whether Kafka support ships step by step over several releases, the listener marked a preview until consumer groups and transactions are in, or all at once.
+1. Releases: whether Kafka support ships step by step over several releases, the listener marked a preview until consumer groups and transactions are in, or all at once.
 
 ## Left to the builder
 
