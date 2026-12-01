@@ -115,9 +115,10 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 
 - gzip and snappy join zstd and lz4 as stored codecs (from cluster version 0.5). The native SDKs read them; where an SDK takes codecs as optional dependencies (ADR 0061, 0084, 0085), these two are optional too.
 
-## Open for the maintainer
+### Release
 
-1. Releases: whether Kafka support ships step by step over several releases, the listener marked a preview until consumer groups and transactions are in, or all at once.
+- Kafka support ships all at once, in one release (decided): produce and fetch, topics, classic and KIP-848 groups, share groups, transactions, admin, ACLs, quotas, SCRAM-SHA-256 and tokens together, with the client suites green.
+- The work still lands on `main` in several pull requests. Until the last one, the node refuses a cluster file with a Kafka listener and the guide does not mention it, so no release in between offers half of it (Claude's call).
 
 ## Left to the builder
 
@@ -127,6 +128,6 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 - `DeleteRecords`: Lotse trims whole segments; a logical log start per partition is likely needed.
 - How listener settings live in the cluster file and, if tenants come and go at runtime, in the metadata state.
 - Which requests the newest release has that Lotse answers trivially (`GetTelemetrySubscriptions`, for example), and how.
-- The split into pull requests. Claude's proposal: wire foundation, metadata, produce and fetch, topics; then groups (classic, then KIP-848); then transactions; then admin, ACLs, quotas, SCRAM-SHA-256, tokens; then share groups.
+- The split into pull requests (all within the one release). Claude's proposal: wire foundation, metadata, produce and fetch, topics; then groups (classic, then KIP-848); then transactions; then admin, ACLs, quotas, SCRAM-SHA-256, tokens; then share groups.
 - The CI suites: which client test suites run against Lotse and how (librdkafka's test suite and franz-go's integration tests accept an external broker; a Kafka Streams and a Kafka Connect run; `kafka-*.sh` smoke tests), and a simulation that drives the Kafka protocol under faults with an oracle for idempotence, transactions and committed offsets.
 - MCP tools for ACLs, the console's ACL view and the guide page for Kafka clients.
