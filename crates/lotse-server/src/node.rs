@@ -1307,16 +1307,16 @@ async fn audit_pump<R: Runtime, S: StateMachine>(
     let client = client.clone();
     let stop = shared.stop.clone();
     let events: Vec<bytes::Bytes> = scan.events.iter().map(crate::audit::encode_event).collect();
+    let copied = scan.events;
     let last = scan.last;
     let sink = sink.clone();
     jobs.spawn(rt, async move {
-        let n = events.len() as u64;
         let sent = matches!(race(client.append_audit(events), &[&stop]).await, Some(Ok(())));
         let mut p = slot.lock().expect("pump lock");
         p.in_flight = false;
         if sent {
             p.done_through = Some(last);
-            sink.count(crate::audit::Kind::Change, n);
+            sink.copied(&copied);
         }
     });
     Ok(())

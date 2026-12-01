@@ -261,6 +261,49 @@ fn the_pump_copies_each_change_once_across_a_failover() {
     });
 }
 
+/// A copied change is a JSON line on `lotse::audit` too, as every event a
+/// node records is, so a log shipper sees changes without reading the API.
+#[test]
+fn copied_changes_are_logged_as_json_lines() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("lotse::audit=info")
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        Sim::new(7).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let c = client(&rt, "c");
+            at_0_4(&rt, &c).await;
+            c.create_tenant("logged").await.expect("created");
+            audit_with(&rt, &c, &["logged".to_string()]).await;
+            stop(nodes).await;
+        });
+    });
+    let out = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let change = out.lines().filter_map(|l| l.find('{').map(|i| &l[i..])).find_map(|j| {
+        let v: serde_json::Value = serde_json::from_str(j).ok()?;
+        (v["kind"] == "change" && v["action"] == "create_tenant" && v["resource"] == "logged").then_some(v)
+    });
+    let change = change.unwrap_or_else(|| panic!("no JSON line for the copied change in:\n{out}"));
+    assert_eq!(change["principal"], "anonymous");
+    assert!(change["meta_index"].as_u64().is_some(), "{change}");
+}
+
 /// Below cluster version 0.4 nothing is attributed or copied; once it is
 /// raised, the next change is.
 #[test]

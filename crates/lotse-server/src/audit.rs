@@ -586,6 +586,16 @@ impl Sink {
         self.0.counts[usize::from(kind.code())].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Changes the metadata leader copied and the audit leader took: each
+    /// a JSON line, as every event a node records is, and counted. After a
+    /// failover a line may come twice; `meta_index` tells them apart.
+    pub(crate) fn copied(&self, events: &[Event]) {
+        for e in events {
+            tracing::info!(target: "lotse::audit", "{}", json_line(e));
+        }
+        self.count(Kind::Change, events.len() as u64);
+    }
+
     /// Events recorded by kind, and those dropped, for `/metrics`.
     pub(crate) fn counted(&self) -> (Vec<(&'static str, u64)>, u64) {
         let by_kind = Kind::ALL
