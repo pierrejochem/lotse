@@ -3895,7 +3895,14 @@ pub struct ForwardRequest {
     /// The admin write: a whole native request frame, without the length
     /// prefix.
     pub request: Bytes,
+    /// Tag 0: the Kafka topic the write concerns, which the metadata leader
+    /// resolves to the resource the write names, in the broker's own
+    /// encoding (ADR 0150). Absent for a write that names its resource.
+    pub kafka_topic: Option<Bytes>,
 }
+
+/// [`ForwardRequest`]'s tag of the Kafka topic.
+const TAG_KAFKA_TOPIC: u64 = 0;
 
 impl ForwardRequest {
     pub(crate) fn put(&self, w: &mut Writer) {
@@ -3904,7 +3911,10 @@ impl ForwardRequest {
         w.array(&self.idp_groups, |w, g| w.string(g));
         w.string(&self.peer);
         w.bytes(&self.request);
-        w.no_tags();
+        match &self.kafka_topic {
+            Some(topic) => w.tags(&[(TAG_KAFKA_TOPIC, topic.clone())]),
+            None => w.no_tags(),
+        }
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let principal = r.string()?;
@@ -3912,8 +3922,13 @@ impl ForwardRequest {
         let idp_groups = r.array(2, |r| r.string())?;
         let peer = r.string()?;
         let request = r.bytes()?;
-        r.tags()?;
-        Ok(ForwardRequest { principal, mechanism, idp_groups, peer, request })
+        let mut kafka_topic = None;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_KAFKA_TOPIC {
+                kafka_topic = Some(value);
+            }
+        }
+        Ok(ForwardRequest { principal, mechanism, idp_groups, peer, request, kafka_topic })
     }
 }
 

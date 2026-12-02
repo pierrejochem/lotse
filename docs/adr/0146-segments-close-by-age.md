@@ -20,6 +20,7 @@ So a log that stopped growing kept its active segment for good. A stream whose p
   - the default is an hour (`DEFAULT_SEGMENT_MS`), set for a node with `[cluster] segment_ms`, at least 60,000 ms;
   - a runtime stream or queue sets its own with `segment.ms`, at least 60,000 ms. It is changed on its own through `AlterConfigs`, like `replication.factor`, and reset there too. `DescribeConfigs` shows it, with the node's default where unset;
   - it is not taken at creation. A create and a second record could leave a created resource without its age after a leader change, so `CreateStream` and `CreateQueue` refuse it with a message.
+  - Amended by [ADR 0150](0150-kafka-clients-speak-to-lotse-through-listeners-in-the-node.md): from cluster version 0.5 a stream's create takes it, and a change takes it together with the stream's other settings, each in one record, so the reason above no longer holds there.
 - `segment.ms` is a record of its own in the metadata group (`SetSegmentMs`, change tag 37; snapshot section 20). It goes with its resource. It is written only while the cluster version is at least 0.2 ([ADR 0127](0127-rolling-upgrades-with-a-cluster-version-and-restart-turns.md)); before that, `AlterConfigs` refuses it with `UNSUPPORTED_VERSION`.
 - The metadata and coordinator groups keep closing by size only. Their logs are cut at snapshots of their state.
 

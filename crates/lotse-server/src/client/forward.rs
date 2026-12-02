@@ -19,6 +19,7 @@ use lotse_proto::{ErrorCode, ForwardRequest, ForwardResponse, FrameTags, GroupIn
 use lotse_raft::{NodeId, Role};
 use lotse_rt::Runtime;
 
+use super::kafka::topics::{Resolved, TopicRef, resolve};
 use super::{ClientRequest, Clients, ClusterView, Dialect, Outbox};
 use crate::auth::Principal;
 use crate::replica::{Error, Replica, StateMachine};
@@ -160,6 +161,7 @@ impl Clients {
     pub(super) async fn forward<R: Runtime, S: StateMachine>(
         &mut self,
         request: Request,
+        topic: Option<TopicRef>,
         principal: &Principal,
         mechanism: u8,
         peer: &str,
@@ -176,6 +178,20 @@ impl Clients {
             return Ok(());
         };
         if meta.raft_ref().role() == Role::Leader {
+            // A Kafka topic resolved here, from the leader's own state.
+            let request = match topic {
+                None => request,
+                Some(topic) => match resolve(&topic, request, view, Some(meta.metadata()), principal) {
+                    Resolved::Write(request) => request,
+                    Resolved::Answer(response, denied) => {
+                        if let Some(denied) = denied {
+                            self.record_denied(principal, mechanism, view, peer, &denied);
+                        }
+                        then(response);
+                        return Ok(());
+                    }
+                },
+            };
             let outbox = relaying(peer, move |_, response, _| then(response.clone()));
             let req = native(outbox, 0, request, principal.clone(), mechanism);
             return self.handle_one(req, view, groups).await;
@@ -211,6 +227,7 @@ impl Clients {
             idp_groups,
             peer: peer.to_string(),
             request: lotse_proto::encode_request(1, &request),
+            kafka_topic: topic.map(|t| t.encode()),
         };
         self.forwards.pending.insert(key, Pending { then, creating });
         self.forwards.jobs.push(AdminForwardJob { key, leader, api_key, request });
@@ -317,6 +334,30 @@ impl Clients {
             let frame = lotse_proto::encode_response_tagged(inner_id, &tags, response);
             outbox.push(id, &Response::Forward(ForwardResponse { response: frame }));
         });
+        // A Kafka topic the write concerns, resolved from this leader's state
+        // as the principal sees it (ADR 0150).
+        let inner = match req.kafka_topic.as_deref().map(TopicRef::decode) {
+            None => inner,
+            Some(Err(why)) => {
+                let why = format!("the forwarded Kafka topic does not decode: {why}");
+                answer
+                    .push(header.correlation_id, &Response::Refused { code: ErrorCode::INVALID_REQUEST, message: why });
+                return Ok(());
+            }
+            Some(Ok(topic)) => {
+                let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+                match resolve(&topic, inner, view, state, &principal) {
+                    Resolved::Write(inner) => inner,
+                    Resolved::Answer(response, denied) => {
+                        if let Some(denied) = denied {
+                            self.record_denied(&principal, req.mechanism, view, &req.peer, &denied);
+                        }
+                        answer.push(header.correlation_id, &response);
+                        return Ok(());
+                    }
+                }
+            }
+        };
         let inner = native(answer, header.correlation_id, inner, principal, req.mechanism);
         Box::pin(self.handle_one(inner, view, groups)).await
     }

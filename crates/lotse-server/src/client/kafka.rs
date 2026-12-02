@@ -143,7 +143,7 @@ pub(crate) fn kafka_name_ok(name: &str) -> bool {
 
 /// The name of the stream of `tenant` whose topic id is `id`, if Kafka can
 /// spell it: a topic asked for by id.
-fn stream_by_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -> Option<String> {
+pub(super) fn stream_by_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -> Option<String> {
     view.streams
         .iter()
         .find(|s| {
@@ -445,7 +445,7 @@ impl Clients {
         // other node, as the principal (ADR 0152). The pending-create guard
         // ([`Clients::creating_in`]) holds until the answer comes back.
         for request in plan.side {
-            self.forward(request, &principal, mechanism, &outbox.peer, Box::new(|_| {}), view, groups).await?;
+            self.forward(request, None, &principal, mechanism, &outbox.peer, Box::new(|_| {}), view, groups).await?;
         }
         match plan.then {
             Then::Native(native_request) => {
@@ -468,7 +468,7 @@ impl Clients {
                     (0..requests.len()).map(|_| None).collect::<Vec<Option<Response>>>(),
                     Some(answer),
                 )));
-                for (i, request) in requests.into_iter().enumerate() {
+                for (i, (request, topic)) in requests.into_iter().enumerate() {
                     let gathered = gathered.clone();
                     let into = outbox.clone();
                     let then: super::forward::Then = Box::new(move |response| {
@@ -482,7 +482,7 @@ impl Clients {
                             into.kafka_fulfil(id, answer(&responses));
                         }
                     });
-                    self.forward(request, &principal, mechanism, &outbox.peer, then, view, groups).await?;
+                    self.forward(request, topic, &principal, mechanism, &outbox.peer, then, view, groups).await?;
                 }
                 Ok(())
             }
@@ -962,7 +962,7 @@ mod offsets;
 mod produce;
 mod producer_id;
 pub(crate) mod sessions;
-mod topics;
+pub(super) mod topics;
 
 /// A node's fetch sessions, shared by the main loop, which takes a fetch's
 /// session fields, and the answers, which judge what has news.

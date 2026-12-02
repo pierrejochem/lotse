@@ -4630,3 +4630,119 @@ fn a_request_is_named_without_formatting_what_it_carries() {
     let req = Request::DescribeTenants(lotse_proto::DescribeTenantsRequest);
     assert_eq!(super::request_name(&req), "DescribeTenants");
 }
+
+/// A topic's create, with its settings, segment age and stored Kafka configs, is one metadata record, and so is a
+/// change of all three (ADR 0150): a create whose answer is lost or refused never leaves a stream without what it
+/// was created with. Below cluster version 0.5 the stored configs are refused and nothing is written.
+#[test]
+fn a_topic_s_create_and_alter_are_one_record_each() {
+    for version in [crate::version::AUDIT_SINCE, crate::version::KAFKA_SINCE] {
+        Sim::new(9).run(|rt| async move {
+            let cfg = Config::new(1, vec![1]);
+            let r = Replica::open(rt.clone(), "m", cfg, Nothing, LogConfig::default()).await.unwrap();
+            let mut groups: Groups = BTreeMap::from([(G, r)]);
+            for _ in 0..40 {
+                let replica = groups.get_mut(&G).unwrap();
+                replica.raft().tick();
+                replica.process().await.unwrap();
+            }
+            {
+                let replica = groups.get_mut(&G).unwrap();
+                replica
+                    .propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version }))
+                    .unwrap();
+                for _ in 0..3 {
+                    replica.process().await.unwrap();
+                }
+            }
+            let addrs = BTreeMap::new();
+            let voters = BTreeMap::new();
+            let mut clients = Clients::default();
+            // One request: its answer, and how many records it proposed.
+            let ask = async |clients: &mut Clients, groups: &mut Groups, request: Request| {
+                let view = ClusterView {
+                    streams: &[],
+                    queues: &[],
+                    exchanges: &[],
+                    deleted: &NOTHING_DELETED,
+                    group_session: Duration::from_secs(1),
+                    group_heartbeat: Duration::from_millis(100),
+                    admin: AdminView {
+                        metadata: Some(G),
+                        nodes: &[1],
+                        configured_groups: 1,
+                        voters: &voters,
+                        ..AdminView::default()
+                    },
+                    client_addrs: &addrs,
+                    zones: &NO_ZONES,
+                    coordinator: None,
+                    node: NodeView::default(),
+                    now: rt.now(),
+                    unix_ms: 0,
+                    access: &OPEN,
+                    lagging: &NOT_LAGGING,
+                    current_voters: &NO_CURRENT,
+                    metadata_behind: false,
+                };
+                let before = groups[&G].raft_ref().last_index();
+                let (outbox, key) = (Arc::new(Outbox::default()), request.api_key());
+                let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
+                let req = ClientRequest {
+                    outbox: outbox.clone(),
+                    header,
+                    request,
+                    principal: Principal::Anonymous,
+                    mechanism: 0,
+                    read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
+                };
+                clients.handle(req, &view, groups).await.unwrap();
+                let proposed = groups[&G].raft_ref().last_index() - before;
+                for _ in 0..5 {
+                    groups.get_mut(&G).unwrap().process().await.unwrap();
+                    clients.after_round(&view, groups).await.unwrap();
+                }
+                let [answer] = &drain(&outbox, key).0[..] else { panic!("one answer") };
+                (answer.clone(), proposed)
+            };
+            let configs = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let create = Request::CreateStream(lotse_proto::CreateStreamRequest {
+                name: "topic".into(),
+                tenant: crate::DEFAULT_TENANT.into(),
+                partitions: 1,
+                replication: 1,
+                configs: configs(&[("retention.ms", "60000"), ("segment.ms", "120000"), ("compression.type", "zstd")]),
+            });
+            let (answer, proposed) = ask(&mut clients, &mut groups, create).await;
+            let Response::Create(created) = answer else { panic!("{answer:?}") };
+            if version < crate::version::KAFKA_SINCE {
+                assert_ne!(created.error, ErrorCode::NONE, "refused below 0.5: {created:?}");
+                assert_eq!(proposed, 0, "nothing written");
+                assert!(groups[&G].metadata().streams.is_empty());
+                return;
+            }
+            assert_eq!(created.error, ErrorCode::NONE, "{created:?}");
+            assert_eq!(proposed, 1, "the create is one record");
+            let id = created.resource_id;
+            let state = groups[&G].metadata();
+            assert_eq!(state.streams[&id].settings.retention_ms, Some(60_000));
+            assert_eq!(state.segment_ms.get(&id), Some(&120_000));
+            assert_eq!(state.kafka_configs[&id].get("compression.type").map(String::as_str), Some("zstd"));
+
+            let alter = Request::AlterConfigs(lotse_proto::AlterConfigsRequest {
+                resource_id: id,
+                set: configs(&[("retention.bytes", "4096"), ("segment.ms", "180000"), ("preallocate", "true")]),
+                delete: vec!["compression.type".into()],
+            });
+            let (answer, proposed) = ask(&mut clients, &mut groups, alter).await;
+            let Response::Admin(altered) = answer else { panic!("{answer:?}") };
+            assert_eq!(altered.error, ErrorCode::NONE, "{altered:?}");
+            assert_eq!(proposed, 1, "the change is one record");
+            let state = groups[&G].metadata();
+            assert_eq!(state.streams[&id].settings.retention_bytes, Some(4096));
+            assert_eq!(state.segment_ms.get(&id), Some(&180_000));
+            assert_eq!(state.kafka_configs[&id], BTreeMap::from([("preallocate".to_string(), "true".to_string())]));
+        });
+    }
+}

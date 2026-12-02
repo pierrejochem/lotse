@@ -1048,6 +1048,7 @@ fn forward_for(user: &str, inner: &Request) -> Request {
         idp_groups: Vec::new(),
         peer: format!("10.9.9.9:{}", 40000 + user.len()),
         request: lotse_proto::encode_request(77, inner),
+        kafka_topic: None,
     })
 }
 

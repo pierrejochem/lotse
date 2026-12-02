@@ -261,7 +261,7 @@ pub(super) const SEGMENT_MS: &str = "segment.ms";
 /// would be files for nothing.
 pub(super) const MIN_SEGMENT_MS: u64 = 60_000;
 /// Why a Kafka topic config is refused below cluster version 0.5.
-fn kafka_configs_need_0_5() -> String {
+pub(super) fn kafka_configs_need_0_5() -> String {
     format!(
         "Kafka topic configs need cluster version {}; raise it with `lotse upgrade finalize`",
         crate::version::display(KAFKA_SINCE)
@@ -269,7 +269,16 @@ fn kafka_configs_need_0_5() -> String {
 }
 
 /// Why `segment.ms` is not taken at creation.
-const SEGMENT_MS_AT_CREATE: &str = "segment.ms is set on its own with AlterConfigs once the resource exists";
+const SEGMENT_MS_AT_CREATE: &str = "segment.ms is set on its own with AlterConfigs once the resource exists, \
+                                    or at creation from cluster version 0.5";
+
+/// A `segment.ms` value: a number of ms from [`MIN_SEGMENT_MS`].
+pub(super) fn parse_segment_ms(v: &str) -> Result<u64, String> {
+    match v.trim().parse::<u64>() {
+        Ok(n) if n >= MIN_SEGMENT_MS => Ok(n),
+        _ => Err(format!("{SEGMENT_MS} = {v}: a number of ms from {MIN_SEGMENT_MS}")),
+    }
+}
 
 /// Sets (`Some`) or resets (`None`) one of a stream's settings: for the
 /// retention limits a positive number or -1 for no limit, for
@@ -540,40 +549,10 @@ impl Clients {
         reply: (Arc<Outbox>, u32),
         then: AdminThen,
     ) {
-        self.propose_admin_with(replica, now, change, None, reply, then);
-    }
-
-    /// [`Clients::propose_admin`] of a create, followed at once by the
-    /// stored Kafka configs of the stream it creates, `(configs, tenant,
-    /// name)`; answered once the second record applies.
-    fn propose_admin_with<R: Runtime, S: StateMachine>(
-        &mut self,
-        replica: &mut Replica<R, S>,
-        now: Instant,
-        change: &Change,
-        kafka: Option<(BTreeMap<String, Option<String>>, String, String)>,
-        reply: (Arc<Outbox>, u32),
-        then: AdminThen,
-    ) {
         // Who made it, from cluster version 0.4 (ADR 0149).
         let change = crate::audit::changes::attribute(replica.metadata(), &self.acting, change.clone());
         match replica.propose_internal(metadata::record(&change)) {
             Ok(Proposed { last, term: Some(term), .. }) => {
-                let (mut last_written, mut term) = (last, term);
-                if let Some((configs, tenant, name)) = kafka {
-                    let follow = Change::SetKafkaConfigs { resource_id: metadata::resource_id(last), configs };
-                    let mut follow = crate::audit::changes::attribute(replica.metadata(), &self.acting, follow);
-                    // The stream is not applied yet: its tenant and name
-                    // come from the create.
-                    if let Change::Attributed { tenant: t, resource, .. } = &mut follow {
-                        (*t, *resource) = (tenant, name);
-                    }
-                    if let Ok(Proposed { last, term: Some(t), .. }) =
-                        replica.propose_internal(metadata::record(&follow))
-                    {
-                        (last_written, term) = (last, t);
-                    }
-                }
                 let then = match then {
                     // The id is the record's index: known now.
                     AdminThen::Created { name, tenant, .. } => {
@@ -583,7 +562,6 @@ impl Clients {
                     AdminThen::Token { expires_at_ms, .. } => AdminThen::Token { id: last, expires_at_ms },
                     t => t,
                 };
-                let last = last_written;
                 self.admin_writes.push(AdminWrite { reply, deadline: now + WRITE_TIMEOUT, last, term, then });
             }
             Ok(_) => unreachable!("an admin record is never a duplicate"),
@@ -665,16 +643,22 @@ impl Clients {
             return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
         }
         let mut given = StreamChange::default();
-        if req.configs.iter().any(|(k, _)| k == SEGMENT_MS) {
-            return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(SEGMENT_MS_AT_CREATE), None));
-        }
-        // Kafka topic configs Lotse stores rather than acts on (ADR 0150).
+        // A stream's own segment age and the Kafka topic configs Lotse
+        // stores (ADR 0150) ride in the create record itself, from cluster
+        // version 0.5 (`Change::CreateTopic`).
+        let mut segment_ms = None;
         let mut kafka = BTreeMap::new();
         for (k, v) in &req.configs {
-            let checked = if kafka_configs::stored(k) {
+            let checked = if k == SEGMENT_MS {
+                match parse_segment_ms(v) {
+                    Ok(ms) if segment_ms.replace(ms).is_none() => Ok(()),
+                    Ok(_) => Err(format!("{k} is given twice")),
+                    Err(why) => Err(why),
+                }
+            } else if kafka_configs::stored(k) {
                 match kafka_configs::check(k, v) {
                     Ok(v) if !kafka.contains_key(k) => {
-                        kafka.insert(k.clone(), Some(v));
+                        kafka.insert(k.clone(), v);
                         Ok(())
                     }
                     Ok(_) => Err(format!("{k} is given twice")),
@@ -692,23 +676,24 @@ impl Clients {
         else {
             return;
         };
-        if !kafka.is_empty() && !replica.metadata().writes(KAFKA_SINCE) {
+        let topic = segment_ms.is_some() || !kafka.is_empty();
+        if topic && !replica.metadata().writes(KAFKA_SINCE) {
+            if segment_ms.is_some() {
+                return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(SEGMENT_MS_AT_CREATE), None));
+            }
             let why = kafka_configs_need_0_5();
             return outbox.push(id, &created(ErrorCode::UNSUPPORTED_VERSION, 0, Some(&why), None));
         }
         let partitions = Self::place(view, replica, req.replication, req.partitions as usize);
-        let change = Change::CreateStream { name: req.name.clone(), tenant: req.tenant.clone(), partitions, settings };
-        let then = AdminThen::Created { name: req.name.clone(), tenant: req.tenant.clone(), id: 0 };
-        if kafka.is_empty() {
-            return self.propose_admin(replica, view.now, &change, (outbox, id), then);
-        }
-        // The stored configs follow in the next record, which names the id
-        // the create gives the stream. Both are proposed at once in the same
-        // term, so the answer, given once the second applies, holds for
-        // both; a leader change between them may leave the stream without
-        // its stored configs, which change nothing it does.
-        let configs = Some((kafka, req.tenant, req.name));
-        self.propose_admin_with(replica, view.now, &change, configs, (outbox, id), then);
+        let (name, tenant) = (req.name.clone(), req.tenant.clone());
+        let change = if topic {
+            let segment_ms = segment_ms.unwrap_or(0);
+            Change::CreateTopic { name, tenant, partitions, settings, segment_ms, kafka_configs: kafka }
+        } else {
+            Change::CreateStream { name, tenant, partitions, settings }
+        };
+        let then = AdminThen::Created { name: req.name, tenant: req.tenant, id: 0 };
+        self.propose_admin(replica, view.now, &change, (outbox, id), then);
     }
 
     /// `CreatePartitions` (ADR 0074): raises a runtime stream's partition
@@ -946,12 +931,65 @@ impl Clients {
             return self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
         }
         let names_segment = req.set.iter().any(|(k, _)| k == SEGMENT_MS) || req.delete.iter().any(|k| k == SEGMENT_MS);
+        let names_kafka = req.set.iter().any(|(k, _)| kafka_configs::stored(k))
+            || req.delete.iter().any(|k| kafka_configs::stored(k));
+        let mixed = names_segment && req.set.len() + req.delete.len() > 1;
+        let state = replica.metadata();
+        if (names_kafka || mixed) && state.streams.contains_key(&req.resource_id) && state.writes(KAFKA_SINCE) {
+            // A stream's settings, its segment age and its stored Kafka
+            // configs change together, in one record (ADR 0150).
+            let mut change = StreamChange::default();
+            let mut segment_ms = None;
+            let mut kafka = BTreeMap::new();
+            let changes = req.set.iter().map(|(k, v)| (k, Some(v))).chain(req.delete.iter().map(|k| (k, None)));
+            for (k, v) in changes {
+                let checked = if k == SEGMENT_MS {
+                    let ms = match v {
+                        Some(v) => parse_segment_ms(v),
+                        None => Ok(0),
+                    };
+                    match ms {
+                        Ok(ms) if segment_ms.replace(ms).is_none() => Ok(()),
+                        Ok(_) => Err(format!("{k} is given twice")),
+                        Err(why) => Err(why),
+                    }
+                } else if kafka_configs::stored(k) {
+                    let value = match v {
+                        Some(v) => kafka_configs::check(k, v).map(Some),
+                        None => Ok(None),
+                    };
+                    match value {
+                        Ok(_) if kafka.contains_key(k) => Err(format!("{k} is given twice")),
+                        Ok(value) => {
+                            kafka.insert(k.clone(), value);
+                            Ok(())
+                        }
+                        Err(why) => Err(why),
+                    }
+                } else {
+                    set_stream(&mut change, k, v)
+                };
+                if let Err(why) = checked {
+                    return outbox.push(id, &refuse(why));
+                }
+            }
+            let change = Change::AlterTopic { resource_id: req.resource_id, change, segment_ms, kafka_configs: kafka };
+            let then = AdminThen::Altered { resource_id: req.resource_id };
+            return self.propose_admin(replica, view.now, &change, (outbox, id), then);
+        }
+        if names_kafka {
+            if !state.streams.contains_key(&req.resource_id) {
+                return outbox.push(id, &refuse("only streams have Kafka topic configs".into()));
+            }
+            let why = kafka_configs_need_0_5();
+            return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
+        }
         if names_segment {
-            // Its own record (ADR 0146), a format of cluster version 0.2.
+            // Its own record (ADR 0146), a format of cluster version 0.2;
+            // together with other settings from 0.5, above.
             if req.set.len() + req.delete.len() != 1 {
                 return outbox.push(id, &refuse(format!("{SEGMENT_MS} is changed on its own")));
             }
-            let state = replica.metadata();
             if !state.streams.contains_key(&req.resource_id) && !state.queues.contains_key(&req.resource_id) {
                 return outbox.push(id, &refuse("exchanges have no segments".into()));
             }
@@ -962,54 +1000,13 @@ impl Clients {
                 );
                 return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
             }
-            let ms = match req.set.first() {
+            let ms = match req.set.first().map(|(_, v)| parse_segment_ms(v)) {
                 None => 0,
-                Some((_, v)) => match v.parse::<u64>() {
-                    Ok(n) if n >= MIN_SEGMENT_MS => n,
-                    _ => {
-                        let why = format!("{SEGMENT_MS} = {v}: a number of ms from {MIN_SEGMENT_MS}");
-                        return outbox.push(id, &refuse(why));
-                    }
-                },
+                Some(Ok(n)) => n,
+                Some(Err(why)) => return outbox.push(id, &refuse(why)),
             };
             let change = Change::SetSegmentMs { resource_id: req.resource_id, ms };
             return self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
-        }
-        let names_kafka = req.set.iter().any(|(k, _)| kafka_configs::stored(k))
-            || req.delete.iter().any(|k| kafka_configs::stored(k));
-        if names_kafka {
-            // Their own record (ADR 0150), a format of cluster version 0.5.
-            let all = req.set.iter().all(|(k, _)| kafka_configs::stored(k))
-                && req.delete.iter().all(|k| kafka_configs::stored(k));
-            if !all {
-                return outbox.push(id, &refuse("Kafka topic configs are changed apart from Lotse's settings".into()));
-            }
-            let state = replica.metadata();
-            if !state.streams.contains_key(&req.resource_id) {
-                return outbox.push(id, &refuse("only streams have Kafka topic configs".into()));
-            }
-            if !state.writes(KAFKA_SINCE) {
-                let why = kafka_configs_need_0_5();
-                return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
-            }
-            let mut configs = BTreeMap::new();
-            for (k, v) in &req.set {
-                let value = match kafka_configs::check(k, v) {
-                    Ok(v) => v,
-                    Err(why) => return outbox.push(id, &refuse(why)),
-                };
-                if configs.insert(k.clone(), Some(value)).is_some() {
-                    return outbox.push(id, &refuse(format!("{k} is given twice")));
-                }
-            }
-            for k in &req.delete {
-                if configs.insert(k.clone(), None).is_some() {
-                    return outbox.push(id, &refuse(format!("{k} is given twice")));
-                }
-            }
-            let change = Change::SetKafkaConfigs { resource_id: req.resource_id, configs };
-            let then = AdminThen::Altered { resource_id: req.resource_id };
-            return self.propose_admin(replica, view.now, &change, (outbox, id), then);
         }
         let (change, then) = if replica.metadata().streams.contains_key(&req.resource_id) {
             // A stream: its retention, each key set or reset once.

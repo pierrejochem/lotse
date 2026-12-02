@@ -1279,6 +1279,7 @@ async fn forward_as_node(rt: &SimRuntime, id: NodeId, inner: &lotse_proto::Reque
         idp_groups: Vec::new(),
         peer: "10.1.1.1:5000".into(),
         request: lotse_proto::encode_request(3, inner),
+        kafka_topic: None,
     });
     for _ in 0..100 {
         for n in 1..=NODES {
@@ -3508,6 +3509,35 @@ fn a_topic_the_principal_may_not_see_is_unknown() {
             rt.sleep(TICK * 20).await;
             assert!(resource_id_of(&root, "secret").await.is_some(), "nothing was deleted");
             assert_eq!(native_config(&root, "secret", "preallocate").await, None, "nor changed");
+
+            // Every refused write is in the audit log as denied, with who asked and from where; carol's name the
+            // topic she may not see only there.
+            let denied = |log: &[lotse_proto::AuditRecord], who: &str, action: &str, peer: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == who
+                        && r.action == action
+                        && r.resource == "secret"
+                        && r.tenant == lotse_server::DEFAULT_TENANT
+                        && r.peer.starts_with(peer)
+                })
+            };
+            let all = |log: &[lotse_proto::AuditRecord]| {
+                denied(log, "user:carol", "DeleteResource", "c2")
+                    && denied(log, "user:carol", "AlterConfigs", "c2")
+                    && denied(log, "user:carol", "CreatePartitions", "c2")
+                    && denied(log, "user:bob", "DeleteResource", "c3")
+                    && denied(log, "user:bob", "AlterConfigs", "c3")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if all(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(all(&log), "the refused writes are recorded: {log:?}");
             stop(node).await;
         })
     });
@@ -3536,16 +3566,19 @@ fn changing_a_topic_s_configs_is_in_the_audit_log() {
             let mut log = Vec::new();
             for _ in 0..300 {
                 log = audit_log(&root).await;
-                if found(&log, "set_kafka_configs", "zstd") && found(&log, "alter_stream", "60000") {
+                if found(&log, "alter_topic", "zstd") {
                     break;
                 }
                 rt.sleep(TICK * 10).await;
             }
-            assert!(found(&log, "set_kafka_configs", "gzip"), "the configs it was created with: {log:?}");
-            assert!(found(&log, "set_kafka_configs", "zstd"), "the stored config, by alice: {log:?}");
-            let changed = log.iter().find(|r| r.action == "set_kafka_configs" && r.after.contains("zstd")).unwrap();
+            assert!(found(&log, "create_topic", "gzip"), "the create, with its configs: {log:?}");
+            let changed = log.iter().find(|r| r.action == "alter_topic").expect("the change is recorded");
+            assert!(
+                changed.after.contains("zstd") && changed.after.contains("60000"),
+                "one record for both: {changed:?}"
+            );
             assert!(changed.before.contains("gzip"), "with what it was: {changed:?}");
-            assert!(found(&log, "alter_stream", "60000"), "the native setting: {log:?}");
+            assert_eq!(log.iter().filter(|r| r.action == "alter_topic").count(), 1, "one change, one record");
             stop(node).await;
         })
     });
@@ -3565,18 +3598,7 @@ fn topic_writes_work_from_any_node() {
             let r = create_topics(&conn, 4, vec![creatable("far", 2, 3, &[("compression.type", "zstd")])], false).await;
             assert_eq!(r.topics[0].error_code, 0, "{r:?}");
             assert_eq!((r.topics[0].num_partitions, r.topics[0].replication_factor), (2, 3));
-            // This node names topics as it has applied the metadata group: a client waits until it lists the new
-            // topic, as Kafka's clients wait for a new topic's metadata.
-            let mut listed = false;
-            for id in 400..600 {
-                let m = metadata(&conn, id, 12, Some(&["far"]), false).await;
-                if topic(&m, "far").error_code == 0 {
-                    listed = true;
-                    break;
-                }
-                rt.sleep(TICK * 5).await;
-            }
-            assert!(listed, "node {other} lists the topic");
+            // At once, as an admin client does: the metadata leader resolves the name.
             let r = create_partitions(&conn, 5, "far", 3, None, false).await;
             assert_eq!(r.results[0].error_code, 0, "{r:?}");
             let ops = [("retention.ms", SET, Some("60000")), ("preallocate", SET, Some("true"))];
@@ -3664,6 +3686,79 @@ fn another_tenant_s_topic_is_unknown_through_a_listener() {
             assert_eq!(m.resources[0].partitions.len(), 1, "untouched");
             assert_eq!(native_config(&billing, "theirs", "preallocate").await, None);
             stop(node).await;
+        })
+    });
+}
+
+/// A Kafka admin client sends each request to any broker, so an alter or delete of a topic it just created can reach
+/// a node that has not applied the create yet: the metadata leader resolves the name, and the write is carried out,
+/// never answered unknown (as Kafka's controller resolves it).
+#[test]
+fn a_write_to_a_topic_a_node_has_not_applied_yet_is_carried_out() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let mut nodes = BTreeMap::new();
+            let mut hosts = BTreeMap::new();
+            for id in 1..=NODES {
+                let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+                hosts.insert(id, host.clone());
+                nodes.insert(id, Node::start(host, cluster_config(id, Default::default()), |_| Nothing).await.unwrap());
+            }
+            rt.sleep(TICK * 100).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let mut others = (1..=NODES).filter(|n| *n != leader);
+            let (maker, late) = (others.next().unwrap(), others.next().unwrap());
+            let make = kafka_as(&rt, "c1", &format!("n{maker}:9092"), "alice", "alice-pw").await;
+            let ask = kafka_as(&rt, "c2", &format!("n{late}:9092"), "alice", "alice-pw").await;
+            // The late node's disk syncs slowly: it applies new metadata long after the others.
+            hosts[&late].set_sync_delay(Duration::from_secs(3));
+
+            let r = create_topics(&make, 4, vec![creatable("fresh", 1, 3, &[])], false).await;
+            assert_eq!(r.topics[0].error_code, 0, "{r:?}");
+            // At once through the late node, all sent before any answer: it does not list the topic yet, and still
+            // carries out the writes.
+            let ask_metadata = MetadataRequest {
+                topics: Some(vec![MetadataRequestTopic { name: Some("fresh".into()), ..Default::default() }]),
+                allow_auto_topic_creation: false,
+                ..Default::default()
+            };
+            send(&ask, 3, 12, 4, 9, &ask_metadata).await;
+            let configs = vec![incremental::AlterableConfig {
+                name: "preallocate".into(),
+                config_operation: SET,
+                value: Some("true".into()),
+                ..Default::default()
+            }];
+            let resources = vec![incremental::AlterConfigsResource {
+                resource_type: TOPIC,
+                resource_name: "fresh".into(),
+                configs,
+                ..Default::default()
+            }];
+            send(&ask, 44, 1, 5, 1, &IncrementalAlterConfigsRequest { resources, ..Default::default() }).await;
+            let grow = vec![CreatePartitionsTopic { name: "fresh".into(), count: 2, ..Default::default() }];
+            send(
+                &ask,
+                37,
+                3,
+                6,
+                2,
+                &CreatePartitionsRequest { topics: grow, timeout_ms: 30_000, ..Default::default() },
+            )
+            .await;
+            let m: MetadataResponse = answer(&ask, 4, 12, true).await;
+            assert_ne!(topic(&m, "fresh").error_code, 0, "the late node has not applied the create yet");
+            let altered: IncrementalAlterConfigsResponse = answer(&ask, 5, 1, true).await;
+            assert_eq!(altered.responses[0].error_code, 0, "resolved by the leader: {altered:?}");
+            let grown: CreatePartitionsResponse = answer(&ask, 6, 3, true).await;
+            assert_eq!(grown.results[0].error_code, 0, "{grown:?}");
+            let r = delete_topics(&ask, 7, vec![by_name("fresh")]).await;
+            assert_eq!(r.responses[0].error_code, 0, "{r:?}");
+            hosts[&late].set_sync_delay(Duration::ZERO);
+            stop_all(nodes).await;
         })
     });
 }

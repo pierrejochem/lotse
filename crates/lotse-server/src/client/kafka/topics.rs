@@ -11,14 +11,23 @@
 //! one whose answer was lost `REQUEST_TIMED_OUT`, since it may have been
 //! carried out.
 //!
+//! A write to an existing topic names it as the client did, by name or
+//! topic id ([`TopicRef`]), and the metadata leader resolves it
+//! ([`resolve`]): whether it exists, whether the principal may see it, and
+//! for an alter what the topic's configs become, all from the leader's
+//! state. A node that has not yet applied a topic just created elsewhere
+//! still carries out a write to it, as Kafka's controller does.
+//!
 //! A topic the principal may not see is unknown to it, by name
 //! (`UNKNOWN_TOPIC_OR_PARTITION`) and by id (`UNKNOWN_TOPIC_ID`), as in
 //! `Metadata`; a write to one is in the audit log as refused. Only a topic
 //! it sees can be answered `TOPIC_AUTHORIZATION_FAILED`.
 //!
-//! Each request is checked here as Kafka checks it, names, counts, configs
-//! and the principal's roles, before anything is sent, so `validate_only`
-//! answers what a real request would and writes nothing.
+//! What can be judged without the leader's state (names, counts, configs)
+//! is checked here as Kafka checks it before anything is sent. A
+//! `validate_only` request is judged here in full from this node's state,
+//! writes nothing, and while this node may be behind, answers a name it
+//! lacks `LEADER_NOT_AVAILABLE`, not unknown.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,8 +48,10 @@ use lotse_kafka::messages::{
 use lotse_kafka::wire;
 use lotse_proto::{ConfigEntry, ErrorCode, GroupIndex, Request, Response, config_source};
 
-use super::super::admin::{MIN_SEGMENT_MS, SEGMENT_MS, set_stream};
+use super::super::ClusterView;
+use super::super::admin::{SEGMENT_MS, parse_segment_ms, set_stream};
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, topic_defaults, topic_id};
+use crate::auth::Principal;
 use crate::kafka_configs::{self, ConfigMapping, Kind, TOPIC_CONFIGS};
 use crate::metadata::{Cleanup, DEFAULT_DELETE_RETENTION_MS, MAX_PARTITIONS, MetadataState, StreamChange};
 use crate::replica::StateMachine;
@@ -64,12 +75,16 @@ const SUBTRACT: i8 = 3;
 const PLACED_BY_LOTSE: &str = "Lotse places partitions itself; placing them by hand comes with \
                                AlterPartitionReassignments in a later release";
 
-/// Native writes forwarded to the metadata leader, and how their answers,
-/// in the same order, become Kafka's.
+/// Native writes forwarded to the metadata leader, each with the Kafka
+/// topic it resolves there, and how their answers, in the same order,
+/// become Kafka's.
 pub(crate) struct Writes {
-    pub(super) requests: Vec<Request>,
+    pub(super) requests: Vec<Forwarded>,
     pub(super) answer: Answer,
 }
+
+/// A native write and the Kafka topic the leader resolves it for.
+pub(crate) type Forwarded = (Request, Option<TopicRef>);
 
 /// Kafka's answer from the native answers to the writes, in their order.
 pub(crate) type Answer = Box<dyn FnOnce(&[Response]) -> Reply + Send>;
@@ -91,9 +106,22 @@ pub(super) fn write_error(native: ErrorCode) -> i16 {
     }
 }
 
+/// What a native refusal means for the Kafka request it answers.
+#[derive(Debug, Clone, Copy)]
+enum How {
+    /// As [`write_error`] says.
+    Plain,
+    /// A config the leader refused: `INVALID_CONFIG`.
+    Config,
+    /// A partition count the leader refused: `INVALID_PARTITIONS`.
+    Partitions,
+    /// A topic asked for by id: unknown is `UNKNOWN_TOPIC_ID`.
+    ById,
+}
+
 /// The Kafka error and message of a native answer to a write; `None` when
 /// it succeeded.
-fn failed(response: &Response) -> Option<(i16, Option<String>)> {
+fn failed(response: &Response, how: How) -> Option<(i16, Option<String>)> {
     let (error, message) = match response {
         Response::Admin(a) => (a.error, a.error_msg.clone()),
         Response::Create(c) => (c.error, c.error_msg.clone()),
@@ -101,15 +129,24 @@ fn failed(response: &Response) -> Option<(i16, Option<String>)> {
         Response::Error(code) => (*code, None),
         _ => return Some((code::UNKNOWN_SERVER_ERROR, None)),
     };
-    (error != ErrorCode::NONE).then(|| (write_error(error), message.map(wire::fit)))
+    if error == ErrorCode::NONE {
+        return None;
+    }
+    let kafka = match (how, error) {
+        (How::Config, ErrorCode::INVALID_REQUEST) => code::INVALID_CONFIG,
+        (How::Partitions, ErrorCode::INVALID_REQUEST) => code::INVALID_PARTITIONS,
+        (How::ById, ErrorCode::UNKNOWN_RESOURCE) => code::UNKNOWN_TOPIC_ID,
+        _ => write_error(error),
+    };
+    Some((kafka, message.filter(|m| !m.is_empty()).map(wire::fit)))
 }
 
 /// What one topic of a request comes to, before any answer.
 enum Decided {
     /// Answered without writing.
     Done(i16, Option<String>),
-    /// Answered from the native answers at these places.
-    Sent(std::ops::Range<usize>),
+    /// Answered from the native answer at this place.
+    Sent(usize, How),
 }
 
 impl Decided {
@@ -121,13 +158,191 @@ impl Decided {
         Decided::Done(code::NONE, None)
     }
 
+    /// Sends `request` for `topic`: answered from its native answer.
+    fn send(requests: &mut Vec<Forwarded>, request: Request, topic: Option<TopicRef>, how: How) -> Decided {
+        requests.push((request, topic));
+        Decided::Sent(requests.len() - 1, how)
+    }
+
     /// The topic's error and message once `responses` are in.
     fn outcome(&self, responses: &[Response]) -> (i16, Option<String>) {
         match self {
             Decided::Done(e, m) => (*e, m.clone()),
-            Decided::Sent(range) => responses[range.clone()].iter().find_map(failed).unwrap_or((code::NONE, None)),
+            Decided::Sent(i, how) => failed(&responses[*i], *how).unwrap_or((code::NONE, None)),
         }
     }
+}
+
+/// A Kafka topic a forwarded write concerns, which the metadata leader
+/// resolves to its stream ([`resolve`]): by name, or by topic id, in the
+/// listener's tenant; for an alter, Kafka's operations, which the leader
+/// applies to the configs it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicRef {
+    pub(crate) tenant: String,
+    /// The name; `None` for a topic asked for by `id`.
+    pub(crate) name: Option<String>,
+    pub(crate) id: [u8; 16],
+    /// An alter's operations, and whether they replace the topic's own
+    /// configs (Kafka's `AlterConfigs`).
+    pub(crate) alter: Option<(Vec<Op>, bool)>,
+}
+
+/// The encoding's version.
+const TOPIC_REF_VERSION: u8 = 1;
+
+impl TopicRef {
+    fn by_name(tenant: &str, name: &str) -> TopicRef {
+        TopicRef { tenant: tenant.into(), name: Some(name.into()), id: [0; 16], alter: None }
+    }
+
+    /// As `Forward` carries it (tag 0).
+    pub(crate) fn encode(&self) -> bytes::Bytes {
+        use bytes::BufMut;
+        fn put_str(b: &mut bytes::BytesMut, s: &str) {
+            b.put_u32_le(s.len() as u32);
+            b.put_slice(s.as_bytes());
+        }
+        let mut b = bytes::BytesMut::new();
+        b.put_u8(TOPIC_REF_VERSION);
+        put_str(&mut b, &self.tenant);
+        b.put_u8(u8::from(self.name.is_some()));
+        if let Some(n) = &self.name {
+            put_str(&mut b, n);
+        }
+        b.put_slice(&self.id);
+        match &self.alter {
+            None => b.put_u8(0),
+            Some((ops, replace)) => {
+                b.put_u8(1 + u8::from(*replace));
+                b.put_u32_le(ops.len() as u32);
+                for (name, op, value) in ops {
+                    put_str(&mut b, name);
+                    b.put_i8(*op);
+                    b.put_u8(u8::from(value.is_some()));
+                    if let Some(v) = value {
+                        put_str(&mut b, v);
+                    }
+                }
+            }
+        }
+        b.freeze()
+    }
+
+    pub(crate) fn decode(mut b: &[u8]) -> Result<TopicRef, String> {
+        use bytes::Buf;
+        let b = &mut b;
+        let need = |b: &&[u8], n: usize| {
+            if b.remaining() < n { Err("a Kafka topic reference is cut short".to_string()) } else { Ok(()) }
+        };
+        let get_str = |b: &mut &[u8]| -> Result<String, String> {
+            need(b, 4)?;
+            let n = b.get_u32_le() as usize;
+            need(b, n)?;
+            let s = String::from_utf8(b[..n].to_vec()).map_err(|_| "a name that is not UTF-8".to_string())?;
+            b.advance(n);
+            Ok(s)
+        };
+        need(b, 1)?;
+        if b.get_u8() != TOPIC_REF_VERSION {
+            return Err("a Kafka topic reference of an unknown version".into());
+        }
+        let tenant = get_str(b)?;
+        need(b, 1)?;
+        let name = if b.get_u8() != 0 { Some(get_str(b)?) } else { None };
+        need(b, 17)?;
+        let mut id = [0u8; 16];
+        b.copy_to_slice(&mut id);
+        let alter = match b.get_u8() {
+            0 => None,
+            kind @ (1 | 2) => {
+                need(b, 4)?;
+                let mut ops = Vec::new();
+                for _ in 0..b.get_u32_le() {
+                    let name = get_str(b)?;
+                    need(b, 2)?;
+                    let op = b.get_i8();
+                    let value = if b.get_u8() != 0 { Some(get_str(b)?) } else { None };
+                    ops.push((name, op, value));
+                }
+                Some((ops, kind == 2))
+            }
+            _ => return Err("an unknown kind of Kafka topic write".into()),
+        };
+        if b.has_remaining() {
+            return Err("a Kafka topic reference has trailing bytes".into());
+        }
+        Ok(TopicRef { tenant, name, id, alter })
+    }
+}
+
+/// What the metadata leader makes of a write for a Kafka topic.
+pub(crate) enum Resolved {
+    /// The native write, naming the topic's stream.
+    Write(Request),
+    /// The answer at once, and a request to record as denied: the topic is
+    /// unknown, hidden from the principal, or the alter changes nothing.
+    Answer(Response, Option<Request>),
+}
+
+/// Resolves `topic` for `request` on the metadata leader, from its state
+/// `view` and `state`, as `principal` sees it.
+pub(crate) fn resolve(
+    topic: &TopicRef,
+    mut request: Request,
+    view: &ClusterView<'_>,
+    state: Option<&MetadataState>,
+    principal: &Principal,
+) -> Resolved {
+    // Before the leader applied an entry of its term, its state may lack a
+    // topic that exists (ADR 0145): nothing is written, ask again.
+    if view.metadata_behind {
+        let why = "the metadata leader has not caught up yet; nothing was written, ask again".to_string();
+        return Resolved::Answer(Response::Refused { code: ErrorCode::COORDINATOR_NOT_AVAILABLE, message: why }, None);
+    }
+    let unknown = Response::Error(ErrorCode::UNKNOWN_RESOURCE);
+    let found = match &topic.name {
+        Some(name) => view
+            .streams
+            .iter()
+            .find(|s| &s.name == name && view.tenant_of(s.resource_id).as_deref() == Some(topic.tenant.as_str()))
+            .filter(|_| kafka_name_ok(name))
+            .map(|s| (s.resource_id, name.clone())),
+        None => super::stream_by_id(view, &topic.tenant, topic.id)
+            .and_then(|name| view.streams.iter().find(|s| s.name == name).map(|s| (s.resource_id, name))),
+    };
+    let Some((id, name)) = found else { return Resolved::Answer(unknown, None) };
+    match &mut request {
+        Request::DeleteResource(r) => r.resource_id = id,
+        Request::CreatePartitions(r) => r.resource_id = id,
+        Request::AlterConfigs(r) => r.resource_id = id,
+        _ => {}
+    }
+    // Unknown to whoever may not see it; the attempt is a refusal on record.
+    if !view.access.may(principal, Operation::Describe, &topic.tenant, &name) {
+        return Resolved::Answer(unknown, Some(request));
+    }
+    if let (Some((ops, replace)), Request::AlterConfigs(r)) = (&topic.alter, &mut request) {
+        let wanted =
+            changes(ops, &own_configs(state, id), view.admin.retention, *replace).and_then(|c| checked(&c, false));
+        let wanted = match wanted {
+            Ok(w) => w,
+            Err((_, why)) => {
+                return Resolved::Answer(Response::Refused { code: ErrorCode::INVALID_REQUEST, message: why }, None);
+            }
+        };
+        if wanted.is_empty() {
+            let unchanged = lotse_proto::AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None };
+            return Resolved::Answer(Response::Admin(unchanged), None);
+        }
+        for (k, v) in wanted {
+            match v {
+                Some(v) => r.set.push((k, v)),
+                None => r.delete.push(k),
+            }
+        }
+    }
+    Resolved::Write(request)
 }
 
 /// Where a topic stands for the principal.
@@ -242,7 +457,7 @@ fn lotse_default(name: &str, retention: crate::RetentionConfig) -> Option<String
 /// native one as its setting does. `Err` is Kafka's code and message.
 fn checked(
     configs: &BTreeMap<String, Option<String>>,
-    at_create: bool,
+    _at_create: bool,
 ) -> Result<BTreeMap<String, Option<String>>, (i16, String)> {
     let invalid = |why: String| (code::INVALID_CONFIG, why);
     let mut native = StreamChange::default();
@@ -250,12 +465,8 @@ fn checked(
     for (name, value) in configs {
         let value = match kafka_configs::mapping(name) {
             ConfigMapping::Unknown => return Err(invalid(kafka_configs::unknown(name))),
-            ConfigMapping::Native(SEGMENT_MS) if at_create && value.is_some() => {
-                return Err(invalid(format!("{SEGMENT_MS} is set with IncrementalAlterConfigs once the topic exists")));
-            }
             ConfigMapping::Native(SEGMENT_MS) => match value {
-                Some(v) if v.trim().parse::<u64>().is_ok_and(|n| n >= MIN_SEGMENT_MS) => Some(v.trim().to_string()),
-                Some(v) => return Err(invalid(format!("{SEGMENT_MS} = {v}: a number of ms from {MIN_SEGMENT_MS}"))),
+                Some(v) => Some(parse_segment_ms(v).map_err(invalid)?.to_string()),
                 None => None,
             },
             ConfigMapping::Native(n) => {
@@ -273,24 +484,9 @@ fn checked(
     Ok(out)
 }
 
-/// The native `AlterConfigs` requests that give stream `id` these configs:
-/// Lotse's settings in one, `segment.ms` in one of its own, the stored
-/// Kafka configs in one of their own (ADR 0146, ADR 0150).
-fn alter_requests(id: u64, configs: &BTreeMap<String, Option<String>>) -> Vec<Request> {
-    let empty = || lotse_proto::AlterConfigsRequest { resource_id: id, set: Vec::new(), delete: Vec::new() };
-    let mut parts = [empty(), empty(), empty()];
-    for (name, value) in configs {
-        let part = match kafka_configs::mapping(name) {
-            ConfigMapping::Native(SEGMENT_MS) => 1,
-            ConfigMapping::Native(_) => 0,
-            _ => 2,
-        };
-        match value {
-            Some(v) => parts[part].set.push((name.clone(), v.clone())),
-            None => parts[part].delete.push(name.clone()),
-        }
-    }
-    parts.into_iter().filter(|p| !p.set.is_empty() || !p.delete.is_empty()).map(Request::AlterConfigs).collect()
+/// Why a Kafka topic config is refused below cluster version 0.5.
+fn need_0_5() -> String {
+    super::super::admin::kafka_configs_need_0_5()
 }
 
 /// A finished frame.
@@ -299,7 +495,7 @@ fn frame(header: &RequestHeader, response: KafkaResponse) -> Reply {
 }
 
 /// What a plan of writes is: none to send means the answer at once.
-fn writes(requests: Vec<Request>, denied: Vec<Request>, answer: Answer) -> Plan {
+fn writes(requests: Vec<Forwarded>, denied: Vec<Request>, answer: Answer) -> Plan {
     if requests.is_empty() {
         return Plan { side: Vec::new(), then: Then::Answer(answer(&[])), denied };
     }
@@ -378,11 +574,15 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
                 Err((e, why)) => return Decided::fail(e, why),
             };
             if !writes_kafka && configs.keys().any(|k| kafka_configs::stored(k)) {
+                return Decided::fail(code::UNSUPPORTED_VERSION, need_0_5());
+            }
+            if !writes_kafka && configs.contains_key(SEGMENT_MS) {
                 let why = format!(
-                    "Kafka topic configs need cluster version {}; raise it with `lotse upgrade finalize`",
+                    "{SEGMENT_MS} at creation needs cluster version {}; set it with IncrementalAlterConfigs once the \
+                     topic exists",
                     crate::version::display(KAFKA_SINCE)
                 );
-                return Decided::fail(code::UNSUPPORTED_VERSION, why);
+                return Decided::fail(code::INVALID_CONFIG, why);
             }
             let create = Request::CreateStream(lotse_proto::CreateStreamRequest {
                 name: name.clone(),
@@ -391,22 +591,23 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
                 replication,
                 configs: configs.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))).collect(),
             });
+            given = configs;
+            if !r.validate_only {
+                // Whether the name is free, and whether the principal may
+                // create it, the metadata leader decides.
+                return Decided::send(&mut requests, create, None, How::Config);
+            }
             // Who may create a name may see it: only then is it said to exist.
-            if let Some(refused) = at.refused(create.clone(), &mut denied) {
+            if let Some(refused) = at.refused(create, &mut denied) {
                 return refused;
             }
             if at.taken(&name) {
                 return Decided::fail(code::TOPIC_ALREADY_EXISTS, format!("Topic '{name}' already exists."));
             }
-            given = configs;
-            if r.validate_only {
-                return Decided::ok();
-            }
-            requests.push(create);
-            Decided::Sent(requests.len() - 1..requests.len())
+            Decided::ok()
         })();
         let (partitions, replication) = match &decision {
-            Decided::Done(code::NONE, _) | Decided::Sent(_) => {
+            Decided::Done(code::NONE, _) | Decided::Sent(..) => {
                 let p = if t.num_partitions == -1 { default_partitions as i32 } else { t.num_partitions };
                 let r = if t.replication_factor == -1 { i16::from(default_replication) } else { t.replication_factor };
                 (p, r)
@@ -434,7 +635,7 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
                     };
                 }
                 let resource_id = match &decision {
-                    Decided::Sent(range) => match &responses[range.start] {
+                    Decided::Sent(i, _) => match &responses[*i] {
                         Response::Create(c) => c.resource_id,
                         _ => 0,
                     },
@@ -493,37 +694,39 @@ pub(super) fn delete_topics<R: lotse_rt::Runtime, S: StateMachine>(
     let twice = repeated(asked.iter().filter_map(|(n, _)| n.as_deref()));
     let mut seen_ids = BTreeSet::new();
     let mut requests = Vec::new();
-    let mut denied = Vec::new();
+    let tenant = at.listener.tenant.clone();
     let mut decided: Vec<(Option<String>, [u8; 16], Decided)> = Vec::new();
     for (name, id) in asked {
-        let delete =
-            |resource_id| Request::DeleteResource(lotse_proto::DeleteResourceRequest { resource_id, if_empty: false });
-        let (found, unknown) = match &name {
-            Some(n) => (at.topic(n), code::UNKNOWN_TOPIC_OR_PARTITION),
-            None => (at.topic_by_id(id), code::UNKNOWN_TOPIC_ID),
-        };
         let repeated = match &name {
             Some(n) => twice.contains(n),
             None => !seen_ids.insert(id),
         };
-        let (shown, shown_id, decision) = match found {
-            _ if repeated => {
-                (name.clone(), id, Decided::fail(code::INVALID_REQUEST, "the request names a topic more than once"))
-            }
-            Found::Seen(resource_id, n) => {
-                let decision = match at.refused(delete(resource_id), &mut denied) {
-                    Some(refused) => refused,
-                    None => {
-                        requests.push(delete(resource_id));
-                        Decided::Sent(requests.len() - 1..requests.len())
-                    }
+        if repeated {
+            let refused = Decided::fail(code::INVALID_REQUEST, "the request names a topic more than once");
+            decided.push((name, id, refused));
+            continue;
+        }
+        // The leader resolves the topic; the answer names it as this node
+        // knows it, if it may.
+        let (topic, how, shown) = match &name {
+            Some(n) => {
+                let shown = match at.topic(n) {
+                    Found::Seen(resource_id, _) => topic_id(resource_id),
+                    _ => id,
                 };
-                (Some(n), topic_id(resource_id), decision)
+                (TopicRef::by_name(&tenant, n), How::Plain, (name.clone(), shown))
             }
-            // An id it may not see gets no name; a name stays the one asked.
-            other => (name.clone(), id, not_found(&other, unknown, &mut denied, delete)),
+            None => {
+                let shown = match at.topic_by_id(id) {
+                    Found::Seen(_, n) => Some(n),
+                    _ => None,
+                };
+                (TopicRef { tenant: tenant.clone(), name: None, id, alter: None }, How::ById, (shown, id))
+            }
         };
-        decided.push((shown, shown_id, decision));
+        let delete = Request::DeleteResource(lotse_proto::DeleteResourceRequest { resource_id: 0, if_empty: false });
+        let decision = Decided::send(&mut requests, delete, Some(topic), how);
+        decided.push((shown.0, shown.1, decision));
     }
     let header = at.header.clone();
     let answer = Box::new(move |responses: &[Response]| {
@@ -536,7 +739,7 @@ pub(super) fn delete_topics<R: lotse_rt::Runtime, S: StateMachine>(
             .collect();
         frame(&header, KafkaResponse::DeleteTopics(DeleteTopicsResponse { responses: results, ..Default::default() }))
     });
-    writes(requests, denied, answer)
+    writes(requests, Vec::new(), answer)
 }
 
 /// `CreatePartitions`: each topic a native `CreatePartitions`.
@@ -548,36 +751,40 @@ pub(super) fn create_partitions<R: lotse_rt::Runtime, S: StateMachine>(
     let mut requests = Vec::new();
     let mut denied = Vec::new();
     let mut decided = Vec::new();
+    let tenant = at.listener.tenant.clone();
     for t in r.topics {
         let grow =
             |resource_id, count| Request::CreatePartitions(lotse_proto::CreatePartitionsRequest { resource_id, count });
-        let decision = match at.topic(&t.name) {
-            _ if twice.contains(&t.name) => {
-                Decided::fail(code::INVALID_REQUEST, format!("the request names topic {} more than once", t.name))
-            }
-            Found::Seen(id, _) => {
-                let now = at.view.streams.iter().find(|s| s.resource_id == id).map_or(0, |s| s.partitions.len());
-                let count = t.count;
-                if t.assignments.as_ref().is_some_and(|a| !a.is_empty()) {
-                    Decided::fail(code::INVALID_REQUEST, PLACED_BY_LOTSE)
-                } else if count as i64 == now as i64 {
-                    Decided::fail(code::INVALID_PARTITIONS, format!("Topic already has {now} partitions."))
-                } else if (count as i64) < now as i64 {
-                    let why =
-                        format!("Topic currently has {now} partitions, which is higher than the requested {count}.");
-                    Decided::fail(code::INVALID_PARTITIONS, why)
-                } else if count as u32 > MAX_PARTITIONS {
-                    Decided::fail(code::INVALID_PARTITIONS, format!("A topic has at most {MAX_PARTITIONS} partitions."))
-                } else if let Some(refused) = at.refused(grow(id, count as u32), &mut denied) {
-                    refused
-                } else if r.validate_only {
-                    Decided::ok()
-                } else {
-                    requests.push(grow(id, count as u32));
-                    Decided::Sent(requests.len() - 1..requests.len())
+        let count = t.count;
+        let decision = if twice.contains(&t.name) {
+            Decided::fail(code::INVALID_REQUEST, format!("the request names topic {} more than once", t.name))
+        } else if t.assignments.as_ref().is_some_and(|a| !a.is_empty()) {
+            Decided::fail(code::INVALID_REQUEST, PLACED_BY_LOTSE)
+        } else if count < 1 || count as u32 > MAX_PARTITIONS {
+            Decided::fail(code::INVALID_PARTITIONS, format!("A topic has 1 to {MAX_PARTITIONS} partitions."))
+        } else if !r.validate_only {
+            // The leader knows the topic and how many partitions it has.
+            let topic = TopicRef::by_name(&tenant, &t.name);
+            Decided::send(&mut requests, grow(0, count as u32), Some(topic), How::Partitions)
+        } else {
+            match at.topic(&t.name) {
+                Found::Seen(id, _) => {
+                    let now = at.view.streams.iter().find(|s| s.resource_id == id).map_or(0, |s| s.partitions.len());
+                    if count as usize == now {
+                        Decided::fail(code::INVALID_PARTITIONS, format!("Topic already has {now} partitions."))
+                    } else if (count as usize) < now {
+                        let why = format!(
+                            "Topic currently has {now} partitions, which is higher than the requested {count}."
+                        );
+                        Decided::fail(code::INVALID_PARTITIONS, why)
+                    } else if let Some(refused) = at.refused(grow(id, count as u32), &mut denied) {
+                        refused
+                    } else {
+                        Decided::ok()
+                    }
                 }
+                other => not_found(&other, code::UNKNOWN_TOPIC_OR_PARTITION, &mut denied, |id| grow(id, 0)),
             }
-            other => not_found(&other, code::UNKNOWN_TOPIC_OR_PARTITION, &mut denied, |id| grow(id, 0)),
         };
         decided.push((t.name, decision));
     }
@@ -643,7 +850,7 @@ pub(super) fn describe_configs<R: lotse_rt::Runtime, S: StateMachine>(
             let id = if res.resource_type != TOPIC {
                 match not_a_topic(res.resource_type) {
                     Decided::Done(e, m) => Err((e, m)),
-                    Decided::Sent(_) => unreachable!("a refusal sends nothing"),
+                    Decided::Sent(..) => unreachable!("a refusal sends nothing"),
                 }
             } else {
                 // A read refused is not audited, as `Metadata`'s are not.
@@ -656,7 +863,7 @@ pub(super) fn describe_configs<R: lotse_rt::Runtime, S: StateMachine>(
                         Request::ApiVersions
                     }) {
                         Decided::Done(e, m) => Err((e, m)),
-                        Decided::Sent(_) => unreachable!("a refusal sends nothing"),
+                        Decided::Sent(..) => unreachable!("a refusal sends nothing"),
                     },
                 }
             };
@@ -691,7 +898,7 @@ impl DescribeConfigsCtx {
         let (refused, found): (Option<(i16, Option<String>)>, &[lotse_proto::ResourceConfigs]) = match response {
             Response::DescribeConfigs(d) if d.error == ErrorCode::NONE => (None, &d.resources),
             Response::DescribeConfigs(d) => (Some((write_error(d.error), None)), &[]),
-            other => (Some(failed(other).unwrap_or((code::UNKNOWN_SERVER_ERROR, None))), &[]),
+            other => (Some(failed(other, How::Plain).unwrap_or((code::UNKNOWN_SERVER_ERROR, None))), &[]),
         };
         let synonyms = self.synonyms;
         let results = self
@@ -853,6 +1060,16 @@ fn changes(
     Ok(out)
 }
 
+/// What can be checked of an alter's operations without the topic: their
+/// form, the names, and the values a SET gives. What an APPEND or SUBTRACT
+/// comes to depends on the topic's configs, which the leader holds.
+fn precheck(ops: &[Op], retention: crate::RetentionConfig) -> Result<(), (i16, String)> {
+    changes(ops, &BTreeMap::new(), retention, false)?;
+    let set: BTreeMap<String, Option<String>> =
+        ops.iter().filter(|(_, op, _)| *op == SET).map(|(n, _, v)| (n.clone(), v.clone())).collect();
+    checked(&set, false).map(|_| ())
+}
+
 /// The topics of an `AlterConfigs` (`replace`) or
 /// `IncrementalAlterConfigs`, each checked and turned into native
 /// `AlterConfigs`.
@@ -861,11 +1078,12 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
     resources: Vec<(i8, String, Vec<Op>)>,
     validate_only: bool,
     replace: bool,
-) -> (Vec<Altered>, Vec<Request>, Vec<Request>) {
+) -> (Vec<Altered>, Vec<Forwarded>, Vec<Request>) {
     let state = at.state();
     let writes_kafka = state.is_some_and(|s| s.writes(KAFKA_SINCE));
     let retention = at.view.admin.retention;
     let twice = repeated(resources.iter().filter(|r| r.0 == TOPIC).map(|r| r.1.as_str()));
+    let tenant = at.listener.tenant.clone();
     let mut requests = Vec::new();
     let mut denied = Vec::new();
     let mut out = Vec::new();
@@ -880,34 +1098,33 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
             if twice.contains(&name) {
                 return Decided::fail(code::INVALID_REQUEST, format!("the request names topic {name} more than once"));
             }
+            if !repeated(ops.iter().map(|o| o.0.as_str())).is_empty() {
+                return Decided::fail(code::INVALID_REQUEST, "Error due to duplicate config keys");
+            }
+            // What needs no topic: the operations and the values they set.
+            if let Err((e, why)) = precheck(&ops, retention) {
+                return Decided::fail(e, why);
+            }
+            if !writes_kafka && ops.iter().any(|o| kafka_configs::stored(&o.0)) {
+                return Decided::fail(code::UNSUPPORTED_VERSION, need_0_5());
+            }
+            if !validate_only {
+                // The leader resolves the topic and applies the operations
+                // to the configs it holds, in one record.
+                let topic = TopicRef { alter: Some((ops.clone(), replace)), ..TopicRef::by_name(&tenant, &name) };
+                return Decided::send(&mut requests, alter(0), Some(topic), How::Config);
+            }
             let id = match at.topic(&name) {
                 Found::Seen(id, _) => id,
                 other => return not_found(&other, code::UNKNOWN_TOPIC_OR_PARTITION, &mut denied, alter),
             };
-            if !repeated(ops.iter().map(|o| o.0.as_str())).is_empty() {
-                return Decided::fail(code::INVALID_REQUEST, "Error due to duplicate config keys");
-            }
             if let Some(refused) = at.refused(alter(id), &mut denied) {
                 return refused;
             }
-            let wanted = changes(&ops, &own_configs(state, id), retention, replace).and_then(|c| checked(&c, false));
-            let wanted = match wanted {
-                Ok(w) => w,
-                Err((e, why)) => return Decided::fail(e, why),
-            };
-            if !writes_kafka && wanted.keys().any(|k| kafka_configs::stored(k)) {
-                let why = format!(
-                    "Kafka topic configs need cluster version {}; raise it with `lotse upgrade finalize`",
-                    crate::version::display(KAFKA_SINCE)
-                );
-                return Decided::fail(code::UNSUPPORTED_VERSION, why);
+            match changes(&ops, &own_configs(state, id), retention, replace).and_then(|c| checked(&c, false)) {
+                Ok(_) => Decided::ok(),
+                Err((e, why)) => Decided::fail(e, why),
             }
-            if validate_only {
-                return Decided::ok();
-            }
-            let from = requests.len();
-            requests.extend(alter_requests(id, &wanted));
-            Decided::Sent(from..requests.len())
         })();
         out.push(Altered { resource_type, name, decision });
     }

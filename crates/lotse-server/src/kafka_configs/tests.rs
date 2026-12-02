@@ -89,4 +89,11 @@ fn stored_values_are_checked_as_kafka_checks_them() {
     assert!(check("compression.gzip.level", "0").is_err());
     assert!(check("remote.storage.enable", "true").is_err(), "Lotse keeps no data elsewhere");
     assert_eq!(check("leader.replication.throttled.replicas", " 0:1 , 1:2 ").as_deref(), Ok("0:1,1:2"));
+    // At most Kafka's longest string.
+    let longest = "0:1,".repeat(MAX_VALUE_BYTES / 4) + "0:1";
+    assert!(longest.len() <= MAX_VALUE_BYTES);
+    assert!(check("leader.replication.throttled.replicas", &longest).is_ok());
+    let over = "x".repeat(MAX_VALUE_BYTES + 1);
+    assert!(check("leader.replication.throttled.replicas", &over).is_err());
+    assert!(check("compression.type", &over).is_err());
 }

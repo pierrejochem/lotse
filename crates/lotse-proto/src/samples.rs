@@ -593,6 +593,7 @@ pub fn requests() -> Vec<Request> {
                 9,
                 &Request::DeleteResource(DeleteResourceRequest { resource_id: 7, if_empty: false }),
             ),
+            kafka_topic: None,
         }),
         Request::Forward(ForwardRequest {
             principal: String::new(),
@@ -600,6 +601,7 @@ pub fn requests() -> Vec<Request> {
             idp_groups: vec![],
             peer: String::new(),
             request: Bytes::new(),
+            kafka_topic: None,
         }),
     ]
 }

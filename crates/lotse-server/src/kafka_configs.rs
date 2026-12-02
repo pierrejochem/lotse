@@ -10,7 +10,7 @@
 //!
 //! A config maps to a native setting of the same name where Lotse has one;
 //! two become real settings of their own; every other one is stored in the
-//! metadata group (`Change::SetKafkaConfigs`) and reported, so that tools
+//! metadata group (`Change::CreateTopic`, `Change::AlterTopic`) and reported, so that tools
 //! that set them do not fail, though it changes nothing.
 
 /// What Lotse does with a Kafka topic config.
@@ -132,6 +132,9 @@ pub(crate) const TOPIC_CONFIGS: [TopicConfig; 37] = [
     c("errors.deadletterqueue.group.enable", Kind::Boolean, "false", Valid::Any),
 ];
 
+/// The longest value a stored config takes, bytes: Kafka's string limit.
+pub(crate) const MAX_VALUE_BYTES: usize = 32_767;
+
 /// The native stream settings Kafka configs of the same name map to.
 const NATIVE: [&str; 5] = ["retention.ms", "retention.bytes", "cleanup.policy", "segment.ms", "delete.retention.ms"];
 
@@ -173,6 +176,11 @@ pub(crate) fn unknown(name: &str) -> String {
 /// setting is checked where it is set.
 pub(crate) fn check(name: &str, value: &str) -> Result<String, String> {
     let Some(c) = config(name) else { return Err(unknown(name)) };
+    // Kafka's longest string: a value kept in every snapshot of the
+    // metadata group stays within it.
+    if value.len() > MAX_VALUE_BYTES {
+        return Err(format!("Invalid value for configuration {name}: at most {MAX_VALUE_BYTES} bytes"));
+    }
     let v = value.trim();
     let invalid = |why: &str| Err(format!("Invalid value {value} for configuration {name}: {why}"));
     let whole = |v: &str| v.parse::<i64>().ok();

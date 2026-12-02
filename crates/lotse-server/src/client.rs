@@ -620,6 +620,7 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::AlterUser(r) => (r.user.clone(), String::new()),
         Request::DeleteResource(r) => by_id(r.resource_id),
         Request::AlterConfigs(r) => by_id(r.resource_id),
+        Request::CreatePartitions(r) => by_id(r.resource_id),
         Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         _ => (String::new(), String::new()),

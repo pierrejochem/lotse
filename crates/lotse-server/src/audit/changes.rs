@@ -297,13 +297,38 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             d(&tenant, "set_segment_ms", name, was, json!({ "ms": ms }))
         }
         // Topic configs hold no secrets: names and values as set.
-        Change::SetKafkaConfigs { resource_id, configs } => {
+        Change::CreateTopic { name, tenant, partitions, settings, segment_ms, kafka_configs } => d(
+            tenant,
+            "create_topic",
+            name.clone(),
+            Value::Null,
+            json!({
+                "partitions": partitions,
+                "settings": format!("{settings:?}"),
+                "segment_ms": segment_ms,
+                "kafka_configs": kafka_configs,
+            }),
+        ),
+        Change::AlterTopic { resource_id, change, segment_ms, kafka_configs } => {
             let (name, tenant) = resource(state, *resource_id);
-            let own = state.kafka_configs.get(resource_id);
-            let was: serde_json::Map<String, Value> =
-                configs.keys().filter_map(|k| own.and_then(|o| o.get(k)).map(|v| (k.clone(), json!(v)))).collect();
-            let was = if was.is_empty() { Value::Null } else { Value::Object(was) };
-            d(&tenant, "set_kafka_configs", name, was, json!({ "configs": configs }))
+            let before = state.streams.get(resource_id).map_or(Value::Null, |s| {
+                let own = state.kafka_configs.get(resource_id);
+                let was: serde_json::Map<String, Value> = kafka_configs
+                    .keys()
+                    .filter_map(|k| own.and_then(|o| o.get(k)).map(|v| (k.clone(), json!(v))))
+                    .collect();
+                json!({
+                    "settings": format!("{:?}", s.settings),
+                    "segment_ms": state.segment_ms.get(resource_id),
+                    "kafka_configs": was,
+                })
+            });
+            let after = json!({
+                "change": format!("{change:?}"),
+                "segment_ms": segment_ms,
+                "kafka_configs": kafka_configs,
+            });
+            d(&tenant, "alter_topic", name, before, after)
         }
         Change::SetQuota { tenant, prefix, bytes, .. } => {
             let was = state

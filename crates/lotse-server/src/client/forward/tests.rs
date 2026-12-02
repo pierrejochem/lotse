@@ -113,6 +113,7 @@ fn forward_of(principal: &str, inner: &Request) -> ForwardRequest {
         idp_groups: Vec::new(),
         peer: "10.0.0.7:5000".into(),
         request: lotse_proto::encode_request(3, inner),
+        kafka_topic: None,
     }
 }
 

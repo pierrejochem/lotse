@@ -2287,6 +2287,7 @@ fn a_renewed_certificate_cannot_send_forward() {
                     1,
                     &Request::DeleteResource(lotse_proto::DeleteResourceRequest { resource_id: 7, if_empty: false }),
                 ),
+                kafka_topic: None,
             });
             for n in 1..=3 {
                 let host = format!("fr{n}");

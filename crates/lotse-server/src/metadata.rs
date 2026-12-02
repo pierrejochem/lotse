@@ -225,11 +225,31 @@ pub(crate) enum Change {
     /// The metadata leader's pump copied every change up to `index` into
     /// the audit log; the log is trimmed only below it (ADR 0149).
     AuditCopied { index: u64 },
-    /// Sets (`Some`) or removes (`None`) Kafka topic configs of a runtime
-    /// stream that Lotse stores and reports but has no setting for (ADR
-    /// 0150, [`crate::kafka_configs`]); configs not named stay. Does nothing
-    /// for a stream that is gone. Written only from cluster version 0.5.
-    SetKafkaConfigs { resource_id: u64, configs: BTreeMap<String, Option<String>> },
+    /// A stream created as [`Change::CreateStream`] creates it, with its
+    /// own segment age (`segment.ms`, 0 for the node's) and the Kafka topic
+    /// configs Lotse stores and reports but has no setting for (ADR 0150,
+    /// [`crate::kafka_configs`]): one record, so a stream never exists
+    /// without what it was created with. Written only from cluster version
+    /// 0.5.
+    CreateTopic {
+        name: String,
+        tenant: String,
+        partitions: Vec<Vec<NodeId>>,
+        settings: StreamSettings,
+        segment_ms: u64,
+        kafka_configs: BTreeMap<String, String>,
+    },
+    /// A runtime stream's settings as [`Change::AlterStream`] changes them,
+    /// its segment age (`Some(0)` returns it to the node's) and its stored
+    /// Kafka topic configs (`None` removes one; those not named stay),
+    /// together in one record (ADR 0150). Does nothing for a stream that is
+    /// gone. Written only from cluster version 0.5.
+    AlterTopic {
+        resource_id: u64,
+        change: StreamChange,
+        segment_ms: Option<u64>,
+        kafka_configs: BTreeMap<String, Option<String>>,
+    },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -726,6 +746,26 @@ impl MetadataState {
         applied.saturating_sub(self.audit_copied).saturating_sub(own)
     }
 
+    /// Creates a stream from a create record at `index`, unless its name is
+    /// taken or its tenant gone; whether it did.
+    fn create_stream(
+        &mut self,
+        index: u64,
+        name: String,
+        tenant: String,
+        partitions: Vec<Vec<NodeId>>,
+        settings: StreamSettings,
+    ) -> bool {
+        if self.id_of(&name).is_some() || !self.tenant_open(&tenant) {
+            return false;
+        }
+        let id = resource_id(index);
+        let partitions =
+            partitions.into_iter().enumerate().map(|(p, voters)| (group_id(index, p as u32), voters)).collect();
+        self.streams.insert(id, DynStream { name, tenant, resource_id: id, partitions, settings });
+        true
+    }
+
     /// Whether a format introduced by cluster version `since` may be
     /// written (ADR 0127): only once the cluster version in force is at
     /// least that, so it is not before every node has reported.
@@ -923,13 +963,16 @@ impl MetadataState {
                 }
             }
             Change::CreateStream { name, tenant, partitions, settings } => {
-                if self.id_of(&name).is_none() && self.tenant_open(&tenant) {
-                    let partitions = partitions
-                        .into_iter()
-                        .enumerate()
-                        .map(|(p, voters)| (group_id(index, p as u32), voters))
-                        .collect();
-                    self.streams.insert(id, DynStream { name, tenant, resource_id: id, partitions, settings });
+                self.create_stream(index, name, tenant, partitions, settings);
+            }
+            Change::CreateTopic { name, tenant, partitions, settings, segment_ms, kafka_configs } => {
+                if self.create_stream(index, name, tenant, partitions, settings) {
+                    if segment_ms != 0 {
+                        self.segment_ms.insert(id, segment_ms);
+                    }
+                    if !kafka_configs.is_empty() {
+                        self.kafka_configs.insert(id, kafka_configs);
+                    }
                 }
             }
             Change::CreateQueue { name, tenant, voters, ack_timeout_ms, limits } => {
@@ -1153,12 +1196,20 @@ impl MetadataState {
                     self.connection_limits.insert(subject, max);
                 }
             },
-            Change::SetKafkaConfigs { resource_id, configs } => {
-                if !self.streams.contains_key(&resource_id) {
-                    return Ok(());
+            Change::AlterTopic { resource_id, change, segment_ms, kafka_configs } => {
+                let Some(s) = self.streams.get_mut(&resource_id) else { return Ok(()) };
+                change.apply(&mut s.settings);
+                match segment_ms {
+                    Some(0) => {
+                        self.segment_ms.remove(&resource_id);
+                    }
+                    Some(ms) => {
+                        self.segment_ms.insert(resource_id, ms);
+                    }
+                    None => {}
                 }
                 let own = self.kafka_configs.entry(resource_id).or_default();
-                for (name, value) in configs {
+                for (name, value) in kafka_configs {
                     match value {
                         Some(v) => own.insert(name, v),
                         None => own.remove(&name),
@@ -2350,11 +2401,33 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(43);
             b.put_u64_le(*index);
         }
-        Change::SetKafkaConfigs { resource_id, configs } => {
+        Change::CreateTopic { name, tenant, partitions, settings, segment_ms, kafka_configs } => {
             b.put_u8(44);
+            put_str(&mut b, name);
+            put_str(&mut b, tenant);
+            b.put_u32_le(partitions.len() as u32);
+            for voters in partitions {
+                put_nodes(&mut b, voters);
+            }
+            put_settings(&mut b, settings);
+            put_compaction(&mut b, settings);
+            b.put_u64_le(*segment_ms);
+            b.put_u32_le(kafka_configs.len() as u32);
+            for (name, value) in kafka_configs {
+                put_str(&mut b, name);
+                put_str(&mut b, value);
+            }
+        }
+        Change::AlterTopic { resource_id, change, segment_ms, kafka_configs } => {
+            b.put_u8(45);
             b.put_u64_le(*resource_id);
-            b.put_u32_le(configs.len() as u32);
-            for (name, value) in configs {
+            let cleanup = change.cleanup.map(|c| c.map(Cleanup::code));
+            for v in [change.retention_ms, change.retention_bytes, cleanup, change.delete_retention_ms] {
+                put_setting_change(&mut b, v);
+            }
+            put_setting_change(&mut b, segment_ms.map(|ms| Some(ms as i64)));
+            b.put_u32_le(kafka_configs.len() as u32);
+            for (name, value) in kafka_configs {
                 put_str(&mut b, name);
                 b.put_u8(u8::from(value.is_some()));
                 if let Some(v) = value {
@@ -2803,16 +2876,42 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             Change::AuditCopied { index: b.get_u64_le() }
         }
         44 => {
+            let (name, tenant) = (get_str(b)?, get_str(b)?);
+            let partitions = (0..count(b)?).map(|_| get_nodes(b)).collect::<Result<_, _>>()?;
+            let mut settings = get_settings(b)?;
+            get_compaction(b, &mut settings)?;
+            need(b, 8)?;
+            let segment_ms = b.get_u64_le();
+            let mut kafka_configs = BTreeMap::new();
+            for _ in 0..count(b)? {
+                kafka_configs.insert(get_str(b)?, get_str(b)?);
+            }
+            Change::CreateTopic { name, tenant, partitions, settings, segment_ms, kafka_configs }
+        }
+        45 => {
             need(b, 8)?;
             let resource_id = b.get_u64_le();
-            let mut configs = BTreeMap::new();
+            let (retention_ms, retention_bytes) = (get_setting_change(b)?, get_setting_change(b)?);
+            let cleanup = match get_setting_change(b)? {
+                Some(Some(c)) => Some(Some(Cleanup::from_code(c)?)),
+                Some(None) => Some(None),
+                None => None,
+            };
+            let delete_retention_ms = get_setting_change(b)?;
+            let segment_ms = match get_setting_change(b)? {
+                None => None,
+                Some(None) => Some(0),
+                Some(Some(ms)) => Some(u64::try_from(ms).map_err(|_| "a negative segment age".to_string())?),
+            };
+            let mut kafka_configs = BTreeMap::new();
             for _ in 0..count(b)? {
                 let name = get_str(b)?;
                 need(b, 1)?;
                 let value = if b.get_u8() != 0 { Some(get_str(b)?) } else { None };
-                configs.insert(name, value);
+                kafka_configs.insert(name, value);
             }
-            Change::SetKafkaConfigs { resource_id, configs }
+            let change = StreamChange { retention_ms, retention_bytes, cleanup, delete_retention_ms };
+            Change::AlterTopic { resource_id, change, segment_ms, kafka_configs }
         }
         _ => return Err("unknown metadata change".into()),
     };
@@ -3043,6 +3142,32 @@ fn get_credential(b: &mut &[u8]) -> Result<ScramCredential, String> {
     let salt = get_bytes(b)?.to_vec();
     let stored_key = get_bytes(b)?.to_vec();
     Ok(ScramCredential { iterations, salt, stored_key, server_key: get_bytes(b)?.to_vec() })
+}
+
+/// What a change does to one setting: leaves it (0), resets it (1) or
+/// sets it (2 and the value), as `AlterStream` writes it.
+fn put_setting_change(b: &mut BytesMut, v: Option<Option<i64>>) {
+    match v {
+        None => b.put_u8(0),
+        Some(None) => b.put_u8(1),
+        Some(Some(v)) => {
+            b.put_u8(2);
+            b.put_i64_le(v);
+        }
+    }
+}
+
+fn get_setting_change(b: &mut &[u8]) -> Result<Option<Option<i64>>, String> {
+    need(b, 1)?;
+    match b.get_u8() {
+        0 => Ok(None),
+        1 => Ok(Some(None)),
+        2 => {
+            need(b, 8)?;
+            Ok(Some(Some(b.get_i64_le())))
+        }
+        _ => Err("unknown stream setting change".into()),
+    }
 }
 
 /// A setting: unset (the default) is `i64::MIN`.
