@@ -777,9 +777,9 @@ pub struct GroupStatus {
     pub sweeping: bool,
 }
 
-/// A leader report (ADR 0151): its sender and the groups it leads, each
+/// What a leader report says (ADR 0151): the groups its sender leads, each
 /// with its term.
-type LeaderReport = (NodeId, Vec<(GroupId, u64)>);
+type Led = Vec<(GroupId, u64)>;
 
 /// A decoded frame: its sender and the messages per group.
 type Incoming = (NodeId, Vec<(GroupId, Message)>);
@@ -908,9 +908,10 @@ struct Shared {
     /// Set by [`NodeHandle::leave`]: how long the node may take to hand
     /// the groups it leads to other voters before it stops (ADR 0114).
     leaving: Mutex<Option<Duration>>,
-    /// Other nodes' reports of the groups they lead, for the main loop
-    /// (ADR 0151).
-    leader_reports: Mutex<VecDeque<LeaderReport>>,
+    /// Other nodes' latest reports of the groups they lead, not yet taken
+    /// by the main loop (ADR 0151): a newer report replaces an older one,
+    /// so this holds at most one per member.
+    leader_reports: Mutex<BTreeMap<NodeId, Led>>,
     /// How many such reports this node took, for tests.
     leader_reports_heard: std::sync::atomic::AtomicU64,
     work: Signal,
@@ -1032,14 +1033,18 @@ impl NodeHandle {
 
 struct Peer {
     queue: Mutex<VecDeque<Bytes>>,
+    /// The newest leader report not sent yet (ADR 0151): apart from the
+    /// queue, so a report never pushes a Raft frame out, and replaced by a
+    /// newer one, so at most one waits.
+    report: Mutex<Option<Bytes>>,
     ready: Signal,
     /// Set when the node leaves the cluster: the link closes for good.
     closed: Signal,
 }
 
 impl Peer {
-    /// Queues a frame for the link; when the queue is full, the oldest goes
-    /// (Raft resends, and the next leader report says it again).
+    /// Queues a Raft frame for the link; when the queue is full, the oldest
+    /// goes (Raft resends).
     fn push(&self, frame: Bytes) {
         let mut q = self.queue.lock().expect("peer queue lock");
         if q.len() >= PEER_QUEUE {
@@ -1048,6 +1053,21 @@ impl Peer {
         q.push_back(frame);
         drop(q);
         self.ready.set();
+    }
+
+    /// Sets the leader report for the link, in place of one not sent yet.
+    fn set_report(&self, frame: Bytes) {
+        *self.report.lock().expect("peer report lock") = Some(frame);
+        self.ready.set();
+    }
+
+    /// The next frame to send: a waiting report first (one small frame,
+    /// newest information), then the Raft frames in order.
+    fn next_frame(&self) -> Option<Bytes> {
+        if let Some(report) = self.report.lock().expect("peer report lock").take() {
+            return Some(report);
+        }
+        self.queue.lock().expect("peer queue lock").pop_front()
     }
 }
 
@@ -1082,6 +1102,7 @@ impl Links {
             }
             let peer = Arc::new(Peer {
                 queue: Mutex::new(VecDeque::new()),
+                report: Mutex::new(None),
                 ready: Signal::default(),
                 closed: Signal::default(),
             });
@@ -1666,8 +1687,8 @@ async fn main_loop<R: Runtime, S: StateMachine>(
     let mut leave_asked: BTreeMap<GroupId, (lotse_rt::Instant, usize)> = BTreeMap::new();
     // The groups this node last reported it leads, and when it reports
     // again if they stay the same (ADR 0151).
-    let mut reported: Option<Vec<(GroupId, u64)>> = None;
-    let mut next_report = started;
+    let mut reported: Option<Led> = None;
+    let (mut next_report, mut last_report) = (started, None);
     while !shared.stop.is_set() {
         if known.refresh(rt, cfg, groups, factory, auth, &configured_voters).await? {
             shared.status.lock().expect("status lock").retain(|g, _| groups.contains_key(g));
@@ -1860,7 +1881,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         };
         // Other nodes' reports of the groups they lead (ADR 0151), before
         // the round's requests: Kafka's Metadata names those leaders.
-        let reports: Vec<_> = shared.leader_reports.lock().expect("reports lock").drain(..).collect();
+        let reports = std::mem::take(&mut *shared.leader_reports.lock().expect("reports lock"));
         for (from, led) in reports {
             clients.leaders.report(from, &led, rt.now());
         }
@@ -2093,12 +2114,17 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         if known.state.writes(crate::version::KAFKA_SINCE) {
             let led = led_groups(groups);
             let now = rt.now();
-            if reported.as_ref() != Some(&led) || now >= next_report {
+            let changed = reported.as_ref() != Some(&led);
+            if report_due(changed, now, last_report, next_report, cfg.heartbeat_interval) {
                 let frame = wire::encode_leaders(cfg.id, &led);
-                for (_, peer) in links.peers.values() {
-                    peer.push(frame.clone());
+                // Members only: a node known only through the metadata
+                // leader's node list (ADR 0050) is caught up through the
+                // metadata group alone and takes no report from this one.
+                for (_, (_, peer)) in links.peers.iter().filter(|(id, _)| !links_learned.contains_key(id)) {
+                    peer.set_report(frame.clone());
                 }
                 reported = Some(led);
+                last_report = Some(now);
                 next_report = now + crate::leaders::LEADER_REPORT_INTERVAL;
             }
         }
@@ -2397,6 +2423,20 @@ async fn accept_clients<R: Runtime>(
     }
 }
 
+/// Whether a node sends its leader report now (ADR 0151): every interval,
+/// and on a change of what it leads, but then at most once a heartbeat
+/// interval, so a mass failover or a flapping quorum costs at most one
+/// report per peer per heartbeat, not one per round.
+fn report_due(
+    changed: bool,
+    now: lotse_rt::Instant,
+    last: Option<lotse_rt::Instant>,
+    next: lotse_rt::Instant,
+    heartbeat: Duration,
+) -> bool {
+    now >= next || (changed && last.is_none_or(|l| now.saturating_duration_since(l) >= heartbeat))
+}
+
 /// The groups a node names in its leader report (ADR 0151): those it leads
 /// with a quorum that answered within an election timeout (ADR 0095), each
 /// with its term.
@@ -2414,15 +2454,16 @@ async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>
         let decoded = match wire::decode_frame(frame) {
             Ok(wire::Frame::Raft(from, messages)) => (from, messages),
             Ok(wire::Frame::LeaderReport(from, led)) => {
-                // A node reports only for itself, and only a member is heard.
-                if let Some(id) = sender
-                    && (from != id || !shared.members.lock().expect("members lock").contains(&id))
-                {
-                    return;
+                let listed = sender.is_none_or(|id| shared.members.lock().expect("members lock").contains(&id));
+                match take_report(sender, listed, from) {
+                    Report::Take => {
+                        shared.leader_reports.lock().expect("reports lock").insert(from, led);
+                        shared.leader_reports_heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        shared.work.set();
+                    }
+                    Report::Skip => {}
+                    Report::Drop => return,
                 }
-                shared.leader_reports.lock().expect("reports lock").push_back((from, led));
-                shared.leader_reports_heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                shared.work.set();
                 continue;
             }
             Err(_) => return,
@@ -2440,6 +2481,30 @@ async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>
         };
         shared.inbox.lock().expect("inbox lock").push_back(decoded);
         shared.work.set();
+    }
+}
+
+/// What becomes of a leader report (ADR 0151).
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    /// Taken.
+    Take,
+    /// Not taken, the link kept: its sender is a node this node learned of
+    /// but does not list yet (ADR 0050), whose link carries the metadata
+    /// group this node catches up through.
+    Skip,
+    /// Not taken, the link dropped: its sender speaks for another node.
+    Drop,
+}
+
+/// What becomes of a leader report saying it comes from `from`, on a link
+/// from `sender` (the node it proved to be, if the network verifies peers),
+/// which this node lists or not.
+fn take_report(sender: Option<NodeId>, listed: bool, from: NodeId) -> Report {
+    match sender {
+        Some(id) if id != from => Report::Drop,
+        Some(_) if !listed => Report::Skip,
+        _ => Report::Take,
     }
 }
 
@@ -2499,7 +2564,7 @@ async fn send_to<R: Runtime>(rt: R, to: NodeId, addr: String, peer: Arc<Peer>, s
         backoff = tick;
         let sending = async {
             loop {
-                let next = peer.queue.lock().expect("peer queue lock").pop_front();
+                let next = peer.next_frame();
                 let Some(frame) = next else {
                     if race(peer.ready.wait(), &stop).await.is_none() {
                         return;

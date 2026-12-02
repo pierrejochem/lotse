@@ -151,3 +151,81 @@ fn a_follower_serves_reads_only_while_it_hears_its_leader_and_keeps_up() {
     assert!(!follower_current(true, None, at(5), lag), "never caught up");
     assert!(!follower_current(false, Some(at(1_000)), at(1_000), lag), "does not hear its leader");
 }
+
+#[test]
+fn a_leader_report_is_taken_skipped_or_drops_the_link() {
+    assert_eq!(take_report(Some(5), true, 5), Report::Take, "a member, for itself");
+    assert_eq!(take_report(Some(5), false, 5), Report::Skip, "a learned node: its metadata link stays");
+    assert_eq!(take_report(Some(5), true, 6), Report::Drop, "a node speaking for another");
+    assert_eq!(take_report(Some(5), false, 6), Report::Drop, "a learned node speaking for another");
+    assert_eq!(take_report(None, true, 6), Report::Take, "a network that does not verify peers");
+}
+
+#[test]
+fn a_change_is_reported_at_most_once_a_heartbeat() {
+    let at = |ms: u64| lotse_rt::Instant::from_nanos(ms * 1_000_000);
+    let beat = Duration::from_millis(100);
+    let next = at(2_000);
+    assert!(report_due(true, at(0), None, next, beat), "the first change goes at once");
+    assert!(!report_due(true, at(50), Some(at(0)), next, beat), "a change within a heartbeat waits");
+    assert!(report_due(true, at(100), Some(at(0)), next, beat), "and goes a heartbeat after the last report");
+    assert!(!report_due(false, at(1_999), Some(at(0)), next, beat), "no change: only at the interval");
+    assert!(report_due(false, at(2_000), Some(at(0)), next, beat), "the interval's report");
+}
+
+#[test]
+fn a_leader_report_never_pushes_a_raft_frame_out() {
+    let peer = Peer {
+        queue: Mutex::new(VecDeque::new()),
+        report: Mutex::new(None),
+        ready: Signal::default(),
+        closed: Signal::default(),
+    };
+    for i in 0..PEER_QUEUE {
+        peer.push(Bytes::from(vec![1, i as u8]));
+    }
+    for term in 0..10u8 {
+        peer.set_report(Bytes::from(vec![2, term]));
+    }
+    assert_eq!(peer.next_frame(), Some(Bytes::from(vec![2, 9])), "the newest report, once");
+    let mut raft = 0;
+    while let Some(f) = peer.next_frame() {
+        assert_eq!(f[0], 1, "only Raft frames after it");
+        raft += 1;
+    }
+    assert_eq!(raft, PEER_QUEUE, "every Raft frame still queued");
+}
+
+#[test]
+fn a_learned_node_s_report_leaves_its_metadata_link_alone() {
+    use lotse_rt::{Clock, Net};
+    Sim::new(1).run(|rt| async move {
+        rt.net().verify_peers(true);
+        let shared = Arc::new(Shared::default());
+        // Node 5 is not listed yet, but learned from the metadata leader (ADR 0050).
+        shared.metadata_only.lock().unwrap().insert(5);
+        let me = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+        let listener = me.listen("n1:7000", Link::Node).await.unwrap();
+        let five = rt.node("n5").with_identity(Some(PeerIdentity::Node(5)));
+        let conn = five.connect("n1:7000", Link::Node).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let reader = rt.spawn(read_from(accepted, shared.clone(), Some(5), Some(1)));
+        let beat = |term| wire::encode(5, &[(1, Message::TimeoutNow { term })]);
+        let inbox = |s: &Shared| s.inbox.lock().unwrap().iter().map(|(from, m)| (*from, m.len())).collect::<Vec<_>>();
+
+        conn.send(wire::encode_leaders(5, &[(1, 3), (7, 4)])).await.unwrap();
+        conn.send(beat(9)).await.unwrap();
+        rt.sleep(Duration::from_millis(100)).await;
+        assert_eq!(shared.leader_reports_heard.load(std::sync::atomic::Ordering::Relaxed), 0, "the report is skipped");
+        assert!(shared.leader_reports.lock().unwrap().is_empty());
+        assert_eq!(inbox(&shared), vec![(5, 1)], "the metadata group's frame after it is still heard");
+
+        // A report speaking for another node drops the link: nothing after it is heard.
+        conn.send(wire::encode_leaders(6, &[(1, 3)])).await.unwrap();
+        conn.send(beat(10)).await.unwrap();
+        rt.sleep(Duration::from_millis(100)).await;
+        assert_eq!(inbox(&shared), vec![(5, 1)]);
+        shared.stop.set();
+        reader.await;
+    });
+}

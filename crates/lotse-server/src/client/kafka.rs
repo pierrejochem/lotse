@@ -448,6 +448,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
             }
         }
     }
+    let elsewhere = elsewhere(&at, asked.as_ref().map(|_| names.as_slice()));
     let native = match &asked {
         None => Request::Metadata(lotse_proto::MetadataRequest { names: Vec::new() }),
         Some(_) if names.is_empty() => brokers_only(),
@@ -456,7 +457,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
     let ctx = MetadataCtx {
         controller: at.controller(),
         cluster_id: at.cluster_id(),
-        elsewhere: elsewhere(&at),
+        elsewhere,
         header: at.header,
         listener: at.listener,
         asked,
@@ -467,12 +468,17 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
 /// The leaders other nodes reported (ADR 0151) of the partitions of the
 /// listener tenant's streams whose groups this node does not host: the
 /// native answer names no leader for those. A group this node hosts is
-/// answered from its replica, as a native client is.
-fn elsewhere<R: lotse_rt::Runtime, S: StateMachine>(at: &Translating<'_, R, S>) -> BTreeMap<(u64, u32), (NodeId, u64)> {
+/// answered from its replica, as a native client is. Only the streams
+/// `names` lists, when the client asked for some.
+fn elsewhere<R: lotse_rt::Runtime, S: StateMachine>(
+    at: &Translating<'_, R, S>,
+    names: Option<&[String]>,
+) -> BTreeMap<(u64, u32), (NodeId, u64)> {
     let tenant = at.listener.tenant.as_str();
     let mut out = BTreeMap::new();
     let mine = |id: &u64| at.view.access.resources.get(id).is_some_and(|(_, t)| t == tenant);
-    for s in at.view.streams.iter().filter(|s| mine(&s.resource_id)) {
+    let asked = |name: &String| names.is_none_or(|n| n.contains(name));
+    for s in at.view.streams.iter().filter(|s| asked(&s.name) && mine(&s.resource_id)) {
         for (i, g) in s.partitions.iter().enumerate() {
             if at.groups.contains_key(g) {
                 continue;
