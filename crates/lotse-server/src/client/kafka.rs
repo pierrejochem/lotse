@@ -69,7 +69,9 @@ mod code {
     pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
+    pub(super) const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
     pub(super) const FENCED_LEADER_EPOCH: i16 = 74;
+    pub(super) const UNKNOWN_LEADER_EPOCH: i16 = 75;
     pub(super) const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
     pub(super) const FENCED_INSTANCE_ID: i16 = 82;
     pub(super) const INVALID_RECORD: i16 = 87;
@@ -130,6 +132,39 @@ pub(crate) fn kafka_name_ok(name: &str) -> bool {
         && name != "."
         && name != ".."
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The name of the stream of `tenant` whose topic id is `id`, if Kafka can
+/// spell it: a topic asked for by id.
+fn stream_by_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -> Option<String> {
+    view.streams
+        .iter()
+        .find(|s| {
+            topic_id(s.resource_id) == id
+                && kafka_name_ok(&s.name)
+                && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
+        })
+        .map(|s| s.name.clone())
+}
+
+/// Kafka's check of the leader epoch a client names (`current_leader_epoch`)
+/// against the term of `replica`: `None` when they match or the client names
+/// none (−1); else `FENCED_LEADER_EPOCH` for a client behind the term and
+/// `UNKNOWN_LEADER_EPOCH` for one ahead of it, as Kafka's replicas answer,
+/// with the leader the replica knows of.
+fn epoch_check<R: lotse_rt::Runtime, S: StateMachine>(
+    replica: &Replica<R, S>,
+    epoch: i32,
+) -> Option<(i16, Option<(NodeId, u64)>)> {
+    let epoch = u64::try_from(epoch).ok()?;
+    let raft = replica.raft_ref();
+    let term = raft.term();
+    let leader = raft.leader().map(|l| (l, term));
+    match epoch.cmp(&term) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some((code::FENCED_LEADER_EPOCH, leader)),
+        std::cmp::Ordering::Greater => Some((code::UNKNOWN_LEADER_EPOCH, leader)),
+    }
 }
 
 /// A Kafka node id from a Lotse one; Lotse's fit, and one that did not
@@ -265,6 +300,10 @@ impl Outbox {
 pub(crate) enum KafkaCtx {
     /// `Produce`.
     Produce(produce::ProduceCtx),
+    /// `Fetch`.
+    Fetch(fetch::FetchCtx),
+    /// `ListOffsets`.
+    ListOffsets(offsets::ListOffsetsCtx),
     /// `Metadata`.
     Metadata(MetadataCtx),
     /// `DescribeCluster`.
@@ -276,6 +315,8 @@ impl KafkaCtx {
     pub(crate) fn answer(self, response: &Response) -> Reply {
         let (header, kafka) = match self {
             KafkaCtx::Produce(c) => return c.answer(response),
+            KafkaCtx::Fetch(c) => return c.answer(response),
+            KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
         };
@@ -359,6 +400,9 @@ impl Clients {
             KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at.header, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
+            KafkaRequest::Fetch(f) => fetch::fetch(at, f),
+            KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
+            KafkaRequest::OffsetForLeaderEpoch(o) => offsets::offset_for_leader_epoch(at, o).await?,
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -541,15 +585,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
                     }
                     // By id: a stream of this tenant whose id it is.
                     _ => {
-                        let name = view
-                            .streams
-                            .iter()
-                            .find(|s| {
-                                topic_id(s.resource_id) == t.topic_id
-                                    && kafka_name_ok(&s.name)
-                                    && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
-                            })
-                            .map(|s| s.name.clone());
+                        let name = stream_by_id(view, tenant, t.topic_id);
                         let decided = name.is_none().then_some(code::UNKNOWN_TOPIC_ID);
                         Asked { name, by_id: Some(t.topic_id), decided }
                     }
@@ -860,6 +896,8 @@ impl DescribeClusterCtx {
     }
 }
 
+mod fetch;
+mod offsets;
 mod produce;
 mod producer_id;
 pub(crate) use producer_id::{ProducerIdJob, ProducerIds};

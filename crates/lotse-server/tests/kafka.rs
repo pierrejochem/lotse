@@ -11,13 +11,18 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use lotse_auth::scram::{ScramClient, ScramCredential};
 use lotse_client::{Client, ClientConfig, Credentials};
+use lotse_kafka::messages::fetch_request::{FetchPartition, FetchTopic};
+use lotse_kafka::messages::fetch_response::PartitionData;
+use lotse_kafka::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use lotse_kafka::messages::metadata_request::MetadataRequestTopic;
+use lotse_kafka::messages::offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic};
 use lotse_kafka::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use lotse_kafka::messages::produce_response::PartitionProduceResponse;
 use lotse_kafka::messages::{
-    ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, InitProducerIdRequest,
-    InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
-    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, FetchRequest,
+    FetchResponse, InitProducerIdRequest, InitProducerIdResponse, ListOffsetsRequest, ListOffsetsResponse,
+    MetadataRequest, MetadataResponse, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, ProduceRequest,
+    ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use lotse_kafka::wire::{Decode, Encode};
 use lotse_log::LogConfig;
@@ -2019,6 +2024,735 @@ fn a_produce_waiting_for_its_timeout_is_answered_before_a_later_request() {
             assert!(rt.now() - started >= Duration::from_millis(1400), "it waited for its timeout");
             let _: MetadataResponse = answer(&conn, 9, 12, true).await;
             stop_all(nodes).await;
+        })
+    });
+}
+
+// Fetch, ListOffsets and OffsetForLeaderEpoch: what a Kafka consumer reads, and where it starts and checks its
+// position. Batches are read back with a parser written here from Kafka's format, and a read_committed consumer
+// skips what Kafka's Java consumer skips (`CompletedFetch`).
+
+const OFFSET_OUT_OF_RANGE: i16 = 1;
+const FENCED_LEADER_EPOCH: i16 = 74;
+const UNKNOWN_LEADER_EPOCH: i16 = 75;
+
+/// A Kafka v2 batch as a consumer reads it.
+#[derive(Debug, Clone)]
+struct KBatch {
+    base_offset: i64,
+    last_offset_delta: i32,
+    leader_epoch: i32,
+    attributes: i16,
+    producer_id: i64,
+    count: i32,
+    records: Vec<KRecord>,
+}
+
+impl KBatch {
+    fn next_offset(&self) -> i64 {
+        self.base_offset + i64::from(self.last_offset_delta) + 1
+    }
+    fn transactional(&self) -> bool {
+        self.attributes & KAFKA_TRANSACTIONAL as i16 != 0
+    }
+    fn control(&self) -> bool {
+        self.attributes & KAFKA_CONTROL as i16 != 0
+    }
+}
+
+/// A record: offset, timestamp, key, value.
+#[derive(Debug, Clone, PartialEq)]
+struct KRecord {
+    offset: i64,
+    timestamp: i64,
+    key: Option<Vec<u8>>,
+    value: Option<Vec<u8>>,
+}
+
+/// A zigzag varint, as Kafka's records write them.
+fn varint(b: &mut &[u8]) -> i64 {
+    let (mut v, mut shift) = (0u64, 0);
+    loop {
+        let byte = b[0];
+        *b = &b[1..];
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+fn varbytes(b: &mut &[u8]) -> Option<Vec<u8>> {
+    let n = varint(b);
+    if n < 0 {
+        return None;
+    }
+    let (out, rest) = b.split_at(n as usize);
+    *b = rest;
+    Some(out.to_vec())
+}
+
+/// The batches of a fetch answer's records, each checked as a Kafka consumer checks it: magic 2, the batch length,
+/// CRC32C from the attributes on. Records of uncompressed batches are decoded.
+fn kafka_batches(mut b: &[u8]) -> Vec<KBatch> {
+    let be16 = |b: &[u8], at: usize| i16::from_be_bytes(b[at..at + 2].try_into().unwrap());
+    let be32 = |b: &[u8], at: usize| i32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let be64 = |b: &[u8], at: usize| i64::from_be_bytes(b[at..at + 8].try_into().unwrap());
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let len = 12 + be32(b, 8) as usize;
+        let (batch, rest) = b.split_at(len);
+        b = rest;
+        assert_eq!(batch[16], 2, "magic");
+        assert_eq!(be32(batch, 17) as u32, crc32c::crc32c(&batch[21..]), "Kafka's CRC");
+        let (base_offset, base_ts) = (be64(batch, 0), be64(batch, 27));
+        let attributes = be16(batch, 21);
+        let count = be32(batch, 57);
+        let mut records = Vec::new();
+        if attributes & 0b111 == 0 {
+            let mut r = &batch[61..];
+            for _ in 0..count {
+                let n = varint(&mut r) as usize;
+                let (mut rec, rest) = r.split_at(n);
+                r = rest;
+                rec = &rec[1..]; // attributes
+                let ts = base_ts + varint(&mut rec);
+                let offset = base_offset + varint(&mut rec);
+                let key = varbytes(&mut rec);
+                let value = varbytes(&mut rec);
+                for _ in 0..varint(&mut rec) {
+                    varbytes(&mut rec);
+                    varbytes(&mut rec);
+                }
+                assert!(rec.is_empty(), "nothing after a record's headers");
+                records.push(KRecord { offset, timestamp: ts, key, value });
+            }
+            assert!(r.is_empty(), "nothing after the records");
+        }
+        out.push(KBatch {
+            base_offset,
+            last_offset_delta: be32(batch, 23),
+            leader_epoch: be32(batch, 12),
+            attributes,
+            producer_id: be64(batch, 43),
+            count,
+            records,
+        });
+    }
+    out
+}
+
+/// A fetch of one partition from `offset`, read_uncommitted, at most `max_bytes` from it, without waiting.
+fn fetch_of(topic: &str, partition: i32, offset: i64, max_bytes: i32) -> FetchRequest {
+    FetchRequest {
+        max_wait_ms: 0,
+        min_bytes: 1,
+        max_bytes: 50 << 20,
+        topics: vec![FetchTopic {
+            topic: topic.into(),
+            partitions: vec![FetchPartition {
+                partition,
+                fetch_offset: offset,
+                partition_max_bytes: max_bytes,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+async fn kafka_fetch(conn: &SimConn, correlation_id: i32, version: i16, req: &FetchRequest) -> FetchResponse {
+    send(conn, 1, version, correlation_id, 12, req).await;
+    answer(conn, correlation_id, version, version >= 12).await
+}
+
+/// The answer of the one partition a fetch named.
+fn fetched(r: &FetchResponse) -> &PartitionData {
+    assert_eq!((r.error_code, r.session_id), (0, 0), "no session: {r:?}");
+    assert_eq!(r.responses.len(), 1, "{r:?}");
+    assert_eq!(r.responses[0].partitions.len(), 1, "{r:?}");
+    &r.responses[0].partitions[0]
+}
+
+/// Reads partition 0 of `topic` from offset 0 to the end a reader of `isolation` sees, as Kafka's Java consumer
+/// does: each fetch from where the last batch ended, aborted transactions skipped as `CompletedFetch` skips them
+/// (a producer's batches from an aborted transaction's first offset until its ABORT record). The data records,
+/// and the positions it fetched from, each larger than the one before.
+async fn consume(
+    conn: &SimConn,
+    ids: std::ops::Range<i32>,
+    version: i16,
+    topic: &str,
+    isolation: i8,
+    max_bytes: i32,
+) -> (Vec<KRecord>, Vec<i64>) {
+    let (mut position, mut positions, mut out) = (0i64, Vec::new(), Vec::new());
+    for id in ids {
+        let mut req = fetch_of(topic, 0, position, max_bytes);
+        req.isolation_level = isolation;
+        let r = kafka_fetch(conn, id, version, &req).await;
+        let p = fetched(&r).clone();
+        assert_eq!(p.error_code, 0, "{p:?}");
+        let end = if isolation == 1 { p.last_stable_offset } else { p.high_watermark };
+        if position >= end {
+            return (out, positions);
+        }
+        positions.push(position);
+        let batches = kafka_batches(p.records.as_deref().unwrap_or_default());
+        assert!(!batches.is_empty(), "a fetch below the end at {position} returns a batch: {p:?}");
+        let mut aborted: Vec<(i64, i64)> =
+            p.aborted_transactions.iter().flatten().map(|a| (a.first_offset, a.producer_id)).collect();
+        aborted.sort();
+        let mut aborted = std::collections::VecDeque::from(aborted);
+        let mut aborting = std::collections::BTreeSet::new();
+        for b in batches {
+            let next = b.next_offset();
+            assert!(next > position, "the consumer moves on: {b:?} at {position}");
+            if isolation == 1 && b.producer_id != -1 {
+                while aborted.front().is_some_and(|(first, _)| *first < next) {
+                    aborting.insert(aborted.pop_front().unwrap().1);
+                }
+                let abort_record =
+                    b.control() && b.records.first().and_then(|r| r.key.as_deref()).is_some_and(|k| k == [0, 0, 0, 0]);
+                if abort_record {
+                    aborting.remove(&b.producer_id);
+                } else if b.transactional() && aborting.contains(&b.producer_id) {
+                    position = next;
+                    continue;
+                }
+            }
+            if !b.control() {
+                out.extend(b.records.into_iter().filter(|r| r.offset >= position));
+            }
+            position = next;
+        }
+    }
+    panic!("the consumer reached the end of {topic}");
+}
+
+/// A record a native client writes: timestamp, key, value.
+type NativeRec<'a> = (i64, Option<&'a [u8]>, &'a [u8]);
+
+/// A Lotse batch of `records`, as a native client writes one.
+fn native_batch(records: &[NativeRec<'_>]) -> Bytes {
+    let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+    for (ts, key, value) in records {
+        b.push(*ts, *key, Some(value), &[]);
+    }
+    b.finish().unwrap()
+}
+
+/// The leader epoch Kafka's Metadata names for partition 0 of `name`.
+async fn epoch_of(conn: &SimConn, correlation_id: i32, name: &str) -> i32 {
+    let (error, _, epoch) = kafka_leader(conn, correlation_id, name).await;
+    assert_eq!(error, 0);
+    epoch
+}
+
+fn values(records: &[KRecord]) -> Vec<String> {
+    records.iter().map(|r| String::from_utf8(r.value.clone().unwrap_or_default()).unwrap()).collect()
+}
+
+#[test]
+fn a_native_produce_is_fetched_by_kafka() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            let first = root.produce("orders", 0, native_batch(&[(1000, Some(b"k1"), b"one"), (1001, None, b"two")]));
+            let first = first.await.unwrap();
+            let second = root.produce("orders", 0, native_batch(&[(1002, Some(b"k3"), b"three")])).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let epoch = epoch_of(&conn, 4, "orders").await;
+            for (id, version) in [(10, 4), (11, 12), (12, 18)] {
+                let mut req = fetch_of("orders", 0, first as i64, 1 << 20);
+                if version >= 13 {
+                    let resource_id = root.metadata(&["orders"]).await.unwrap().resources[0].resource_id;
+                    req.topics[0].topic_id = topic_id_of(resource_id);
+                }
+                let r = kafka_fetch(&conn, id, version, &req).await;
+                let p = fetched(&r);
+                assert_eq!(p.error_code, 0, "v{version}: {p:?}");
+                assert_eq!(p.high_watermark, second as i64 + 1, "the commit index");
+                assert_eq!(p.last_stable_offset, p.high_watermark, "no open transaction");
+                if version >= 5 {
+                    assert_eq!(p.log_start_offset, 0);
+                }
+                assert_eq!(p.preferred_read_replica, -1, "no rack asked for");
+                assert_eq!(p.aborted_transactions, None, "read_uncommitted lists none");
+                let batches = kafka_batches(p.records.as_deref().unwrap());
+                assert_eq!(batches.len(), 2, "v{version}");
+                assert!(batches.iter().all(|b| b.leader_epoch == epoch), "the leader epoch is the term");
+                assert!(batches.iter().all(|b| b.producer_id > 0), "the native client is idempotent");
+                let records: Vec<KRecord> = batches.into_iter().flat_map(|b| b.records).collect();
+                let want = vec![
+                    KRecord {
+                        offset: first as i64,
+                        timestamp: 1000,
+                        key: Some(b"k1".to_vec()),
+                        value: Some(b"one".to_vec()),
+                    },
+                    KRecord { offset: first as i64 + 1, timestamp: 1001, key: None, value: Some(b"two".to_vec()) },
+                    KRecord {
+                        offset: second as i64,
+                        timestamp: 1002,
+                        key: Some(b"k3".to_vec()),
+                        value: Some(b"three".to_vec()),
+                    },
+                ];
+                assert_eq!(records, want, "v{version}");
+            }
+            // Past the end: Kafka's consumer resets its position.
+            let r = kafka_fetch(&conn, 20, 12, &fetch_of("orders", 0, second as i64 + 50, 1 << 20)).await;
+            assert_eq!(fetched(&r).error_code, OFFSET_OUT_OF_RANGE);
+            let r = kafka_fetch(&conn, 21, 12, &fetch_of("orders", 7, 0, 1 << 20)).await;
+            assert_eq!(fetched(&r).error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            let r = kafka_fetch(&conn, 22, 12, &fetch_of("missing", 0, 0, 1 << 20)).await;
+            assert_eq!(fetched(&r).error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_range_of_entries_that_are_not_data_moves_the_consumer_on() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, Default::default()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"before")])).await.unwrap();
+            // A restart is a leader change: the new term starts with a no-op between the data.
+            stop(node).await;
+            let node = node_at(&rt, &host, Default::default()).await;
+            root.produce("orders", 0, native_batch(&[(1001, None, b"after")])).await.unwrap();
+
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // One batch a fetch: each entry that is not data is a whole answer of its own.
+            let (records, positions) = consume(&conn, 10..100, 12, "orders", 0, 1).await;
+            assert_eq!(values(&records), ["before", "after"]);
+            let mut empty = 0;
+            for (i, at) in positions.iter().enumerate() {
+                let r = kafka_fetch(&conn, 200 + i as i32, 12, &fetch_of("orders", 0, *at, 1)).await;
+                let batches = kafka_batches(fetched(&r).records.as_deref().unwrap());
+                empty += batches.iter().filter(|b| b.count == 0).count();
+            }
+            assert!(empty >= 2, "both terms' no-ops came as batches without records: {positions:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn read_committed_stops_at_the_last_stable_offset() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"plain")])).await.unwrap();
+            let txn_client = Client::new(
+                rt.node("txn"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    transactional_id: Some("t1".into()),
+                    ..ClientConfig::new(vec!["n1:9000".into()])
+                },
+            );
+            let mut txn = txn_client.begin_transaction().await.unwrap();
+            let open = txn.produce("orders", 0, native_batch(&[(1001, None, b"open")])).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut req = fetch_of("orders", 0, 0, 1 << 20);
+            req.isolation_level = 1;
+            let r = kafka_fetch(&conn, 4, 12, &req).await;
+            let p = fetched(&r);
+            assert_eq!(p.last_stable_offset, open as i64, "the open transaction's first offset");
+            assert!(p.high_watermark > open as i64);
+            assert_eq!(p.aborted_transactions, Some(Vec::new()), "read_committed lists aborted transactions");
+            let batches = kafka_batches(p.records.as_deref().unwrap());
+            assert!(batches.iter().all(|b| b.next_offset() <= open as i64), "nothing past the last stable offset");
+            let (committed, _) = consume(&conn, 10..60, 12, "orders", 1, 1 << 20).await;
+            assert_eq!(values(&committed), ["plain"]);
+            let (all, _) = consume(&conn, 60..120, 12, "orders", 0, 1 << 20).await;
+            assert_eq!(values(&all), ["plain", "open"], "read_uncommitted sees the open transaction");
+            txn.commit().await.unwrap();
+            // The coordinator writes the markers once the commit is decided.
+            let mut committed = Vec::new();
+            for round in 0..50 {
+                let ids = 200 + round * 20..220 + round * 20;
+                committed = values(&consume(&conn, ids, 12, "orders", 1, 1 << 20).await.0);
+                if committed.len() == 2 {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(committed, ["plain", "open"]);
+            stop(node).await;
+        })
+    });
+}
+
+/// The binding ruling of Task 4's review: a read_committed Java consumer takes a producer out of its aborted set
+/// only on the ABORT control record, so without it the producer's later committed data is silently skipped. One
+/// fetch over both transactions, as the Java consumer reads them.
+#[test]
+fn an_abort_then_a_commit_from_one_producer_reads_the_committed_records() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders(&rt).await;
+            let txn_client = Client::new(
+                rt.node("txn"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    transactional_id: Some("t1".into()),
+                    ..ClientConfig::new(vec!["n1:9000".into()])
+                },
+            );
+            let mut txn = txn_client.begin_transaction().await.unwrap();
+            txn.produce("orders", 0, native_batch(&[(1000, None, b"aborted")])).await.unwrap();
+            txn.abort().await.unwrap();
+            let mut txn = txn_client.begin_transaction().await.unwrap();
+            txn.produce("orders", 0, native_batch(&[(1001, None, b"committed")])).await.unwrap();
+            txn.commit().await.unwrap();
+
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut req = fetch_of("orders", 0, 0, 1 << 20);
+            req.isolation_level = 1;
+            let r = kafka_fetch(&conn, 4, 12, &req).await;
+            let p = fetched(&r);
+            let batches = kafka_batches(p.records.as_deref().unwrap());
+            let markers: Vec<(i64, Vec<u8>, Vec<u8>)> = batches
+                .iter()
+                .filter(|b| b.control())
+                .map(|b| {
+                    assert_eq!((b.count, b.records.len()), (1, 1), "one control record: {b:?}");
+                    let r = &b.records[0];
+                    (b.producer_id, r.key.clone().unwrap(), r.value.clone().unwrap())
+                })
+                .collect();
+            let pid = markers.first().expect("two markers").0;
+            assert_eq!(
+                markers,
+                vec![(pid, vec![0, 0, 0, 0], vec![0, 0, 0, 0, 0, 0]), (pid, vec![0, 0, 0, 1], vec![0, 0, 0, 0, 0, 0])],
+                "ABORT then COMMIT, Kafka's key and value"
+            );
+            let aborted = p.aborted_transactions.clone().unwrap();
+            assert_eq!(aborted.len(), 1, "{aborted:?}");
+            assert_eq!(aborted[0].producer_id, pid);
+
+            let (committed, positions) = consume(&conn, 10..20, 12, "orders", 1, 1 << 20).await;
+            assert_eq!(values(&committed), ["committed"], "the aborted record skipped, the committed one read");
+            assert_eq!(positions.len(), 1, "both transactions in one answer");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn fetch_by_topic_id() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            let orders = root.create_stream("orders", 1, 1).await.unwrap();
+            let billing = native(&rt, "admin", "alice", "alice-pw", "billing");
+            let invoices = billing.create_stream("invoices", 1, 1).await.unwrap();
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, "payments")], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let at = root.produce("orders", 0, native_batch(&[(1000, None, b"by id")])).await.unwrap();
+
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let by_id = |id: [u8; 16]| {
+                let mut req = fetch_of("", 0, at as i64, 1 << 20);
+                req.topics[0].topic_id = id;
+                req
+            };
+            for (cid, version) in [(4, 13), (5, 18)] {
+                let r = kafka_fetch(&conn, cid, version, &by_id(topic_id_of(orders))).await;
+                assert_eq!(r.responses[0].topic_id, topic_id_of(orders), "the topic named as asked");
+                let p = fetched(&r);
+                assert_eq!(p.error_code, 0, "{p:?}");
+                let records: Vec<KRecord> =
+                    kafka_batches(p.records.as_deref().unwrap()).into_iter().flat_map(|b| b.records).collect();
+                assert_eq!(values(&records), ["by id"]);
+            }
+            // Another tenant's stream and an id no stream has are unknown alike.
+            for (cid, id) in [(6, topic_id_of(invoices)), (7, [0x5a; 16])] {
+                let r = kafka_fetch(&conn, cid, 13, &by_id(id)).await;
+                assert_eq!(fetched(&r).error_code, UNKNOWN_TOPIC_ID);
+            }
+            // A viewer may see the topic but not read it.
+            let bob = kafka_as(&rt, "c2", "n1:9092", "bob", "bob-pw").await;
+            let r = kafka_fetch(&bob, 4, 13, &by_id(topic_id_of(orders))).await;
+            assert_eq!(fetched(&r).error_code, TOPIC_AUTHORIZATION_FAILED);
+            stop(node).await;
+        })
+    });
+}
+
+/// Four nodes, node i in zone `z<i>`, with Kafka listeners.
+async fn zoned_cluster(rt: &SimRuntime) -> BTreeMap<NodeId, Node<SimRuntime>> {
+    rt.net().verify_peers(true);
+    let zones: BTreeMap<NodeId, String> = (1..=NODES).map(|i| (i, format!("z{i}"))).collect();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=NODES {
+        let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+        let config = NodeConfig { zones: zones.clone(), ..cluster_config(id, Default::default()) };
+        nodes.insert(id, Node::start(host, config, |_| Nothing).await.unwrap());
+    }
+    rt.sleep(TICK * 100).await;
+    nodes
+}
+
+#[test]
+fn a_follower_in_the_client_s_rack_is_preferred() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = zoned_cluster(&rt).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "near", &[1, 2]).await;
+            let at = root.produce("near", 0, native_batch(&[(1000, None, b"zoned")])).await.unwrap();
+            let (leader, _) = leader_of(&nodes, &[1, 2], g).expect("one of the two leads");
+            let follower = if leader == 1 { 2 } else { 1 };
+            let to_leader = kafka_as(&rt, "c1", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut req = fetch_of("near", 0, at as i64, 1 << 20);
+            req.rack_id = format!("z{follower}");
+            // The follower is preferred once the leader counts it caught up.
+            let mut preferred = -1;
+            for id in 4..200 {
+                let r = kafka_fetch(&to_leader, id, 11, &req).await;
+                let p = fetched(&r);
+                assert_eq!(p.error_code, 0, "{p:?}");
+                preferred = p.preferred_read_replica;
+                if preferred != -1 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(preferred, follower, "the voter in the client's rack");
+            let mut no_rack = req.clone();
+            no_rack.rack_id = String::new();
+            let r = kafka_fetch(&to_leader, 300, 11, &no_rack).await;
+            assert_eq!(fetched(&r).preferred_read_replica, -1, "no rack, no preference");
+
+            // The follower serves the committed data it has from version 11 on, as a Kafka follower does.
+            let to_follower = kafka_as(&rt, "c2", &format!("n{follower}:9092"), "alice", "alice-pw").await;
+            let mut got = Vec::new();
+            for id in 4..200 {
+                let r = kafka_fetch(&to_follower, id, 11, &req).await;
+                let p = fetched(&r);
+                assert_eq!(p.error_code, 0, "{p:?}");
+                got = kafka_batches(p.records.as_deref().unwrap()).into_iter().flat_map(|b| b.records).collect();
+                if !got.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(values(&got), ["zoned"]);
+            let r = kafka_fetch(&to_follower, 300, 10, &req).await;
+            assert_eq!(fetched(&r).error_code, NOT_LEADER_OR_FOLLOWER, "before version 11 only the leader serves");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+fn list_offsets_of(topic: &str, current_leader_epoch: i32, timestamps: &[i64]) -> ListOffsetsRequest {
+    ListOffsetsRequest {
+        replica_id: -1,
+        isolation_level: 0,
+        topics: vec![ListOffsetsTopic {
+            name: topic.into(),
+            partitions: timestamps
+                .iter()
+                .map(|t| ListOffsetsPartition {
+                    partition_index: 0,
+                    current_leader_epoch,
+                    timestamp: *t,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+async fn list_offsets(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    req: &ListOffsetsRequest,
+) -> ListOffsetsResponse {
+    send(conn, 2, version, correlation_id, 6, req).await;
+    answer(conn, correlation_id, version, version >= 6).await
+}
+
+/// Each partition's error, offset, timestamp and leader epoch.
+fn offsets(r: &ListOffsetsResponse) -> Vec<(i16, i64, i64, i32)> {
+    assert_eq!(r.topics.len(), 1, "{r:?}");
+    r.topics[0].partitions.iter().map(|p| (p.error_code, p.offset, p.timestamp, p.leader_epoch)).collect()
+}
+
+#[test]
+fn list_offsets_answers_all_five_specials() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            let a = root.produce("orders", 0, native_batch(&[(1000, None, b"a0"), (1005, None, b"a1")])).await;
+            let a = a.unwrap() as i64;
+            // The largest timestamp is the second record of the second batch.
+            let b = root.produce("orders", 0, native_batch(&[(2500, None, b"b0"), (3000, None, b"b1")])).await;
+            let b = b.unwrap() as i64;
+            let c = root.produce("orders", 0, native_batch(&[(2000, None, b"c0")])).await.unwrap() as i64;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let epoch = epoch_of(&conn, 4, "orders").await;
+            let end = c + 1;
+            let req = list_offsets_of("orders", -1, &[-1, -2, -3, -4, -5, -6, 1003, 5000]);
+            let got = offsets(&list_offsets(&conn, 5, 11, &req).await);
+            assert_eq!(
+                got,
+                vec![
+                    (0, end, -1, -1),        // latest: the high watermark
+                    (0, 0, -1, -1),          // earliest: the log start
+                    (0, b + 1, 3000, epoch), // the largest timestamp: its record, and its batch's leader epoch
+                    (0, 0, -1, -1),          // earliest local: no tiered storage, the log start
+                    (0, -1, -1, -1),         // latest tiered: nothing is tiered
+                    (0, -1, -1, -1),         // earliest pending upload: nothing is
+                    (0, a, 1005, -1),        // a time: the first batch with a record at or after it
+                    (0, -1, -1, -1),         // a time after every record: none
+                ]
+            );
+            // The oldest version: no leader epoch on the wire.
+            let got = offsets(&list_offsets(&conn, 6, 1, &list_offsets_of("orders", -1, &[-1, -2])).await);
+            assert_eq!(got, vec![(0, end, -1, -1), (0, 0, -1, -1)]);
+            let got = offsets(&list_offsets(&conn, 7, 11, &list_offsets_of("missing", -1, &[-1])).await);
+            assert_eq!(got[0].0, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+fn epoch_request(topic: &str, current_leader_epoch: i32, epochs: &[i32]) -> OffsetForLeaderEpochRequest {
+    OffsetForLeaderEpochRequest {
+        replica_id: -1,
+        topics: vec![OffsetForLeaderTopic {
+            topic: topic.into(),
+            partitions: epochs
+                .iter()
+                .map(|e| OffsetForLeaderPartition {
+                    partition: 0,
+                    current_leader_epoch,
+                    leader_epoch: *e,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Each partition's error, leader epoch and end offset.
+async fn epoch_ends(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    req: &OffsetForLeaderEpochRequest,
+) -> Vec<(i16, i32, i64)> {
+    send(conn, 23, version, correlation_id, 4, req).await;
+    let r: OffsetForLeaderEpochResponse = answer(conn, correlation_id, version, version >= 4).await;
+    assert_eq!(r.topics.len(), 1, "{r:?}");
+    r.topics[0].partitions.iter().map(|p| (p.error_code, p.leader_epoch, p.end_offset)).collect()
+}
+
+#[test]
+fn offset_for_leader_epoch_follows_raft_terms() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, Default::default()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"first term")])).await.unwrap();
+            stop(node).await;
+            let node = node_at(&rt, &host, Default::default()).await;
+            let last = root.produce("orders", 0, native_batch(&[(1001, None, b"second term")])).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let now = epoch_of(&conn, 4, "orders").await;
+
+            // The terms as the log's batches carry them: where each term starts.
+            let r = kafka_fetch(&conn, 5, 12, &fetch_of("orders", 0, 0, 1 << 20)).await;
+            let batches = kafka_batches(fetched(&r).records.as_deref().unwrap());
+            let first = batches[0].leader_epoch;
+            assert!(first < now, "the restart started a new term");
+            let first_ends = batches.iter().find(|b| b.leader_epoch > first).unwrap().base_offset;
+            let end = last as i64 + 1;
+            for version in [2, 4] {
+                let req = epoch_request("orders", -1, &[first, first + 1, now, now + 3, -1]);
+                assert_eq!(
+                    epoch_ends(&conn, 10 + i32::from(version), version, &req).await,
+                    vec![
+                        (0, first, first_ends),
+                        // A term with no entries of its own: the one before it.
+                        (0, if first + 1 < now { first } else { now }, if first + 1 < now { first_ends } else { end }),
+                        (0, now, end), // the current term: the log's end
+                        (0, now, end),
+                        (0, -1, -1), // no epoch asked for
+                    ],
+                    "v{version}"
+                );
+            }
+            let req = epoch_request("missing", -1, &[now]);
+            assert_eq!(epoch_ends(&conn, 20, 4, &req).await[0].0, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_stale_leader_epoch_is_fenced() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"x")])).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let now = epoch_of(&conn, 4, "orders").await;
+            let resource_id = root.metadata(&["orders"]).await.unwrap().resources[0].resource_id;
+            for (i, (epoch, want)) in
+                [(now - 1, FENCED_LEADER_EPOCH), (now + 1, UNKNOWN_LEADER_EPOCH), (now, 0), (-1, 0)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let id = 10 * (i as i32 + 1);
+                let mut req = fetch_of("orders", 0, 0, 1 << 20);
+                req.topics[0].partitions[0].current_leader_epoch = epoch;
+                let r = kafka_fetch(&conn, id, 12, &req).await;
+                let p = fetched(&r);
+                assert_eq!(p.error_code, want, "fetch with epoch {epoch} in term {now}");
+                if want == FENCED_LEADER_EPOCH {
+                    assert_eq!((p.current_leader.leader_id, p.current_leader.leader_epoch), (1, now), "where to go");
+                    // From version 16 the answer says where that leader is.
+                    req.topics[0].topic_id = topic_id_of(resource_id);
+                    let r = kafka_fetch(&conn, id + 3, 16, &req).await;
+                    assert_eq!(fetched(&r).error_code, FENCED_LEADER_EPOCH);
+                    let endpoints: Vec<(i32, String, i32)> =
+                        r.node_endpoints.iter().map(|e| (e.node_id, e.host.clone(), e.port)).collect();
+                    assert_eq!(endpoints, vec![(1, "n1".to_string(), 9092)]);
+                }
+                let got = offsets(&list_offsets(&conn, id + 1, 11, &list_offsets_of("orders", epoch, &[-1])).await);
+                assert_eq!(got[0].0, want, "list offsets with epoch {epoch}");
+                let ends = epoch_ends(&conn, id + 2, 4, &epoch_request("orders", epoch, &[now])).await;
+                assert_eq!(ends[0].0, want, "offset for leader epoch with epoch {epoch}");
+            }
+            stop(node).await;
         })
     });
 }

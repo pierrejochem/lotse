@@ -579,6 +579,58 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.log
     }
 
+    /// Kafka's `OffsetForLeaderEpoch` with the term as the epoch: the
+    /// largest term at most `term` that the log holds, and the offset after
+    /// its last entry (for the last term, the log's end). Below every term
+    /// the log holds, `term` itself and the log's start, as Kafka's leader
+    /// answers an epoch older than its cache, so a consumer whose position
+    /// is the log start goes on from it. `None` for term 0 or an empty log.
+    ///
+    /// The core keeps terms only from its snapshot on; below it, which a
+    /// consumer may still be reading, the log's batch headers say, read by
+    /// a binary search over offsets: terms never decrease along the log.
+    pub async fn end_offset_for_term(&self, term: u64) -> Result<Option<(u64, u64)>, Error> {
+        let runs = self.raft.log();
+        if term == 0 {
+            return Ok(None);
+        }
+        // Index i lives at offset i - 1: the offset after index i is i.
+        if let Some(found) = runs.last_term_at_most(term) {
+            return Ok(Some(found));
+        }
+        let start = self.log.start_offset();
+        // The runs know every index after the snapshot; below it, the log.
+        let limit = runs.snapshot_index().min(self.log.next_offset());
+        if runs.last_index() <= start && limit <= start {
+            return Ok(None);
+        }
+        // The first offset whose batch has a larger term than `term`.
+        let (mut lo, mut hi) = (start, limit.max(start));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let b = self.batch_at(mid).await?;
+            if b.term() > term {
+                // Within a batch every offset has its term; a gap (none is
+                // left by compaction, but a read skips one) ends at the next batch.
+                hi = b.base_offset().min(mid);
+            } else {
+                lo = b.next_offset();
+            }
+        }
+        if lo <= start {
+            return Ok(Some((term, start)));
+        }
+        Ok(Some((self.batch_at(lo - 1).await?.term(), lo)))
+    }
+
+    /// The batch that holds `offset`, which the log holds.
+    async fn batch_at(&self, offset: u64) -> Result<Batch, Error> {
+        batches(self.log.read(offset, 1).await?)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Corrupt(format!("no batch at offset {offset}")))
+    }
+
     /// Proposes a data batch as the leader. Returns the indices it occupies;
     /// it is stamped when it is persisted. An idempotent batch that is in
     /// the log already is not proposed again: the original is returned.

@@ -64,8 +64,11 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 7] = [
+    let cases: [(i16, (i16, i16), Body); 10] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
+        (1, (4, 18), |v| body_of(&FetchRequest::default(), v)),
+        (2, (1, 11), |v| body_of(&crate::messages::ListOffsetsRequest::default(), v)),
+        (23, (2, 4), |v| body_of(&crate::messages::OffsetForLeaderEpochRequest::default(), v)),
         (22, (0, 5), |v| body_of(&crate::messages::InitProducerIdRequest::default(), v)),
         (18, (0, 5), |v| body_of(&crate::messages::ApiVersionsRequest::default(), v)),
         (17, (1, 1), |v| body_of(&SaslHandshakeRequest::default(), v)),
@@ -77,6 +80,9 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         for version in [lowest, highest] {
             let flexible = match key {
                 0 => version >= 9,
+                1 => version >= 12,
+                2 => version >= 6,
+                23 => version >= 4,
                 22 => version >= 2,
                 18 => version >= 3,
                 17 => false,
@@ -150,8 +156,11 @@ fn an_unknown_api_key_or_version_is_unsupported() {
         }
     }
     // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
-    let fetch = frame(1, 12, 5, None, true, b"");
-    assert!(matches!(decode_request(fetch).unwrap(), Decoded::Unsupported(_)));
+    let offset_commit = frame(8, 9, 5, None, true, b"");
+    assert!(matches!(decode_request(offset_commit).unwrap(), Decoded::Unsupported(_)));
+    // Fetch before version 4, which Kafka 4 dropped.
+    let old_fetch = frame(1, 3, 5, None, false, b"");
+    assert!(matches!(decode_request(old_fetch).unwrap(), Decoded::Unsupported(_)));
 }
 
 #[test]
@@ -165,13 +174,12 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(60), Some(crate::messages::DescribeClusterRequest::VERSIONS), "DescribeCluster");
     assert_eq!(range(0), Some((3, 13)), "Produce");
     assert_eq!(range(22), Some((0, 5)), "InitProducerId");
+    assert_eq!(range(1), Some((4, 18)), "Fetch");
+    assert_eq!(range(2), Some((1, 11)), "ListOffsets");
+    assert_eq!(range(23), Some((2, 4)), "OffsetForLeaderEpoch");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
-    assert_eq!(keys, [0, 3, 17, 18, 22, 36, 60], "only what is answered, in key order");
+    assert_eq!(keys, [0, 1, 2, 3, 17, 18, 22, 23, 36, 60], "only what is answered, in key order");
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));
-
-    // Fetch enters the table when its handler does; the range it will list is Kafka's.
-    assert_eq!((FetchRequest::API_KEY, FetchRequest::VERSIONS), (1, (4, 18)));
-    assert_eq!(range(1), None);
 }
 
 #[test]

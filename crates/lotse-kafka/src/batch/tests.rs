@@ -22,7 +22,7 @@ fn parse(bytes: Bytes) -> Batch {
 
 fn kafka(batch: &Batch) -> Bytes {
     let mut out = BytesMut::new();
-    to_kafka(batch, &mut out);
+    to_kafka(batch, &mut out).expect("a batch Lotse stores translates");
     out.freeze()
 }
 
@@ -106,7 +106,7 @@ fn gzip_and_snappy_batches_from_a_kafka_client_translate() {
         assert_eq!(batch.records().unwrap(), expected, "{codec:?}");
         // And back: the block stays as stored, the code is Kafka's again.
         let mut out = BytesMut::new();
-        to_kafka(&batch, &mut out);
+        to_kafka(&batch, &mut out).unwrap();
         assert_eq!(be_i16(&out, 21) & 0b111, code);
         assert_kafka_crc(&out);
     }
@@ -212,14 +212,37 @@ fn a_batch_that_is_not_data_becomes_an_empty_kafka_batch() {
     assert_eq!(be_i32(&out, 23) as u32, ack.last_offset_delta());
     assert_eq!((be_i64(&out, 27), be_i64(&out, 35)), (ack.base_timestamp(), ack.max_timestamp()));
     assert_kafka_crc(&out);
+}
 
-    // A transaction marker stays a control batch of its producer, without its record until plan 3.
-    let marker = parse(lotse_record::control_batch(9, 2, ControlType::Commit, 5, TS).unwrap());
-    let out = kafka(&marker);
-    assert_eq!((out.len(), be_i32(&out, 57)), (KAFKA_HEADER_LEN, 0));
-    assert_eq!(be_i16(&out, 21), 0b11_0000, "transactional and control");
-    assert_eq!((be_i64(&out, 43), be_i16(&out, 51), be_i32(&out, 53)), (9, 2, -1));
-    assert_kafka_crc(&out);
+/// A transaction marker is a control batch of its producer holding Kafka's control record: key version 0 and type
+/// (0 abort, 1 commit), value version 0 and coordinator epoch 0, all big-endian (Kafka's `ControlRecordType` and
+/// `EndTransactionMarker`). A read_committed Kafka consumer takes a producer out of its aborted set only on the
+/// ABORT record; without it the producer's later committed data would be skipped.
+#[test]
+fn a_transaction_marker_carries_kafka_s_control_record() {
+    for (marker, ty) in [(ControlType::Abort, 0u8), (ControlType::Commit, 1u8)] {
+        let mut lotse = BytesMut::from(&lotse_record::control_batch(9, 2, marker, 5, TS).unwrap()[..]);
+        lotse_record::stamp(&mut lotse, 30, 6).unwrap();
+        let out = kafka(&parse(lotse.freeze()));
+        let record: &[u8] = &[
+            0x20, // length 16, zigzag varint
+            0x00, // attributes
+            0x00, // timestamp delta 0
+            0x00, // offset delta 0
+            0x08, 0x00, 0x00, 0x00, ty, // key: 4 bytes, version 0, type
+            0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // value: 6 bytes, version 0, coordinator epoch 0
+            0x00, // no headers
+        ];
+        assert_eq!(&out[KAFKA_HEADER_LEN..], record, "{marker:?}");
+        assert_eq!(be_i32(&out, 8) as usize, out.len() - 12, "batch length");
+        assert_eq!((be_i64(&out, 0), be_i32(&out, 12)), (30, 6), "offset and leader epoch");
+        assert_eq!(be_i16(&out, 21), 0b11_0000, "transactional and control");
+        assert_eq!(be_i32(&out, 23), 0, "last offset delta");
+        assert_eq!((be_i64(&out, 27), be_i64(&out, 35)), (TS, TS), "timestamps");
+        assert_eq!((be_i64(&out, 43), be_i16(&out, 51), be_i32(&out, 53)), (9, 2, -1), "its producer");
+        assert_eq!(be_i32(&out, 57), 1, "one record");
+        assert_kafka_crc(&out);
+    }
 }
 
 #[test]

@@ -330,6 +330,121 @@ fn produce_response_v13_matches_kafka() {
     assert_eq!(ProduceResponse::decode(&mut Bytes::from(bytes), 13).unwrap(), response);
 }
 
+/// The bytes kafka-python 3.0.13 writes (`FetchRequest(version=4, ...).encode()`), whose messages are generated from
+/// Kafka's own definitions: read_committed, one partition from offset 5, no session fields before version 7.
+const FETCH_REQUEST_V4: &str =
+    "ffffffff000001f4000000010320000001000000010001740000000100000000000000000000000500100000";
+
+/// The same writer at version 18: the topic by id, a current leader epoch, the client's rack, no replica id.
+const FETCH_REQUEST_V18: &str = concat!(
+    "000001f400000001032000000000000000ffffffff0211111111111111111111111111111111020000000200000007",
+    "0000000000000005ffffffffffffffffffffffff00100000000001037a3100"
+);
+
+/// Its answer at version 4: one aborted transaction and the records `01 02 03`, no log start offset (from 5).
+const FETCH_RESPONSE_V4: &str = concat!(
+    "00000000000000010001740000000100000000000000000000000000090000000000000008000000010000000000000007",
+    "000000000000000300000003010203"
+);
+
+/// At version 16, refusing with NOT_LEADER_OR_FOLLOWER and naming the leader: partition tag 1 `CurrentLeader` and
+/// the answer's tag 0 `NodeEndpoints`.
+const FETCH_RESPONSE_V16: &str = concat!(
+    "00000000000000000000022222222222222222222222222222222202000000000006ffffffffffffffffffffffffffffffff",
+    "ffffffffffffffff00ffffffff010101090000000200000007000001000e0200000002036e32000023840000"
+);
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+#[test]
+fn fetch_requests_match_a_kafka_client() {
+    use crate::messages::FetchRequest;
+    use crate::messages::fetch_request::{FetchPartition, FetchTopic};
+    let partition =
+        FetchPartition { partition: 0, fetch_offset: 5, partition_max_bytes: 1 << 20, ..Default::default() };
+    let v4 = FetchRequest {
+        replica_id: -1,
+        max_wait_ms: 500,
+        min_bytes: 1,
+        max_bytes: 50 << 20,
+        isolation_level: 1,
+        topics: vec![FetchTopic { topic: "t".into(), partitions: vec![partition], ..Default::default() }],
+        ..Default::default()
+    };
+    assert_eq!(encode(&v4, 4), hex(FETCH_REQUEST_V4));
+    assert_eq!(FetchRequest::decode(&mut Bytes::from(hex(FETCH_REQUEST_V4)), 4).unwrap(), v4);
+
+    let partition = FetchPartition {
+        partition: 2,
+        current_leader_epoch: 7,
+        fetch_offset: 5,
+        last_fetched_epoch: -1,
+        log_start_offset: -1,
+        partition_max_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let v18 = FetchRequest {
+        max_wait_ms: 500,
+        min_bytes: 1,
+        max_bytes: 50 << 20,
+        isolation_level: 0,
+        session_id: 0,
+        session_epoch: -1,
+        topics: vec![FetchTopic { topic_id: [0x11; 16], partitions: vec![partition], ..Default::default() }],
+        rack_id: "z1".into(),
+        ..Default::default()
+    };
+    assert_eq!(encode(&v18, 18), hex(FETCH_REQUEST_V18));
+    assert_eq!(FetchRequest::decode(&mut Bytes::from(hex(FETCH_REQUEST_V18)), 18).unwrap(), v18);
+}
+
+#[test]
+fn fetch_responses_match_a_kafka_client() {
+    use crate::messages::FetchResponse;
+    use crate::messages::fetch_response::{self as f, AbortedTransaction, FetchableTopicResponse, PartitionData};
+    let v4 = FetchResponse {
+        responses: vec![FetchableTopicResponse {
+            topic: "t".into(),
+            partitions: vec![PartitionData {
+                high_watermark: 9,
+                last_stable_offset: 8,
+                aborted_transactions: Some(vec![AbortedTransaction {
+                    producer_id: 7,
+                    first_offset: 3,
+                    ..Default::default()
+                }]),
+                records: Some(Bytes::from_static(&[1, 2, 3])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(encode(&v4, 4), hex(FETCH_RESPONSE_V4));
+    assert_eq!(FetchResponse::decode(&mut Bytes::from(hex(FETCH_RESPONSE_V4)), 4).unwrap(), v4);
+
+    let v16 = FetchResponse {
+        responses: vec![FetchableTopicResponse {
+            topic_id: [0x22; 16],
+            partitions: vec![PartitionData {
+                error_code: 6,
+                high_watermark: -1,
+                current_leader: f::LeaderIdAndEpoch { leader_id: 2, leader_epoch: 7, ..Default::default() },
+                aborted_transactions: None,
+                records: Some(Bytes::new()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        node_endpoints: vec![f::NodeEndpoint { node_id: 2, host: "n2".into(), port: 9092, ..Default::default() }],
+        ..Default::default()
+    };
+    assert_eq!(encode(&v16, 16), hex(FETCH_RESPONSE_V16));
+    assert_eq!(FetchResponse::decode(&mut Bytes::from(hex(FETCH_RESPONSE_V16)), 16).unwrap(), v16);
+}
+
 #[test]
 fn unknown_tags_survive() {
     // ApiVersionsRequest v3 with tag 7 (two bytes) in its tagged fields.

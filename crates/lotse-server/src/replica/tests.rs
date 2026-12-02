@@ -1376,3 +1376,83 @@ fn no_roll_without_a_segment_age() {
         assert_eq!(r.log().segment_count(), 1);
     });
 }
+
+/// Replica 1 of three, given entries of terms 1, 1, 3, 3, 4 by leader 2 and
+/// told they are committed: a no-op of term 1 (offset 0), two records of
+/// term 1 (1 and 2), a no-op of term 3 (3), a record of term 3 (4), a no-op
+/// of term 4 (5).
+async fn terms_1_1_3_3_4(rt: &SimRuntime) -> Replica<SimRuntime, Recorder> {
+    let mut r =
+        Replica::open(rt.clone(), "terms", Config::new(1, vec![1, 2, 3]), Recorder::default(), SMALL).await.unwrap();
+    let noop =
+        |index: u64, term: u64| Entry { first: index, last: index, term, kind: EntryKind::Noop, data: Bytes::new() };
+    let data = |first: u64, records: usize, term: u64| Entry {
+        first,
+        last: first + records as u64 - 1,
+        term,
+        kind: EntryKind::Normal,
+        data: batch(records, "x"),
+    };
+    let entries = vec![noop(1, 1), data(2, 2, 1), noop(4, 3), data(5, 1, 3), noop(6, 4)];
+    r.step(2, Message::Append { term: 4, prev_index: 0, prev_term: 0, entries, commit: 6, seq: 1 });
+    r.process().await.unwrap();
+    r.process().await.unwrap();
+    assert_eq!((r.raft_ref().last_index(), r.applied()), (6, 6));
+    r
+}
+
+#[test]
+fn end_offset_for_term_names_the_term_s_last_offset() {
+    Sim::new(70).run(|rt| async move {
+        let r = terms_1_1_3_3_4(&rt).await;
+        // Kafka's OffsetForLeaderEpoch: the largest term at most the one
+        // asked for, and the offset after its last entry.
+        assert_eq!(r.end_offset_for_term(1).await.unwrap(), Some((1, 3)));
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((1, 3)), "term 2 has no entries: term 1's end");
+        assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 5)));
+        assert_eq!(r.end_offset_for_term(4).await.unwrap(), Some((4, 6)), "the last term ends at the log's end");
+        assert_eq!(r.end_offset_for_term(5).await.unwrap(), Some((4, 6)));
+        assert_eq!(r.end_offset_for_term(0).await.unwrap(), None, "no term 0");
+    });
+}
+
+/// The core forgets terms below its snapshot; the log keeps the batches and
+/// their terms until retention takes them, and a consumer may still be
+/// reading there.
+#[test]
+fn end_offset_for_term_reads_the_log_below_the_snapshot() {
+    Sim::new(71).run(|rt| async move {
+        let mut r = terms_1_1_3_3_4(&rt).await;
+        assert_eq!(r.compact().await.unwrap(), 6);
+        assert_eq!(r.raft_ref().log().snapshot_term(), 4);
+        assert_eq!(r.log().start_offset(), 0, "the log still holds every batch");
+        assert_eq!(r.end_offset_for_term(1).await.unwrap(), Some((1, 3)));
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((1, 3)));
+        assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 5)));
+        assert_eq!(r.end_offset_for_term(4).await.unwrap(), Some((4, 6)));
+        assert_eq!(r.end_offset_for_term(9).await.unwrap(), Some((4, 6)));
+    });
+}
+
+/// Below every term the log holds, the answer is the term asked for and the
+/// log's start, as Kafka's leader answers an epoch older than its cache: a
+/// consumer whose position is the log start goes on from there instead of
+/// starting over.
+#[test]
+fn a_term_below_every_term_held_ends_where_the_log_starts() {
+    Sim::new(72).run(|rt| async move {
+        let mut r =
+            Replica::open(rt.clone(), "late", Config::new(1, vec![1, 2, 3]), Recorder::default(), SMALL).await.unwrap();
+        let entries = vec![
+            Entry { first: 1, last: 1, term: 3, kind: EntryKind::Noop, data: Bytes::new() },
+            Entry { first: 2, last: 2, term: 3, kind: EntryKind::Normal, data: batch(1, "x") },
+        ];
+        r.step(2, Message::Append { term: 3, prev_index: 0, prev_term: 0, entries, commit: 2, seq: 1 });
+        r.process().await.unwrap();
+        r.process().await.unwrap();
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((2, 0)));
+        assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 2)));
+        r.compact().await.unwrap();
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((2, 0)), "and below the snapshot too");
+    });
+}

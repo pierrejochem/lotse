@@ -124,12 +124,15 @@ macro_rules! apis {
 
 apis! {
     Produce(ProduceRequest, ProduceResponse),
+    Fetch(FetchRequest, FetchResponse),
+    ListOffsets(ListOffsetsRequest, ListOffsetsResponse),
     ApiVersions(ApiVersionsRequest, ApiVersionsResponse),
     // Kafka 4.4.0 still defines version 0, which clients have stopped sending: it is not offered.
     SaslHandshake(SaslHandshakeRequest, SaslHandshakeResponse, lowest = 1),
     SaslAuthenticate(SaslAuthenticateRequest, SaslAuthenticateResponse),
     Metadata(MetadataRequest, MetadataResponse),
     InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
+    OffsetForLeaderEpoch(OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse),
     DescribeCluster(DescribeClusterRequest, DescribeClusterResponse),
 }
 

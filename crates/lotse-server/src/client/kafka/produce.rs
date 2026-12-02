@@ -27,7 +27,8 @@ use lotse_raft::NodeId;
 use lotse_record::Batch;
 
 use super::{
-    KafkaCtx, Plan, Reply, Then, Translating, advertised, code, kafka_error, kafka_name_ok, node_id, refusal, topic_id,
+    KafkaCtx, Plan, Reply, Then, Translating, advertised, code, kafka_error, kafka_name_ok, node_id, refusal,
+    stream_by_id,
 };
 use crate::kafka::KafkaListener;
 use crate::replica::StateMachine;
@@ -88,14 +89,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
         .iter()
         .map(|t| {
             if by_id {
-                view.streams
-                    .iter()
-                    .find(|s| {
-                        topic_id(s.resource_id) == t.topic_id
-                            && kafka_name_ok(&s.name)
-                            && view.tenant_of(s.resource_id).as_deref() == Some(tenant.as_str())
-                    })
-                    .map(|s| s.name.clone())
+                stream_by_id(view, &tenant, t.topic_id)
             } else {
                 Some(t.name.clone()).filter(|n| kafka_name_ok(n))
             }

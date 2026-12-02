@@ -23,8 +23,9 @@
 //! −1, and so are the epoch and base sequence of a batch without one; attributes keep the codec (under
 //! Kafka's codes), the transactional and control flags and the compacted flag, which is Kafka's delete
 //! horizon flag, and the timestamp type is always create time. A Lotse batch that is not plain data (a
-//! queue's acks, a Raft entry, a transaction marker) becomes a Kafka batch without records that spans the
-//! same offsets, so a Kafka consumer moves past it.
+//! queue's acks, a Raft entry, a producer expiration) becomes a Kafka batch without records that spans the
+//! same offsets, so a Kafka consumer moves past it. A transaction marker becomes Kafka's control batch with
+//! Kafka's control record, which Lotse writes in its own byte order ([`marker_record`]).
 
 use bytes::{BufMut, Bytes, BytesMut};
 use lotse_record::{Attributes, Batch, BatchKind, Compression, HEADER_LEN, LEN_PREFIX, MAGIC};
@@ -97,9 +98,10 @@ fn lotse_codec(code: u8) -> Option<Compression> {
 /// Writes `batch` as a Kafka v2 batch to `out`: the header rewritten, the record block appended as stored.
 ///
 /// The leader epoch is the term, at most `i32::MAX`. A batch that is not plain data becomes a Kafka batch
-/// with no records that keeps its base offset, last offset delta, timestamps and term; a transaction marker
-/// keeps its producer and its transactional and control flags.
-pub fn to_kafka(batch: &Batch, out: &mut BytesMut) {
+/// with no records that keeps its base offset, last offset delta, timestamps and term. A transaction marker
+/// keeps its producer and its transactional and control flags and holds Kafka's control record
+/// ([`marker_record`]); a marker whose record cannot be read is an error, and nothing is written.
+pub fn to_kafka(batch: &Batch, out: &mut BytesMut) -> Result<(), BatchError> {
     let bytes = batch.as_bytes();
     let attributes = batch.attributes();
     let data = attributes.kind == BatchKind::Data && !attributes.control;
@@ -129,7 +131,12 @@ pub fn to_kafka(batch: &Batch, out: &mut BytesMut) {
     } else {
         (-1, -1, -1)
     };
-    let count = if data { batch.record_count() } else { 0 };
+    let marker_block = if marker { Some(marker_record(batch)?) } else { None };
+    let count = match (data, &marker_block) {
+        (true, _) => batch.record_count(),
+        (false, Some(_)) => 1,
+        (false, None) => 0,
+    };
 
     let mut header = [0u8; COVERED];
     header[0..2].copy_from_slice(&kafka_attributes.to_be_bytes());
@@ -141,12 +148,17 @@ pub fn to_kafka(batch: &Batch, out: &mut BytesMut) {
     header[32..36].copy_from_slice(&sequence.to_be_bytes());
     header[36..40].copy_from_slice(&count.to_be_bytes());
 
-    let block: &[u8] = if data { &bytes[HEADER_LEN..] } else { &[] };
+    let block: &[u8] = match &marker_block {
+        Some(record) => record,
+        None if data => &bytes[HEADER_LEN..],
+        None => &[],
+    };
     let crc = if data {
         let old: &[u8; COVERED] = bytes[LOTSE_COVERED_AT..HEADER_LEN].try_into().expect("a parsed batch has a header");
         crc_with_header(batch.crc(), old, &header, block.len())
     } else {
-        crc32c::crc32c(&header)
+        // A new block, or none: computed over what is written.
+        crc32c::crc32c_append(crc32c::crc32c(&header), block)
     };
 
     out.reserve(KAFKA_HEADER_LEN + block.len());
@@ -158,6 +170,42 @@ pub fn to_kafka(batch: &Batch, out: &mut BytesMut) {
     out.put_u32(crc);
     out.put_slice(&header);
     out.put_slice(block);
+    Ok(())
+}
+
+/// Length of Kafka's control record of a transaction marker: a 1-byte length, then 16 bytes.
+const MARKER_RECORD_LEN: usize = 17;
+
+/// Kafka's control record for the transaction marker `batch`, as Kafka's broker writes it: a v2 record at offset
+/// and timestamp delta 0 without headers, its key Kafka's `ControlRecordType` (version 0 and type, 0 abort and
+/// 1 commit, each an int16) and its value Kafka's `EndTransactionMarker` (version 0, an int16, and the
+/// coordinator epoch, an int32, here 0: consumers do not read it), all big-endian; varints zigzag-encoded.
+fn marker_record(batch: &Batch) -> Result<[u8; MARKER_RECORD_LEN], BatchError> {
+    let (marker, _) = lotse_record::control_marker(batch)
+        .map_err(|_| BatchError::Malformed("a transaction marker without its record"))?;
+    let ty = match marker {
+        lotse_record::ControlType::Abort => 0,
+        lotse_record::ControlType::Commit => 1,
+    };
+    Ok([
+        16 << 1, // the record's length after this byte, 16
+        0,       // attributes
+        0,       // timestamp delta
+        0,       // offset delta
+        4 << 1,  // key length 4
+        0,
+        0,
+        0,
+        ty,
+        6 << 1, // value length 6
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0, // no headers
+    ])
 }
 
 /// One Kafka v2 batch, exactly, to one Lotse batch with the same records.

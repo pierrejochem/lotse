@@ -115,3 +115,51 @@ pub(crate) async fn by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<
     }
     Ok(None)
 }
+
+/// The record with the largest timestamp among the data batches from the
+/// log's start up to `end`, the first of them where several share it: its
+/// offset, its timestamp and its batch's term. For Kafka's `ListOffsets`
+/// with `MAX_TIMESTAMP` (KIP-734), which Kafka answers by record. Segments
+/// are read from the one with the newest timestamp on, and one whose newest
+/// timestamp is not above what was found is not read.
+pub(crate) async fn by_max_time<D: Disk>(log: &Log<D>, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
+    let start = log.start_offset();
+    let mut candidates: Vec<_> = log.segments().filter(|s| s.next_offset > start && s.base_offset < end).collect();
+    // Newest first; of equal ones the earlier, whose records come first.
+    candidates.sort_by_key(|s| (std::cmp::Reverse(s.max_timestamp), s.base_offset));
+    let mut best: Option<Batch> = None;
+    for seg in candidates {
+        // Every segment after this one is older, or as new and later.
+        if best.as_ref().is_some_and(|b| (b.max_timestamp(), seg.base_offset) > (seg.max_timestamp, b.base_offset())) {
+            break;
+        }
+        let mut offset = seg.base_offset.max(start);
+        'segment: while offset < seg.next_offset.min(end) {
+            let mut bytes = log.read(offset, SCAN_BYTES).await?;
+            if bytes.is_empty() {
+                break;
+            }
+            while !bytes.is_empty() {
+                let (batch, rest) = Batch::parse(&bytes)?;
+                if batch.base_offset() >= end || batch.base_offset() >= seg.next_offset {
+                    break 'segment;
+                }
+                let readable = !batch.attributes().control
+                    && matches!(batch.attributes().kind, BatchKind::Data | BatchKind::DeadLetter);
+                let newer = |b: &Batch| {
+                    batch.max_timestamp() > b.max_timestamp()
+                        || (batch.max_timestamp() == b.max_timestamp() && batch.base_offset() < b.base_offset())
+                };
+                if readable && batch.record_count() > 0 && best.as_ref().is_none_or(newer) {
+                    best = Some(batch.clone());
+                }
+                offset = batch.next_offset();
+                bytes = rest;
+            }
+        }
+    }
+    let Some(batch) = best else { return Ok(None) };
+    let max = batch.max_timestamp();
+    let at = batch.records()?.into_iter().find(|r| r.timestamp == max).map_or(batch.base_offset(), |r| r.offset);
+    Ok(Some((at, max, batch.term())))
+}
