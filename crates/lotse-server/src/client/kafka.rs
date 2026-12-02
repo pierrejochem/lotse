@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use super::{ClientRequest, Clients, ClusterView, Dialect, Outbox};
 use crate::auth::Principal;
 use crate::kafka::{KafkaCall, KafkaListener};
+use crate::leaders::Leaders;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::wire::GroupId;
 
@@ -246,6 +247,8 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     groups: &'a BTreeMap<GroupId, Replica<R, S>>,
     /// The names this node is creating in the listener's tenant.
     creating: BTreeSet<String>,
+    /// Each group's leader as the leaders report it (ADR 0151).
+    leaders: &'a Leaders,
 }
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
@@ -274,7 +277,15 @@ impl Clients {
         let KafkaCall { header, request, listener } = *call;
         let id = header.correlation_id as u32;
         let creating = self.creating_in(&listener.tenant);
-        let at = Translating { header, listener, principal: &principal, view, groups: &*groups, creating };
+        let at = Translating {
+            header,
+            listener,
+            principal: &principal,
+            view,
+            groups: &*groups,
+            creating,
+            leaders: &self.leaders,
+        };
         let plan = match request {
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
@@ -378,6 +389,9 @@ pub(crate) struct MetadataCtx {
     asked: Option<Vec<Asked>>,
     controller: Option<NodeId>,
     cluster_id: String,
+    /// The leader and its term of each partition (by resource id and
+    /// index) whose group this node does not host, as reported (ADR 0151).
+    elsewhere: BTreeMap<(u64, u32), (NodeId, u64)>,
 }
 
 /// `Metadata`: the listener tenant's streams the principal may see, the
@@ -442,11 +456,33 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
     let ctx = MetadataCtx {
         controller: at.controller(),
         cluster_id: at.cluster_id(),
+        elsewhere: elsewhere(&at),
         header: at.header,
         listener: at.listener,
         asked,
     };
     Plan { side, then: Then::Native(Box::new((native, KafkaCtx::Metadata(ctx)))) }
+}
+
+/// The leaders other nodes reported (ADR 0151) of the partitions of the
+/// listener tenant's streams whose groups this node does not host: the
+/// native answer names no leader for those. A group this node hosts is
+/// answered from its replica, as a native client is.
+fn elsewhere<R: lotse_rt::Runtime, S: StateMachine>(at: &Translating<'_, R, S>) -> BTreeMap<(u64, u32), (NodeId, u64)> {
+    let tenant = at.listener.tenant.as_str();
+    let mut out = BTreeMap::new();
+    let mine = |id: &u64| at.view.access.resources.get(id).is_some_and(|(_, t)| t == tenant);
+    for s in at.view.streams.iter().filter(|s| mine(&s.resource_id)) {
+        for (i, g) in s.partitions.iter().enumerate() {
+            if at.groups.contains_key(g) {
+                continue;
+            }
+            if let (Ok(i), Some(leader)) = (u32::try_from(i), at.leaders.leader(*g, at.view.now)) {
+                out.insert((s.resource_id, i), leader);
+            }
+        }
+    }
+    out
 }
 
 /// Creates the topics among `names` the principal does not know, as
@@ -562,7 +598,7 @@ impl MetadataCtx {
             res.error == ErrorCode::NONE && res.kind == kind::STREAM && res.tenant == tenant && kafka_name_ok(&res.name)
         };
         out.topics = match self.asked {
-            None => r.resources.iter().filter(|res| topic(res)).map(describe).collect(),
+            None => r.resources.iter().filter(|res| topic(res)).map(|res| describe(res, &self.elsewhere)).collect(),
             Some(asked) => asked
                 .iter()
                 .map(|a| {
@@ -571,7 +607,7 @@ impl MetadataCtx {
                     }
                     let found = r.resources.iter().find(|res| Some(&res.name) == a.name.as_ref());
                     match found {
-                        Some(res) if topic(res) => describe(res),
+                        Some(res) if topic(res) => describe(res, &self.elsewhere),
                         // This node's state may be behind (ADR 0145): ask again.
                         Some(res) if res.error == ErrorCode::NOT_LEADER => failed(a, code::LEADER_NOT_AVAILABLE),
                         _ if a.by_id.is_some() => failed(a, code::UNKNOWN_TOPIC_ID),
@@ -586,17 +622,25 @@ impl MetadataCtx {
 
 /// A stream as Kafka's topic: each partition's leader and its term as the
 /// leader epoch, its voters as replicas and, until the leader measures it,
-/// as the in-sync replicas.
-fn describe(res: &lotse_proto::ResourceMetadata) -> MetadataResponseTopic {
+/// as the in-sync replicas. A partition whose group this node does not host
+/// gets the leader `elsewhere` names, if any (ADR 0151).
+fn describe(
+    res: &lotse_proto::ResourceMetadata,
+    elsewhere: &BTreeMap<(u64, u32), (NodeId, u64)>,
+) -> MetadataResponseTopic {
     let partitions = res
         .partitions
         .iter()
         .map(|p| {
             let voters: Vec<i32> = p.voters.iter().map(|v| node_id(*v)).collect();
+            let (leader, term) = match elsewhere.get(&(res.resource_id, p.partition)) {
+                Some(&(node, term)) if p.leader == 0 => (node, term),
+                _ => (u64::from(p.leader), p.leader_term),
+            };
             // 0 names no leader, and a term of 0 none known.
             let (leader_id, error_code) =
-                if p.leader == 0 { (-1, code::LEADER_NOT_AVAILABLE) } else { (node_id(p.leader), code::NONE) };
-            let leader_epoch = if p.leader_term == 0 { -1 } else { i32::try_from(p.leader_term).unwrap_or(i32::MAX) };
+                if leader == 0 { (-1, code::LEADER_NOT_AVAILABLE) } else { (node_id(leader), code::NONE) };
+            let leader_epoch = if term == 0 { -1 } else { i32::try_from(term).unwrap_or(i32::MAX) };
             MetadataResponsePartition {
                 error_code,
                 partition_index: i32::try_from(p.partition).unwrap_or(i32::MAX),

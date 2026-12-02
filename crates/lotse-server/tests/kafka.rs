@@ -947,3 +947,237 @@ fn asking_again_for_a_topic_being_created_does_not_create_it_again() {
         })
     });
 }
+
+// Leader reports (ADR 0151): four nodes, so a stream's partition may live on nodes that the node a Kafka client asks
+// does not host, and Metadata still names its leader.
+
+const NODES: NodeId = 4;
+
+/// Node `id` of four, each with a Kafka listener for the default tenant on its own host.
+fn cluster_config(id: NodeId, versions: lotse_server::version::Versions) -> NodeConfig {
+    let peers: BTreeMap<NodeId, String> = (1..=NODES).map(|i| (i, format!("n{i}:7000"))).collect();
+    NodeConfig {
+        id,
+        listen: peers[&id].clone(),
+        peers,
+        client_listen: Some(format!("n{id}:9000")),
+        client_addrs: (1..=NODES).map(|i| (i, format!("n{i}:9000"))).collect(),
+        versions,
+        ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+    }
+}
+
+/// Four nodes proving their ids; node `id` runs with `versions(id)`.
+async fn cluster(
+    rt: &SimRuntime,
+    versions: impl Fn(NodeId) -> lotse_server::version::Versions,
+) -> BTreeMap<NodeId, Node<SimRuntime>> {
+    rt.net().verify_peers(true);
+    let mut nodes = BTreeMap::new();
+    for id in 1..=NODES {
+        let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+        nodes.insert(id, Node::start(host, cluster_config(id, versions(id)), |_| Nothing).await.unwrap());
+    }
+    rt.sleep(TICK * 100).await;
+    nodes
+}
+
+/// A native admin client that knows every node.
+fn cluster_admin(rt: &SimRuntime) -> Client<SimRuntime> {
+    Client::new(
+        rt.node("admin"),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+            ..ClientConfig::new((1..=NODES).map(|i| format!("n{i}:9000")).collect())
+        },
+    )
+}
+
+/// Waits until the cluster runs at `version`.
+async fn cluster_version_is(rt: &SimRuntime, root: &Client<SimRuntime>, version: u32) {
+    for _ in 0..600 {
+        if root.describe_upgrade().await.ok().and_then(|d| d.cluster_version) == Some(version) {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the cluster runs at cluster version {version:#x}");
+}
+
+/// Creates stream `name` with one partition on exactly `voters`, and waits until those nodes host it and the others
+/// do not; its group.
+async fn placed_stream(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    name: &str,
+    voters: &[NodeId],
+) -> u64 {
+    root.create_stream(name, 1, voters.len() as u8).await.unwrap();
+    let mut asked = false;
+    for _ in 0..1000 {
+        // A node whose state is behind answers without partitions (ADR 0145): ask again.
+        let m = root.metadata(&[name]).await.unwrap();
+        let Some(p) = m.resources.first().and_then(|r| r.partitions.first()) else {
+            rt.sleep(TICK * 10).await;
+            continue;
+        };
+        let mut sorted: Vec<NodeId> = p.voters.iter().map(|v| u64::from(*v)).collect();
+        sorted.sort();
+        // Refused while the new partition's placement is still settling: asked again.
+        if sorted != voters && !asked {
+            asked = root.reassign_partition(name, 0, voters).await.is_ok();
+        }
+        // The stream's group: the one group that is not 1, 2 or 3 on its first voter.
+        let group = nodes[&voters[0]].handle().statuses().into_keys().find(|g| *g > AUDIT);
+        if let Some(g) = group {
+            let hosts: Vec<NodeId> =
+                nodes.iter().filter(|(_, n)| n.handle().status(g).is_some()).map(|(id, _)| *id).collect();
+            let led = voters.iter().any(|v| nodes[v].handle().status(g).is_some_and(|s| s.leader.is_some()));
+            if sorted == voters && hosts == voters && led {
+                return g;
+            }
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} is placed on {voters:?}");
+}
+
+/// The leader of group `g` and its term, as one of `voters` running sees it.
+fn leader_of(nodes: &BTreeMap<NodeId, Node<SimRuntime>>, voters: &[NodeId], g: u64) -> Option<(NodeId, u64)> {
+    voters
+        .iter()
+        .filter_map(|v| nodes.get(v)?.handle().status(g))
+        .find_map(|s| (s.role == lotse_raft::Role::Leader).then(|| (s.leader.expect("a leader knows itself"), s.term)))
+}
+
+/// Partition 0 of `name` as Kafka's Metadata names it: its error, leader and leader epoch.
+async fn kafka_leader(conn: &SimConn, correlation_id: i32, name: &str) -> (i16, i32, i32) {
+    let m = metadata(conn, correlation_id, 12, Some(&[name]), false).await;
+    let t = topic(&m, name);
+    assert_eq!(t.error_code, 0, "{t:?}");
+    let p = &t.partitions[0];
+    (p.error_code, p.leader_id, p.leader_epoch)
+}
+
+async fn stop_all(nodes: BTreeMap<NodeId, Node<SimRuntime>>) {
+    for n in nodes.values() {
+        n.handle().stop();
+    }
+    for (_, n) in nodes {
+        n.join().await.unwrap();
+    }
+}
+
+#[test]
+fn metadata_names_the_leader_of_a_group_this_node_does_not_host() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "far", &[2]).await;
+            assert!(nodes[&1].handle().status(g).is_none(), "node 1 does not host the stream");
+
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let mut got = (0, 0, 0);
+            for id in 4..200 {
+                got = kafka_leader(&conn, id, "far").await;
+                let (_, term) = leader_of(&nodes, &[2], g).expect("node 2 leads its own group");
+                if got == (0, 2, term as i32) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let (_, term) = leader_of(&nodes, &[2], g).unwrap();
+            assert_eq!(got, (0, 2, term as i32), "node 2 leads, in its term");
+            assert!(nodes[&1].handle().leader_reports_heard() > 0);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn metadata_follows_a_failover_within_three_intervals() {
+    lotse_sim::check_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "ha", &voters).await;
+            assert!(nodes[&1].handle().status(g).is_none(), "node 1 does not host the stream");
+
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let mut id = 4;
+            // Node 1 names the leader before the crash.
+            let crashed = loop {
+                id += 1;
+                let got = kafka_leader(&conn, id, "ha").await;
+                if let Some((l, term)) = leader_of(&nodes, &voters, g)
+                    && got == (0, l as i32, term as i32)
+                {
+                    break l;
+                }
+                assert!(id < 400, "node 1 names the leader: {got:?}");
+                rt.sleep(TICK * 10).await;
+            };
+            let gone = nodes.remove(&crashed).unwrap();
+            gone.handle().stop();
+            gone.join().await.unwrap();
+            let crashed_at = rt.now();
+            let ages_out = crashed_at + Duration::from_secs(6);
+
+            // Within three intervals node 1 names a survivor that leads, in its term; once the crashed node's entry
+            // has aged out it never names that node again.
+            let survivors: Vec<NodeId> = voters.iter().copied().filter(|v| *v != crashed).collect();
+            let mut named_new = None;
+            while rt.now() < ages_out + Duration::from_secs(2) {
+                id += 1;
+                let got = kafka_leader(&conn, id, "ha").await;
+                if rt.now() >= ages_out {
+                    assert_ne!(got.1, crashed as i32, "the crashed node, after its entry aged out");
+                }
+                if named_new.is_none()
+                    && let Some((l, term)) = leader_of(&nodes, &survivors, g)
+                    && got == (0, l as i32, term as i32)
+                {
+                    named_new = Some(rt.now());
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let at = named_new.expect("node 1 names the new leader");
+            assert!(at <= ages_out, "named {:?} after the crash", at - crashed_at);
+            // The new leader reports on the change, not only at the next interval of two seconds: an election here
+            // takes one or two election timeouts of 100 ms.
+            assert!(at - crashed_at < Duration::from_secs(1), "named {:?} after the crash", at - crashed_at);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn below_0_5_no_report_is_sent() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            // A rolling upgrade under way: node 4 still runs 0.4, so the cluster runs at 0.4.
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let nodes = cluster(&rt, |id| if id == 4 { old.clone() } else { Default::default() }).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let g = placed_stream(&rt, &root, &nodes, "far", &[2]).await;
+            assert!(nodes[&1].handle().status(g).is_none(), "node 1 does not host the stream");
+            // Longer than two report intervals.
+            rt.sleep(Duration::from_secs(5)).await;
+            for (id, n) in &nodes {
+                assert_eq!(n.handle().leader_reports_heard(), 0, "node {id} heard a leader report");
+            }
+            // Metadata answers as before: no leader for a group node 1 does not host.
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            assert_eq!(kafka_leader(&conn, 4, "far").await, (LEADER_NOT_AVAILABLE, -1, -1));
+            stop_all(nodes).await;
+        })
+    });
+}

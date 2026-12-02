@@ -777,6 +777,10 @@ pub struct GroupStatus {
     pub sweeping: bool,
 }
 
+/// A leader report (ADR 0151): its sender and the groups it leads, each
+/// with its term.
+type LeaderReport = (NodeId, Vec<(GroupId, u64)>);
+
 /// A decoded frame: its sender and the messages per group.
 type Incoming = (NodeId, Vec<(GroupId, Message)>);
 
@@ -904,6 +908,11 @@ struct Shared {
     /// Set by [`NodeHandle::leave`]: how long the node may take to hand
     /// the groups it leads to other voters before it stops (ADR 0114).
     leaving: Mutex<Option<Duration>>,
+    /// Other nodes' reports of the groups they lead, for the main loop
+    /// (ADR 0151).
+    leader_reports: Mutex<VecDeque<LeaderReport>>,
+    /// How many such reports this node took, for tests.
+    leader_reports_heard: std::sync::atomic::AtomicU64,
     work: Signal,
     stop: Signal,
 }
@@ -986,6 +995,12 @@ impl NodeHandle {
         self.shared.deleted.lock().expect("deleted lock").tombstones.len()
     }
 
+    /// How many reports of the groups another node leads this node has
+    /// taken (ADR 0151): none while the cluster version is below 0.5.
+    pub fn leader_reports_heard(&self) -> u64 {
+        self.shared.leader_reports_heard.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Asks the node to stop; its task finishes once everything is closed.
     pub fn stop(&self) {
         self.shared.stop.set();
@@ -1020,6 +1035,20 @@ struct Peer {
     ready: Signal,
     /// Set when the node leaves the cluster: the link closes for good.
     closed: Signal,
+}
+
+impl Peer {
+    /// Queues a frame for the link; when the queue is full, the oldest goes
+    /// (Raft resends, and the next leader report says it again).
+    fn push(&self, frame: Bytes) {
+        let mut q = self.queue.lock().expect("peer queue lock");
+        if q.len() >= PEER_QUEUE {
+            q.pop_front();
+        }
+        q.push_back(frame);
+        drop(q);
+        self.ready.set();
+    }
 }
 
 /// The links to the other nodes, following the cluster's node list.
@@ -1635,6 +1664,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
     let mut commit_samples: BTreeMap<GroupId, (u64, CommitSamples)> = BTreeMap::new();
     let mut current: BTreeMap<GroupId, BTreeSet<NodeId>> = BTreeMap::new();
     let mut leave_asked: BTreeMap<GroupId, (lotse_rt::Instant, usize)> = BTreeMap::new();
+    // The groups this node last reported it leads, and when it reports
+    // again if they stay the same (ADR 0151).
+    let mut reported: Option<Vec<(GroupId, u64)>> = None;
+    let mut next_report = started;
     while !shared.stop.is_set() {
         if known.refresh(rt, cfg, groups, factory, auth, &configured_voters).await? {
             shared.status.lock().expect("status lock").retain(|g, _| groups.contains_key(g));
@@ -1825,6 +1858,12 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 None => false,
             }),
         };
+        // Other nodes' reports of the groups they lead (ADR 0151), before
+        // the round's requests: Kafka's Metadata names those leaders.
+        let reports: Vec<_> = shared.leader_reports.lock().expect("reports lock").drain(..).collect();
+        for (from, led) in reports {
+            clients.leaders.report(from, &led, rt.now());
+        }
         let commands: Vec<Command> = shared.commands.lock().expect("commands lock").drain(..).collect();
         for command in commands {
             let (group, batch, reply) = match command {
@@ -2045,14 +2084,23 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for (to, messages) in outbound {
             let Some((_, peer)) = links.peers.get(&to) else { continue };
-            let frame = wire::encode(cfg.id, &messages);
-            let mut q = peer.queue.lock().expect("peer queue lock");
-            if q.len() >= PEER_QUEUE {
-                q.pop_front();
+            peer.push(wire::encode(cfg.id, &messages));
+        }
+        // The groups this node leads, to every node it links to, on a change
+        // and every interval (ADR 0151). A node of a release before 0.5
+        // cannot read the frame, so it goes only once the cluster runs at
+        // 0.5 or later, when every node can.
+        if known.state.writes(crate::version::KAFKA_SINCE) {
+            let led = led_groups(groups);
+            let now = rt.now();
+            if reported.as_ref() != Some(&led) || now >= next_report {
+                let frame = wire::encode_leaders(cfg.id, &led);
+                for (_, peer) in links.peers.values() {
+                    peer.push(frame.clone());
+                }
+                reported = Some(led);
+                next_report = now + crate::leaders::LEADER_REPORT_INTERVAL;
             }
-            q.push_back(frame);
-            drop(q);
-            peer.ready.set();
         }
         let mut status = shared.status.lock().expect("status lock");
         for (&g, group) in groups.iter() {
@@ -2349,6 +2397,13 @@ async fn accept_clients<R: Runtime>(
     }
 }
 
+/// The groups a node names in its leader report (ADR 0151): those it leads
+/// with a quorum that answered within an election timeout (ADR 0095), each
+/// with its term.
+fn led_groups<R: Runtime, S: StateMachine>(groups: &BTreeMap<GroupId, Replica<R, S>>) -> Vec<(GroupId, u64)> {
+    groups.iter().filter(|(_, r)| r.raft_ref().leads_with_quorum()).map(|(g, r)| (*g, r.raft_ref().term())).collect()
+}
+
 /// Reads one peer's frames into the inbox. `sender` is the node the
 /// connection proved to be, if the network verifies peers.
 async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>, metadata: Option<GroupId>) {
@@ -2356,7 +2411,22 @@ async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>
         NetStats::add(&shared.net.peer_in, frame.len());
         // A frame that does not decode means a broken or foreign peer: drop
         // the connection, the peer reconnects.
-        let Ok(decoded) = wire::decode(frame) else { return };
+        let decoded = match wire::decode_frame(frame) {
+            Ok(wire::Frame::Raft(from, messages)) => (from, messages),
+            Ok(wire::Frame::LeaderReport(from, led)) => {
+                // A node reports only for itself, and only a member is heard.
+                if let Some(id) = sender
+                    && (from != id || !shared.members.lock().expect("members lock").contains(&id))
+                {
+                    return;
+                }
+                shared.leader_reports.lock().expect("reports lock").push_back((from, led));
+                shared.leader_reports_heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                shared.work.set();
+                continue;
+            }
+            Err(_) => return,
+        };
         let decoded = match sender {
             None => decoded,
             Some(id) => {

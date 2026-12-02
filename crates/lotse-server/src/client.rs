@@ -810,6 +810,10 @@ pub(crate) struct Clients {
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    /// Each group's leader as the leaders report it (ADR 0151), for the
+    /// groups Kafka's `Metadata` names and this node does not host; fed by
+    /// the node.
+    pub(crate) leaders: crate::leaders::Leaders,
 }
 
 impl Clients {

@@ -21,6 +21,17 @@
 //! (stamped with offset and term): the sender passes them on as read from
 //! its log, the receiver parses them in place, so record bytes are never
 //! re-encoded. A snapshot travels in chunks, each of which fits a frame.
+//!
+//! A second frame says which groups its sender leads (ADR 0151):
+//!
+//! ```text
+//! report   = version:u8 (2)  from:u64  count:u32  (group term:u64)*
+//! ```
+//!
+//! Its first byte tells it from a Raft frame. A node of a release before
+//! 0.5 refuses it as an unknown version and drops the link, so a node sends
+//! it only while the cluster version is at least 0.5
+//! ([`crate::version::KAFKA_SINCE`]).
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lotse_raft::{AppendResult, Membership, Message, NodeId, SnapshotMeta};
@@ -32,6 +43,21 @@ use crate::replica::{to_batch, to_entry};
 pub type GroupId = u64;
 
 const VERSION: u8 = 1;
+
+/// The first byte of a [`Frame::LeaderReport`] frame.
+const LEADERS: u8 = 2;
+
+/// The most groups one leader report names: what fits a frame of 16 MiB.
+const MAX_REPORTED: usize = (16 << 20) / 16;
+
+/// A frame from another node.
+#[derive(Debug, PartialEq)]
+pub enum Frame {
+    /// Raft messages, for any groups.
+    Raft(NodeId, Vec<(GroupId, Message)>),
+    /// The groups the sender leads, each with its term (ADR 0151).
+    LeaderReport(NodeId, Vec<(GroupId, u64)>),
+}
 
 /// A frame that cannot be decoded.
 #[derive(Debug, thiserror::Error)]
@@ -127,6 +153,20 @@ pub fn encode(from: NodeId, messages: &[(GroupId, Message)]) -> Bytes {
     b.freeze()
 }
 
+/// Encodes `from`'s report that it leads `groups`, each with its term
+/// (ADR 0151).
+pub fn encode_leaders(from: NodeId, groups: &[(GroupId, u64)]) -> Bytes {
+    let mut b = BytesMut::with_capacity(13 + groups.len() * 16);
+    b.put_u8(LEADERS);
+    b.put_u64_le(from);
+    b.put_u32_le(groups.len() as u32);
+    for (group, term) in groups {
+        b.put_u64_le(*group);
+        b.put_u64_le(*term);
+    }
+    b.freeze()
+}
+
 struct Reader(Bytes);
 
 impl Reader {
@@ -152,7 +192,32 @@ impl Reader {
     }
 }
 
-/// Decodes a frame: the sender and its messages.
+/// Decodes a frame of either kind.
+pub fn decode_frame(frame: Bytes) -> Result<Frame, DecodeError> {
+    match frame.first() {
+        Some(&LEADERS) => decode_leaders(frame),
+        _ => decode(frame).map(|(from, messages)| Frame::Raft(from, messages)),
+    }
+}
+
+fn decode_leaders(frame: Bytes) -> Result<Frame, DecodeError> {
+    let mut r = Reader(frame);
+    if r.u8()? != LEADERS {
+        return Err(DecodeError::Malformed("not a leader report"));
+    }
+    let from = r.u64()?;
+    let count = r.u32()? as usize;
+    if count > MAX_REPORTED || count * 16 != r.0.remaining() {
+        return Err(DecodeError::Malformed("group count does not match the frame"));
+    }
+    let mut groups = Vec::with_capacity(count);
+    for _ in 0..count {
+        groups.push((r.u64()?, r.u64()?));
+    }
+    Ok(Frame::LeaderReport(from, groups))
+}
+
+/// Decodes a Raft frame: the sender and its messages.
 pub fn decode(frame: Bytes) -> Result<(NodeId, Vec<(GroupId, Message)>), DecodeError> {
     let mut r = Reader(frame);
     if r.u8()? != VERSION {
@@ -301,6 +366,32 @@ mod tests {
         let (from, back) = decode(encode(42, &messages)).unwrap();
         assert_eq!(from, 42);
         assert_eq!(back, messages);
+    }
+
+    #[test]
+    fn a_leader_report_round_trips_and_is_told_from_a_raft_frame() {
+        let groups = vec![(1, 7), (1 << 40, u64::MAX), (9, 1)];
+        assert_eq!(decode_frame(encode_leaders(3, &groups)).unwrap(), Frame::LeaderReport(3, groups));
+        assert_eq!(decode_frame(encode_leaders(3, &[])).unwrap(), Frame::LeaderReport(3, Vec::new()));
+        let messages = every_message();
+        assert_eq!(decode_frame(encode(42, &messages)).unwrap(), Frame::Raft(42, messages));
+        // A node that reads only Raft frames, as one of a release before
+        // 0.5 does, refuses a report instead of misreading it.
+        assert!(matches!(decode(encode_leaders(3, &[(1, 7)])), Err(DecodeError::Malformed("unknown version"))));
+    }
+
+    #[test]
+    fn damaged_leader_reports_are_refused() {
+        let frame = encode_leaders(3, &[(1, 7), (2, 8)]);
+        for cut in [1, 5, 12, 13, 20, frame.len() - 1] {
+            assert!(decode_frame(frame.slice(..cut)).is_err(), "cut at {cut}");
+        }
+        let mut longer = BytesMut::from(&frame[..]);
+        longer.put_u8(0);
+        assert!(decode_frame(longer.freeze()).is_err(), "trailing bytes");
+        let mut huge = BytesMut::from(&frame[..]);
+        huge[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_frame(huge.freeze()).is_err(), "an absurd count is refused before allocating");
     }
 
     #[test]

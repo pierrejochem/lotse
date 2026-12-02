@@ -18,6 +18,7 @@ mod elections;
 mod groups;
 mod join;
 mod kafka;
+mod leaders;
 mod membership;
 mod metadata;
 mod node;
