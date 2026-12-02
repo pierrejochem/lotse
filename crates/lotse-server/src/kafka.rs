@@ -377,7 +377,8 @@ fn tenant_exists<R: Runtime>(
 fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
     match request {
         KafkaRequest::Produce(_) => Some(crate::client::hold::Dir::In),
-        KafkaRequest::ApiVersions(_)
+        KafkaRequest::InitProducerId(_)
+        | KafkaRequest::ApiVersions(_)
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)
         | KafkaRequest::Metadata(_)

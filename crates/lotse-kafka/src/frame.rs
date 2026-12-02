@@ -129,6 +129,7 @@ apis! {
     SaslHandshake(SaslHandshakeRequest, SaslHandshakeResponse, lowest = 1),
     SaslAuthenticate(SaslAuthenticateRequest, SaslAuthenticateResponse),
     Metadata(MetadataRequest, MetadataResponse),
+    InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
     DescribeCluster(DescribeClusterRequest, DescribeClusterResponse),
 }
 

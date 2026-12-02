@@ -76,6 +76,7 @@ mod groups;
 pub(crate) mod hold;
 mod ids;
 mod kafka;
+pub(crate) use kafka::ProducerIdJob;
 mod length;
 mod limits;
 mod nodes;
@@ -832,6 +833,9 @@ pub(crate) struct Clients {
     /// Admin writes forwarded to the metadata leader and not yet answered
     /// (ADR 0152).
     forwards: forward::Forwards,
+    /// Kafka clients' requests for producer ids, which the node gets from
+    /// the coordinator.
+    producer_ids: kafka::ProducerIds,
 }
 
 impl Clients {

@@ -64,8 +64,9 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 6] = [
+    let cases: [(i16, (i16, i16), Body); 7] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
+        (22, (0, 5), |v| body_of(&crate::messages::InitProducerIdRequest::default(), v)),
         (18, (0, 5), |v| body_of(&crate::messages::ApiVersionsRequest::default(), v)),
         (17, (1, 1), |v| body_of(&SaslHandshakeRequest::default(), v)),
         (36, (0, 2), |v| body_of(&SaslAuthenticateRequest::default(), v)),
@@ -76,6 +77,7 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         for version in [lowest, highest] {
             let flexible = match key {
                 0 => version >= 9,
+                22 => version >= 2,
                 18 => version >= 3,
                 17 => false,
                 36 => version >= 2,
@@ -162,8 +164,9 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(36), Some(crate::messages::SaslAuthenticateRequest::VERSIONS), "SaslAuthenticate");
     assert_eq!(range(60), Some(crate::messages::DescribeClusterRequest::VERSIONS), "DescribeCluster");
     assert_eq!(range(0), Some((3, 13)), "Produce");
+    assert_eq!(range(22), Some((0, 5)), "InitProducerId");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
-    assert_eq!(keys, [0, 3, 17, 18, 36, 60], "only what is answered, in key order");
+    assert_eq!(keys, [0, 3, 17, 18, 22, 36, 60], "only what is answered, in key order");
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));
 
     // Fetch enters the table when its handler does; the range it will list is Kafka's.

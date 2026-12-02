@@ -1087,6 +1087,14 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Internal, used by a node serving a Kafka client's `InitProducerId`:
+    /// a new producer id and its epoch from the transaction coordinator, as
+    /// an idempotent producer gets one, for a producer without a
+    /// transactional id.
+    pub async fn init_producer_id(&self) -> Result<(u64, u16), ClientError> {
+        self.retrying(|| self.init_producer_once(None)).await
+    }
+
     /// Internal, used by the metadata leader before a conditional delete
     /// (ADR 0063): whether a partition of a stream or queue holds anything,
     /// asked of its leader.

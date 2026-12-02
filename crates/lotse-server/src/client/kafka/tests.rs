@@ -259,3 +259,36 @@ fn every_native_error_has_a_kafka_code() {
     // A refusal of access names what the request is about.
     assert_eq!(kafka_error(ErrorCode::UNAUTHORIZED, code::CLUSTER_AUTHORIZATION_FAILED), 31);
 }
+
+/// The `InitProducerId` answer the node gives when the coordinator answered `result`.
+fn producer_id_answer(result: Result<(u64, u16), ErrorCode>) -> lotse_kafka::messages::InitProducerIdResponse {
+    use lotse_kafka::wire::Decode;
+    let outbox = Arc::new(Outbox::kafka(listener()));
+    let header = lotse_kafka::frame::RequestHeader { api_key: 22, api_version: 1, correlation_id: 9, client_id: None };
+    assert!(outbox.kafka_reserve(9));
+    let mut clients = Clients::default();
+    clients.ask_producer_id(outbox.clone(), header);
+    let job = clients.take_producer_id_jobs().pop().expect("a job for the node");
+    clients.producer_id_got(job.key, result);
+    let mut frame = outbox.queue.lock().unwrap().pop_front().expect("an answer");
+    assert_eq!(&frame[..4], &9i32.to_be_bytes());
+    let _ = frame.split_to(4);
+    lotse_kafka::messages::InitProducerIdResponse::decode(&mut frame, 1).unwrap()
+}
+
+#[test]
+fn a_producer_id_or_kafka_s_code_for_why_not() {
+    let got = producer_id_answer(Ok((42, 0)));
+    assert_eq!((got.error_code, got.producer_id, got.producer_epoch), (0, 42, 0));
+    // A coordinator that could not be reached or is moving: retriable for the client.
+    for e in [ErrorCode::COORDINATOR_NOT_AVAILABLE, ErrorCode::NOT_LEADER, ErrorCode::REQUEST_TIMED_OUT] {
+        let got = producer_id_answer(Err(e));
+        assert_eq!(
+            (got.error_code, got.producer_id, got.producer_epoch),
+            (code::COORDINATOR_NOT_AVAILABLE, -1, -1),
+            "{e}"
+        );
+    }
+    // A refusal that stays one keeps its own code.
+    assert_eq!(producer_id_answer(Err(ErrorCode::INVALID_REQUEST)).error_code, code::INVALID_REQUEST);
+}

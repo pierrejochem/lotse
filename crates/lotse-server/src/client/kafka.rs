@@ -301,6 +301,9 @@ enum Then {
     /// Boxed: Kafka's answers are built from requests larger than an answer.
     Native(Box<(Request, KafkaCtx)>),
     Answer(Reply),
+    /// A producer id the node gets from the coordinator, then answers
+    /// ([`producer_id`]).
+    ProducerId(RequestHeader),
 }
 
 /// What a translation reads.
@@ -353,6 +356,7 @@ impl Clients {
         };
         let plan = match request {
             KafkaRequest::Produce(p) => produce::produce(at, p),
+            KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at.header, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             // The connection task answers these itself and never hands them on.
@@ -376,6 +380,10 @@ impl Clients {
                 let (request, ctx) = *native_request;
                 outbox.expect(id, ctx);
                 self.handle_one(native(outbox, id, request, &principal, mechanism), view, groups).await
+            }
+            Then::ProducerId(header) => {
+                self.ask_producer_id(outbox, header);
+                Ok(())
             }
             Then::Answer(reply) => {
                 outbox.kafka_fulfil(id, reply);
@@ -853,6 +861,8 @@ impl DescribeClusterCtx {
 }
 
 mod produce;
+mod producer_id;
+pub(crate) use producer_id::{ProducerIdJob, ProducerIds};
 
 #[cfg(test)]
 mod tests;

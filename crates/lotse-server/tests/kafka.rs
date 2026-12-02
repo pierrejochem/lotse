@@ -15,9 +15,9 @@ use lotse_kafka::messages::metadata_request::MetadataRequestTopic;
 use lotse_kafka::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use lotse_kafka::messages::produce_response::PartitionProduceResponse;
 use lotse_kafka::messages::{
-    ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, MetadataRequest,
-    MetadataResponse, ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SaslHandshakeRequest, SaslHandshakeResponse,
+    ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, InitProducerIdRequest,
+    InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
+    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use lotse_kafka::wire::{Decode, Encode};
 use lotse_log::LogConfig;
@@ -1361,6 +1361,7 @@ fn a_removed_node_cannot_forward() {
 const CORRUPT_MESSAGE: i16 = 2;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 const REQUEST_TIMED_OUT: i16 = 7;
+const COORDINATOR_NOT_AVAILABLE: i16 = 15;
 const INVALID_REQUIRED_ACKS: i16 = 21;
 const POLICY_VIOLATION: i16 = 44;
 const OUT_OF_ORDER_SEQUENCE: i16 = 45;
@@ -1617,14 +1618,39 @@ fn acks_1_is_served_as_all_and_other_acks_are_refused() {
     });
 }
 
+/// Kafka's `InitProducerId` at version 4 (flexible): `transactional_id`, and the id and epoch the client holds
+/// (-1 for none).
+async fn init_producer_id(
+    conn: &SimConn,
+    correlation_id: i32,
+    transactional_id: Option<&str>,
+    held: (i64, i16),
+) -> InitProducerIdResponse {
+    let req = InitProducerIdRequest {
+        transactional_id: transactional_id.map(str::to_string),
+        transaction_timeout_ms: 60_000,
+        producer_id: held.0,
+        producer_epoch: held.1,
+        ..Default::default()
+    };
+    send(conn, 22, 4, correlation_id, 2, &req).await;
+    answer(conn, correlation_id, 4, true).await
+}
+
 #[test]
 fn an_idempotent_retry_lands_once() {
     lotse_sim::check_few_seeds(3, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, root) = with_orders(&rt).await;
             let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // An idempotent Kafka producer (the Java client's default) asks for its id first.
+            let init = init_producer_id(&conn, 3, None, (-1, -1)).await;
+            assert_eq!(init.error_code, 0, "{init:?}");
+            assert!(init.producer_id > 0, "a producer id Lotse handed out: {init:?}");
+            assert_eq!(init.producer_epoch, 0);
+            let producer = (init.producer_id, init.producer_epoch, 0);
             let records: [Rec<'_>; 2] = [(1000, None, Some(b"a"), &[]), (1001, None, Some(b"b"), &[])];
-            let batch = kafka_batch(&records, (4711, 0, 0), 0, false);
+            let batch = kafka_batch(&records, producer, 0, false);
             let first = produce(&conn, 4, 9, &produce_to("orders", 0, Some(batch.clone()), -1, 5000)).await;
             // The client did not hear the answer and sends the same batch again.
             let again = produce(&conn, 5, 9, &produce_to("orders", 0, Some(batch), -1, 5000)).await;
@@ -1633,9 +1659,53 @@ fn an_idempotent_retry_lands_once() {
             assert_eq!(only(&again).base_offset, only(&first).base_offset, "with the offset of the batch written");
             assert_eq!(native_records(&root, "orders", 0).await.len(), 2, "written once");
             // A gap in the sequence is refused.
-            let gap = kafka_batch(&[(1002, None, Some(b"c"), &[])], (4711, 0, 5), 0, false);
+            let gap = kafka_batch(&[(1002, None, Some(b"c"), &[])], (init.producer_id, 0, 5), 0, false);
             let r = produce(&conn, 6, 9, &produce_to("orders", 0, Some(gap), -1, 5000)).await;
             assert_eq!(only(&r).error_code, OUT_OF_ORDER_SEQUENCE);
+            // A client that asks again with the id it holds (KIP-360) gets an id to go on with, a fresh one.
+            let bumped = init_producer_id(&conn, 7, None, (init.producer_id, init.producer_epoch)).await;
+            assert_eq!(bumped.error_code, 0, "{bumped:?}");
+            assert!(bumped.producer_id > 0 && bumped.producer_id != init.producer_id, "{bumped:?}");
+            let next =
+                kafka_batch(&[(1003, None, Some(b"d"), &[])], (bumped.producer_id, bumped.producer_epoch, 0), 0, false);
+            let r = produce(&conn, 8, 9, &produce_to("orders", 0, Some(next), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn any_node_hands_out_producer_ids() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            // A node that does not lead the coordinator group (2) asks its leader.
+            let leader = nodes.iter().find_map(|(id, n)| {
+                n.handle().status(2).is_some_and(|s| s.role == lotse_raft::Role::Leader).then_some(*id)
+            });
+            let other = (1..=NODES).find(|n| Some(*n) != leader).unwrap();
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            let init = init_producer_id(&conn, 4, None, (-1, -1)).await;
+            assert_eq!(init.error_code, 0, "node {other}, coordinator leader {leader:?}: {init:?}");
+            assert!(init.producer_id > 0);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_transactional_init_producer_id_waits_for_transactions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let init = init_producer_id(&conn, 4, Some("payments-tx"), (-1, -1)).await;
+            assert_eq!(init.error_code, COORDINATOR_NOT_AVAILABLE, "retriable until transactions arrive: {init:?}");
+            assert_eq!((init.producer_id, init.producer_epoch), (-1, -1));
+            // The connection goes on.
+            let m = metadata(&conn, 5, 12, Some(&["orders"]), false).await;
+            assert_eq!(topic(&m, "orders").error_code, 0);
             stop(node).await;
         })
     });
@@ -1774,6 +1844,16 @@ fn gzip_below_0_5_is_refused_and_from_0_5_stored() {
             let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
             let r = produce(&conn, 4, 9, &produce_to("orders", 0, Some(gzipped), -1, 5000)).await;
             assert_eq!(only(&r).error_code, 0, "{r:?}");
+            // And a native client's gzip batch now too.
+            let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions {
+                attributes: lotse_record::Attributes {
+                    compression: lotse_record::Compression::Gzip,
+                    ..lotse_record::Attributes::DATA
+                },
+                ..Default::default()
+            });
+            b.push(1001, None, Some(b"native"), &[]);
+            root.produce("orders", 0, b.finish().unwrap()).await.expect("taken from 0.5");
             let fetched = root.fetch("orders", 0, 0, Duration::from_millis(100)).await.unwrap();
             let mut buf = fetched.records;
             let mut stored = Vec::new();
@@ -1784,9 +1864,10 @@ fn gzip_below_0_5_is_refused_and_from_0_5_stored() {
                 }
                 buf = rest;
             }
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].0, lotse_record::Compression::Gzip, "stored as it came");
+            assert_eq!(stored.len(), 2);
+            assert!(stored.iter().all(|(c, _)| *c == lotse_record::Compression::Gzip), "stored as they came");
             assert_eq!(stored[0].1[0].value.as_deref(), Some(&b"zipped"[..]));
+            assert_eq!(stored[1].1[0].value.as_deref(), Some(&b"native"[..]));
             stop(node).await;
         })
     });

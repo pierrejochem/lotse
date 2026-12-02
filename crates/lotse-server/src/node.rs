@@ -831,6 +831,12 @@ enum Command {
         key: crate::client::VerifyKey,
         error: lotse_proto::ErrorCode,
     },
+    /// The transaction coordinator handed out a producer id for a Kafka
+    /// client's `InitProducerId`, or refused.
+    ProducerIdGot {
+        key: u64,
+        result: Result<(u64, u16), lotse_proto::ErrorCode>,
+    },
     /// The metadata leader answered a forwarded admin write, or did not in
     /// time (ADR 0152).
     AdminForwarded {
@@ -1522,6 +1528,24 @@ async fn verify_txn<R: Runtime>(
     shared.work.set();
 }
 
+/// Gets a producer id from the transaction coordinator for a Kafka client's
+/// `InitProducerId`, and hands it to the main loop. A failure to ask
+/// counts as retriable: nothing was handed out that anyone holds.
+async fn init_producer_id<R: Runtime>(
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::ProducerIdJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let Some(result) = race(client.init_producer_id(), &stop).await else { return };
+    let result = result.map_err(|e| match e {
+        lotse_client::ClientError::Broker { code, .. } => code,
+        _ => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
+    });
+    shared.commands.lock().expect("commands lock").push_back(Command::ProducerIdGot { key: job.key, result });
+    shared.work.set();
+}
+
 /// Sends an admin write a client gave this node to the metadata leader, as
 /// the principal it names, and hands the leader's answer to the main loop
 /// (ADR 0152); `None` if it did not come within the forward timeout.
@@ -1932,6 +1956,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                     clients.verified(key, error, &view, groups);
                     continue;
                 }
+                Command::ProducerIdGot { key, result } => {
+                    clients.producer_id_got(key, result);
+                    continue;
+                }
                 Command::AdminForwarded { key, response } => {
                     clients.admin_forwarded(key, response);
                     continue;
@@ -2037,6 +2065,9 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for job in clients.take_verify_jobs() {
             jobs.spawn(rt, verify_txn(marker_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_producer_id_jobs() {
+            jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_admin_forward_jobs() {
             jobs.spawn(rt, forward_admin(rt.clone(), marker_client.clone(), job, shared.clone()));
