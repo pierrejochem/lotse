@@ -123,6 +123,7 @@ macro_rules! apis {
 }
 
 apis! {
+    Produce(ProduceRequest, ProduceResponse),
     ApiVersions(ApiVersionsRequest, ApiVersionsResponse),
     // Kafka 4.4.0 still defines version 0, which clients have stopped sending: it is not offered.
     SaslHandshake(SaslHandshakeRequest, SaslHandshakeResponse, lowest = 1),

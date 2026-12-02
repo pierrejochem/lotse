@@ -910,17 +910,7 @@ impl Clients {
         };
         if !behind && let Err(why) = view.access.check(&principal, &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
-            // Recorded in the audit log (ADR 0149).
-            let mut e = crate::audit::node_event(
-                crate::audit::Kind::Denied,
-                crate::audit::actor(&principal, mechanism, view.access),
-                view.unix_ms,
-                &outbox.peer,
-            );
-            e.action = request_name(&request);
-            (e.resource, e.tenant) = request_resource(&request, view.access);
-            e.outcome = Some(ErrorCode::UNAUTHORIZED);
-            self.audit_sink.record(e);
+            self.record_denied(&principal, mechanism, view, &outbox.peer, &request);
             return Ok(());
         }
         self.acting = crate::audit::actor(&principal, mechanism, view.access);
@@ -1036,6 +1026,28 @@ impl Clients {
         Ok(())
     }
 
+    /// Records in the audit log (ADR 0149) that the roles of `principal`
+    /// did not allow `request`, from the client at `peer`.
+    fn record_denied(
+        &mut self,
+        principal: &Principal,
+        mechanism: u8,
+        view: &ClusterView<'_>,
+        peer: &str,
+        request: &Request,
+    ) {
+        let mut e = crate::audit::node_event(
+            crate::audit::Kind::Denied,
+            crate::audit::actor(principal, mechanism, view.access),
+            view.unix_ms,
+            peer,
+        );
+        e.action = request_name(request);
+        (e.resource, e.tenant) = request_resource(request, view.access);
+        e.outcome = Some(ErrorCode::UNAUTHORIZED);
+        self.audit_sink.record(e);
+    }
+
     fn produce<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -1046,6 +1058,7 @@ impl Clients {
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let mut response = ProduceResponse { throttle_ms: 0, resources: Vec::new() };
+        let cluster_version = cluster_version(view, groups);
         // The batches this leader takes, per tenant, for the byte rates
         // (ADR 0148).
         let mut charges: Vec<(String, u64)> = Vec::new();
@@ -1099,7 +1112,7 @@ impl Clients {
                                 let qc = view.queues.iter().find(|q| q.group == g);
                                 let gate = qc.and_then(|qc| self.gate(qc, replica));
                                 let at = (ri, pi);
-                                let admission = Admission::of(view, g, replica, gate.as_ref());
+                                let admission = Admission::of(view, g, replica, gate.as_ref(), cluster_version);
                                 let (w, end) = propose_one(replica, g, batch, bytes, &mut out, at, admission);
                                 waiting.extend(w);
                                 self.took_batch(g, end, &p.batch);
@@ -1305,6 +1318,15 @@ fn outcome(raft: &RaftGroup, last: u64, term: u64) -> Option<ErrorCode> {
     })
 }
 
+/// The cluster version in force as this node applied the metadata group
+/// (ADR 0127); `None` before every node reported, or on a node without it.
+pub(crate) fn cluster_version<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+) -> Option<u32> {
+    view.admin.metadata.and_then(|g| groups.get(&g)).and_then(|r| r.metadata().cluster_version)
+}
+
 /// Whether a produced batch is marked transactional (an unparsable batch is
 /// refused later anyway).
 fn transactional(batch: &Bytes) -> bool {
@@ -1384,22 +1406,34 @@ struct Admission<'a> {
     quota: Option<String>,
     /// A queue's length limit (ADR 0118).
     gate: Option<&'a length::Gate>,
+    /// The cluster version in force, as this node applied it: a codec newer
+    /// than it is not written (ADR 0127).
+    cluster_version: Option<u32>,
 }
 
 impl<'a> Admission<'a> {
     /// What a new batch to `replica`, group `g`, must pass, with `gate` for
-    /// a queue's length limit.
+    /// a queue's length limit, in a cluster at `cluster_version`.
     fn of<R: Runtime, S: StateMachine>(
         view: &ClusterView<'_>,
         g: GroupId,
         replica: &Replica<R, S>,
         gate: Option<&'a length::Gate>,
+        cluster_version: Option<u32>,
     ) -> Self {
         let quota = view.quota_full(g);
-        Admission { full: view.storage_full(replica.raft_ref().membership()), quota, gate }
+        Admission { full: view.storage_full(replica.raft_ref().membership()), quota, gate, cluster_version }
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
+        // gzip and snappy from cluster version 0.5 (ADR 0150): a node of the
+        // release before could not read them.
+        let need = b.attributes().compression.needs_cluster_version();
+        if need > 0 && !self.cluster_version.is_some_and(|v| v >= need) {
+            return Err(ProposeError::Invalid(lotse_record::Error::Malformed(
+                "gzip and snappy batches are taken from cluster version 0.5 on",
+            )));
+        }
         if let Some(why) = &self.full {
             return Err(ProposeError::StorageFull(why.clone()));
         }

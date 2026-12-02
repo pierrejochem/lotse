@@ -376,6 +376,7 @@ fn tenant_exists<R: Runtime>(
 /// fetches out, as their handlers arrive.
 fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
     match request {
+        KafkaRequest::Produce(_) => Some(crate::client::hold::Dir::In),
         KafkaRequest::ApiVersions(_)
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)

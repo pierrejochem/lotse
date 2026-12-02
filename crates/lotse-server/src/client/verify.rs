@@ -121,6 +121,7 @@ impl Clients {
                 ),
             }
         }
+        let cluster_version = super::cluster_version(view, groups);
         let produces = std::mem::take(&mut self.produces);
         for mut p in produces {
             let (now, rest): (Vec<Held>, Vec<Held>) = p.held.drain(..).partition(|h| h.key == key);
@@ -141,7 +142,7 @@ impl Clients {
                         let gate = qc.and_then(|qc| self.gate(qc, replica));
                         let at = (h.resource, h.partition);
                         let batch = h.batch.clone();
-                        let admission = Admission::of(view, key.group, replica, gate.as_ref());
+                        let admission = Admission::of(view, key.group, replica, gate.as_ref(), cluster_version);
                         let (w, end) = propose_one(replica, key.group, h.batch, h.bytes, out, at, admission);
                         p.waiting.extend(w);
                         self.took_batch(key.group, end, &batch);

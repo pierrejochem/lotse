@@ -1,6 +1,12 @@
 use bytes::{Bytes, BytesMut};
 
-use crate::messages::{ApiVersionsRequest, MetadataRequest, metadata_request::MetadataRequestTopic};
+use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
+use crate::messages::produce_response::{
+    LeaderIdAndEpoch, NodeEndpoint, PartitionProduceResponse, TopicProduceResponse,
+};
+use crate::messages::{
+    ApiVersionsRequest, MetadataRequest, ProduceRequest, ProduceResponse, metadata_request::MetadataRequestTopic,
+};
 use crate::wire::{self, Decode, Encode, WireError};
 
 /// Writes with `put`, checks the bytes when given, reads back with `get` and checks that nothing is left.
@@ -163,6 +169,165 @@ fn metadata_request_v12_matches_kafka() {
     let bytes = encode(&request, 12);
     assert_eq!(bytes, expected);
     assert_eq!(MetadataRequest::decode(&mut Bytes::from(bytes), 12).unwrap(), request);
+}
+
+/// A produce request of one partition with the records `01 02 03`, at the oldest version Lotse answers: written
+/// field by field from Kafka's `ProduceRequest.json`, nothing flexible.
+#[test]
+fn produce_request_v3_matches_kafka() {
+    let request = ProduceRequest {
+        transactional_id: None,
+        acks: -1,
+        timeout_ms: 1000,
+        topic_data: vec![TopicProduceData {
+            name: "t".into(),
+            partition_data: vec![PartitionProduceData {
+                index: 0,
+                records: Some(Bytes::from_static(&[1, 2, 3])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let expected: &[u8] = &[
+        0xff, 0xff, // transactional id: null string
+        0xff, 0xff, // acks -1
+        0x00, 0x00, 0x03, 0xe8, // timeout 1000 ms
+        0x00, 0x00, 0x00, 0x01, // one topic
+        0x00, 0x01, b't', // its name
+        0x00, 0x00, 0x00, 0x01, // one partition
+        0x00, 0x00, 0x00, 0x00, // index 0
+        0x00, 0x00, 0x00, 0x03, 1, 2, 3, // records: int32 length, then the bytes
+    ];
+    let bytes = encode(&request, 3);
+    assert_eq!(bytes, expected);
+    assert_eq!(ProduceRequest::decode(&mut Bytes::from(bytes), 3).unwrap(), request);
+}
+
+/// The newest version: flexible, the topic by id, the transactional id a compact string.
+#[test]
+fn produce_request_v13_matches_kafka() {
+    let request = ProduceRequest {
+        transactional_id: Some("x".into()),
+        acks: 1,
+        timeout_ms: 1000,
+        topic_data: vec![TopicProduceData {
+            topic_id: [0x11; 16],
+            partition_data: vec![PartitionProduceData {
+                index: 2,
+                records: Some(Bytes::from_static(&[1, 2, 3])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut expected = vec![
+        0x02, b'x', // transactional id: compact string, length + 1
+        0x00, 0x01, // acks 1
+        0x00, 0x00, 0x03, 0xe8, // timeout 1000 ms
+        0x02, // one topic: compact array, length + 1
+    ];
+    expected.extend_from_slice(&[0x11; 16]); // its id; no name from version 13
+    expected.extend_from_slice(&[
+        0x02, // one partition
+        0x00, 0x00, 0x00, 0x02, // index 2
+        0x04, 1, 2, 3,    // records: compact bytes, length + 1
+        0x00, // the partition's tagged fields
+        0x00, // the topic's
+        0x00, // the request's
+    ]);
+    let bytes = encode(&request, 13);
+    assert_eq!(bytes, expected);
+    assert_eq!(ProduceRequest::decode(&mut Bytes::from(bytes), 13).unwrap(), request);
+}
+
+/// The answer at the oldest version: no log start offset (from 5), no record errors or message (from 8).
+#[test]
+fn produce_response_v3_matches_kafka() {
+    let response = ProduceResponse {
+        responses: vec![TopicProduceResponse {
+            name: "t".into(),
+            partition_responses: vec![PartitionProduceResponse {
+                index: 0,
+                error_code: 0,
+                base_offset: 5,
+                log_append_time_ms: -1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        throttle_time_ms: 0,
+        ..Default::default()
+    };
+    let mut expected = vec![
+        0x00, 0x00, 0x00, 0x01, // one topic
+        0x00, 0x01, b't', // its name
+        0x00, 0x00, 0x00, 0x01, // one partition
+        0x00, 0x00, 0x00, 0x00, // index 0
+        0x00, 0x00, // no error
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, // base offset 5
+    ];
+    expected.extend_from_slice(&[0xff; 8]); // log append time -1: create time
+    expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // throttle time 0 ms
+    let bytes = encode(&response, 3);
+    assert_eq!(bytes, expected);
+    assert_eq!(ProduceResponse::decode(&mut Bytes::from(bytes), 3).unwrap(), response);
+}
+
+/// The newest version, refusing with NOT_LEADER_OR_FOLLOWER and naming the leader (KIP-951): the partition's
+/// tag 0 `CurrentLeader`, and the answer's tag 0 `NodeEndpoints`.
+#[test]
+fn produce_response_v13_matches_kafka() {
+    let response = ProduceResponse {
+        responses: vec![TopicProduceResponse {
+            topic_id: [0x22; 16],
+            partition_responses: vec![PartitionProduceResponse {
+                index: 0,
+                error_code: 6,
+                base_offset: -1,
+                log_append_time_ms: -1,
+                log_start_offset: -1,
+                current_leader: LeaderIdAndEpoch { leader_id: 2, leader_epoch: 7, ..Default::default() },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        throttle_time_ms: 0,
+        node_endpoints: vec![NodeEndpoint {
+            node_id: 2,
+            host: "n2".into(),
+            port: 9092,
+            rack: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut expected = vec![0x02]; // one topic
+    expected.extend_from_slice(&[0x22; 16]); // its id
+    expected.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06]); // one partition, index 0, error 6
+    expected.extend_from_slice(&[0xff; 24]); // base offset, log append time and log start offset: -1
+    expected.extend_from_slice(&[
+        0x01, // no record errors: compact array, length + 1
+        0x00, // error message: null compact string
+        0x01, 0x00, 0x09, // one tagged field: tag 0, 9 bytes
+        0x00, 0x00, 0x00, 0x02, // leader 2
+        0x00, 0x00, 0x00, 0x07, // leader epoch 7
+        0x00, // CurrentLeader's own tagged fields
+        0x00, // the topic's tagged fields
+        0x00, 0x00, 0x00, 0x00, // throttle time 0 ms
+        0x01, 0x00, 0x0e, // one tagged field: tag 0, 14 bytes
+        0x02, // one endpoint
+        0x00, 0x00, 0x00, 0x02, // node 2
+        0x03, b'n', b'2', // host
+        0x00, 0x00, 0x23, 0x84, // port 9092
+        0x00, // rack: null
+        0x00, // the endpoint's tagged fields
+    ]);
+    let bytes = encode(&response, 13);
+    assert_eq!(bytes, expected);
+    assert_eq!(ProduceResponse::decode(&mut Bytes::from(bytes), 13).unwrap(), response);
 }
 
 #[test]

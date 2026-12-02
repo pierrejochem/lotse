@@ -200,3 +200,43 @@ fn a_topic_being_created_is_not_proposed_again() {
         }
     });
 }
+
+/// Every native error code, in order, as far as the protocol names them.
+fn native_codes() -> Vec<ErrorCode> {
+    (0..=u16::MAX).map(ErrorCode).take_while(|c| c.name() != "UNKNOWN").collect()
+}
+
+#[test]
+fn every_native_error_has_a_kafka_code() {
+    let codes = native_codes();
+    assert!(codes.len() > 30, "the native codes are found: {codes:?}");
+    for c in codes {
+        let kafka = kafka_error(c, code::TOPIC_AUTHORIZATION_FAILED);
+        if NO_KAFKA_EQUIVALENT.contains(&c) {
+            assert_eq!(kafka, code::UNKNOWN_SERVER_ERROR, "{c} is listed as having no Kafka equivalent");
+        } else {
+            assert_ne!(kafka, code::UNKNOWN_SERVER_ERROR, "{c} has no Kafka code and is not listed as having none");
+        }
+    }
+    // Kafka's own numbers, from its protocol's error table.
+    let expected = [
+        (ErrorCode::NONE, 0),
+        (ErrorCode::NOT_LEADER, 6),
+        (ErrorCode::UNKNOWN_RESOURCE, 3),
+        (ErrorCode::OUT_OF_ORDER_SEQUENCE, 45),
+        (ErrorCode::QUOTA_EXCEEDED, 44),
+        (ErrorCode::STORAGE_FULL, 56),
+        (ErrorCode::REQUEST_TIMED_OUT, 7),
+        (ErrorCode::UNAUTHORIZED, 29),
+        (ErrorCode::PRODUCER_LIMIT, 89),
+        (ErrorCode::CORRUPT_BATCH, 2),
+        (ErrorCode::INVALID_TXN_STATE, 48),
+        (ErrorCode::PRODUCER_FENCED, 47),
+        (ErrorCode::NOT_ENOUGH_REPLICAS, 19),
+    ];
+    for (native, kafka) in expected {
+        assert_eq!(kafka_error(native, code::TOPIC_AUTHORIZATION_FAILED), kafka, "{native}");
+    }
+    // A refusal of access names what the request is about.
+    assert_eq!(kafka_error(ErrorCode::UNAUTHORIZED, code::CLUSTER_AUTHORIZATION_FAILED), 31);
+}

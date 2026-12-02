@@ -37,17 +37,46 @@ use crate::leaders::Leaders;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::wire::GroupId;
 
-/// Kafka's error numbers the translations answer with.
+/// Kafka's error numbers the translations answer with, from Kafka's protocol.
 mod code {
     pub(super) const UNKNOWN_SERVER_ERROR: i16 = -1;
     pub(super) const NONE: i16 = 0;
+    pub(super) const OFFSET_OUT_OF_RANGE: i16 = 1;
+    pub(super) const CORRUPT_MESSAGE: i16 = 2;
     pub(super) const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
     pub(super) const LEADER_NOT_AVAILABLE: i16 = 5;
     pub(super) const NOT_LEADER_OR_FOLLOWER: i16 = 6;
     pub(super) const REQUEST_TIMED_OUT: i16 = 7;
+    pub(super) const MESSAGE_TOO_LARGE: i16 = 10;
+    pub(super) const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+    pub(super) const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    pub(super) const NOT_ENOUGH_REPLICAS: i16 = 19;
+    pub(super) const INVALID_REQUIRED_ACKS: i16 = 21;
+    pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
     pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
     pub(super) const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+    pub(super) const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
+    pub(super) const UNSUPPORTED_VERSION: i16 = 35;
+    pub(super) const TOPIC_ALREADY_EXISTS: i16 = 36;
+    pub(super) const INVALID_REQUEST: i16 = 42;
+    pub(super) const POLICY_VIOLATION: i16 = 44;
+    pub(super) const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
+    pub(super) const INVALID_PRODUCER_EPOCH: i16 = 47;
+    pub(super) const INVALID_TXN_STATE: i16 = 48;
+    pub(super) const CONCURRENT_TRANSACTIONS: i16 = 51;
+    pub(super) const TRANSACTION_COORDINATOR_FENCED: i16 = 52;
+    pub(super) const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
+    pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
+    pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
+    pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
+    pub(super) const FENCED_LEADER_EPOCH: i16 = 74;
+    pub(super) const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
+    pub(super) const FENCED_INSTANCE_ID: i16 = 82;
+    pub(super) const INVALID_RECORD: i16 = 87;
+    pub(super) const UNSTABLE_OFFSET_COMMIT: i16 = 88;
+    pub(super) const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
     pub(super) const UNKNOWN_TOPIC_ID: i16 = 100;
+    pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
 }
 
@@ -204,6 +233,8 @@ impl Outbox {
 /// How the native answer to a translated Kafka request becomes Kafka's: one
 /// variant per request, holding what the answer needs.
 pub(crate) enum KafkaCtx {
+    /// `Produce`.
+    Produce(produce::ProduceCtx),
     /// `Metadata`.
     Metadata(MetadataCtx),
     /// `DescribeCluster`.
@@ -214,6 +245,7 @@ impl KafkaCtx {
     /// Kafka's answer frame for the native `response`; `None` sends nothing.
     pub(crate) fn answer(self, response: &Response) -> Option<Bytes> {
         let (header, kafka) = match self {
+            KafkaCtx::Produce(c) => return c.answer(response),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
         };
@@ -229,6 +261,10 @@ pub(crate) struct Plan {
     /// Then: the native request whose answer becomes Kafka's, or Kafka's
     /// answer at once.
     then: Then,
+    /// Requests the principal's roles did not allow, which the translation
+    /// answered itself: recorded in the audit log as the native handler
+    /// records its refusals (ADR 0149).
+    denied: Vec<Request>,
 }
 
 enum Then {
@@ -286,14 +322,18 @@ impl Clients {
             leaders: &self.leaders,
         };
         let plan = match request {
+            KafkaRequest::Produce(p) => produce::produce(at, p),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
-                Plan { side: Vec::new(), then: Then::Answer(None) }
+                Plan { side: Vec::new(), then: Then::Answer(None), denied: Vec::new() }
             }
         };
+        for request in &plan.denied {
+            self.record_denied(&principal, mechanism, view, &outbox.peer, request);
+        }
         // Admin writes whose answers are not Kafka's: only the metadata
         // leader carries them out, so they are forwarded to it from any
         // other node, as the principal (ADR 0152). The pending-create guard
@@ -334,15 +374,64 @@ fn brokers_only() -> Request {
     Request::Metadata(lotse_proto::MetadataRequest { names: vec![String::new()] })
 }
 
-/// Kafka's error for a native refusal; `unauthorized` is the one that fits
-/// the request (topic or cluster).
+/// The native codes Kafka has no equivalent for, which [`kafka_error`]
+/// answers with `UNKNOWN_SERVER_ERROR`: they belong to what Kafka lacks
+/// (queues and their subscriptions, exchanges, conditional deletes and
+/// restart turns). Kept beside the table; a test holds the two together.
+#[cfg(test)]
+const NO_KAFKA_EQUIVALENT: [ErrorCode; 7] = [
+    ErrorCode::UNKNOWN_SUBSCRIPTION,
+    ErrorCode::ACK_TIMED_OUT,
+    ErrorCode::RESOURCE_NOT_EMPTY,
+    ErrorCode::MESSAGE_NOT_HELD,
+    ErrorCode::UNROUTABLE,
+    ErrorCode::QUEUE_FULL,
+    ErrorCode::TURN_UNAVAILABLE,
+];
+
+/// Kafka's error for a native one: the one table every translation answers
+/// from. `unauthorized` is the refusal of access that fits the request
+/// (topic or cluster). Where Kafka has a choice, the one its broker gives
+/// for the same cause: a fenced producer epoch on a write is
+/// `INVALID_PRODUCER_EPOCH`, as Kafka's partitions answer it; a used-up
+/// storage limit is `POLICY_VIOLATION`, which clients do not retry, like the
+/// native code; a partition full of producers, and a principal over its
+/// connection limit, are `THROTTLING_QUOTA_EXCEEDED`, which clients retry.
+/// Native produce has no code for a duplicate: a batch already written is
+/// answered as written, with the offset it was written at, as Kafka
+/// answers a duplicate (rather than `DUPLICATE_SEQUENCE_NUMBER`).
 fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
     match native {
         ErrorCode::NONE => code::NONE,
-        ErrorCode::UNAUTHORIZED => unauthorized,
-        ErrorCode::UNKNOWN_RESOURCE => code::UNKNOWN_TOPIC_OR_PARTITION,
         ErrorCode::NOT_LEADER => code::NOT_LEADER_OR_FOLLOWER,
+        ErrorCode::FENCED_LEADER_TERM => code::FENCED_LEADER_EPOCH,
+        ErrorCode::UNKNOWN_RESOURCE => code::UNKNOWN_TOPIC_OR_PARTITION,
+        ErrorCode::OFFSET_OUT_OF_RANGE => code::OFFSET_OUT_OF_RANGE,
+        ErrorCode::NOT_ENOUGH_REPLICAS => code::NOT_ENOUGH_REPLICAS,
         ErrorCode::REQUEST_TIMED_OUT => code::REQUEST_TIMED_OUT,
+        ErrorCode::OUT_OF_ORDER_SEQUENCE => code::OUT_OF_ORDER_SEQUENCE_NUMBER,
+        ErrorCode::PRODUCER_FENCED => code::INVALID_PRODUCER_EPOCH,
+        ErrorCode::INVALID_TXN_STATE => code::INVALID_TXN_STATE,
+        ErrorCode::QUOTA_EXCEEDED => code::POLICY_VIOLATION,
+        ErrorCode::STORAGE_FULL => code::KAFKA_STORAGE_ERROR,
+        ErrorCode::CORRUPT_BATCH => code::CORRUPT_MESSAGE,
+        ErrorCode::UNAUTHORIZED => unauthorized,
+        ErrorCode::UNSUPPORTED_VERSION => code::UNSUPPORTED_VERSION,
+        ErrorCode::FENCED_MEMBER_EPOCH => code::FENCED_MEMBER_EPOCH,
+        ErrorCode::UNKNOWN_MEMBER_ID => code::UNKNOWN_MEMBER_ID,
+        ErrorCode::FRAME_TOO_LARGE => code::MESSAGE_TOO_LARGE,
+        ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_NOT_AVAILABLE,
+        ErrorCode::CONCURRENT_TRANSACTIONS => code::CONCURRENT_TRANSACTIONS,
+        ErrorCode::COORDINATOR_FENCED => code::TRANSACTION_COORDINATOR_FENCED,
+        ErrorCode::INVALID_REQUEST => code::INVALID_REQUEST,
+        ErrorCode::UNSTABLE_OFFSET_COMMIT => code::UNSTABLE_OFFSET_COMMIT,
+        // Retriable both ways: the client asks again shortly.
+        ErrorCode::CONCURRENT_GROUP_CHANGE => code::COORDINATOR_LOAD_IN_PROGRESS,
+        ErrorCode::RESOURCE_EXISTS => code::TOPIC_ALREADY_EXISTS,
+        ErrorCode::AUTHENTICATION_FAILED => code::SASL_AUTHENTICATION_FAILED,
+        ErrorCode::UNSUPPORTED_SASL_MECHANISM => code::UNSUPPORTED_SASL_MECHANISM,
+        ErrorCode::FENCED_INSTANCE_ID => code::FENCED_INSTANCE_ID,
+        ErrorCode::PRODUCER_LIMIT | ErrorCode::CONNECTION_LIMIT => code::THROTTLING_QUOTA_EXCEEDED,
         _ => code::UNKNOWN_SERVER_ERROR,
     }
 }
@@ -462,7 +551,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
         listener: at.listener,
         asked,
     };
-    Plan { side, then: Then::Native(Box::new((native, KafkaCtx::Metadata(ctx)))) }
+    Plan { side, then: Then::Native(Box::new((native, KafkaCtx::Metadata(ctx)))), denied: Vec::new() }
 }
 
 /// The leaders other nodes reported (ADR 0151) of the partitions of the
@@ -690,7 +779,7 @@ fn describe_cluster<R: lotse_rt::Runtime, S: StateMachine>(
             ..Default::default()
         };
         let frame = frame::encode_response(&at.header, &KafkaResponse::DescribeCluster(answer));
-        return Plan { side: Vec::new(), then: Then::Answer(Some(frame)) };
+        return Plan { side: Vec::new(), then: Then::Answer(Some(frame)), denied: Vec::new() };
     }
     let ctx = DescribeClusterCtx {
         controller: at.controller(),
@@ -698,7 +787,8 @@ fn describe_cluster<R: lotse_rt::Runtime, S: StateMachine>(
         header: at.header,
         listener: at.listener,
     };
-    Plan { side: Vec::new(), then: Then::Native(Box::new((brokers_only(), KafkaCtx::DescribeCluster(ctx)))) }
+    let then = Then::Native(Box::new((brokers_only(), KafkaCtx::DescribeCluster(ctx))));
+    Plan { side: Vec::new(), then, denied: Vec::new() }
 }
 
 impl DescribeClusterCtx {
@@ -731,6 +821,8 @@ impl DescribeClusterCtx {
         out
     }
 }
+
+mod produce;
 
 #[cfg(test)]
 mod tests;
