@@ -51,6 +51,18 @@ Moving a running Kafka cluster to Lotse is a later project and works as MirrorMa
 - One format on disk: the log, Raft, compaction, indexes, queues and the SDKs stay as they are, and Kafka clients cost a header rewrite on the hot path, not a re-encode.
 - A resource has one access answer whichever protocol asks, because roles and ACLs are combined in one check; the access simulation has to cover both.
 - Lotse's own offsets (Raft entries, queue state) show to Kafka clients as gaps in a topic's offsets, which Kafka clients accept after compaction; how is left to the build.
-- The batch limit and its consequences (Raft log, snapshot chunks, the audit group) follow `max.message.bytes` once it is real.
+- The batch limit and its consequences (Raft log, snapshot chunks, the audit group) follow `max.message.bytes`; see below.
 - Users set before cluster version 0.5 have no SCRAM-SHA-256 credential until their password is set again.
 - MCP: this part adds no tools to `lotse mcp`; the ACL tools come with the fourth plan, in the same change as ACLs (AGENTS.md, conventions).
+
+### Consequences: the batch limit
+
+Added when `max.message.bytes` became real.
+
+- The batch limit belongs to the cluster: `[cluster] max_batch_bytes`, 1,048,592 bytes by default (Kafka's default `max.message.bytes`, 1,048,588, plus the 4 bytes Lotse's header is longer). It is the same on every node, because each leader enforces its own file's value.
+- It ranges from 1 MiB to 16,711,680 bytes: `MAX_FRAME` (16 MiB) less 64 KiB of headroom. An entry of the limit has to fit one node-link frame and one fetch answer, together with their framing; a limit of a whole frame would stall a group or drop a fetch.
+- It applies from cluster version 0.5. Before, a group keeps 1 MiB whatever the file says, because a node of the release before refuses a longer entry and would stop following its group.
+- Readers (the log, recovery, followers, clients and SDKs) accept batches up to 16 MiB, whatever the limit in force. A limit lowered in the file must never make a stored batch look damaged. This is a protocol change for SDK implementers, whose parsers checked 1 MiB before (`sdk/PROTOCOL.md`).
+- A batch over the limit is refused with the new native code `MESSAGE_TOO_LARGE` (37), which Kafka clients see as their 10. The leader checks only batches that are new to it, so a retry of a batch it already took is never refused.
+- `max.message.bytes` exists on streams only, where it can lower the limit (counted as Kafka counts it, the batch's length less 4). Queues take the cluster's limit.
+- The native clients and SDKs build batches of at most the default limit, 1,048,592 bytes, whatever the cluster allows, as Kafka's client keeps to its own `max.request.size`.

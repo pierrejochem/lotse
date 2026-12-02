@@ -351,11 +351,12 @@ fn max_batch_bytes_has_kafka_s_default_and_bounds() {
     assert_eq!(c.max_batch_bytes, 1_048_592, "Kafka's default max.message.bytes plus 4");
     let set = THREE.replace("[cluster]\n", "[cluster]\nmax_batch_bytes = 4194304\n");
     assert_eq!(ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap().max_batch_bytes, 4 << 20);
-    for ok in [1_048_576, 16_777_216] {
+    // The top leaves 64 KiB of a frame for framing (ADR 0150).
+    for ok in [1_048_576, 16_711_680] {
         let set = THREE.replace("[cluster]\n", &format!("[cluster]\nmax_batch_bytes = {ok}\n"));
         assert!(ClusterFile::parse(&set, "t").is_ok(), "{ok}");
     }
-    for bad in [1_048_575, 16_777_217] {
+    for bad in [1_048_575, 16_711_681, 16_777_216] {
         let set = THREE.replace("[cluster]\n", &format!("[cluster]\nmax_batch_bytes = {bad}\n"));
         assert!(err(&set).contains("cluster.max_batch_bytes"), "{}", err(&set));
     }

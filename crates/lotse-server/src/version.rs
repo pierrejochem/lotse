@@ -65,10 +65,18 @@ pub const AUDIT_SINCE: u32 = cluster_version::of(0, 4);
 /// cluster version in force is at least this (ADR 0127).
 pub const KAFKA_SINCE: u32 = cluster_version::of(0, 5);
 
+/// What a frame keeps besides one entry or batch at the cluster's limit:
+/// a node link's frame and message headers, a fetch answer's response,
+/// resource and partition fields (ADR 0150).
+pub const FRAME_HEADROOM: usize = 64 * 1024;
+
 /// The longest batch, header included, the cluster file may set
-/// (`[cluster] max_batch_bytes`, ADR 0150): from 1 MiB to 16 MiB.
+/// (`[cluster] max_batch_bytes`, ADR 0150): from 1 MiB to a frame less
+/// [`FRAME_HEADROOM`], 16,711,680 bytes, so that an entry of the limit fits
+/// one node-link frame and one fetch answer. Readers still take batches up
+/// to [`lotse_record::BATCH_LEN_CEILING`].
 pub const MAX_BATCH_BYTES_RANGE: std::ops::RangeInclusive<usize> =
-    lotse_record::LEGACY_MAX_BATCH_LEN..=lotse_record::BATCH_LEN_CEILING;
+    lotse_record::LEGACY_MAX_BATCH_LEN..=lotse_rt::MAX_FRAME - FRAME_HEADROOM;
 
 /// The longest batch, header included, a group takes in a cluster whose
 /// file sets `configured` and whose cluster version in force is

@@ -12,7 +12,7 @@ data_dir = "/var/lib/lotse"
 # election_timeout_ms = 1000   # a group elects after this long without a leader, up to twice as long (ADR 0144)
 # heartbeat_ms = 100
 # segment_ms = 3600000       # a stream's or queue's segment closes at this age, so retention can free it (ADR 0146)
-# max_batch_bytes = 1048592  # the longest batch taken, bytes; a stream's max.message.bytes allows at most this less 4 (ADR 0150)
+# max_batch_bytes = 1048592  # the longest batch taken, bytes, 1048576 to 16711680, the same on every node; a stream's max.message.bytes allows at most this less 4 (ADR 0150)
 
 [quotas]
 # check_interval_ms = 10000   # how often storage quotas are counted; a tenant may overshoot by what it writes in about two of these (ADR 0147)

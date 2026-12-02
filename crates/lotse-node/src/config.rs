@@ -180,9 +180,12 @@ pub struct Cluster {
     /// The longest batch the cluster takes, bytes, header included, and the
     /// most a stream's `max.message.bytes` may allow plus 4 (default
     /// 1,048,592: Kafka's default `max.message.bytes` plus the 4 bytes
-    /// Lotse's header is longer; 1,048,576 to 16,777,216; ADR 0150). It
-    /// applies once the cluster runs at cluster version 0.5; before, the
-    /// limit is 1 MiB.
+    /// Lotse's header is longer; ADR 0150). From 1,048,576 to 16,711,680, a
+    /// frame (16 MiB) less 64 KiB: an entry of the limit must fit one
+    /// node-link frame and one fetch answer, with room for their framing.
+    /// It applies once the cluster runs at cluster version 0.5; before, the
+    /// limit is 1 MiB. Every node needs the same value: each leader
+    /// enforces its own file's.
     #[serde(default)]
     pub max_batch_bytes: Option<usize>,
 }
@@ -562,7 +565,8 @@ impl ClusterFile {
             && !lotse_server::version::MAX_BATCH_BYTES_RANGE.contains(&n)
         {
             return invalid(format!(
-                "cluster.max_batch_bytes is {n}: give {} to {} (1 MiB to 16 MiB)",
+                "cluster.max_batch_bytes is {n}: give {} to {} (1 MiB to a 16 MiB frame less 64 KiB, so an entry fits \
+                 one frame with its framing)",
                 lotse_server::version::MAX_BATCH_BYTES_RANGE.start(),
                 lotse_server::version::MAX_BATCH_BYTES_RANGE.end()
             ));

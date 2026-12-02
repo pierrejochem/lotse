@@ -99,5 +99,7 @@ fn the_batch_limit_is_the_file_s_from_0_5_and_1_mib_before() {
     assert_eq!(batch_limit(four, Some(cluster_version::of(0, 4))), 1 << 20);
     assert_eq!(batch_limit(four, None), 1 << 20, "a node that knows no cluster version yet keeps to 1 MiB");
     assert_eq!(batch_limit(lotse_record::DEFAULT_MAX_BATCH_LEN, Some(KAFKA_SINCE)), 1_048_592);
-    assert_eq!(batch_limit(64 << 20, Some(KAFKA_SINCE)), 16 << 20, "never past the ceiling");
+    assert_eq!(batch_limit(64 << 20, Some(KAFKA_SINCE)), 16_711_680, "never past a frame less its headroom");
+    assert_eq!(*MAX_BATCH_BYTES_RANGE.end(), 16_711_680);
+    assert!(*MAX_BATCH_BYTES_RANGE.end() < lotse_record::BATCH_LEN_CEILING, "readers take more than any limit");
 }

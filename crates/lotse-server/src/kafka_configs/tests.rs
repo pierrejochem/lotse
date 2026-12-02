@@ -112,6 +112,9 @@ fn max_message_bytes_is_at_most_what_the_cluster_s_limit_allows() {
     assert_eq!(super::check(MAX_MESSAGE_BYTES, "4194300", 4 << 20).as_deref(), Ok("4194300"));
     assert!(super::check(MAX_MESSAGE_BYTES, "4194301", 4 << 20).is_err());
     assert_eq!(check(MAX_MESSAGE_BYTES, "0").as_deref(), Ok("0"), "Kafka's lower bound");
+    // A file past the range is clamped: never more than a frame less its headroom, less 4.
+    assert_eq!(super::check(MAX_MESSAGE_BYTES, "16711676", 64 << 20).as_deref(), Ok("16711676"));
+    assert!(super::check(MAX_MESSAGE_BYTES, "16711677", 64 << 20).is_err());
 }
 
 #[test]
