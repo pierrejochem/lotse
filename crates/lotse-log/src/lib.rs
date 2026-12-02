@@ -640,6 +640,12 @@ impl<D: Disk> Log<D> {
         Ok(())
     }
 
+    /// Bytes between the entries of a segment's sparse index, at most one
+    /// batch more: how far a search that starts at an entry reads past it.
+    pub fn index_interval_bytes(&self) -> u64 {
+        self.config.index_interval_bytes
+    }
+
     /// Every segment, oldest first.
     pub fn segments(&self) -> impl Iterator<Item = SegmentInfo> + '_ {
         self.segments.iter().map(|(&base, s)| SegmentInfo {

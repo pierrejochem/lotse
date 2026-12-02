@@ -17,7 +17,7 @@ use lotse_proto::{
     Response, isolation, list_offsets,
 };
 use lotse_raft::Role;
-use lotse_record::{Batch, BatchKind};
+use lotse_record::{Batch, BatchKind, HEADER_LEN, MAX_BATCH_LEN};
 use lotse_rt::{Disk, Runtime};
 
 use super::{Clients, ClusterView, Outbox, hint};
@@ -58,9 +58,7 @@ impl Clients {
                     Some(_) if p.timestamp < list_offsets::EARLIEST => out.error = ErrorCode::INVALID_REQUEST,
                     Some(replica) => {
                         // The same bounds as `Fetch`.
-                        let hw = replica.raft_ref().commit();
-                        let lso = replica.txns().last_stable_offset(replica.applied()).min(hw);
-                        let end = if req.isolation == isolation::COMMITTED { lso } else { hw };
+                        let end = replica.readable_end(req.isolation == isolation::COMMITTED);
                         let start = replica.log().start_offset();
                         match p.timestamp {
                             list_offsets::EARLIEST => out.offset = start,
@@ -116,50 +114,72 @@ pub(crate) async fn by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<
     Ok(None)
 }
 
-/// The record with the largest timestamp among the data batches from the
-/// log's start up to `end`, the first of them where several share it: its
-/// offset, its timestamp and its batch's term. For Kafka's `ListOffsets`
-/// with `MAX_TIMESTAMP` (KIP-734), which Kafka answers by record. Segments
-/// are read from the one with the newest timestamp on, and one whose newest
-/// timestamp is not above what was found is not read.
+/// Kafka's `ListOffsets` with `MAX_TIMESTAMP` (KIP-734), answered by
+/// Kafka's own rule: the batch that set the newest timestamp of the
+/// segment whose newest timestamp is the largest (the first such segment),
+/// and in it the first record with that timestamp: its offset, the
+/// timestamp and the batch's term. Kafka keeps that segment's
+/// `maxTimestampSoFar` and its offset; Lotse finds the batch through the
+/// segment's sparse index, whose entries carry the newest timestamp before
+/// them (ADR 0094), so the search reads at most one index interval and one
+/// batch, however large the log. As in Kafka a transaction marker can set
+/// the timestamp, and is then the answer (a consumer passes over it); a
+/// batch at or past `end`, which the reader may not fetch yet, or one whose
+/// record compaction removed, gives none, as Kafka answers.
 pub(crate) async fn by_max_time<D: Disk>(log: &Log<D>, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
+    Ok(max_time_scan(log, end).await?.0)
+}
+
+/// [`by_max_time`], and the bytes it read from the log.
+async fn max_time_scan<D: Disk>(log: &Log<D>, end: u64) -> Result<(Option<(u64, i64, u64)>, usize), Error> {
     let start = log.start_offset();
-    let mut candidates: Vec<_> = log.segments().filter(|s| s.next_offset > start && s.base_offset < end).collect();
-    // Newest first; of equal ones the earlier, whose records come first.
-    candidates.sort_by_key(|s| (std::cmp::Reverse(s.max_timestamp), s.base_offset));
-    let mut best: Option<Batch> = None;
-    for seg in candidates {
-        // Every segment after this one is older, or as new and later.
-        if best.as_ref().is_some_and(|b| (b.max_timestamp(), seg.base_offset) > (seg.max_timestamp, b.base_offset())) {
+    let newest = log
+        .segments()
+        .filter(|s| s.next_offset > start && s.base_offset < end && s.max_timestamp != i64::MIN)
+        .max_by_key(|s| (s.max_timestamp, std::cmp::Reverse(s.base_offset)));
+    let Some(seg) = newest else { return Ok((None, 0)) };
+    let at = seg.max_timestamp;
+    let interval = usize::try_from(log.index_interval_bytes()).unwrap_or(usize::MAX).max(HEADER_LEN);
+    // The batch lies before the index entry after the one the search starts
+    // at: within an interval and a batch. A start the log's start cut
+    // past may have dropped it; the bound holds then too.
+    let limit = interval.saturating_add(MAX_BATCH_LEN);
+    let mut offset = log.time_search_start(seg.base_offset, at).unwrap_or(seg.base_offset).max(start);
+    let (mut read, mut scanned) = (0usize, 0usize);
+    while offset < seg.next_offset && scanned <= limit {
+        let mut bytes = log.read(offset, interval).await?;
+        read += bytes.len();
+        if bytes.is_empty() {
             break;
         }
-        let mut offset = seg.base_offset.max(start);
-        'segment: while offset < seg.next_offset.min(end) {
-            let mut bytes = log.read(offset, SCAN_BYTES).await?;
-            if bytes.is_empty() {
-                break;
+        while !bytes.is_empty() {
+            let (batch, rest) = Batch::parse(&bytes)?;
+            if batch.base_offset() >= seg.next_offset {
+                return Ok((None, read));
             }
-            while !bytes.is_empty() {
-                let (batch, rest) = Batch::parse(&bytes)?;
-                if batch.base_offset() >= end || batch.base_offset() >= seg.next_offset {
-                    break 'segment;
-                }
-                let readable = !batch.attributes().control
-                    && matches!(batch.attributes().kind, BatchKind::Data | BatchKind::DeadLetter);
-                let newer = |b: &Batch| {
-                    batch.max_timestamp() > b.max_timestamp()
-                        || (batch.max_timestamp() == b.max_timestamp() && batch.base_offset() < b.base_offset())
-                };
-                if readable && batch.record_count() > 0 && best.as_ref().is_none_or(newer) {
-                    best = Some(batch.clone());
-                }
-                offset = batch.next_offset();
-                bytes = rest;
+            if batch.max_timestamp() >= at {
+                return Ok((found(&batch, at, end)?, read));
             }
+            scanned += batch.len();
+            offset = batch.next_offset();
+            bytes = rest;
         }
     }
-    let Some(batch) = best else { return Ok(None) };
-    let max = batch.max_timestamp();
-    let at = batch.records()?.into_iter().find(|r| r.timestamp == max).map_or(batch.base_offset(), |r| r.offset);
-    Ok(Some((at, max, batch.term())))
+    Ok((None, read))
 }
+
+/// The answer from the batch that set the timestamp `at`.
+fn found(batch: &Batch, at: i64, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
+    if batch.base_offset() >= end {
+        return Ok(None);
+    }
+    let data =
+        !batch.attributes().control && matches!(batch.attributes().kind, BatchKind::Data | BatchKind::DeadLetter);
+    if !data {
+        return Ok(Some((batch.base_offset(), at, batch.term())));
+    }
+    Ok(batch.records()?.into_iter().find(|r| r.timestamp == at).map(|r| (r.offset, at, batch.term())))
+}
+
+#[cfg(test)]
+mod tests;

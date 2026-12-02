@@ -57,8 +57,6 @@ struct TopicOut {
 /// A partition of the request, in the client's order.
 struct PartitionOut {
     index: i32,
-    /// The leader epoch the client named, −1 for none.
-    epoch: i32,
     outcome: Outcome,
     /// The leader and its term reported for a group this node does not
     /// host (ADR 0151), for a refusal to name.
@@ -173,7 +171,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
                 }
                 (Ok(_), _) => Outcome::Decided(code::UNKNOWN_TOPIC_OR_PARTITION, None),
             };
-            out.partitions.push(PartitionOut { index: p.partition, epoch: p.current_leader_epoch, outcome, elsewhere });
+            out.partitions.push(PartitionOut { index: p.partition, outcome, elsewhere });
         }
         if let (Ok(r), false) = (topic, native.is_empty()) {
             resources.push(FetchResource { resource_id: r.resource_id, partitions: native });
@@ -247,16 +245,10 @@ impl FetchCtx {
                     Outcome::Native { resource, partition } => {
                         match native.and_then(|r| r.resources.get(resource)?.partitions.get(partition)) {
                             Some(np) => {
-                                o.error_code = match np.error {
-                                    // Kafka tells a client ahead of the leader
-                                    // from one behind it.
-                                    ErrorCode::FENCED_LEADER_TERM
-                                        if np.leader_hint.is_some_and(|h| i128::from(p.epoch) > i128::from(h.term)) =>
-                                    {
-                                        code::UNKNOWN_LEADER_EPOCH
-                                    }
-                                    e => kafka_error(e, code::TOPIC_AUTHORIZATION_FAILED),
-                                };
+                                // A native FENCED_LEADER_TERM is always a client
+                                // behind (`FENCED_LEADER_EPOCH`): the translation
+                                // refused an epoch above the term, and terms only rise.
+                                o.error_code = kafka_error(np.error, code::TOPIC_AUTHORIZATION_FAILED);
                                 if matches!(np.error, ErrorCode::NONE | ErrorCode::OFFSET_OUT_OF_RANGE) {
                                     o.high_watermark = offset(np.high_watermark);
                                     o.last_stable_offset = offset(np.last_stable_offset);

@@ -154,11 +154,18 @@ pub(super) async fn list_offsets<R: lotse_rt::Runtime, S: StateMachine>(
             let outcome = match topic {
                 Err(c) => decided(c),
                 Ok(res) => match leader_replica(&at, res, p.partition_index) {
-                    // The native answer says why this node does not answer.
-                    Err(code::NOT_LEADER_OR_FOLLOWER) if p.timestamp != MAX_TIMESTAMP => {
+                    // The native answer says why this node does not answer,
+                    // and names the leader; only Lotse's own timestamps go
+                    // there, which a native leader takes.
+                    Err(code::NOT_LEADER_OR_FOLLOWER) if p.timestamp >= list_offsets::EARLIEST => {
                         native
                             .push(ListOffsetsPartition { partition: p.partition_index as u32, timestamp: p.timestamp });
                         Outcome::Native { resource: ri, partition: native.len() - 1, by_time: p.timestamp >= 0 }
+                    }
+                    Err(code::NOT_LEADER_OR_FOLLOWER) if p.timestamp == EARLIEST_LOCAL_TIMESTAMP => {
+                        let timestamp = list_offsets::EARLIEST;
+                        native.push(ListOffsetsPartition { partition: p.partition_index as u32, timestamp });
+                        Outcome::Native { resource: ri, partition: native.len() - 1, by_time: false }
                     }
                     Err(c) => decided(c),
                     Ok(replica) => match epoch_check(replica, p.current_leader_epoch) {
@@ -205,9 +212,7 @@ async fn largest_timestamp<R: lotse_rt::Runtime, S: StateMachine>(
     committed: bool,
 ) -> Result<Found, Error> {
     // The same bounds as the native `Fetch` and `ListOffsets`.
-    let hw = replica.raft_ref().commit();
-    let lso = replica.txns().last_stable_offset(replica.applied()).min(hw);
-    let end = if committed { lso } else { hw };
+    let end = replica.readable_end(committed);
     Ok(match crate::client::offsets::by_max_time(replica.log(), end).await? {
         Some((offset, timestamp, term)) => {
             (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))

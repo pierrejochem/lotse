@@ -2558,6 +2558,10 @@ fn a_follower_in_the_client_s_rack_is_preferred() {
             assert_eq!(values(&got), ["zoned"]);
             let r = kafka_fetch(&to_follower, 300, 10, &req).await;
             assert_eq!(fetched(&r).error_code, NOT_LEADER_OR_FOLLOWER, "before version 11 only the leader serves");
+            // ListOffsets goes to the leader, whatever it asks for.
+            let req = list_offsets_of("near", -1, &[-1, -3, -4, -5]);
+            let got = offsets(&list_offsets(&to_follower, 301, 11, &req).await);
+            assert!(got.iter().all(|p| p.0 == NOT_LEADER_OR_FOLLOWER), "{got:?}");
             stop_all(nodes).await;
         })
     });

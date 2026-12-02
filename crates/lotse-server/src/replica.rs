@@ -589,6 +589,9 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// The core keeps terms only from its snapshot on; below it, which a
     /// consumer may still be reading, the log's batch headers say, read by
     /// a binary search over offsets: terms never decrease along the log.
+    /// There the end is the offset after the last batch of the term found;
+    /// compaction leaves no gap between batches, so that is also where the
+    /// next term starts, as Kafka answers.
     pub async fn end_offset_for_term(&self, term: u64) -> Result<Option<(u64, u64)>, Error> {
         let runs = self.raft.log();
         if term == 0 {
@@ -621,6 +624,14 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             return Ok(Some((term, start)));
         }
         Ok(Some((self.batch_at(lo - 1).await?.term(), lo)))
+    }
+
+    /// The offset after the last one a reader may see: the commit index, or
+    /// for read_committed the last stable offset below it. `Fetch` and
+    /// `ListOffsets` bound what they answer by it.
+    pub(crate) fn readable_end(&self, committed: bool) -> u64 {
+        let hw = self.raft.commit();
+        if committed { self.txns().last_stable_offset(self.applied).min(hw) } else { hw }
     }
 
     /// The batch that holds `offset`, which the log holds.
