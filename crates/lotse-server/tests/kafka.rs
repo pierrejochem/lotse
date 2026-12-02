@@ -11,12 +11,14 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use lotse_auth::scram::{ScramClient, ScramCredential};
 use lotse_client::{Client, ClientConfig, Credentials};
+use lotse_kafka::messages::metadata_request::MetadataRequestTopic;
 use lotse_kafka::messages::{
-    ApiVersionsRequest, ApiVersionsResponse, MetadataRequest, MetadataResponse, SaslAuthenticateRequest,
-    SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, MetadataRequest,
+    MetadataResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use lotse_kafka::wire::{Decode, Encode};
 use lotse_log::LogConfig;
+use lotse_proto::{RoleBindingData, role, subject_kind};
 use lotse_raft::NodeId;
 use lotse_record::Batch;
 use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity};
@@ -42,6 +44,10 @@ const KAFKA_ADDR: &str = "n1:9092";
 const AUDIT: u64 = 3;
 
 /// Kafka's error numbers.
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const LEADER_NOT_AVAILABLE: i16 = 5;
+const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
 const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
 const UNSUPPORTED_VERSION: i16 = 35;
 const SASL_AUTHENTICATION_FAILED: i16 = 58;
@@ -50,6 +56,7 @@ fn auth() -> AuthConfig {
     let mut users = BTreeMap::new();
     users.insert("alice".to_string(), ScramCredential::new("alice-pw", b"salt-of-alice", 4096));
     users.insert("bob".to_string(), ScramCredential::new("bob-pw", b"salt-of-bob", 4096));
+    users.insert("carol".to_string(), ScramCredential::new("carol-pw", b"salt-of-carol", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -71,7 +78,7 @@ fn listener(tenant: &str) -> KafkaListener {
     }
 }
 
-fn config(tenant: &str) -> NodeConfig {
+fn config_with(listeners: Vec<KafkaListener>) -> NodeConfig {
     let id: NodeId = 1;
     let peers: BTreeMap<NodeId, String> = [(id, "n1:7000".to_string())].into();
     NodeConfig {
@@ -103,7 +110,7 @@ fn config(tenant: &str) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-        kafka: Some(KafkaConfig { port: None, listeners: vec![listener(tenant)] }),
+        kafka: Some(KafkaConfig { port: None, listeners }),
         audit: lotse_server::AuditConfig { group: Some(AUDIT), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
@@ -114,9 +121,14 @@ fn config(tenant: &str) -> NodeConfig {
 
 /// One node proving its id, with a Kafka listener for `tenant`, once it leads its groups.
 async fn node(rt: &SimRuntime, tenant: &str) -> Node<SimRuntime> {
+    node_with(rt, vec![listener(tenant)]).await
+}
+
+/// One node with these Kafka listeners, once it leads its groups.
+async fn node_with(rt: &SimRuntime, listeners: Vec<KafkaListener>) -> Node<SimRuntime> {
     rt.net().verify_peers(true);
     let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
-    let node = Node::start(host, config(tenant), |_| Nothing).await.unwrap();
+    let node = Node::start(host, config_with(listeners), |_| Nothing).await.unwrap();
     rt.sleep(TICK * 50).await;
     node
 }
@@ -432,6 +444,350 @@ fn a_sign_in_refused_for_a_missing_tenant_is_audited() {
             }
             assert!(refused(&log, "alice", "c1"), "the SCRAM sign-in is recorded as refused: {log:?}");
             assert!(refused(&log, "user:alice", "c2"), "and the certificate's: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// The partitions a topic gets that a Kafka client creates by asking for it, until tenants have settings of their
+/// own: Kafka's `num.partitions` default.
+const DEFAULT_PARTITIONS: usize = 1;
+
+/// A native client signed in as `user`, acting in `tenant`.
+fn native(rt: &SimRuntime, host: &str, user: &str, password: &str, tenant: &str) -> Client<SimRuntime> {
+    Client::new(
+        rt.node(host),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Scram { user: user.into(), password: password.into() }),
+            tenant: tenant.into(),
+            ..ClientConfig::new(vec!["n1:9000".into()])
+        },
+    )
+}
+
+/// A Kafka connection to `addr`, signed in as `user`.
+async fn kafka_as(rt: &SimRuntime, host: &str, addr: &str, user: &str, password: &str) -> SimConn {
+    let conn = rt.node(host).connect(addr, Link::Client).await.expect("the Kafka listener takes the connection");
+    let signed = scram(&conn, user, password).await;
+    assert_eq!(signed.error_code, 0, "{user} signs in: {:?}", signed.error_message);
+    conn
+}
+
+/// Kafka's `Metadata` at `version`: every topic for `None`.
+async fn metadata(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    topics: Option<&[&str]>,
+    allow_auto_topic_creation: bool,
+) -> MetadataResponse {
+    let req = MetadataRequest {
+        topics: topics.map(|names| {
+            names.iter().map(|n| MetadataRequestTopic { name: Some(n.to_string()), ..Default::default() }).collect()
+        }),
+        // Versions before 4 cannot say no: they always ask, as Kafka reads them.
+        allow_auto_topic_creation: allow_auto_topic_creation || version < 4,
+        ..Default::default()
+    };
+    send(conn, 3, version, correlation_id, 9, &req).await;
+    answer(conn, correlation_id, version, version >= 9).await
+}
+
+fn names(m: &MetadataResponse) -> Vec<String> {
+    let mut names: Vec<String> = m.topics.iter().filter_map(|t| t.name.clone()).collect();
+    names.sort();
+    names
+}
+
+fn topic<'a>(
+    m: &'a MetadataResponse,
+    name: &str,
+) -> &'a lotse_kafka::messages::metadata_response::MetadataResponseTopic {
+    m.topics.iter().find(|t| t.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("{name} in {m:?}"))
+}
+
+fn user_binding(who: &str, role: u8, tenant: &str) -> RoleBindingData {
+    RoleBindingData {
+        subject_kind: subject_kind::USER,
+        subject: who.into(),
+        role,
+        tenant: tenant.into(),
+        prefix: String::new(),
+    }
+}
+
+/// Two listeners: `payments` on 9092, advertising a name per node, and `billing` on 9093.
+fn two_listeners() -> Vec<KafkaListener> {
+    vec![
+        KafkaListener { advertise: "kafka-{node}.payments.example:{port}".into(), ..listener("payments") },
+        KafkaListener { port: Some(9093), ..listener("billing") },
+    ]
+}
+
+#[test]
+fn metadata_lists_the_tenant_s_streams_at_advertised_addresses() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            root.create_stream("orders", 2, 1).await.unwrap();
+            native(&rt, "admin", "alice", "alice-pw", "billing").create_stream("invoices", 1, 1).await.unwrap();
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, "payments")], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            // Alice may see both tenants' streams; each listener shows its own tenant's only.
+            let payments = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let m = metadata(&payments, 4, 12, None, false).await;
+            assert_eq!(names(&m), vec!["orders".to_string()]);
+            let brokers: Vec<(i32, String, i32)> =
+                m.brokers.iter().map(|b| (b.node_id, b.host.clone(), b.port)).collect();
+            assert_eq!(
+                brokers,
+                vec![(1, "kafka-1.payments.example".to_string(), 9092)],
+                "{{node}} and {{port}} filled"
+            );
+            assert_eq!(m.controller_id, 1, "the metadata group's leader");
+            let payments_cluster = m.cluster_id.clone().expect("a cluster id");
+            assert_eq!(payments_cluster.len(), 22);
+            let orders = topic(&m, "orders");
+            assert_eq!(orders.error_code, 0);
+            assert_ne!(orders.topic_id, [0; 16]);
+            let native_orders = root.metadata(&["orders"]).await.unwrap();
+            let native_partitions = &native_orders.resources[0].partitions;
+            assert_eq!(orders.partitions.len(), 2);
+            for p in &orders.partitions {
+                let n = &native_partitions[p.partition_index as usize];
+                assert_eq!(p.error_code, 0);
+                assert_eq!(p.leader_id, n.leader as i32);
+                assert_eq!(i64::from(p.leader_epoch), n.leader_term as i64, "the leader epoch is the Raft term");
+                let voters: Vec<i32> = n.voters.iter().map(|v| *v as i32).collect();
+                assert_eq!(p.replica_nodes, voters);
+                assert_eq!(p.isr_nodes, voters, "the voters, until the ISR is measured");
+                assert!(p.offline_replicas.is_empty());
+            }
+            // A stream of another tenant is unknown by its name too.
+            let m = metadata(&payments, 5, 12, Some(&["invoices", "orders"]), false).await;
+            assert_eq!(topic(&m, "invoices").error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            assert!(topic(&m, "invoices").partitions.is_empty());
+            assert_eq!(m.topics[1].name.as_deref(), Some("orders"), "topics in the order asked");
+            // An old version, without the flexible encoding, says the same.
+            let old = metadata(&payments, 6, 1, None, false).await;
+            assert_eq!(names(&old), vec!["orders".to_string()]);
+            assert_eq!(old.brokers[0].host, "kafka-1.payments.example");
+
+            let billing = kafka_as(&rt, "c2", "n1:9093", "alice", "alice-pw").await;
+            let m = metadata(&billing, 4, 12, None, false).await;
+            assert_eq!(names(&m), vec!["invoices".to_string()]);
+            let brokers: Vec<(i32, String, i32)> =
+                m.brokers.iter().map(|b| (b.node_id, b.host.clone(), b.port)).collect();
+            assert_eq!(brokers, vec![(1, "n1".to_string(), 9093)], "the node's host and the listener's port");
+            let billing_cluster = m.cluster_id.clone().expect("a cluster id");
+            assert_ne!(billing_cluster, payments_cluster, "each tenant looks like a cluster of its own");
+
+            // Bob, a viewer in payments, sees nothing through billing's listener.
+            let bob = kafka_as(&rt, "c3", "n1:9093", "bob", "bob-pw").await;
+            assert!(metadata(&bob, 4, 12, None, false).await.topics.is_empty());
+            let bob = kafka_as(&rt, "c4", "n1:9092", "bob", "bob-pw").await;
+            assert_eq!(names(&metadata(&bob, 4, 12, None, false).await), vec!["orders".to_string()]);
+
+            // DescribeCluster answers from the same view.
+            send(&payments, 60, 1, 7, 0, &DescribeClusterRequest::default()).await;
+            let d: DescribeClusterResponse = answer(&payments, 7, 1, true).await;
+            assert_eq!(d.error_code, 0, "{:?}", d.error_message);
+            assert_eq!(d.cluster_id, payments_cluster);
+            assert_eq!(d.controller_id, 1);
+            let brokers: Vec<(i32, String, i32)> =
+                d.brokers.iter().map(|b| (b.broker_id, b.host.clone(), b.port)).collect();
+            assert_eq!(brokers, vec![(1, "kafka-1.payments.example".to_string(), 9092)]);
+            // A node is a broker, never a controller to ask.
+            send(&payments, 60, 1, 8, 0, &DescribeClusterRequest { endpoint_type: 2, ..Default::default() }).await;
+            let d: DescribeClusterResponse = answer(&payments, 8, 1, true).await;
+            assert_eq!(d.error_code, UNSUPPORTED_ENDPOINT_TYPE);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_stream_kafka_cannot_name_is_left_out() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_stream("orders", 1, 1).await.unwrap();
+            root.create_stream("orders/eu", 1, 1).await.unwrap();
+            let long = "x".repeat(250);
+            root.create_stream(&long, 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let m = metadata(&conn, 4, 12, None, false).await;
+            assert_eq!(names(&m), vec!["orders".to_string()], "only what Kafka can spell");
+            // Asked by name, it is unknown, and a missing one is not created either.
+            let m = metadata(&conn, 5, 12, Some(&["orders/eu", &long, "new/topic"]), true).await;
+            assert_eq!(m.topics.len(), 3);
+            for t in &m.topics {
+                assert_eq!(t.error_code, UNKNOWN_TOPIC_OR_PARTITION, "{t:?}");
+                assert!(t.partitions.is_empty());
+            }
+            rt.sleep(TICK * 50).await;
+            let r = root.metadata(&["new/topic"]).await.unwrap();
+            assert_ne!(r.resources[0].error, lotse_proto::ErrorCode::NONE, "a name Kafka cannot spell is not created");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn metadata_creates_a_missing_topic_when_allowed() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let first = metadata(&conn, 4, 12, Some(&["fresh"]), true).await;
+            assert_eq!(topic(&first, "fresh").error_code, LEADER_NOT_AVAILABLE, "created, not ready yet: ask again");
+            let mut listed = None;
+            for id in 5..200 {
+                rt.sleep(TICK * 5).await;
+                let m = metadata(&conn, id, 12, Some(&["fresh"]), true).await;
+                let t = topic(&m, "fresh");
+                if t.error_code == 0 && t.partitions.iter().all(|p| p.leader_id > 0) {
+                    listed = Some(t.clone());
+                    break;
+                }
+                assert_eq!(t.error_code, LEADER_NOT_AVAILABLE, "{t:?}");
+            }
+            let fresh = listed.expect("the topic shows once created");
+            assert_eq!(fresh.partitions.len(), DEFAULT_PARTITIONS, "the tenant's default partitions");
+            // It is a stream of the listener's tenant, as native clients see it.
+            let native_view = root.metadata(&["fresh"]).await.unwrap();
+            assert_eq!(native_view.resources[0].tenant, "payments");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn auto_create_respects_the_listener_setting_and_roles() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let listeners = vec![
+                listener("payments"),
+                KafkaListener { port: Some(9093), auto_create_topics: false, ..listener("billing") },
+            ];
+            let node = node_with(&rt, listeners).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            native(&rt, "admin", "alice", "alice-pw", "billing").create_stream("taken", 1, 1).await.unwrap();
+            let bindings = vec![
+                user_binding("bob", role::VIEWER, "payments"),
+                user_binding("carol", role::TENANT_ADMIN, "payments"),
+            ];
+            root.alter_role_bindings(bindings, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            // The listener does not create: unknown, as Kafka with auto.create.topics.enable=false.
+            let billing = kafka_as(&rt, "c1", "n1:9093", "alice", "alice-pw").await;
+            let m = metadata(&billing, 4, 12, Some(&["missing"]), true).await;
+            assert_eq!(topic(&m, "missing").error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // The client does not ask for it.
+            let payments = kafka_as(&rt, "c2", "n1:9092", "alice", "alice-pw").await;
+            let m = metadata(&payments, 4, 12, Some(&["missing"]), false).await;
+            assert_eq!(topic(&m, "missing").error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // A name another tenant holds is not created again.
+            let m = metadata(&payments, 5, 12, Some(&["taken"]), true).await;
+            assert_eq!(topic(&m, "taken").error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // Carol may create in payments and cannot see billing's stream: it is not created again either.
+            let carol = kafka_as(&rt, "c4", "n1:9092", "carol", "carol-pw").await;
+            let m = metadata(&carol, 4, 12, Some(&["taken"]), true).await;
+            assert_eq!(topic(&m, "taken").error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // Bob may not create in payments.
+            let bob = kafka_as(&rt, "c3", "n1:9092", "bob", "bob-pw").await;
+            let m = metadata(&bob, 4, 12, Some(&["bobs"]), true).await;
+            assert_eq!(topic(&m, "bobs").error_code, TOPIC_AUTHORIZATION_FAILED);
+
+            // None of them was created.
+            rt.sleep(TICK * 50).await;
+            for name in ["missing", "bobs"] {
+                let r = root.metadata(&[name]).await.unwrap();
+                assert_ne!(r.resources[0].error, lotse_proto::ErrorCode::NONE, "{name} was not created");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_request_refused_by_roles_is_in_the_audit_log() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            // Denials are audited from cluster version 0.4 (ADR 0149).
+            let mut at_0_4 = false;
+            for _ in 0..600 {
+                let v = root.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+                if v.is_some_and(|v| v >= lotse_proto::cluster_version::of(0, 4)) {
+                    at_0_4 = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(at_0_4, "the cluster takes version 0.4");
+            root.create_tenant("payments").await.unwrap();
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, "payments")], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let bob = kafka_as(&rt, "c1", "n1:9092", "bob", "bob-pw").await;
+            let m = metadata(&bob, 4, 12, Some(&["bobs"]), true).await;
+            assert_eq!(topic(&m, "bobs").error_code, TOPIC_AUTHORIZATION_FAILED);
+
+            let denied = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == "user:bob"
+                        && r.action == "CreateStream"
+                        && r.resource == "bobs"
+                        && r.tenant == "payments"
+                        && r.peer.starts_with("c1")
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log.clear();
+                let mut at = None;
+                loop {
+                    let req = lotse_proto::DescribeAuditRequest {
+                        from: at,
+                        limit: 0,
+                        tenant: None,
+                        principal: None,
+                        kind: None,
+                        since_ms: None,
+                        until_ms: None,
+                    };
+                    let page = root.describe_audit(req).await.expect("the audit log reads");
+                    if page.records.is_empty() {
+                        break;
+                    }
+                    log.extend(page.records);
+                    at = Some(page.next);
+                }
+                if denied(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(denied(&log), "the refused creation is recorded with who asked, from where: {log:?}");
             stop(node).await;
         })
     });

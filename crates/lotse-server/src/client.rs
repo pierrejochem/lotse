@@ -129,6 +129,10 @@ pub(crate) struct Outbox {
     /// indexes its answer carries: what the node's replicas of the
     /// metadata and coordinator groups have applied ([`Answering`]).
     answering: Mutex<Option<(u32, Vec<GroupIndex>)>>,
+    /// On a connection through a Kafka listener: its answers in the order of
+    /// their requests, and how each native answer becomes Kafka's
+    /// ([`Outbox::kafka`]).
+    kafka: Option<Mutex<kafka::KafkaOut>>,
 }
 
 impl Outbox {
@@ -162,6 +166,9 @@ impl Outbox {
     /// group, the index the node had applied when it answered (zone reads
     /// design, section 2). Empty writes no tag.
     pub(crate) fn push_applied(&self, correlation_id: u32, response: &Response, applied: &[GroupIndex]) {
+        if self.kafka.is_some() {
+            return self.kafka_answer(correlation_id, response);
+        }
         let tags = lotse_proto::FrameTags { read_at_least: Vec::new(), applied: applied.to_vec() };
         self.push_frame(lotse_proto::encode_response_tagged(correlation_id, &tags, response));
     }
@@ -256,7 +263,7 @@ pub(crate) async fn serve<R: Runtime>(
     stop: Signal,
     auth: Arc<Auth<R>>,
 ) {
-    let mut c = Connection::open(rt, conn, peer, commands, net, stop, auth);
+    let mut c = Connection::open(rt, conn, peer, commands, net, stop, auth, None);
     while let Some(frame) = c.next().await {
         match lotse_proto::decode_request_tagged(frame) {
             Ok((header, _, Request::SaslHandshake(req))) => {
@@ -843,7 +850,10 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
-        let served = self.handle_one(req, view, groups).await;
+        let served = match req.dialect {
+            Dialect::Kafka(_) => self.kafka(req, view, groups).await,
+            Dialect::Native => self.handle_one(req, view, groups).await,
+        };
         // What the node proposes later, outside a request, is its own
         // (ADR 0149): a deferred change carries who asked with it.
         self.acting = crate::audit::node_actor(view.node.id);
@@ -856,11 +866,8 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
-        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
-        if let Dialect::Kafka(call) = dialect {
-            self.kafka(&outbox, *call, &principal, view, groups);
-            return Ok(());
-        }
+        // A Kafka request arrives here translated ([`Clients::kafka`]).
+        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect: _ } = req;
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
         // other request ignores the tag.

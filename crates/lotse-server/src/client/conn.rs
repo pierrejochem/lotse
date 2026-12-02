@@ -40,7 +40,9 @@ pub(crate) struct Connection<R: Runtime> {
 
 impl<R: Runtime> Connection<R> {
     /// Starts serving `conn`: its session from what the handshake proved,
-    /// and its writer.
+    /// and its writer. A connection through a Kafka listener (`kafka`)
+    /// answers in Kafka's protocol ([`Outbox::kafka`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         rt: R,
         conn: R::Conn,
@@ -49,6 +51,7 @@ impl<R: Runtime> Connection<R> {
         net: Arc<NetStats>,
         stop: Signal,
         auth: Arc<Auth<R>>,
+        kafka: Option<Arc<crate::kafka::KafkaListener>>,
     ) -> Connection<R> {
         let now_ms = unix_ms(&rt);
         let session = Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms);
@@ -56,7 +59,11 @@ impl<R: Runtime> Connection<R> {
         // often while the connection lives (ADR 0091).
         session.note_cert(now_ms);
         let conn = Arc::new(conn);
-        let outbox = Arc::new(Outbox { peer, presented: session.presented(), ..Outbox::default() });
+        let outbox = match kafka {
+            Some(listener) => Outbox::kafka(listener),
+            None => Outbox::default(),
+        };
+        let outbox = Arc::new(Outbox { peer, presented: session.presented(), ..outbox });
         let closed = Signal::default();
         let writer = rt.spawn(write_to(conn.clone(), outbox.clone(), net.clone(), stop.clone(), closed.clone()));
         let noted = rt.now();

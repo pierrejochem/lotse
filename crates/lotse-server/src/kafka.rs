@@ -129,12 +129,12 @@ impl KafkaConfig {
         Ok(())
     }
 
-    /// The listeners by the port they listen on.
+    /// The listeners by the port they listen on, each with that port as its own, so what it advertises names it.
     pub(crate) fn ports(&self) -> BTreeMap<u16, Vec<Arc<KafkaListener>>> {
         let mut ports: BTreeMap<u16, Vec<Arc<KafkaListener>>> = BTreeMap::new();
         for l in &self.listeners {
             if let Some(port) = l.port_in(self.port) {
-                ports.entry(port).or_default().push(Arc::new(l.clone()));
+                ports.entry(port).or_default().push(Arc::new(KafkaListener { port: Some(port), ..l.clone() }));
             }
         }
         ports
@@ -236,9 +236,9 @@ pub(crate) struct KafkaCall {
     pub(crate) listener: Arc<KafkaListener>,
 }
 
-/// Queues the answer to the request `header` names.
+/// Queues the answer to the request `header` names, behind the answers to earlier requests.
 fn push(outbox: &Outbox, header: &RequestHeader, response: &KafkaResponse) {
-    outbox.push_frame(frame::encode_response(header, response));
+    outbox.kafka_reply(header.correlation_id as u32, frame::encode_response(header, response));
 }
 
 /// Serves one Kafka connection through `listener`, the twin of [`crate::client::serve`].
@@ -254,7 +254,7 @@ pub(crate) async fn serve<R: Runtime>(
     auth: Arc<Auth<R>>,
 ) {
     let tenant_auth = auth.clone();
-    let mut c = Connection::open(rt, conn, peer, commands, net, stop, auth);
+    let mut c = Connection::open(rt, conn, peer, commands, net, stop, auth, Some(listener.clone()));
     while let Some(bytes) = c.next().await {
         if serve_frame(&mut c, &listener, &tenant_auth, bytes).await != Some(true) {
             break;
@@ -274,7 +274,7 @@ async fn serve_frame<R: Runtime>(
     let (header, request) = match frame::decode_request(bytes).ok()? {
         Decoded::Request(header, request) => (header, request),
         Decoded::UnsupportedApiVersions(header) => {
-            c.outbox.push_frame(frame::unsupported_api_versions(&header));
+            c.outbox.kafka_reply(header.correlation_id as u32, frame::unsupported_api_versions(&header));
             return Some(true);
         }
         // An API or version Lotse does not list: Kafka closes the connection.
@@ -337,6 +337,11 @@ async fn serve_frame<R: Runtime>(
             let Some((principal, mechanism)) = c.principal() else { return Some(false) };
             // A certificate signs in by itself, so the tenant is checked here too.
             if !tenant_exists(c, listener, auth, None) {
+                return Some(false);
+            }
+            // A Kafka client reads answers in the order it asked, by correlation id: one that is still waiting
+            // for its answer cannot be told apart from a second, and Kafka's clients never send that.
+            if !c.outbox.kafka_reserve(header.correlation_id as u32) {
                 return Some(false);
             }
             let dir = direction(&request);

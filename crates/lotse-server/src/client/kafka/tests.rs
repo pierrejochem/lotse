@@ -1,0 +1,114 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+
+use super::*;
+use crate::kafka::{DEFAULT_ADVERTISE, KafkaListener};
+
+fn listener() -> Arc<KafkaListener> {
+    Arc::new(KafkaListener {
+        tenant: "payments".into(),
+        port: Some(9092),
+        server_names: Vec::new(),
+        advertise: DEFAULT_ADVERTISE.into(),
+        auto_create_topics: true,
+    })
+}
+
+#[test]
+fn topic_ids_are_stable_and_never_zero_or_one() {
+    let zero = [0u8; 16];
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    let mut seen = std::collections::BTreeSet::new();
+    for id in [0, 1, 2, 3, 1 << 32, crate::metadata::DYNAMIC_BASE, crate::metadata::DYNAMIC_BASE + 1, u64::MAX] {
+        let t = topic_id(id);
+        assert_eq!(t, topic_id(id), "the same id gives the same topic id");
+        assert_ne!(t, zero, "never Kafka's zero id");
+        assert_ne!(t, one, "never Kafka's metadata topic id");
+        assert_eq!(t[6] >> 4, 8, "UUID version 8");
+        assert_eq!(t[8] >> 6, 0b10, "the RFC 4122 variant");
+        assert!(seen.insert(t), "distinct for distinct ids");
+    }
+    // Pinned: a topic id is part of what clients keep, so it never changes between releases.
+    assert_eq!(topic_id(1), topic_id_reference(1));
+}
+
+/// The rule of `topic_id`, written out again.
+fn topic_id_reference(resource_id: u64) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new().chain_update(b"lotse kafka topic id").chain_update(resource_id.to_le_bytes()).finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    id
+}
+
+#[test]
+fn cluster_ids_differ_per_tenant_and_incarnation() {
+    let a = cluster_id("payments", 0);
+    assert_eq!(a, cluster_id("payments", 0), "stable");
+    assert_eq!(a.len(), 22, "22 characters, as Kafka's");
+    assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "URL-safe base64: {a}");
+    assert_ne!(a, cluster_id("billing", 0), "per tenant");
+    assert_ne!(a, cluster_id("payments", 7), "per incarnation: a tenant created again is another cluster");
+    // A tenant's name and its incarnation do not run into each other.
+    assert_ne!(cluster_id("a", 0x62), cluster_id("ab", 0));
+}
+
+#[test]
+fn kafka_names_follow_kafka_s_rule() {
+    for good in ["a.b-c_d", "orders", "A9", &"x".repeat(249)] {
+        assert!(kafka_name_ok(good), "{good}");
+    }
+    for bad in ["", ".", "..", "a/b", "a b", "ä", &"x".repeat(250)] {
+        assert!(!kafka_name_ok(bad), "{bad}");
+    }
+}
+
+#[test]
+fn kafka_answers_go_out_in_the_order_of_their_requests() {
+    let outbox = Outbox::kafka(listener());
+    assert!(outbox.kafka_reserve(7));
+    assert!(outbox.kafka_reserve(8));
+    assert!(!outbox.kafka_reserve(8), "a correlation id already waiting for its answer");
+    outbox.kafka_fulfil(8, Some(Bytes::from_static(b"eight")));
+    assert!(outbox.queue.lock().unwrap().is_empty(), "8 waits for 7, as a Kafka client reads answers in order");
+    // A request that gets no answer (a produce with acks=0) lets the next one go.
+    assert!(outbox.kafka_reserve(9));
+    outbox.kafka_fulfil(7, None);
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out, vec![Bytes::from_static(b"eight")]);
+    outbox.kafka_fulfil(9, Some(Bytes::from_static(b"nine")));
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out, vec![Bytes::from_static(b"nine")]);
+    assert!(outbox.kafka_reserve(8), "an answered id may come again");
+}
+
+#[test]
+fn a_native_answer_becomes_kafka_s_through_what_was_expected() {
+    let outbox = Outbox::kafka(listener());
+    let header = lotse_kafka::frame::RequestHeader { api_key: 60, api_version: 0, correlation_id: -5, client_id: None };
+    let id = header.correlation_id as u32;
+    assert!(outbox.kafka_reserve(id));
+    let ctx = KafkaCtx::DescribeCluster(DescribeClusterCtx {
+        header,
+        listener: listener(),
+        controller: Some(1),
+        cluster_id: cluster_id("payments", 0),
+    });
+    outbox.expect(id, ctx);
+    let native = lotse_proto::MetadataResponse { brokers: Vec::new(), resources: Vec::new() };
+    outbox.push_applied(id, &Response::Metadata(native), &[]);
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out.len(), 1);
+    assert_eq!(&out[0][..4], &(-5i32).to_be_bytes(), "the Kafka correlation id, as the client sent it");
+    // An answer nobody expected leaves nothing hanging and sends nothing.
+    assert!(outbox.kafka_reserve(3));
+    outbox.push_applied(3, &Response::Metadata(lotse_proto::MetadataResponse::default()), &[]);
+    assert!(outbox.queue.lock().unwrap().is_empty());
+    assert!(outbox.kafka_reserve(4));
+    outbox.kafka_fulfil(4, Some(Bytes::from_static(b"four")));
+    assert_eq!(outbox.queue.lock().unwrap().len(), 1, "3 no longer holds 4 back");
+}

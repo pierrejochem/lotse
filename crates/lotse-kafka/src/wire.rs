@@ -40,6 +40,24 @@ pub enum WireError {
     },
 }
 
+/// The longest string, in bytes, that every version can carry: a version that is not flexible writes a string's
+/// length as an int16.
+pub const MAX_STRING: usize = i16::MAX as usize;
+
+/// `s`, cut at a character boundary to at most [`MAX_STRING`] bytes. Strings a broker puts into an answer (error
+/// messages, names it did not take from the request) go through it: a longer one would be written with a wrong
+/// length by a version that is not flexible.
+pub fn fit(mut s: String) -> String {
+    if s.len() > MAX_STRING {
+        let mut at = MAX_STRING;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.truncate(at);
+    }
+    s
+}
+
 fn need(buf: &Bytes, n: usize) -> Result<(), WireError> {
     if buf.remaining() < n { Err(WireError::Truncated) } else { Ok(()) }
 }

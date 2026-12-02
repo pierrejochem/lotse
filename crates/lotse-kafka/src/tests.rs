@@ -240,3 +240,15 @@ fn a_nullable_struct_is_marked_by_an_int8() {
     assert_eq!(bytes[5..], [0x01, 0x02, b't', 0, 0, 0, 0, 0x00, 0x00]);
     assert_eq!(DescribeTopicPartitionsRequest::decode(&mut Bytes::from(bytes), 0).unwrap(), request);
 }
+
+#[test]
+fn strings_are_cut_to_what_kafka_s_length_holds() {
+    assert_eq!(wire::fit("short".to_string()), "short");
+    let long = "x".repeat(40_000);
+    assert_eq!(wire::fit(long).len(), wire::MAX_STRING);
+    // Never inside a character: ä is two bytes, and the cut falls between them.
+    let wide = format!("a{}", "ä".repeat(20_000));
+    let cut = wire::fit(wide);
+    assert!(cut.len() <= wire::MAX_STRING && cut.len() >= wire::MAX_STRING - 1, "{}", cut.len());
+    assert!(cut.ends_with('ä'));
+}

@@ -1,64 +1,673 @@
-//! Kafka requests in the main loop: the seam where each is translated into what the native request of the same
-//! meaning does, and its answer back into Kafka's.
+//! Kafka requests in the main loop (ADR 0150): each is translated into the
+//! native requests of the same meaning, which run through the native
+//! handlers ([`Clients::handle_one`]) as the signed-in principal, so access
+//! checks, the audit log and throttling apply as to a native client; the
+//! connection's [`Outbox`] turns their native answers into Kafka's.
 //!
-//! The connection task ([`crate::kafka`]) answers `ApiVersions` and SASL itself and hands the rest here. Until a
-//! request is translated, it gets Kafka's `UNKNOWN_SERVER_ERROR` (-1) in its answer, so a client is never left
-//! waiting and never told something that is not so: a `Metadata` answer names no broker and each topic asked for
-//! with that error.
+//! Adding a request is one variant of [`KafkaCtx`], holding what its answer
+//! needs, and one translation function that returns a [`Plan`].
+//!
+//! Every native request built here acts within the listener's tenant: it
+//! names that tenant where it names one, and an answer leaves out what
+//! belongs to another, so a principal never reaches another tenant's
+//! resources through a listener (AGENTS.md rule 8). A Kafka client reads
+//! answers in the order it sent the requests; the outbox keeps that order,
+//! whatever order the native answers come in.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
-use lotse_kafka::frame::{KafkaRequest, KafkaResponse};
-use lotse_kafka::messages::metadata_response::MetadataResponseTopic;
-use lotse_kafka::messages::{DescribeClusterResponse, MetadataResponse};
+use base64::Engine as _;
+use bytes::Bytes;
+use lotse_kafka::frame::{self, KafkaRequest, KafkaResponse, RequestHeader};
+use lotse_kafka::messages::describe_cluster_response::DescribeClusterBroker;
+use lotse_kafka::messages::metadata_response::{
+    MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
+};
+use lotse_kafka::messages::{DescribeClusterRequest, DescribeClusterResponse, MetadataRequest, MetadataResponse};
+use lotse_kafka::wire;
+use lotse_proto::{CreateStreamRequest, ErrorCode, Request, Response, kind};
+use lotse_raft::NodeId;
+use sha2::{Digest, Sha256};
 
-use super::{Clients, ClusterView, Outbox};
+use super::{ClientRequest, Clients, ClusterView, Dialect, Outbox};
 use crate::auth::Principal;
-use crate::kafka::KafkaCall;
-use crate::replica::{Replica, StateMachine};
+use crate::kafka::{KafkaCall, KafkaListener};
+use crate::replica::{Error, Replica, StateMachine};
 use crate::wire::GroupId;
 
-/// Kafka's error for anything the broker cannot say more about.
-const UNKNOWN_SERVER_ERROR: i16 = -1;
+/// Kafka's error numbers the translations answer with.
+mod code {
+    pub(super) const UNKNOWN_SERVER_ERROR: i16 = -1;
+    pub(super) const NONE: i16 = 0;
+    pub(super) const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+    pub(super) const LEADER_NOT_AVAILABLE: i16 = 5;
+    pub(super) const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+    pub(super) const REQUEST_TIMED_OUT: i16 = 7;
+    pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+    pub(super) const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+    pub(super) const UNKNOWN_TOPIC_ID: i16 = 100;
+    pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+}
 
-impl Clients {
-    /// Serves one Kafka request.
-    pub(super) fn kafka<R: lotse_rt::Runtime, S: StateMachine>(
-        &mut self,
-        outbox: &Arc<Outbox>,
-        call: KafkaCall,
-        _principal: &Principal,
-        _view: &ClusterView<'_>,
-        _groups: &mut BTreeMap<GroupId, Replica<R, S>>,
-    ) {
-        let KafkaCall { header, request, listener } = call;
-        let response = match request {
-            KafkaRequest::Metadata(m) => KafkaResponse::Metadata(MetadataResponse {
-                topics: m
-                    .topics
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|t| MetadataResponseTopic {
-                        error_code: UNKNOWN_SERVER_ERROR,
-                        name: t.name,
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            }),
-            KafkaRequest::DescribeCluster(_) => KafkaResponse::DescribeCluster(DescribeClusterResponse {
-                error_code: UNKNOWN_SERVER_ERROR,
-                error_message: Some("this request is not served yet".into()),
-                ..Default::default()
-            }),
-            // The connection task answers these itself and never hands them on.
-            KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
-                tracing::warn!(api_key = header.api_key, tenant = %listener.tenant, "a Kafka request reached the main loop that its connection answers");
+/// Kafka's `DescribeCluster` endpoint type of brokers; 2 asks for KRaft
+/// controllers, which a Lotse node is not.
+const BROKERS: i8 = 1;
+
+/// The partitions a topic gets when a Kafka client creates it by asking for
+/// it: Kafka's `num.partitions` default.
+const DEFAULT_PARTITIONS: u32 = 1;
+
+/// The replicas each of its partitions gets, at most: three, as Lotse
+/// replicates by default, or every node of a smaller cluster.
+const DEFAULT_REPLICATION: usize = 3;
+
+/// A Kafka topic's id: the first 16 bytes of SHA-256 of
+/// `b"lotse kafka topic id"` and the stream's resource id little-endian,
+/// marked as a UUID of version 8 and the RFC 4122 variant, so it is never
+/// Kafka's zero or one id. Resource ids are never reused (ADR 0100), so
+/// neither are topic ids.
+pub(crate) fn topic_id(resource_id: u64) -> [u8; 16] {
+    let digest = Sha256::new().chain_update(b"lotse kafka topic id").chain_update(resource_id.to_le_bytes()).finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    id
+}
+
+/// The cluster id a tenant's listener reports: 22 characters of URL-safe
+/// base64 (as Kafka's) of 16 bytes of SHA-256 of `b"lotse kafka cluster id"`,
+/// the tenant's length and name, and its incarnation (ADR 0069), so a tenant
+/// created again looks like another cluster. The length keeps a name and
+/// the incarnation after it from running into each other.
+pub(crate) fn cluster_id(tenant: &str, incarnation: u64) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"lotse kafka cluster id")
+        .chain_update((tenant.len() as u64).to_le_bytes())
+        .chain_update(tenant.as_bytes())
+        .chain_update(incarnation.to_le_bytes())
+        .finalize();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..16])
+}
+
+/// Whether Kafka can spell `name` as a topic: 1 to 249 of `[a-zA-Z0-9._-]`,
+/// and not `.` or `..`. A stream with any other name is left out of what a
+/// Kafka client sees, and unknown by that name, since Kafka's clients reject
+/// such names.
+pub(crate) fn kafka_name_ok(name: &str) -> bool {
+    (1..=249).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A Kafka node id from a Lotse one; Lotse's fit, and one that did not
+/// would name no broker.
+fn node_id(n: impl Into<u64>) -> i32 {
+    i32::try_from(n.into()).unwrap_or(-1)
+}
+
+/// What a Kafka connection's outbox keeps ([`Outbox::kafka`]).
+pub(super) struct KafkaOut {
+    /// The listener the connection came through.
+    listener: Arc<KafkaListener>,
+    /// The requests in the order they came, by correlation id, each with its
+    /// answer once known: `Some(None)` for a request that gets none.
+    order: VecDeque<(u32, Option<Option<Bytes>>)>,
+    /// How the native answer to each correlation id becomes Kafka's.
+    expected: BTreeMap<u32, KafkaCtx>,
+}
+
+impl Outbox {
+    /// An outbox for a connection through `listener`: it writes Kafka's
+    /// frames, each in the order of its request, and turns native answers
+    /// into Kafka's as [`Outbox::expect`] says.
+    pub(crate) fn kafka(listener: Arc<KafkaListener>) -> Outbox {
+        let out = KafkaOut { listener, order: VecDeque::new(), expected: BTreeMap::new() };
+        Outbox { kafka: Some(Mutex::new(out)), ..Outbox::default() }
+    }
+
+    /// Takes a place in line for the answer to `correlation_id`; false when
+    /// a request with that id is still waiting for its answer.
+    pub(crate) fn kafka_reserve(&self, correlation_id: u32) -> bool {
+        let Some(k) = &self.kafka else { return false };
+        let mut k = k.lock().expect("kafka outbox lock");
+        if k.order.iter().any(|(id, answer)| *id == correlation_id && answer.is_none()) {
+            return false;
+        }
+        k.order.push_back((correlation_id, None));
+        true
+    }
+
+    /// Gives the request `correlation_id` its answer, `None` for none, and
+    /// writes every answer no earlier request holds back any more.
+    pub(crate) fn kafka_fulfil(&self, correlation_id: u32, frame: Option<Bytes>) {
+        let Some(k) = &self.kafka else { return };
+        let mut k = k.lock().expect("kafka outbox lock");
+        match k.order.iter_mut().find(|(id, answer)| *id == correlation_id && answer.is_none()) {
+            Some(slot) => slot.1 = Some(frame),
+            None => {
+                tracing::warn!(correlation_id, tenant = %k.listener.tenant, "a Kafka answer for no waiting request");
                 return;
             }
+        }
+        self.release(&mut k);
+    }
+
+    /// Answers `correlation_id` at once, in line behind earlier requests:
+    /// for the requests the connection task answers itself.
+    pub(crate) fn kafka_reply(&self, correlation_id: u32, frame: Bytes) {
+        let Some(k) = &self.kafka else { return };
+        let mut k = k.lock().expect("kafka outbox lock");
+        k.order.push_back((correlation_id, Some(Some(frame))));
+        self.release(&mut k);
+    }
+
+    /// Writes the answers at the front of the line. Called with the line
+    /// locked, so two answers released at once from two tasks keep their
+    /// order.
+    fn release(&self, k: &mut KafkaOut) {
+        while let Some((_, Some(_))) = k.order.front() {
+            if let Some((_, Some(Some(frame)))) = k.order.pop_front() {
+                self.push_frame(frame);
+            }
+        }
+    }
+
+    /// Says how the native answer to `correlation_id` becomes Kafka's.
+    pub(crate) fn expect(&self, correlation_id: u32, ctx: KafkaCtx) {
+        if let Some(k) = &self.kafka {
+            k.lock().expect("kafka outbox lock").expected.insert(correlation_id, ctx);
+        }
+    }
+
+    /// A native answer on a Kafka connection: Kafka's answer, if the request
+    /// gets one, goes out in line.
+    pub(super) fn kafka_answer(&self, correlation_id: u32, response: &Response) {
+        let Some(k) = &self.kafka else { return };
+        let ctx = k.lock().expect("kafka outbox lock").expected.remove(&correlation_id);
+        let frame = match ctx {
+            Some(ctx) => ctx.answer(response),
+            // Nothing Kafka can be told; the request is not left holding up
+            // the ones after it.
+            None => {
+                tracing::warn!(correlation_id, "a native answer on a Kafka connection that no request expected");
+                None
+            }
         };
-        tracing::debug!(api_key = header.api_key, tenant = %listener.tenant, "a Kafka request answered UNKNOWN_SERVER_ERROR: not translated yet");
-        outbox.push_frame(lotse_kafka::frame::encode_response(&header, &response));
+        self.kafka_fulfil(correlation_id, frame);
     }
 }
+
+/// How the native answer to a translated Kafka request becomes Kafka's: one
+/// variant per request, holding what the answer needs.
+pub(crate) enum KafkaCtx {
+    /// `Metadata`.
+    Metadata(MetadataCtx),
+    /// `DescribeCluster`.
+    DescribeCluster(DescribeClusterCtx),
+}
+
+impl KafkaCtx {
+    /// Kafka's answer frame for the native `response`; `None` sends nothing.
+    pub(crate) fn answer(self, response: &Response) -> Option<Bytes> {
+        let (header, kafka) = match self {
+            KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
+            KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
+        };
+        Some(frame::encode_response(&header, &kafka))
+    }
+}
+
+/// What a Kafka request becomes.
+pub(crate) struct Plan {
+    /// Native requests to run first, as the principal; their answers are not
+    /// Kafka's (a topic created because a client asked for it).
+    side: Vec<Request>,
+    /// Then: the native request whose answer becomes Kafka's, or Kafka's
+    /// answer at once.
+    then: Then,
+}
+
+enum Then {
+    /// Boxed: Kafka's answers are built from requests larger than an answer.
+    Native(Box<(Request, KafkaCtx)>),
+    Answer(Option<Bytes>),
+}
+
+/// What a translation reads.
+struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
+    header: RequestHeader,
+    listener: Arc<KafkaListener>,
+    principal: &'a Principal,
+    view: &'a ClusterView<'a>,
+    groups: &'a BTreeMap<GroupId, Replica<R, S>>,
+}
+
+impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
+    /// The metadata group's leader as this node knows it: Kafka's controller.
+    fn controller(&self) -> Option<NodeId> {
+        self.view.admin.metadata.and_then(|g| self.groups.get(&g)).and_then(|r| r.raft_ref().leader())
+    }
+
+    fn cluster_id(&self) -> String {
+        let tenant = &self.listener.tenant;
+        cluster_id(tenant, self.view.access.incarnation(tenant))
+    }
+}
+
+impl Clients {
+    /// Serves one Kafka request: translates it and runs the native requests
+    /// through [`Clients::handle_one`].
+    pub(super) async fn kafka<R: lotse_rt::Runtime, S: StateMachine>(
+        &mut self,
+        req: ClientRequest,
+        view: &ClusterView<'_>,
+        groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+    ) -> Result<(), Error> {
+        let ClientRequest { outbox, principal, mechanism, dialect, .. } = req;
+        let Dialect::Kafka(call) = dialect else { unreachable!("only Kafka requests come here") };
+        let KafkaCall { header, request, listener } = *call;
+        let id = header.correlation_id as u32;
+        let at = Translating { header, listener, principal: &principal, view, groups: &*groups };
+        let plan = match request {
+            KafkaRequest::Metadata(m) => metadata(at, m),
+            KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
+            // The connection task answers these itself and never hands them on.
+            KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
+                tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
+                Plan { side: Vec::new(), then: Then::Answer(None) }
+            }
+        };
+        // Answers to these go nowhere: an outbox no connection reads.
+        let detached =
+            || Arc::new(Outbox { peer: outbox.peer.clone(), closed: AtomicBool::new(true), ..Outbox::default() });
+        for request in plan.side {
+            self.handle_one(native(detached(), 0, request, &principal, mechanism), view, groups).await?;
+        }
+        match plan.then {
+            Then::Native(native_request) => {
+                let (request, ctx) = *native_request;
+                outbox.expect(id, ctx);
+                self.handle_one(native(outbox, id, request, &principal, mechanism), view, groups).await
+            }
+            Then::Answer(frame) => {
+                outbox.kafka_fulfil(id, frame);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A native request made from a Kafka one, as `principal`.
+fn native(outbox: Arc<Outbox>, id: u32, request: Request, principal: &Principal, mechanism: u8) -> ClientRequest {
+    ClientRequest {
+        outbox,
+        header: lotse_proto::RequestHeader { api_key: request.api_key(), api_version: 0, correlation_id: id, flags: 0 },
+        request,
+        principal: principal.clone(),
+        mechanism,
+        read_at_least: Vec::new(),
+        dialect: Dialect::Native,
+    }
+}
+
+/// A native `Metadata` that names no resource: names are never empty. For
+/// answers that need the brokers only.
+fn brokers_only() -> Request {
+    Request::Metadata(lotse_proto::MetadataRequest { names: vec![String::new()] })
+}
+
+/// Kafka's error for a native refusal; `unauthorized` is the one that fits
+/// the request (topic or cluster).
+fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
+    match native {
+        ErrorCode::NONE => code::NONE,
+        ErrorCode::UNAUTHORIZED => unauthorized,
+        ErrorCode::UNKNOWN_RESOURCE => code::UNKNOWN_TOPIC_OR_PARTITION,
+        ErrorCode::NOT_LEADER => code::NOT_LEADER_OR_FOLLOWER,
+        ErrorCode::REQUEST_TIMED_OUT => code::REQUEST_TIMED_OUT,
+        _ => code::UNKNOWN_SERVER_ERROR,
+    }
+}
+
+/// The native error and message of an answer that is a refusal.
+fn refusal(response: &Response) -> Option<(ErrorCode, Option<String>)> {
+    match response {
+        Response::Refused { code, message } => Some((*code, Some(wire::fit(message.clone())))),
+        Response::Error(code) => Some((*code, None)),
+        _ => None,
+    }
+}
+
+/// The brokers of a native `Metadata` answer, each at the address the
+/// listener advertises for it: `(node, host, port, rack)`.
+fn advertised(listener: &KafkaListener, brokers: &[lotse_proto::Broker]) -> Vec<(i32, String, i32, Option<String>)> {
+    // At runtime a listener names its port (`KafkaConfig::ports`).
+    let port = listener.port.unwrap_or(0);
+    brokers
+        .iter()
+        .filter_map(|b| {
+            let addr = listener.advertised(u64::from(b.node_id), &b.host, port);
+            let (host, port) = addr.rsplit_once(':')?;
+            let rack = (!b.rack.is_empty()).then(|| b.rack.clone());
+            Some((node_id(b.node_id), host.to_string(), port.parse().ok()?, rack))
+        })
+        .collect()
+}
+
+/// A topic of a `Metadata` request: what it asked for, and its answer when
+/// the translation already knows it.
+struct Asked {
+    name: Option<String>,
+    /// Asked for by topic id rather than name.
+    by_id: Option<[u8; 16]>,
+    decided: Option<i16>,
+}
+
+/// What a `Metadata` answer needs.
+pub(crate) struct MetadataCtx {
+    header: RequestHeader,
+    listener: Arc<KafkaListener>,
+    /// The topics asked for, in the client's order; `None` for all.
+    asked: Option<Vec<Asked>>,
+    controller: Option<NodeId>,
+    cluster_id: String,
+}
+
+/// `Metadata`: the listener tenant's streams the principal may see, the
+/// nodes at their advertised addresses, and topics the client asks for
+/// created if the listener and the principal's roles allow.
+fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m: MetadataRequest) -> Plan {
+    let tenant = at.listener.tenant.as_str();
+    let view = at.view;
+    // Version 0 asks for every topic with an empty list; later versions with
+    // none, and for none with an empty one.
+    let asked: Option<Vec<Asked>> = match m.topics {
+        None => None,
+        Some(t) if t.is_empty() && at.header.api_version == 0 => None,
+        Some(t) => Some(
+            t.into_iter()
+                .map(|t| match t.name {
+                    Some(name) if !name.is_empty() || t.topic_id == [0; 16] => {
+                        let decided = (!kafka_name_ok(&name)).then_some(code::UNKNOWN_TOPIC_OR_PARTITION);
+                        Asked { name: Some(name), by_id: None, decided }
+                    }
+                    // By id: a stream of this tenant whose id it is.
+                    _ => {
+                        let name = view
+                            .streams
+                            .iter()
+                            .find(|s| {
+                                topic_id(s.resource_id) == t.topic_id
+                                    && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
+                            })
+                            .map(|s| s.name.clone());
+                        let decided = name.is_none().then_some(code::UNKNOWN_TOPIC_ID);
+                        Asked { name, by_id: Some(t.topic_id), decided }
+                    }
+                })
+                .collect(),
+        ),
+    };
+    let mut side = Vec::new();
+    let names: Vec<String> = match &asked {
+        None => Vec::new(),
+        Some(asked) => asked.iter().filter(|a| a.decided.is_none()).filter_map(|a| a.name.clone()).collect(),
+    };
+    let mut asked = asked;
+    if let Some(asked) = asked.as_mut()
+        && m.allow_auto_topic_creation
+        && at.listener.auto_create_topics
+        && !names.is_empty()
+    {
+        let created = auto_create(&at, &names, &mut side);
+        for a in asked.iter_mut().filter(|a| a.decided.is_none() && a.by_id.is_none()) {
+            if let Some(code) = a.name.as_ref().and_then(|n| created.get(n)) {
+                a.decided = Some(*code);
+            }
+        }
+    }
+    let native = match &asked {
+        None => Request::Metadata(lotse_proto::MetadataRequest { names: Vec::new() }),
+        Some(_) if names.is_empty() => brokers_only(),
+        Some(_) => Request::Metadata(lotse_proto::MetadataRequest { names }),
+    };
+    let ctx = MetadataCtx {
+        controller: at.controller(),
+        cluster_id: at.cluster_id(),
+        header: at.header,
+        listener: at.listener,
+        asked,
+    };
+    Plan { side, then: Then::Native(Box::new((native, KafkaCtx::Metadata(ctx)))) }
+}
+
+/// Creates the topics among `names` the principal does not know, as
+/// Kafka's `auto.create.topics.enable` does: each becomes a native
+/// `CreateStream` in the listener's tenant with the tenant's defaults,
+/// added to `side`, and is answered `LEADER_NOT_AVAILABLE` so the client
+/// asks again; one the principal may not create is answered
+/// `TOPIC_AUTHORIZATION_FAILED`, and its `CreateStream` still runs, so the
+/// refusal is in the audit log. Who may create a name may see it, so the
+/// answer says nothing of a resource the principal may not see. A name
+/// some resource already has, in any tenant, is not created: names are
+/// unique in the cluster.
+fn auto_create<R: lotse_rt::Runtime, S: StateMachine>(
+    at: &Translating<'_, R, S>,
+    names: &[String],
+    side: &mut Vec<Request>,
+) -> BTreeMap<String, i16> {
+    let view = at.view;
+    let probe = lotse_proto::MetadataRequest { names: names.to_vec() };
+    let known = super::metadata(&probe, view, at.groups, at.principal);
+    let taken = |n: &str| {
+        n == crate::audit::NAME
+            || view.streams.iter().any(|s| s.name == n)
+            || view.queues.iter().any(|q| q.name == n)
+            || view.exchanges.iter().any(|x| x.name == n)
+    };
+    let (partitions, replication) = topic_defaults(view);
+    let mut decided = BTreeMap::new();
+    let missing: BTreeSet<&str> = known
+        .resources
+        .iter()
+        // NOT_LEADER: this node's state may be behind, and the name may well
+        // exist (ADR 0145).
+        .filter(|r| r.error == ErrorCode::UNKNOWN_RESOURCE && !taken(&r.name))
+        .map(|r| r.name.as_str())
+        .collect();
+    for name in missing {
+        let create = Request::CreateStream(CreateStreamRequest {
+            name: name.to_string(),
+            tenant: at.listener.tenant.clone(),
+            partitions,
+            replication,
+            configs: Vec::new(),
+        });
+        let code = match view.access.check(at.principal, &create) {
+            Ok(()) => code::LEADER_NOT_AVAILABLE,
+            Err(_) => code::TOPIC_AUTHORIZATION_FAILED,
+        };
+        decided.insert(name.to_string(), code);
+        side.push(create);
+    }
+    decided
+}
+
+/// The partitions and replicas of a topic created without saying how many,
+/// until tenants have settings of their own: [`DEFAULT_PARTITIONS`], and
+/// [`DEFAULT_REPLICATION`] replicas or every node of a smaller cluster.
+pub(super) fn topic_defaults(view: &ClusterView<'_>) -> (u32, u8) {
+    let replication = view.admin.nodes.len().clamp(1, DEFAULT_REPLICATION);
+    (DEFAULT_PARTITIONS, replication as u8)
+}
+
+impl MetadataCtx {
+    fn answer(self, response: &Response) -> MetadataResponse {
+        let version = self.header.api_version;
+        let tenant = self.listener.tenant.as_str();
+        let mut out = MetadataResponse {
+            controller_id: self.controller.map_or(-1, node_id),
+            cluster_id: Some(self.cluster_id),
+            ..Default::default()
+        };
+        // A name in an answer of version 12 on may be null, as Kafka writes
+        // it for a topic asked for by an id it does not know.
+        let unnamed = || if version >= 12 { None } else { Some(String::new()) };
+        let failed = |a: &Asked, error_code: i16| MetadataResponseTopic {
+            error_code,
+            name: a.name.clone().or_else(unnamed),
+            topic_id: a.by_id.unwrap_or([0; 16]),
+            ..Default::default()
+        };
+        let r = match response {
+            Response::Metadata(r) => r,
+            other => {
+                // Metadata is never refused today; should it be, every topic
+                // asked for says so.
+                let error = refusal(other)
+                    .map_or(code::UNKNOWN_SERVER_ERROR, |(c, _)| kafka_error(c, code::TOPIC_AUTHORIZATION_FAILED));
+                out.topics = self.asked.iter().flatten().map(|a| failed(a, error)).collect();
+                return out;
+            }
+        };
+        out.brokers = advertised(&self.listener, &r.brokers)
+            .into_iter()
+            .map(|(node_id, host, port, rack)| MetadataResponseBroker {
+                node_id,
+                host,
+                port,
+                rack,
+                ..Default::default()
+            })
+            .collect();
+        // Only streams of the listener's tenant whose names Kafka can spell.
+        let topic = |res: &lotse_proto::ResourceMetadata| {
+            res.error == ErrorCode::NONE && res.kind == kind::STREAM && res.tenant == tenant && kafka_name_ok(&res.name)
+        };
+        out.topics = match self.asked {
+            None => r.resources.iter().filter(|res| topic(res)).map(describe).collect(),
+            Some(asked) => asked
+                .iter()
+                .map(|a| {
+                    if let Some(error) = a.decided {
+                        return failed(a, error);
+                    }
+                    let found = r.resources.iter().find(|res| Some(&res.name) == a.name.as_ref());
+                    match found {
+                        Some(res) if topic(res) => describe(res),
+                        // This node's state may be behind (ADR 0145): ask again.
+                        Some(res) if res.error == ErrorCode::NOT_LEADER => failed(a, code::LEADER_NOT_AVAILABLE),
+                        _ if a.by_id.is_some() => failed(a, code::UNKNOWN_TOPIC_ID),
+                        _ => failed(a, code::UNKNOWN_TOPIC_OR_PARTITION),
+                    }
+                })
+                .collect(),
+        };
+        out
+    }
+}
+
+/// A stream as Kafka's topic: each partition's leader and its term as the
+/// leader epoch, its voters as replicas and, until the leader measures it,
+/// as the in-sync replicas.
+fn describe(res: &lotse_proto::ResourceMetadata) -> MetadataResponseTopic {
+    let partitions = res
+        .partitions
+        .iter()
+        .map(|p| {
+            let voters: Vec<i32> = p.voters.iter().map(|v| node_id(*v)).collect();
+            // 0 names no leader, and a term of 0 none known.
+            let (leader_id, error_code) =
+                if p.leader == 0 { (-1, code::LEADER_NOT_AVAILABLE) } else { (node_id(p.leader), code::NONE) };
+            let leader_epoch = if p.leader_term == 0 { -1 } else { i32::try_from(p.leader_term).unwrap_or(i32::MAX) };
+            MetadataResponsePartition {
+                error_code,
+                partition_index: i32::try_from(p.partition).unwrap_or(i32::MAX),
+                leader_id,
+                leader_epoch,
+                replica_nodes: voters.clone(),
+                isr_nodes: voters,
+                offline_replicas: Vec::new(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    MetadataResponseTopic {
+        error_code: code::NONE,
+        name: Some(res.name.clone()),
+        topic_id: topic_id(res.resource_id),
+        is_internal: false,
+        partitions,
+        ..Default::default()
+    }
+}
+
+/// What a `DescribeCluster` answer needs.
+pub(crate) struct DescribeClusterCtx {
+    pub(super) header: RequestHeader,
+    pub(super) listener: Arc<KafkaListener>,
+    pub(super) controller: Option<NodeId>,
+    pub(super) cluster_id: String,
+}
+
+/// `DescribeCluster`: the brokers, controller and cluster id `Metadata`
+/// gives, from the same native answer.
+fn describe_cluster<R: lotse_rt::Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    d: DescribeClusterRequest,
+) -> Plan {
+    if d.endpoint_type != BROKERS {
+        let answer = DescribeClusterResponse {
+            error_code: code::UNSUPPORTED_ENDPOINT_TYPE,
+            error_message: Some(wire::fit("a Lotse node is a broker; it has no controllers to describe".into())),
+            ..Default::default()
+        };
+        let frame = frame::encode_response(&at.header, &KafkaResponse::DescribeCluster(answer));
+        return Plan { side: Vec::new(), then: Then::Answer(Some(frame)) };
+    }
+    let ctx = DescribeClusterCtx {
+        controller: at.controller(),
+        cluster_id: at.cluster_id(),
+        header: at.header,
+        listener: at.listener,
+    };
+    Plan { side: Vec::new(), then: Then::Native(Box::new((brokers_only(), KafkaCtx::DescribeCluster(ctx)))) }
+}
+
+impl DescribeClusterCtx {
+    fn answer(self, response: &Response) -> DescribeClusterResponse {
+        let mut out = DescribeClusterResponse {
+            cluster_id: self.cluster_id,
+            controller_id: self.controller.map_or(-1, node_id),
+            ..Default::default()
+        };
+        match response {
+            Response::Metadata(r) => {
+                out.brokers = advertised(&self.listener, &r.brokers)
+                    .into_iter()
+                    .map(|(broker_id, host, port, rack)| DescribeClusterBroker {
+                        broker_id,
+                        host,
+                        port,
+                        rack,
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+            other => {
+                (out.error_code, out.error_message) = match refusal(other) {
+                    Some((c, message)) => (kafka_error(c, code::CLUSTER_AUTHORIZATION_FAILED), message),
+                    None => (code::UNKNOWN_SERVER_ERROR, None),
+                };
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;
