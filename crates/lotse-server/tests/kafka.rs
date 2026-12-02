@@ -1668,7 +1668,11 @@ fn batches_kafka_refuses_are_refused_with_kafka_s_codes() {
             // The block of a one-record batch, for headers that do not fit it.
             let block = &good[61..];
             let two = [good.to_vec(), good.to_vec()].concat();
-            let cases: [(&str, Option<Bytes>, i16); 9] = [
+            // Magic 1, the format before Kafka 0.11, which Kafka 4 no longer takes.
+            let mut magic_1 = good.to_vec();
+            magic_1[16] = 1;
+            let cases: [(&str, Option<Bytes>, i16); 10] = [
+                ("an old batch format", Some(magic_1.into()), INVALID_RECORD),
                 ("no records", None, INVALID_RECORD),
                 ("empty records", Some(Bytes::new()), INVALID_RECORD),
                 ("two batches", Some(two.into()), INVALID_RECORD),

@@ -167,21 +167,16 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
         let ri = resources.len();
         let mut native = Vec::new();
         for pd in t.partition_data {
-            let mut part = PartitionOut {
-                index: pd.index,
-                outcome: Outcome::Decided(0, String::new()),
-                log_start: None,
-                elsewhere: None,
-            };
+            let (mut log_start, mut elsewhere) = (None, None);
             let partition = u32::try_from(pd.index).ok();
-            part.outcome = match (&topic, partition) {
+            let outcome = match (&topic, partition) {
                 (Err((c, why)), _) => Outcome::Decided(*c, why.clone()),
                 (Ok(r), Some(i)) if (i as usize) < r.partitions.len() => match translate(pd.records, cluster_version) {
                     Err((c, why)) => Outcome::Decided(c, why),
                     Ok(batch) => {
                         let group = view.group_of(r.resource_id, i);
-                        part.log_start = group.and_then(|g| at.groups.get(&g)).map(|rep| rep.log().start_offset());
-                        part.elsewhere =
+                        log_start = group.and_then(|g| at.groups.get(&g)).map(|rep| rep.log().start_offset());
+                        elsewhere =
                             group.filter(|g| !at.groups.contains_key(g)).and_then(|g| at.leaders.leader(g, view.now));
                         native.push(ProducePartition { partition: i, batch });
                         Outcome::Native { resource: ri, partition: native.len() - 1 }
@@ -192,7 +187,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
                     format!("the topic has {} partitions", r.partitions.len()),
                 ),
             };
-            out.partitions.push(part);
+            out.partitions.push(PartitionOut { index: pd.index, outcome, log_start, elsewhere });
         }
         if let (Ok(r), false) = (&topic, native.is_empty()) {
             resources.push(ProduceResource { resource_id: r.resource_id, partitions: native });
@@ -209,7 +204,8 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
         let native = Request::Produce(lotse_proto::ProduceRequest {
             txn_id: p.transactional_id,
             tenant,
-            timeout_ms: u32::try_from(p.timeout_ms).unwrap_or(0),
+            // A negative timeout waits for nothing, as Kafka reads it.
+            timeout_ms: u32::try_from(p.timeout_ms.max(0)).unwrap_or(0),
             resources,
         });
         Then::Native(Box::new((native, KafkaCtx::Produce(ctx))))
@@ -222,11 +218,11 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
 ///
 /// The refusals are Kafka's own: what Kafka's broker takes from no producer
 /// (no batch or more than one, a control batch, a transactional batch
-/// without a producer, a batch without records) is `INVALID_RECORD`; a
-/// header that does not hold together or a wrong CRC `CORRUPT_MESSAGE`;
-/// producer id 0, which Lotse never hands out, `UNKNOWN_PRODUCER_ID`, never
-/// a batch without a producer; a codec the cluster cannot store yet
-/// `UNSUPPORTED_COMPRESSION_TYPE`. The Lotse batch is parsed as the leader
+/// without a producer, a batch without records, a batch format before 2)
+/// is `INVALID_RECORD`; a header that does not hold together or a wrong
+/// CRC `CORRUPT_MESSAGE`; producer id 0, which Lotse never hands out,
+/// `UNKNOWN_PRODUCER_ID`, never a batch without a producer; a codec the
+/// cluster cannot store yet `UNSUPPORTED_COMPRESSION_TYPE`. The Lotse batch is parsed as the leader
 /// will parse it (record count against offsets, the size limit), so what
 /// the native produce would refuse as corrupt is refused here with Kafka's
 /// code.
@@ -260,6 +256,8 @@ fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Byt
     }
     let lotse = batch::from_kafka(b).map_err(|e| {
         let code = match e {
+            // Kafka 4 takes only format 2 and refuses the older ones so.
+            BatchError::Magic(_) => code::INVALID_RECORD,
             BatchError::ProducerIdZero => code::UNKNOWN_PRODUCER_ID,
             BatchError::Compression(_) => code::UNSUPPORTED_COMPRESSION_TYPE,
             _ => code::CORRUPT_MESSAGE,
