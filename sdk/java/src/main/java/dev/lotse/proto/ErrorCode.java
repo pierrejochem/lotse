@@ -19,7 +19,10 @@ public record ErrorCode(int code) {
     public static final ErrorCode UNKNOWN_RESOURCE = new ErrorCode(3);
     /** Offset before the log start or after the leader's log end. */
     public static final ErrorCode OFFSET_OUT_OF_RANGE = new ErrorCode(4);
-    /** No quorum reachable. */
+    /**
+     * Fewer voters in sync than the stream's {@code min.insync.replicas} (ADR 0150), or no quorum reachable: nothing
+     * was written. Retriable.
+     */
     public static final ErrorCode NOT_ENOUGH_REPLICAS = new ErrorCode(5);
     /** No quorum confirmation within the timeout; the batch may or may not have been written. */
     public static final ErrorCode REQUEST_TIMED_OUT = new ErrorCode(6);

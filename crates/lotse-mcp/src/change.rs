@@ -88,9 +88,10 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
             "Changes settings of a stream or queue created at runtime: set gives settings new values, reset returns \
              them to their defaults. replication.factor is set on its own and moves every partition to that many \
              nodes. max.message.bytes bounds a stream's batches, Kafka's header counted (Lotse's is 4 bytes \
-             longer), at most what the cluster's batch limit allows. Destructive: retention, cleanup policy, \
-             length limits, message lifetime and the delivery \
-             limit can delete data, so a change to retention.ms, retention.bytes, delete.retention.ms, \
+             longer), at most what the cluster's batch limit allows. min.insync.replicas is how many voters, the \
+             leader included, must be in sync for a stream to take new data (1 by default, at most its replicas); \
+             with fewer, produces are refused with NOT_ENOUGH_REPLICAS until a voter is back. Destructive: \
+             retention, cleanup policy, length limits, message lifetime and the delivery limit can delete data, so a change to retention.ms, retention.bytes, delete.retention.ms, \
              cleanup.policy, max.length, max.length.bytes, overflow, message.ttl.ms or max.deliveries runs only when \
              confirm is the resource's name.",
             json!({

@@ -22,7 +22,10 @@ public readonly record struct ErrorCode(ushort Code)
     /// <summary>Offset before the log start or after the leader's log end.</summary>
     public static readonly ErrorCode OffsetOutOfRange = new(4);
 
-    /// <summary>No quorum reachable.</summary>
+    /// <summary>
+    /// Fewer voters in sync than the stream's <c>min.insync.replicas</c> (ADR 0150), or no quorum reachable: nothing
+    /// was written. Retriable.
+    /// </summary>
     public static readonly ErrorCode NotEnoughReplicas = new(5);
 
     /// <summary>No quorum confirmation within the timeout; the batch may or may not have been written.</summary>

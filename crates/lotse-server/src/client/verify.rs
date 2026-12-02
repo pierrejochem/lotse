@@ -127,7 +127,9 @@ impl Clients {
             let (now, rest): (Vec<Held>, Vec<Held>) = p.held.drain(..).partition(|h| h.key == key);
             p.held = rest;
             for h in now {
-                let max_len = super::batch_limit(view, groups, p.response.resources[h.resource].resource_id);
+                let resource_id = p.response.resources[h.resource].resource_id;
+                let max_len = super::batch_limit(view, groups, resource_id);
+                let min_insync = super::min_insync(view, groups, resource_id);
                 let out = &mut p.response.resources[h.resource].partitions[h.partition];
                 match groups.get_mut(&key.group) {
                     None => {
@@ -143,8 +145,8 @@ impl Clients {
                         let gate = qc.and_then(|qc| self.gate(qc, replica));
                         let at = (h.resource, h.partition);
                         let batch = h.batch.clone();
-                        let admission =
-                            Admission::of(view, key.group, replica, gate.as_ref(), (cluster_version, max_len));
+                        let limits = (cluster_version, max_len, min_insync);
+                        let admission = Admission::of(view, key.group, replica, gate.as_ref(), limits);
                         let (w, end) = propose_one(replica, key.group, h.batch, h.bytes, out, at, admission);
                         p.waiting.extend(w);
                         self.took_batch(key.group, end, &batch);

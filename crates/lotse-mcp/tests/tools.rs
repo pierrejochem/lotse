@@ -397,6 +397,12 @@ fn exchanges_bindings_settings_and_partitions_change_through_the_tools() {
             ok(&t, "alter_configs", json!({"name": "s", "set": {"max.message.bytes": "2000"}})).await;
             let s = ok(&t, "describe_stream", json!({"name": "s"})).await;
             assert_eq!(s["configs"]["max.message.bytes"], "2000", "{s}");
+            // The voters a leader needs in sync for new data (ADR 0150): 1 by default, at most the replicas; no data
+            // goes, so no confirm.
+            assert_eq!(s["configs"]["min.insync.replicas"], "1", "{s}");
+            fails(&t, "alter_configs", json!({"name": "s", "set": {"min.insync.replicas": "9"}}), "INVALID_REQUEST")
+                .await;
+            ok(&t, "alter_configs", json!({"name": "s", "set": {"min.insync.replicas": "1"}})).await;
             settle(&rt).await;
             let offsets = ok(&t, "list_offsets", json!({"stream": "s", "time_ms": 0})).await;
             assert_eq!(offsets["partitions"].as_array().unwrap().len(), 3, "{offsets}");

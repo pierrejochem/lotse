@@ -227,6 +227,20 @@ public sealed class ProducerTests : IDisposable
     }
 
     [Fact]
+    public async Task TooFewVotersInSyncIsAskedAgainAndForTooLongEndsWithTheRefusal()
+    {
+        // ADR 0150: nothing was written, and the partition takes new data once enough voters are in sync.
+        Serve(n => n <= 2 || n >= 4 ? Fx.Produced(StreamId, 0, ErrorCode.NotEnoughReplicas, 0) : Ok());
+        LotseClient lotse = Client(true);
+        await lotse.ProduceAsync("s", 0, Fx.Msgs(2));
+        List<Request.Produce> sent = _node.Requests<Request.Produce>();
+        Assert.Equal(3, sent.Count);
+        Assert.Equal(Fx.BytesOf(sent[0]), Fx.BytesOf(sent[2])); // the same bytes again
+        var e = await Assert.ThrowsAsync<BrokerErrorException>(() => lotse.ProduceAsync("s", 0, Fx.Msgs(1)));
+        Assert.Equal(ErrorCode.NotEnoughReplicas, e.Code); // the refusal, not a timeout
+    }
+
+    [Fact]
     public async Task TheClientWaitsForThrottleMsBeforeTheNextProduce()
     {
         // ADR 0148: slowed, never refused; the wait counts.

@@ -41,6 +41,7 @@ This line is taken from `KotlinExample.kt`, shown in full in [Transactions and e
 | `cleanup.policy` | What the log does with old data | `delete` (default), `compact`, or `compact,delete` |
 | `delete.retention.ms` | How long a tombstone stays in a compacted stream | Milliseconds from 0, or `-1` to keep them. Default: 1 day |
 | `max.message.bytes` | The longest batch the stream takes, counted as Kafka counts it: a native batch's length less 4 bytes, Lotse's header being 4 bytes longer than Kafka's. A longer batch is refused with `MESSAGE_TOO_LARGE` (37) and nothing is written | Bytes from 0 to the cluster's `max_batch_bytes` less 4. Default: that, 1,048,588 unless the cluster file says otherwise. Needs cluster version 0.5 |
+| `min.insync.replicas` | How many voters, the leader included, must be in sync for the stream to take new data: those that answered the leader within an election timeout. With fewer, a produce is refused with `NOT_ENOUGH_REPLICAS` (5), nothing written; clients retry it until a voter is back | 1 to the stream's replication factor. Default: 1. Needs cluster version 0.5 |
 
 A key is reset by naming it in the `reset` list. Changing settings needs an admin role on the stream.
 

@@ -171,6 +171,19 @@ class ProducerTest {
     }
 
     @Test
+    void tooFewVotersInSyncIsAskedAgainAndForTooLongEndsWithTheRefusal() {
+        // ADR 0150: nothing was written, and the partition takes new data once enough voters are in sync.
+        serve(n -> n <= 2 || n >= 4 ? Fx.produced(STREAM_ID, 0, ErrorCode.NOT_ENOUGH_REPLICAS, 0, null) : ok());
+        LotseClient lotse = client(true);
+        lotse.produce("s", 0, messages(2));
+        List<Request.Produce> sent = node.requests(Request.Produce.class);
+        assertEquals(3, sent.size());
+        assertEquals(Fx.bytesOf(sent.get(0)), Fx.bytesOf(sent.get(2)), "the same bytes again");
+        ClientException.Broker e = assertThrows(ClientException.Broker.class, () -> lotse.produce("s", 0, messages(1)));
+        assertEquals(ErrorCode.NOT_ENOUGH_REPLICAS, e.code(), "the refusal, not a timeout");
+    }
+
+    @Test
     void theClientWaitsForThrottleMsBeforeTheNextProduce() {
         // ADR 0148: slowed, never refused; the wait counts.
         serve(n -> new Response.Produce(300, ((Response.Produce) ok()).resources()));

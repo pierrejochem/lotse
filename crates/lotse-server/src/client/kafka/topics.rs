@@ -460,6 +460,18 @@ fn lotse_default(name: &str, retention: crate::RetentionConfig) -> Option<String
     }
 }
 
+/// `configs` unless the `min.insync.replicas` they set is more than the
+/// topic's `replication` replicas (ADR 0150): `INVALID_CONFIG`.
+fn insync_fits(
+    configs: BTreeMap<String, Option<String>>,
+    replication: usize,
+) -> Result<BTreeMap<String, Option<String>>, (i16, String)> {
+    if let Some(Some(v)) = configs.get(kafka_configs::MIN_INSYNC_REPLICAS) {
+        kafka_configs::check_min_insync(v, replication).map_err(|why| (code::INVALID_CONFIG, why))?;
+    }
+    Ok(configs)
+}
+
 /// Configs as a topic's own: each set one checked as Kafka checks it, a
 /// native one as its setting does. `Err` is Kafka's code and message.
 fn checked(
@@ -576,7 +588,9 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
                     return Decided::fail(code::INVALID_CONFIG, format!("{} is given twice", c.name));
                 }
             }
-            let configs = match checked(&configs, at.view.admin.max_batch_bytes) {
+            let configs = match checked(&configs, at.view.admin.max_batch_bytes)
+                .and_then(|c| insync_fits(c, usize::from(replication)))
+            {
                 Ok(c) => c,
                 Err((e, why)) => return Decided::fail(e, why),
             };
@@ -1129,7 +1143,9 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
                 return refused;
             }
             let most = at.view.admin.max_batch_bytes;
-            match changes(&ops, &own_configs(state, id), retention, replace).and_then(|c| checked(&c, most)) {
+            let replication = state.map_or(usize::MAX, |s| kafka_configs::replication_of(s, id));
+            let wanted = changes(&ops, &own_configs(state, id), retention, replace).and_then(|c| checked(&c, most));
+            match wanted.and_then(|c| insync_fits(c, replication)) {
                 Ok(_) => Decided::ok(),
                 Err((e, why)) => Decided::fail(e, why),
             }

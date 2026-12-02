@@ -5,6 +5,10 @@ export const ErrorCode = {
   FENCED_LEADER_TERM: 2,
   UNKNOWN_RESOURCE: 3,
   OFFSET_OUT_OF_RANGE: 4,
+  /**
+   * Fewer voters in sync than the stream's `min.insync.replicas` (ADR 0150), or no quorum reachable: nothing was
+   * written. Retriable.
+   */
   NOT_ENOUGH_REPLICAS: 5,
   REQUEST_TIMED_OUT: 6,
   OUT_OF_ORDER_SEQUENCE: 7,

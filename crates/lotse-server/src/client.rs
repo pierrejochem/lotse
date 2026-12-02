@@ -1079,6 +1079,7 @@ impl Clients {
         for (ri, res) in req.resources.into_iter().enumerate() {
             let mut partitions = Vec::new();
             let max_len = batch_limit(view, groups, res.resource_id);
+            let min_insync = min_insync(view, groups, res.resource_id);
             for (pi, p) in res.partitions.into_iter().enumerate() {
                 let mut out = ProducePartitionResponse {
                     partition: p.partition,
@@ -1125,8 +1126,8 @@ impl Clients {
                                 let qc = view.queues.iter().find(|q| q.group == g);
                                 let gate = qc.and_then(|qc| self.gate(qc, replica));
                                 let at = (ri, pi);
-                                let admission =
-                                    Admission::of(view, g, replica, gate.as_ref(), (cluster_version, max_len));
+                                let limits = (cluster_version, max_len, min_insync);
+                                let admission = Admission::of(view, g, replica, gate.as_ref(), limits);
                                 let (w, end) = propose_one(replica, g, batch, bytes, &mut out, at, admission);
                                 waiting.extend(w);
                                 self.took_batch(g, end, &p.batch);
@@ -1353,6 +1354,18 @@ pub(crate) fn batch_limit<R: Runtime, S: StateMachine>(
     crate::kafka_configs::batch_limit(state, view.admin.max_batch_bytes, resource_id)
 }
 
+/// The voters a leader needs in sync for new data to `resource_id`, as
+/// this node's metadata state has it (ADR 0150):
+/// [`crate::kafka_configs::min_insync`].
+pub(crate) fn min_insync<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+    resource_id: u64,
+) -> usize {
+    let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    crate::kafka_configs::min_insync(state, resource_id)
+}
+
 /// Whether a produced batch is marked transactional (an unparsable batch is
 /// refused later anyway).
 fn transactional(batch: &Bytes) -> bool {
@@ -1438,21 +1451,27 @@ struct Admission<'a> {
     /// The longest batch the resource takes, header included (ADR 0150):
     /// [`batch_limit`].
     max_len: usize,
+    /// The voters in sync now ([`Replica::in_sync`]) and how many the
+    /// resource asks for ([`min_insync`], ADR 0150).
+    in_sync: (usize, usize),
 }
 
 impl<'a> Admission<'a> {
     /// What a new batch to `replica`, group `g`, must pass, with `gate` for
     /// a queue's length limit, in a cluster at `cluster_version`, at most
-    /// `max_len` bytes long ([`batch_limit`]).
+    /// `max_len` bytes long ([`batch_limit`]), while `min_insync` voters are
+    /// in sync ([`min_insync`]).
     fn of<R: Runtime, S: StateMachine>(
         view: &ClusterView<'_>,
         g: GroupId,
         replica: &Replica<R, S>,
         gate: Option<&'a length::Gate>,
-        (cluster_version, max_len): (Option<u32>, usize),
+        (cluster_version, max_len, min_insync): (Option<u32>, usize, usize),
     ) -> Self {
         let quota = view.quota_full(g);
-        Admission { full: view.storage_full(replica.raft_ref().membership()), quota, gate, cluster_version, max_len }
+        let full = view.storage_full(replica.raft_ref().membership());
+        let in_sync = (replica.in_sync(), min_insync);
+        Admission { full, quota, gate, cluster_version, max_len, in_sync }
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
@@ -1469,6 +1488,9 @@ impl<'a> Admission<'a> {
                 "gzip and snappy batches are taken from cluster version 0.5 on",
             )));
         }
+        // `min.insync.replicas` (ADR 0150): asked only here, of a batch new
+        // to the leader, so a retry of one it took is never refused.
+        crate::replica::enough_in_sync(self.in_sync.0, self.in_sync.1)?;
         if let Some(why) = &self.full {
             return Err(ProposeError::StorageFull(why.clone()));
         }
@@ -1538,6 +1560,10 @@ fn propose_one<R: Runtime, S: StateMachine>(
         Err(ProposeError::QuotaExceeded(why)) => {
             out.error = ErrorCode::QUOTA_EXCEEDED;
             out.error_msg = Some(why);
+        }
+        Err(e @ ProposeError::NotEnoughReplicas { .. }) => {
+            out.error = ErrorCode::NOT_ENOUGH_REPLICAS;
+            out.error_msg = Some(e.to_string());
         }
         Err(ProposeError::TooLarge { len, limit }) => {
             out.error = ErrorCode::MESSAGE_TOO_LARGE;

@@ -66,3 +66,13 @@ Added when `max.message.bytes` became real.
 - A batch over the limit is refused with the new native code `MESSAGE_TOO_LARGE` (37), which Kafka clients see as their 10. The leader checks only batches that are new to it, so a retry of a batch it already took is never refused.
 - `max.message.bytes` exists on streams only, where it can lower the limit (counted as Kafka counts it, the batch's length less 4). Queues take the cluster's limit.
 - The native clients and SDKs build batches of at most the default limit, 1,048,592 bytes, whatever the cluster allows, as Kafka's client keeps to its own `max.request.size`.
+
+### Consequences: min.insync.replicas
+
+Added when `min.insync.replicas` became real.
+
+- In sync means the leader itself and every voter that answered it within an election timeout, counted in Raft ticks of the node's clock as check-quorum counts it (ADR 0095). Learners never count. Kafka's `Metadata` reports these voters as the ISR when the node asked leads the partition. Any other node has no view of them and reports every voter; the leader's own answer is the one a client acts on.
+- A leader refuses a batch new to it while fewer voters are in sync than the stream's `min.insync.replicas`, through the gate a low disk uses, after the duplicate check, so a retry of a batch it took is never refused. It uses the existing native code `NOT_ENOUGH_REPLICAS` (5, retriable, until now never sent), which Kafka clients see as their 19; no new code was needed. Clients retry it as they retry `STORAGE_FULL`.
+- It applies to every produce, `acks=1` and `acks=0` included, because Lotse serves both as `acks=all`. Kafka checks it only under `acks=all`.
+- The value is 1 to the replication factor, refused above it when set. A replication factor lowered below it later is not refused: the stream then takes no new data until the value changes, as Kafka's broker answers `NOT_ENOUGH_REPLICAS` at produce time.
+

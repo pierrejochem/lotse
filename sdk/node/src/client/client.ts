@@ -871,8 +871,9 @@ export class LotseClient {
       // Not written either: the partition takes a new producer once it has forgotten an idle one (ADR 0110).
       throw Attempt.retry(first.errorMsg ?? describeError(code));
     }
-    if (code === ErrorCode.STORAGE_FULL) {
-      // Not written: the partition takes new data once its voters have room again (ADR 0122).
+    if (code === ErrorCode.STORAGE_FULL || code === ErrorCode.NOT_ENOUGH_REPLICAS) {
+      // Not written: the partition takes new data once its voters have room again (ADR 0122), and once enough of
+      // them are in sync for its stream's min.insync.replicas (ADR 0150).
       throw Attempt.refused(code, first.errorMsg ?? describeError(code));
     }
     if (code === ErrorCode.REQUEST_TIMED_OUT) {

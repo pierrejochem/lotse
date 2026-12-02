@@ -33,6 +33,7 @@
 //! <dir>/log/         the partition log, also the Raft log
 //! ```
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -139,6 +140,29 @@ pub enum ProposeError {
         /// The longest batch taken, header included.
         limit: usize,
     },
+    /// Fewer voters are in sync than the resource's `min.insync.replicas`
+    /// asks for (ADR 0150): [`Replica::in_sync`].
+    #[error(
+        "{in_sync} of the partition's voters are in sync, fewer than its min.insync.replicas of {min}; nothing was \
+         written: try again once a voter is back"
+    )]
+    NotEnoughReplicas {
+        /// The voters in sync, the leader included.
+        in_sync: usize,
+        /// The stream's `min.insync.replicas`.
+        min: usize,
+    },
+}
+
+/// Refuses new data while fewer voters are in sync ([`Replica::in_sync`])
+/// than `min`, a stream's `min.insync.replicas` (ADR 0150). Asked only of a
+/// batch new to the leader, through [`Replica::propose_admitted`]: a retry
+/// of a batch already taken is answered as the duplicate it is.
+pub fn enough_in_sync(in_sync: usize, min: usize) -> Result<(), ProposeError> {
+    if in_sync < min {
+        return Err(ProposeError::NotEnoughReplicas { in_sync, min });
+    }
+    Ok(())
 }
 
 /// What became of a marker the coordinator asked for.
@@ -570,6 +594,23 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// The Raft group, read-only.
     pub fn raft_ref(&self) -> &RaftGroup {
         &self.raft
+    }
+
+    /// As leader: the voters in sync, this node and every voter that
+    /// answered it within an election timeout, as Raft counts that time in
+    /// ticks of the node's clock (ADR 0095); learners never count. `None`
+    /// on a follower, which has no such view. What Kafka calls the in-sync
+    /// replicas (ADR 0150).
+    pub fn in_sync_voters(&self) -> Option<BTreeSet<NodeId>> {
+        let heard = self.raft.responsive()?;
+        Some(self.raft.membership().voters.intersection(&heard).copied().collect())
+    }
+
+    /// How many voters are in sync ([`Replica::in_sync_voters`]); 0 on a
+    /// follower. A leader takes new data for a stream only while this is at
+    /// least the stream's `min.insync.replicas` ([`enough_in_sync`]).
+    pub fn in_sync(&self) -> usize {
+        self.in_sync_voters().map_or(0, |v| v.len())
     }
 
     /// The tag of the move that removed this replica's log, if one did.

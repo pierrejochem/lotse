@@ -125,6 +125,12 @@ fn max_message_bytes_default(state: Option<&metadata::MetadataState>, view: &Clu
     }
 }
 
+/// A stream's `min.insync.replicas` when it sets none (ADR 0150): 1, the
+/// leader alone.
+fn min_insync_default() -> ConfigEntry {
+    ConfigEntry { key: kafka_configs::MIN_INSYNC_REPLICAS.into(), value: "1".into(), source: config_source::DEFAULT }
+}
+
 /// What to answer once an admin record is applied.
 pub(crate) enum AdminThen {
     /// A create: the name, its tenant and the id this record gives it.
@@ -685,6 +691,12 @@ impl Clients {
                 return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
             }
         }
+        // No more voters in sync than the stream has (ADR 0150).
+        if let Some(v) = kafka.get(kafka_configs::MIN_INSYNC_REPLICAS)
+            && let Err(why) = kafka_configs::check_min_insync(v, usize::from(req.replication))
+        {
+            return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
+        }
         let settings = given.applied_to(StreamSettings::default());
         let Some(replica) = Self::admit(&outbox, id, view, groups, &req.name, &req.tenant, Some(req.replication))
         else {
@@ -986,6 +998,12 @@ impl Clients {
                 if let Err(why) = checked {
                     return outbox.push(id, &refuse(why));
                 }
+            }
+            if let Some(Some(v)) = kafka.get(kafka_configs::MIN_INSYNC_REPLICAS)
+                && let Err(why) =
+                    kafka_configs::check_min_insync(v, kafka_configs::replication_of(state, req.resource_id))
+            {
+                return outbox.push(id, &refuse(why));
             }
             let change = Change::AlterTopic { resource_id: req.resource_id, change, segment_ms, kafka_configs: kafka };
             let then = AdminThen::Altered { resource_id: req.resource_id };
@@ -1519,12 +1537,17 @@ impl Clients {
                     if !stored.is_some_and(|c| c.contains_key(kafka_configs::MAX_MESSAGE_BYTES)) {
                         all.push(max_message_bytes_default(Some(state), view));
                     }
+                    // And the voters it needs in sync: 1 unless it sets more.
+                    if !stored.is_some_and(|c| c.contains_key(kafka_configs::MIN_INSYNC_REPLICAS)) {
+                        all.push(min_insync_default());
+                    }
                     Some(all)
                 } else if state.exchanges.contains_key(&resource_id) {
                     Some(Vec::new())
                 } else if configured(resource_id) && view.streams.iter().any(|st| st.resource_id == resource_id) {
                     let mut all = stream_configs(StreamSettings::default(), view.admin.retention);
                     all.push(max_message_bytes_default(Some(state), view));
+                    all.push(min_insync_default());
                     Some(all)
                 } else if let Some(q) =
                     view.queues.iter().find(|q| q.resource_id == resource_id && configured(q.resource_id))

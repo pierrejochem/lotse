@@ -784,9 +784,10 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
             // Not written either: the partition takes a new producer once it has forgotten an idle one (ADR 0110).
             throw Attempt.Retry(p.ErrorMsg ?? code.ToString());
         }
-        if (code.Equals(ErrorCode.StorageFull))
+        if (code.Equals(ErrorCode.StorageFull) || code.Equals(ErrorCode.NotEnoughReplicas))
         {
-            // Not written: the partition takes new data once its voters have room again (ADR 0122).
+            // Not written: the partition takes new data once its voters have room again (ADR 0122), and once
+            // enough of them are in sync for its stream's min.insync.replicas (ADR 0150).
             throw Attempt.Refused(code, p.ErrorMsg ?? code.ToString());
         }
         if (code.Equals(ErrorCode.RequestTimedOut))

@@ -346,7 +346,8 @@ impl ErrorCode {
     pub const UNKNOWN_RESOURCE: ErrorCode = ErrorCode(3);
     /// Offset before the log start or after the leader's log end.
     pub const OFFSET_OUT_OF_RANGE: ErrorCode = ErrorCode(4);
-    /// No quorum reachable.
+    /// Fewer voters in sync than the stream's `min.insync.replicas`
+    /// (ADR 0150), or no quorum reachable: nothing was written. Retriable.
     pub const NOT_ENOUGH_REPLICAS: ErrorCode = ErrorCode(5);
     /// No quorum confirmation within `timeout_ms`; the batch may or may not
     /// have been written.

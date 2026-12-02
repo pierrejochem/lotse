@@ -4013,3 +4013,191 @@ fn a_kafka_retry_of_a_batch_taken_is_a_duplicate_under_a_lowered_limit() {
         })
     });
 }
+
+// min.insync.replicas (ADR 0150): a leader takes new data only while that many voters, itself included, answered it
+// within an election timeout; Kafka's Metadata names those voters as the in-sync replicas.
+
+const NOT_ENOUGH_REPLICAS: i16 = 19;
+
+/// The leader of group `g` among `voters`, once one leads.
+async fn leader_among(
+    rt: &SimRuntime,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    voters: &[NodeId],
+    g: u64,
+) -> NodeId {
+    for _ in 0..500 {
+        if let Some((l, _)) = leader_of(nodes, voters, g) {
+            return l;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("one of {voters:?} leads group {g}");
+}
+
+/// Stops node `id` and takes it out of `nodes`.
+async fn stop_one(nodes: &mut BTreeMap<NodeId, Node<SimRuntime>>, id: NodeId) {
+    let gone = nodes.remove(&id).unwrap();
+    gone.handle().stop();
+    gone.join().await.unwrap();
+}
+
+/// Partition 0 of `name` in Kafka's Metadata: its replicas and in-sync replicas, each sorted.
+async fn kafka_isr(conn: &SimConn, correlation_id: i32, name: &str) -> (Vec<i32>, Vec<i32>) {
+    let m = metadata(conn, correlation_id, 12, Some(&[name]), false).await;
+    let p = &topic(&m, name).partitions[0];
+    let (mut replicas, mut isr) = (p.replica_nodes.clone(), p.isr_nodes.clone());
+    replicas.sort();
+    isr.sort();
+    (replicas, isr)
+}
+
+#[test]
+fn with_one_of_three_down_and_min_3_produce_answers_19() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "safe", &voters).await;
+            root.alter_configs("safe", &[("min.insync.replicas", "3")], &[]).await.unwrap();
+            let l = leader_among(&rt, &nodes, &voters, g).await;
+            let conn = kafka_as(&rt, "c1", &format!("n{l}:9092"), "alice", "alice-pw").await;
+            let init = init_producer_id(&conn, 3, None, (-1, -1)).await;
+            assert_eq!(init.error_code, 0, "{init:?}");
+            let batch = |seq: i32, v: &[u8]| {
+                kafka_batch(&[(1000, None, Some(v), &[])], (init.producer_id, init.producer_epoch, seq), 0, false)
+            };
+            // Every voter in sync: taken, once the leader has applied the setting.
+            rt.sleep(TICK * 20).await;
+            let first = produce(&conn, 4, 9, &produce_to("safe", 0, Some(batch(0, b"a")), -1, 5000)).await;
+            assert_eq!(only(&first).error_code, 0, "{first:?}");
+
+            // A follower goes: within an election timeout the leader no longer counts it.
+            let f = voters.into_iter().find(|v| *v != l).unwrap();
+            stop_one(&mut nodes, f).await;
+            rt.sleep(TICK * 30).await;
+            assert_eq!(leader_of(&nodes, &voters, g).map(|(n, _)| n), Some(l), "two of three still lead");
+            let r = produce(&conn, 5, 9, &produce_to("safe", 0, Some(batch(1, b"b")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, NOT_ENOUGH_REPLICAS, "{r:?}");
+            assert!(only(&r).error_message.as_deref().is_some_and(|m| m.contains("min.insync.replicas")), "{r:?}");
+            // A retry of the batch taken is the batch taken, never refused.
+            let again = produce(&conn, 6, 9, &produce_to("safe", 0, Some(batch(0, b"a")), -1, 5000)).await;
+            assert_eq!(only(&again).error_code, 0, "{again:?}");
+            assert_eq!(only(&again).base_offset, only(&first).base_offset);
+            // A native client is refused the same, with the native code.
+            assert_eq!(
+                refused_with(root.produce("safe", 0, native_of_len(100)).await),
+                Some(lotse_proto::ErrorCode::NOT_ENOUGH_REPLICAS)
+            );
+            // Two are enough once the stream asks for two.
+            root.alter_configs("safe", &[("min.insync.replicas", "2")], &[]).await.unwrap();
+            let mut taken = false;
+            for id in 7..100 {
+                let r = produce(&conn, id, 9, &produce_to("safe", 0, Some(batch(1, b"b")), -1, 5000)).await;
+                if only(&r).error_code == 0 {
+                    taken = true;
+                    break;
+                }
+                assert_eq!(only(&r).error_code, NOT_ENOUGH_REPLICAS, "{r:?}");
+                rt.sleep(TICK * 5).await;
+            }
+            assert!(taken, "taken with min.insync.replicas 2");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn the_isr_shows_the_voters_heard() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "isr", &voters).await;
+            let l = leader_among(&rt, &nodes, &voters, g).await;
+            let at_leader = kafka_as(&rt, "c1", &format!("n{l}:9092"), "alice", "alice-pw").await;
+            // Node 1 hosts no replica and has no view of who is in sync: it names every voter.
+            let at_1 = kafka_as(&rt, "c2", "n1:9092", "alice", "alice-pw").await;
+            let all = vec![2, 3, 4];
+            assert_eq!(kafka_isr(&at_leader, 3, "isr").await, (all.clone(), all.clone()));
+            assert_eq!(kafka_isr(&at_1, 3, "isr").await, (all.clone(), all.clone()));
+
+            let f = voters.into_iter().find(|v| *v != l).unwrap();
+            stop_one(&mut nodes, f).await;
+            rt.sleep(TICK * 30).await;
+            assert_eq!(leader_of(&nodes, &voters, g).map(|(n, _)| n), Some(l), "two of three still lead");
+            let heard: Vec<i32> = all.iter().copied().filter(|v| *v != f as i32).collect();
+            assert_eq!(
+                kafka_isr(&at_leader, 4, "isr").await,
+                (all.clone(), heard),
+                "the leader names the voters heard"
+            );
+            assert_eq!(kafka_isr(&at_1, 4, "isr").await, (all.clone(), all.clone()), "a node without a view: all");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn min_insync_replicas_is_checked_against_the_replicas_and_needs_0_5() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            root.create_stream("one", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            // The default, reported by both protocols.
+            assert_eq!(native_config(&root, "one", "min.insync.replicas").await, Some(("1".into(), NATIVE_DEFAULT)));
+            let d = describe_configs(&conn, 4, TOPIC, "one").await;
+            let c = kafka_config(&d, "min.insync.replicas");
+            assert_eq!((c.value.as_deref(), c.config_source), (Some("1"), DEFAULT_CONFIG));
+            // At most the replication factor, whichever protocol asks.
+            let refused = root.alter_configs("one", &[("min.insync.replicas", "2")], &[]).await;
+            assert!(
+                matches!(&refused, Err(lotse_client::ClientError::Broker { message: Some(m), .. }) if m.contains("replication")),
+                "{refused:?}"
+            );
+            let (code, why) = alter_incrementally(&conn, 5, "one", &[("min.insync.replicas", SET, Some("2"))], false).await;
+            assert_eq!(code, INVALID_CONFIG, "{why:?}");
+            let r = create_topics(&conn, 6, vec![creatable("two", 1, 1, &[("min.insync.replicas", "2")])], false).await;
+            assert_eq!(r.topics[0].error_code, INVALID_CONFIG, "{r:?}");
+            assert!(root.create_stream_with("three", 1, 1, &[("min.insync.replicas", "2")]).await.is_err());
+            assert!(root.alter_configs("one", &[("min.insync.replicas", "0")], &[]).await.is_err(), "at least 1");
+            // 1 of 1 is fine, and reported as the stream's own.
+            root.alter_configs("one", &[("min.insync.replicas", "1")], &[]).await.unwrap();
+            rt.sleep(TICK * 5).await;
+            assert_eq!(native_config(&root, "one", "min.insync.replicas").await, Some(("1".into(), NATIVE_DYNAMIC)));
+            let r = produce(&conn, 7, 9, &produce_to("one", 0, Some(one(b"v")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            stop(node).await;
+        })
+    });
+    // Before 0.5 the setting cannot be written: a node of 0.4 could not read the record.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("old", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let unsupported = |r: Result<(), lotse_client::ClientError>| {
+                matches!(
+                    r,
+                    Err(lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::UNSUPPORTED_VERSION, .. })
+                )
+            };
+            assert!(unsupported(root.alter_configs("old", &[("min.insync.replicas", "1")], &[]).await));
+            let created = root.create_stream_with("new", 1, 1, &[("min.insync.replicas", "1")]).await;
+            assert!(unsupported(created.map(|_| ())));
+            // The leader enforces nothing it could not have stored: a produce goes through.
+            assert_eq!(refused_with(root.produce("old", 0, native_of_len(100)).await), None);
+            stop(node).await;
+        })
+    });
+}

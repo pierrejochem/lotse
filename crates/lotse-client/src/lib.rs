@@ -996,12 +996,13 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                 Err(Attempt::Retry(format!("{}", p.error)))
             }
             // Not written either: the partition takes a new producer once it
-            // has forgotten an idle one (ADR 0110), and new data once its
-            // voters have room again (ADR 0122).
+            // has forgotten an idle one (ADR 0110), new data once its voters
+            // have room again (ADR 0122), and once enough of them are in sync
+            // for its stream's min.insync.replicas (ADR 0150).
             ErrorCode::PRODUCER_LIMIT => {
                 Err(Attempt::Retry(p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
             }
-            ErrorCode::STORAGE_FULL => {
+            ErrorCode::STORAGE_FULL | ErrorCode::NOT_ENOUGH_REPLICAS => {
                 Err(Attempt::Refused(p.error, p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
             }
             ErrorCode::REQUEST_TIMED_OUT => {

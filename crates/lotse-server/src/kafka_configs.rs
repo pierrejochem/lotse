@@ -25,7 +25,8 @@ pub(crate) enum ConfigMapping {
     /// [`Self::Stored`], one value per stream, and set natively through
     /// `AlterConfigs` too: `max.message.bytes` bounds the stream's batches
     /// and is reported with the cluster's limit as its default;
-    /// `min.insync.replicas` is reported with Kafka's until its own task.
+    /// `min.insync.replicas` keeps new data out while fewer voters are in
+    /// sync, 1 by default.
     Real(&'static str),
     /// Stored and reported; it changes nothing.
     Stored,
@@ -145,8 +146,46 @@ const NATIVE: [&str; 5] = ["retention.ms", "retention.bytes", "cleanup.policy", 
 /// The configs that become real settings (ADR 0150). Each is kept where a
 /// stored config is, one value per stream, which is what Lotse acts on and
 /// reports: `max.message.bytes` bounds the stream's batches
-/// ([`batch_limit`]); `min.insync.replicas` is stored until its own task.
-const REAL: [&str; 2] = [MAX_MESSAGE_BYTES, "min.insync.replicas"];
+/// ([`batch_limit`]); `min.insync.replicas` keeps new data out while fewer
+/// voters are in sync ([`min_insync`]).
+const REAL: [&str; 2] = [MAX_MESSAGE_BYTES, MIN_INSYNC_REPLICAS];
+
+/// How many voters, the leader included, must be in sync for a stream's
+/// leader to take new data (ADR 0150).
+pub(crate) const MIN_INSYNC_REPLICAS: &str = "min.insync.replicas";
+
+/// `min.insync.replicas` of resource `resource_id` as `state` has it: the
+/// stream's own value, else 1, which a leader always meets. A leader
+/// compares it with [`crate::replica::Replica::in_sync`] for every batch
+/// new to it.
+pub(crate) fn min_insync(state: Option<&MetadataState>, resource_id: u64) -> usize {
+    let own = state.and_then(|s| s.kafka_configs.get(&resource_id)?.get(MIN_INSYNC_REPLICAS)?.parse::<usize>().ok());
+    own.unwrap_or(1)
+}
+
+/// A runtime stream's replication factor: the one set at runtime
+/// (ADR 0115), else as many voters as its first partition has.
+pub(crate) fn replication_of(state: &MetadataState, resource_id: u64) -> usize {
+    match state.replication.get(&resource_id) {
+        Some(n) => *n as usize,
+        None => state.streams.get(&resource_id).and_then(|s| s.partitions.first()).map_or(0, |(_, v)| v.len()),
+    }
+}
+
+/// Why `min.insync.replicas` of `value` (already [`check`]ed) cannot be set
+/// on a stream of `replication` replicas: more voters than it has could
+/// never be in sync. Checked where the value is set; a replication factor
+/// lowered below it later is not refused, and the stream then refuses new
+/// data with `NOT_ENOUGH_REPLICAS`, as Kafka's broker does.
+pub(crate) fn check_min_insync(value: &str, replication: usize) -> Result<(), String> {
+    match value.parse::<usize>() {
+        Ok(n) if n > replication => Err(format!(
+            "Invalid value {value} for configuration {MIN_INSYNC_REPLICAS}: it must be at most the replication \
+             factor, {replication}"
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// A stream's batch limit as Kafka counts it: Kafka's header included.
 pub(crate) const MAX_MESSAGE_BYTES: &str = "max.message.bytes";

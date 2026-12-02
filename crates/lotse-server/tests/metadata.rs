@@ -726,10 +726,15 @@ async fn run(rt: SimRuntime) {
             // Nor does anything set a replication factor (ADR 0115): the
             // first partition's voter count, by default; nor a segment age
             // (ADR 0146): the node's; nor a batch limit (ADR 0150): the
-            // cluster's, Kafka's default max.message.bytes.
-            let [ms, bytes, policy, tombstones, replication, segment, max_message] = &configs[..] else {
+            // cluster's, Kafka's default max.message.bytes; nor min.insync.replicas (ADR 0150): 1.
+            let [ms, bytes, policy, tombstones, replication, segment, max_message, min_insync] = &configs[..] else {
                 panic!("{name} has settings {configs:?}")
             };
+            assert_eq!(
+                (min_insync.key.as_str(), min_insync.value.as_str(), min_insync.source),
+                ("min.insync.replicas", "1", lotse_proto::config_source::DEFAULT),
+                "{name}"
+            );
             assert_eq!(
                 (max_message.key.as_str(), max_message.value.as_str(), max_message.source),
                 ("max.message.bytes", "1048588", lotse_proto::config_source::DEFAULT),

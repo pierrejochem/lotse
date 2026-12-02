@@ -1539,3 +1539,64 @@ fn a_retry_of_a_batch_taken_is_a_duplicate_under_a_lower_limit() {
         assert_eq!((again.first, again.last), (first.first, first.last));
     });
 }
+
+#[test]
+fn in_sync_counts_voters_heard_within_an_election_timeout() {
+    Sim::new(43).run(|rt| async move {
+        // Three voters and a learner (node 4), which never counts.
+        let mut rs = Vec::new();
+        for id in 1..=4u64 {
+            let cfg = Config::new(id, if id == 4 { Vec::new() } else { vec![1, 2, 3] });
+            let host = rt.node(&format!("n{id}"));
+            let options = ReplicaOptions::default();
+            rs.push(Replica::open_with(host, "g", cfg, Recorder::default(), SMALL, options).await.unwrap());
+        }
+        let all = [true; 4];
+        rounds(&mut rs, &all, 80).await;
+        let l = (0..3).find(|&i| rs[i].raft_ref().role() == lotse_raft::Role::Leader).expect("a voter leads");
+        rs[l].raft().propose_membership([1, 2, 3].into(), [4].into()).unwrap();
+        rounds(&mut rs, &all, 20).await;
+        assert!(rs[l].raft_ref().responsive().unwrap().contains(&4), "the learner answers");
+        assert_eq!(rs[l].in_sync(), 3, "every voter, the leader included, the learner not");
+        let voters: BTreeSet<NodeId> = [1, 2, 3].into();
+        assert_eq!(rs[l].in_sync_voters(), Some(voters.clone()));
+        for (i, r) in rs.iter().enumerate().filter(|(i, _)| *i != l) {
+            assert_eq!((r.in_sync(), r.in_sync_voters()), (0, None), "node {} is no leader", i + 1);
+        }
+        // A follower goes away: it counts until an election timeout (ten
+        // ticks) has passed since its last answer, then no more.
+        let f = (0..3).find(|&i| i != l).unwrap();
+        let mut up = all;
+        up[f] = false;
+        rounds(&mut rs, &up, 5).await;
+        assert_eq!(rs[l].in_sync(), 3, "not yet an election timeout");
+        rounds(&mut rs, &up, 10).await;
+        assert_eq!(rs[l].raft_ref().role(), lotse_raft::Role::Leader, "two of three still lead");
+        assert_eq!(rs[l].in_sync(), 2);
+        assert!(!rs[l].in_sync_voters().unwrap().contains(&(f as u64 + 1)));
+        // Back, it counts again once it answers.
+        rounds(&mut rs, &all, 5).await;
+        assert_eq!(rs[l].in_sync(), 3);
+        // The gate: fewer in sync than asked for refuses, as many passes.
+        assert!(enough_in_sync(3, 3).is_ok());
+        assert!(matches!(enough_in_sync(2, 3), Err(ProposeError::NotEnoughReplicas { in_sync: 2, min: 3 })));
+    });
+}
+
+#[test]
+fn a_retry_of_a_batch_taken_is_a_duplicate_without_enough_in_sync() {
+    Sim::new(44).run(|rt| async move {
+        let mut r = open(&rt).await;
+        elect(&mut r).await;
+        let b = idempotent(0, "a");
+        let first = commit(&mut r, b.clone()).await;
+        // One voter, and a stream that asks for two: new data is refused,
+        // the retry of what was taken is still the batch taken.
+        let need = |_: &Batch| enough_in_sync(1, 2);
+        let again = r.propose_admitted(b, need).unwrap();
+        assert!(again.duplicate, "{again:?}");
+        assert_eq!((again.first, again.last), (first.first, first.last));
+        let refused = r.propose_admitted(idempotent(1, "b"), need);
+        assert!(matches!(refused, Err(ProposeError::NotEnoughReplicas { in_sync: 1, min: 2 })), "{refused:?}");
+    });
+}

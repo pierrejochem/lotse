@@ -734,8 +734,9 @@ public final class LotseClient implements AutoCloseable {
             // Not written either: the partition takes a new producer once it has forgotten an idle one (ADR 0110).
             throw Attempt.retry(p.errorMsg() != null ? p.errorMsg() : code.toString());
         }
-        if (code.equals(ErrorCode.STORAGE_FULL)) {
-            // Not written: the partition takes new data once its voters have room again (ADR 0122).
+        if (code.equals(ErrorCode.STORAGE_FULL) || code.equals(ErrorCode.NOT_ENOUGH_REPLICAS)) {
+            // Not written: the partition takes new data once its voters have room again (ADR 0122), and once
+            // enough of them are in sync for its stream's min.insync.replicas (ADR 0150).
             throw Attempt.refused(code, p.errorMsg() != null ? p.errorMsg() : code.toString());
         }
         if (code.equals(ErrorCode.REQUEST_TIMED_OUT)) {

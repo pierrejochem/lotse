@@ -624,6 +624,9 @@ pub(crate) struct MetadataCtx {
     /// The leader and its term of each partition (by resource id and
     /// index) whose group this node does not host, as reported (ADR 0151).
     elsewhere: BTreeMap<(u64, u32), (NodeId, u64)>,
+    /// The in-sync voters of each partition this node leads (ADR 0150):
+    /// [`crate::replica::Replica::in_sync_voters`].
+    in_sync: BTreeMap<(u64, u32), BTreeSet<NodeId>>,
 }
 
 /// `Metadata`: the listener tenant's streams the principal may see, the
@@ -673,6 +676,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
         }
     }
     let elsewhere = elsewhere(&at, asked.as_ref().map(|_| names.as_slice()));
+    let in_sync = in_sync(&at, asked.as_ref().map(|_| names.as_slice()));
     let native = match &asked {
         None => Request::Metadata(lotse_proto::MetadataRequest { names: Vec::new() }),
         Some(_) if names.is_empty() => brokers_only(),
@@ -682,6 +686,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
         controller: at.controller(),
         cluster_id: at.cluster_id(),
         elsewhere,
+        in_sync,
         header: at.header,
         listener: at.listener,
         asked,
@@ -709,6 +714,28 @@ fn elsewhere<R: lotse_rt::Runtime, S: StateMachine>(
             }
             if let (Ok(i), Some(leader)) = (u32::try_from(i), at.leaders.leader(*g, at.view.now)) {
                 out.insert((s.resource_id, i), leader);
+            }
+        }
+    }
+    out
+}
+
+/// The voters in sync of the partitions of the listener tenant's streams
+/// this node leads (ADR 0150): itself and those that answered it within an
+/// election timeout. Only the streams `names` lists, when the client asked
+/// for some. A node that does not lead a partition has no such view.
+fn in_sync<R: lotse_rt::Runtime, S: StateMachine>(
+    at: &Translating<'_, R, S>,
+    names: Option<&[String]>,
+) -> BTreeMap<(u64, u32), BTreeSet<NodeId>> {
+    let tenant = at.listener.tenant.as_str();
+    let mut out = BTreeMap::new();
+    let mine = |id: &u64| at.view.access.resources.get(id).is_some_and(|(_, t)| t == tenant);
+    let asked = |name: &String| names.is_none_or(|n| n.contains(name));
+    for s in at.view.streams.iter().filter(|s| asked(&s.name) && mine(&s.resource_id)) {
+        for (i, g) in s.partitions.iter().enumerate() {
+            if let (Ok(i), Some(voters)) = (u32::try_from(i), at.groups.get(g).and_then(|r| r.in_sync_voters())) {
+                out.insert((s.resource_id, i), voters);
             }
         }
     }
@@ -828,7 +855,12 @@ impl MetadataCtx {
             res.error == ErrorCode::NONE && res.kind == kind::STREAM && res.tenant == tenant && kafka_name_ok(&res.name)
         };
         out.topics = match self.asked {
-            None => r.resources.iter().filter(|res| topic(res)).map(|res| describe(res, &self.elsewhere)).collect(),
+            None => r
+                .resources
+                .iter()
+                .filter(|res| topic(res))
+                .map(|res| describe(res, &self.elsewhere, &self.in_sync))
+                .collect(),
             Some(asked) => asked
                 .iter()
                 .map(|a| {
@@ -837,7 +869,7 @@ impl MetadataCtx {
                     }
                     let found = r.resources.iter().find(|res| Some(&res.name) == a.name.as_ref());
                     match found {
-                        Some(res) if topic(res) => describe(res, &self.elsewhere),
+                        Some(res) if topic(res) => describe(res, &self.elsewhere, &self.in_sync),
                         // This node's state may be behind (ADR 0145): ask again.
                         Some(res) if res.error == ErrorCode::NOT_LEADER => failed(a, code::LEADER_NOT_AVAILABLE),
                         _ if a.by_id.is_some() => failed(a, code::UNKNOWN_TOPIC_ID),
@@ -851,12 +883,16 @@ impl MetadataCtx {
 }
 
 /// A stream as Kafka's topic: each partition's leader and its term as the
-/// leader epoch, its voters as replicas and, until the leader measures it,
-/// as the in-sync replicas. A partition whose group this node does not host
-/// gets the leader `elsewhere` names, if any (ADR 0151).
+/// leader epoch, its voters as replicas, and as the in-sync replicas the
+/// voters `in_sync` names for a partition this node leads (ADR 0150), else
+/// every voter: a node that does not lead has no view of who is in sync,
+/// and the leader's own answer is the one a client acts on. A partition
+/// whose group this node does not host gets the leader `elsewhere` names,
+/// if any (ADR 0151).
 fn describe(
     res: &lotse_proto::ResourceMetadata,
     elsewhere: &BTreeMap<(u64, u32), (NodeId, u64)>,
+    in_sync: &BTreeMap<(u64, u32), BTreeSet<NodeId>>,
 ) -> MetadataResponseTopic {
     let partitions = res
         .partitions
@@ -876,8 +912,13 @@ fn describe(
                 partition_index: i32::try_from(p.partition).unwrap_or(i32::MAX),
                 leader_id,
                 leader_epoch,
-                replica_nodes: voters.clone(),
-                isr_nodes: voters,
+                isr_nodes: match in_sync.get(&(res.resource_id, p.partition)) {
+                    Some(heard) => {
+                        p.voters.iter().filter(|v| heard.contains(&u64::from(**v))).map(|v| node_id(*v)).collect()
+                    }
+                    None => voters.clone(),
+                },
+                replica_nodes: voters,
                 offline_replicas: Vec::new(),
                 ..Default::default()
             }
