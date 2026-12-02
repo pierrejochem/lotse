@@ -244,6 +244,8 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     principal: &'a Principal,
     view: &'a ClusterView<'a>,
     groups: &'a BTreeMap<GroupId, Replica<R, S>>,
+    /// The names this node is creating in the listener's tenant.
+    creating: BTreeSet<String>,
 }
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
@@ -271,7 +273,8 @@ impl Clients {
         let Dialect::Kafka(call) = dialect else { unreachable!("only Kafka requests come here") };
         let KafkaCall { header, request, listener } = *call;
         let id = header.correlation_id as u32;
-        let at = Translating { header, listener, principal: &principal, view, groups: &*groups };
+        let creating = self.creating_in(&listener.tenant);
+        let at = Translating { header, listener, principal: &principal, view, groups: &*groups, creating };
         let plan = match request {
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
@@ -402,6 +405,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
                             .iter()
                             .find(|s| {
                                 topic_id(s.resource_id) == t.topic_id
+                                    && kafka_name_ok(&s.name)
                                     && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
                             })
                             .map(|s| s.name.clone());
@@ -492,6 +496,12 @@ fn auto_create<R: lotse_rt::Runtime, S: StateMachine>(
             Err(_) => code::TOPIC_AUTHORIZATION_FAILED,
         };
         decided.insert(name.to_string(), code);
+        // A create this node proposed and has not answered yet is not
+        // proposed again: a client asks every retry backoff, and each would
+        // be a change record in the audit log, though only the first applies.
+        if code == code::LEADER_NOT_AVAILABLE && at.creating.contains(name) {
+            continue;
+        }
         side.push(create);
     }
     decided
@@ -517,9 +527,12 @@ impl MetadataCtx {
         // A name in an answer of version 12 on may be null, as Kafka writes
         // it for a topic asked for by an id it does not know.
         let unnamed = || if version >= 12 { None } else { Some(String::new()) };
+        // A topic asked for by id and not described gets no name: the name
+        // resolved from the id may belong to a stream the principal may not
+        // see (ADR 0039).
         let failed = |a: &Asked, error_code: i16| MetadataResponseTopic {
             error_code,
-            name: a.name.clone().or_else(unnamed),
+            name: if a.by_id.is_some() { unnamed() } else { a.name.clone() },
             topic_id: a.by_id.unwrap_or([0; 16]),
             ..Default::default()
         };

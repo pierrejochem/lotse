@@ -47,6 +47,7 @@ const AUDIT: u64 = 3;
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+const UNKNOWN_TOPIC_ID: i16 = 100;
 const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
 const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
 const UNSUPPORTED_VERSION: i16 = 35;
@@ -788,6 +789,160 @@ fn a_kafka_request_refused_by_roles_is_in_the_audit_log() {
                 rt.sleep(TICK * 10).await;
             }
             assert!(denied(&log), "the refused creation is recorded with who asked, from where: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// Kafka's topic id for a stream, written out from its rule: the first 16 bytes of SHA-256 of
+/// `b"lotse kafka topic id"` and the resource id little-endian, as a UUID of version 8 and the RFC 4122 variant.
+fn topic_id_of(resource_id: u64) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new().chain_update(b"lotse kafka topic id").chain_update(resource_id.to_le_bytes()).finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    id
+}
+
+/// Kafka's `Metadata` for topics by id.
+async fn metadata_by_id(conn: &SimConn, correlation_id: i32, version: i16, ids: &[[u8; 16]]) -> MetadataResponse {
+    let req = MetadataRequest {
+        topics: Some(
+            ids.iter().map(|id| MetadataRequestTopic { topic_id: *id, name: None, ..Default::default() }).collect(),
+        ),
+        allow_auto_topic_creation: false,
+        ..Default::default()
+    };
+    send(conn, 3, version, correlation_id, 9, &req).await;
+    answer(conn, correlation_id, version, true).await
+}
+
+/// Waits until the cluster takes version 0.4, from which the audit log records (ADR 0149).
+async fn audit_on(rt: &SimRuntime, root: &Client<SimRuntime>) {
+    for _ in 0..600 {
+        let v = root.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+        if v.is_some_and(|v| v >= lotse_proto::cluster_version::of(0, 4)) {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the cluster takes version 0.4");
+}
+
+/// The whole audit log.
+async fn audit_log(root: &Client<SimRuntime>) -> Vec<lotse_proto::AuditRecord> {
+    let mut log = Vec::new();
+    let mut at = None;
+    loop {
+        let req = lotse_proto::DescribeAuditRequest {
+            from: at,
+            limit: 0,
+            tenant: None,
+            principal: None,
+            kind: None,
+            since_ms: None,
+            until_ms: None,
+        };
+        let page = root.describe_audit(req).await.expect("the audit log reads");
+        if page.records.is_empty() {
+            return log;
+        }
+        log.extend(page.records);
+        at = Some(page.next);
+    }
+}
+
+#[test]
+fn a_topic_asked_for_by_id_gives_no_name_it_should_not() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            let public = root.create_stream("public-a", 1, 1).await.unwrap();
+            let secret = root.create_stream("secret", 1, 1).await.unwrap();
+            let unspellable = root.create_stream("orders/eu", 1, 1).await.unwrap();
+            let bob_public =
+                RoleBindingData { prefix: "public-".into(), ..user_binding("bob", role::VIEWER, "payments") };
+            root.alter_role_bindings(vec![bob_public], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let bob = kafka_as(&rt, "c1", "n1:9092", "bob", "bob-pw").await;
+            let ids = [topic_id_of(public), topic_id_of(secret), topic_id_of(unspellable)];
+            let m = metadata_by_id(&bob, 4, 12, &ids).await;
+            assert_eq!(m.topics.len(), 3);
+            assert_eq!(m.topics[0].error_code, 0, "a stream bob may see, by its id");
+            assert_eq!(m.topics[0].name.as_deref(), Some("public-a"));
+            for t in &m.topics[1..] {
+                assert_eq!(t.error_code, UNKNOWN_TOPIC_ID, "{t:?}");
+                assert_eq!(t.name, None, "no name: neither a hidden stream's nor one Kafka rejects");
+            }
+            // Below version 12 a name cannot be null: it is empty.
+            let m = metadata_by_id(&bob, 5, 11, &ids[1..]).await;
+            for t in &m.topics {
+                assert_eq!(t.error_code, UNKNOWN_TOPIC_ID, "{t:?}");
+                assert_eq!(t.name.as_deref(), Some(""));
+            }
+            // Alice may see the secret stream; the one Kafka cannot spell stays unknown to her too.
+            let alice = kafka_as(&rt, "c2", "n1:9092", "alice", "alice-pw").await;
+            let m = metadata_by_id(&alice, 4, 12, &ids[1..]).await;
+            assert_eq!(m.topics[0].name.as_deref(), Some("secret"));
+            assert_eq!(m.topics[1].error_code, UNKNOWN_TOPIC_ID);
+            assert_eq!(m.topics[1].name, None);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn asking_again_for_a_topic_being_created_does_not_create_it_again() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            audit_on(&rt, &root).await;
+            root.create_tenant("payments").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            // Requests back to back, as a client retrying; the first ones come before the create applies.
+            let ask = MetadataRequest {
+                topics: Some(vec![MetadataRequestTopic { name: Some("fresh".into()), ..Default::default() }]),
+                allow_auto_topic_creation: true,
+                ..Default::default()
+            };
+            for id in 4..24 {
+                send(&conn, 3, 12, id, 9, &ask).await;
+            }
+            let mut waiting = 0;
+            for id in 4..24 {
+                let m: MetadataResponse = answer(&conn, id, 12, true).await;
+                let code = topic(&m, "fresh").error_code;
+                assert!(code == LEADER_NOT_AVAILABLE || code == 0, "{code}");
+                waiting += usize::from(code == LEADER_NOT_AVAILABLE);
+            }
+            // The first is answered before the create applies; how many more are depends on timing, which
+            // the unit test `a_topic_being_created_is_not_proposed_again` pins.
+            assert!(waiting >= 1, "{waiting}");
+            let created = |log: &[lotse_proto::AuditRecord]| {
+                log.iter()
+                    .filter(|r| r.kind == "change" && r.action == "create_stream" && r.resource == "fresh")
+                    .count()
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if created(&log) > 0 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            // Whatever else would come has come by now.
+            rt.sleep(TICK * 100).await;
+            let log = if created(&log) > 0 { audit_log(&root).await } else { log };
+            assert_eq!(created(&log), 1, "one create, recorded once: {log:?}");
             stop(node).await;
         })
     });

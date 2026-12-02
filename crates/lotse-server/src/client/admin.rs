@@ -163,6 +163,21 @@ pub(super) struct AdminWrite {
     then: AdminThen,
 }
 
+impl Clients {
+    /// The names this node has proposed to create in `tenant` and not yet
+    /// answered: a Kafka client asking again for a topic it is creating
+    /// does not propose it again.
+    pub(super) fn creating_in(&self, tenant: &str) -> std::collections::BTreeSet<String> {
+        self.admin_writes
+            .iter()
+            .filter_map(|w| match &w.then {
+                AdminThen::Created { name, tenant: t, .. } if t == tenant => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 fn created(error: ErrorCode, resource_id: u64, why: Option<&str>, leader_hint: Option<LeaderHint>) -> Response {
     Response::Create(CreateResponse { error, resource_id, error_msg: why.map(str::to_string), leader_hint })
 }

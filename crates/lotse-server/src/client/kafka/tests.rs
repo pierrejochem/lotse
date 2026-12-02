@@ -112,3 +112,91 @@ fn a_native_answer_becomes_kafka_s_through_what_was_expected() {
     outbox.kafka_fulfil(4, Some(Bytes::from_static(b"four")));
     assert_eq!(outbox.queue.lock().unwrap().len(), 1, "3 no longer holds 4 back");
 }
+
+#[derive(Debug, Default)]
+struct Nothing;
+
+impl StateMachine for Nothing {
+    fn apply(&mut self, _: &lotse_record::Batch) {}
+    fn snapshot(&self) -> Bytes {
+        Bytes::new()
+    }
+    fn restore(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A client retrying `Metadata` while the topic it made the node create is not applied yet: the create is
+/// proposed once. Both requests are handled in one round, before anything applies, a history a simulation
+/// meets only by chance.
+#[test]
+fn a_topic_being_created_is_not_proposed_again() {
+    use lotse_kafka::messages::metadata_request::MetadataRequestTopic;
+    use lotse_kafka::wire::Decode;
+    use lotse_rt::Clock;
+
+    lotse_sim::Sim::new(3).run(|rt| async move {
+        const G: GroupId = 1;
+        let cfg = lotse_raft::Config::new(1, vec![1]);
+        let r = Replica::open(rt.clone(), "m", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+        let mut groups: BTreeMap<GroupId, Replica<lotse_sim::SimRuntime, Nothing>> = BTreeMap::from([(G, r)]);
+        for _ in 0..40 {
+            let replica = groups.get_mut(&G).unwrap();
+            replica.raft().tick();
+            replica.process().await.unwrap();
+        }
+        let access =
+            crate::access::Access::build(&crate::AuthConfig::none(), &[], &crate::metadata::MetadataState::default());
+        let (addrs, voters, zones) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (lagging, current) = (BTreeSet::new(), BTreeMap::new());
+        let deleted = crate::metadata::Deleted::NONE;
+        let view = ClusterView {
+            streams: &[],
+            queues: &[],
+            exchanges: &[],
+            deleted: &deleted,
+            group_session: std::time::Duration::from_secs(1),
+            group_heartbeat: std::time::Duration::from_millis(100),
+            admin: super::super::AdminView {
+                metadata: Some(G),
+                nodes: &[1],
+                configured_groups: 1,
+                voters: &voters,
+                ..super::super::AdminView::default()
+            },
+            client_addrs: &addrs,
+            zones: &zones,
+            coordinator: None,
+            node: super::super::NodeView::default(),
+            now: rt.now(),
+            unix_ms: 0,
+            access: &access,
+            lagging: &lagging,
+            current_voters: &current,
+            metadata_behind: false,
+        };
+        let listener = Arc::new(KafkaListener { tenant: crate::DEFAULT_TENANT.into(), ..(*listener()).clone() });
+        let outbox = Arc::new(Outbox::kafka(listener.clone()));
+        let mut clients = Clients::default();
+        for correlation_id in [4, 5] {
+            let header = RequestHeader { api_key: 3, api_version: 12, correlation_id, client_id: None };
+            let request = KafkaRequest::Metadata(MetadataRequest {
+                topics: Some(vec![MetadataRequestTopic { name: Some("fresh".into()), ..Default::default() }]),
+                allow_auto_topic_creation: true,
+                ..Default::default()
+            });
+            assert!(outbox.kafka_reserve(correlation_id as u32));
+            let call = KafkaCall { header, request, listener: listener.clone() };
+            let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
+            clients.handle(req, &view, &mut groups).await.unwrap();
+        }
+        assert_eq!(clients.admin_writes.len(), 1, "one CreateStream proposed, not one per request");
+        let frames: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+        assert_eq!(frames.len(), 2);
+        for mut frame in frames {
+            let _ = frame.split_to(5);
+            let m = MetadataResponse::decode(&mut frame, 12).unwrap();
+            assert_eq!(m.topics[0].error_code, code::LEADER_NOT_AVAILABLE, "both are told to ask again");
+        }
+    });
+}
