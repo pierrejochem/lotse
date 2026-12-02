@@ -73,17 +73,36 @@ fn kafka_answers_go_out_in_the_order_of_their_requests() {
     assert!(outbox.kafka_reserve(7));
     assert!(outbox.kafka_reserve(8));
     assert!(!outbox.kafka_reserve(8), "a correlation id already waiting for its answer");
-    outbox.kafka_fulfil(8, Some(Bytes::from_static(b"eight")));
+    outbox.kafka_fulfil(8, Reply::Frame(Bytes::from_static(b"eight")));
     assert!(outbox.queue.lock().unwrap().is_empty(), "8 waits for 7, as a Kafka client reads answers in order");
     // A request that gets no answer (a produce with acks=0) lets the next one go.
     assert!(outbox.kafka_reserve(9));
-    outbox.kafka_fulfil(7, None);
+    outbox.kafka_fulfil(7, Reply::Silent);
     let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
     assert_eq!(out, vec![Bytes::from_static(b"eight")]);
-    outbox.kafka_fulfil(9, Some(Bytes::from_static(b"nine")));
+    outbox.kafka_fulfil(9, Reply::Frame(Bytes::from_static(b"nine")));
     let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
     assert_eq!(out, vec![Bytes::from_static(b"nine")]);
     assert!(outbox.kafka_reserve(8), "an answered id may come again");
+}
+
+#[test]
+fn a_close_goes_out_after_the_answers_before_it() {
+    let outbox = Outbox::kafka(listener());
+    for id in [1, 2, 3] {
+        assert!(outbox.kafka_reserve(id));
+    }
+    // A refused produce with acks=0: Kafka closes the connection instead of answering.
+    outbox.kafka_fulfil(2, Reply::Close);
+    assert!(outbox.queue.lock().unwrap().is_empty());
+    assert!(!outbox.ending.is_set(), "1 is still owed its answer");
+    outbox.kafka_fulfil(1, Reply::Frame(Bytes::from_static(b"one")));
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out, vec![Bytes::from_static(b"one")], "the answer before the close goes out");
+    assert!(outbox.ending.is_set(), "then the connection ends");
+    outbox.kafka_fulfil(3, Reply::Frame(Bytes::from_static(b"three")));
+    assert!(outbox.queue.lock().unwrap().is_empty(), "nothing after the close");
+    assert!(!outbox.kafka_reserve(4), "and nothing more is taken");
 }
 
 #[test]
@@ -109,7 +128,7 @@ fn a_native_answer_becomes_kafka_s_through_what_was_expected() {
     outbox.push_applied(3, &Response::Metadata(lotse_proto::MetadataResponse::default()), &[]);
     assert!(outbox.queue.lock().unwrap().is_empty());
     assert!(outbox.kafka_reserve(4));
-    outbox.kafka_fulfil(4, Some(Bytes::from_static(b"four")));
+    outbox.kafka_fulfil(4, Reply::Frame(Bytes::from_static(b"four")));
     assert_eq!(outbox.queue.lock().unwrap().len(), 1, "3 no longer holds 4 back");
 }
 

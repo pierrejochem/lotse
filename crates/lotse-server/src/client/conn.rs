@@ -91,7 +91,8 @@ impl<R: Runtime> Connection<R> {
             // A revoked session ends the connection, also while it waits
             // (ADR 0070); the client then authenticates afresh.
             let changed = self.session.revocations_changed();
-            if self.ended() {
+            // A Kafka close (a refused produce with acks=0) ends reading.
+            if self.ended() || self.outbox.ending.is_set() {
                 return None;
             }
             // Held data requests whose pause ended are served first, in
@@ -117,12 +118,12 @@ impl<R: Runtime> Connection<R> {
                 }
             };
             if self.held.full() {
-                if race(ends, &[&self.stop, &changed]).await.is_none() && self.stop.is_set() {
+                if race(ends, &[&self.stop, &changed, &self.outbox.ending]).await.is_none() && self.stop.is_set() {
                     return None;
                 }
                 continue;
             }
-            let frame = match race(before(self.conn.recv(), ends), &[&self.stop, &changed]).await {
+            let frame = match race(before(self.conn.recv(), ends), &[&self.stop, &changed, &self.outbox.ending]).await {
                 Some(Some(Ok(Some(frame)))) => frame,
                 // The token expired, or it is time to compare its expiry
                 // with the wall clock: the checks above end the connection

@@ -120,6 +120,9 @@ pub(crate) struct Outbox {
     ready: Signal,
     /// The connection is gone (its subscriptions end).
     closed: AtomicBool,
+    /// The connection is to end once what is queued is written: a Kafka
+    /// close ([`kafka::Reply::Close`]).
+    ending: Signal,
     /// The client's address, for metrics.
     peer: String,
     /// When this connection's pauses for its byte rates end (ADR 0148).
@@ -341,9 +344,11 @@ async fn write_to<C: Conn>(conn: Arc<C>, outbox: Arc<Outbox>, net: Arc<NetStats>
             }
             // Once the reader is done, what is queued still goes out (the
             // answer to a failed login, say), then the writer ends.
-            None if closed.is_set() || stop.is_set() => return,
+            // A Kafka close ends the connection once what came before it
+            // is written.
+            None if closed.is_set() || stop.is_set() || outbox.ending.is_set() => return,
             None => {
-                race(outbox.ready.wait(), &[&stop, &closed]).await;
+                race(outbox.ready.wait(), &[&stop, &closed, &outbox.ending]).await;
                 outbox.ready.take();
             }
         }

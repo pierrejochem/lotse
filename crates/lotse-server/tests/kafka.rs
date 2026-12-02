@@ -1589,10 +1589,13 @@ fn acks_0_gets_no_answer_and_the_next_request_does() {
             let records = native_records(&root, "orders", 0).await;
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].value.as_deref(), Some(&b"fire and forget"[..]));
-            // A produce that is refused gets no answer either.
-            send(&conn, 0, 9, 9, 9, &produce_to("missing", 0, Some(one(b"x")), 0, 5000)).await;
-            let m = metadata(&conn, 10, 12, Some(&["orders"]), false).await;
-            assert_eq!(topic(&m, "orders").error_code, 0);
+            // A refused one closes the connection, as Kafka's broker does, so the client asks for metadata
+            // at once: the answers before it still arrive, nothing after it.
+            send(&conn, 3, 12, 9, 9, &metadata_request()).await;
+            send(&conn, 0, 9, 10, 9, &produce_to("missing", 0, Some(one(b"x")), 0, 5000)).await;
+            send(&conn, 3, 12, 11, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 9, 12, true).await;
+            assert!(closed(&rt, &conn).await, "a refused acks=0 produce closes the connection");
             stop(node).await;
         })
     });

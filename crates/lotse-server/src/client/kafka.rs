@@ -138,15 +138,29 @@ fn node_id(n: impl Into<u64>) -> i32 {
     i32::try_from(n.into()).unwrap_or(-1)
 }
 
+/// What a Kafka request gets back.
+pub(crate) enum Reply {
+    /// An answer frame.
+    Frame(Bytes),
+    /// Nothing: a produce with `acks=0`.
+    Silent,
+    /// Nothing, and the connection ends once the answers before it are
+    /// written: a refused produce with `acks=0`, which Kafka's broker
+    /// answers by closing, so the client asks for metadata at once.
+    Close,
+}
+
 /// What a Kafka connection's outbox keeps ([`Outbox::kafka`]).
 pub(super) struct KafkaOut {
     /// The listener the connection came through.
     listener: Arc<KafkaListener>,
-    /// The requests in the order they came, by correlation id, each with its
-    /// answer once known: `Some(None)` for a request that gets none.
-    order: VecDeque<(u32, Option<Option<Bytes>>)>,
+    /// The requests in the order they came, by correlation id, each with
+    /// what it gets back once known.
+    order: VecDeque<(u32, Option<Reply>)>,
     /// How the native answer to each correlation id becomes Kafka's.
     expected: BTreeMap<u32, KafkaCtx>,
+    /// A close was released: nothing more is written or taken.
+    closing: bool,
 }
 
 impl Outbox {
@@ -154,7 +168,7 @@ impl Outbox {
     /// frames, each in the order of its request, and turns native answers
     /// into Kafka's as [`Outbox::expect`] says.
     pub(crate) fn kafka(listener: Arc<KafkaListener>) -> Outbox {
-        let out = KafkaOut { listener, order: VecDeque::new(), expected: BTreeMap::new() };
+        let out = KafkaOut { listener, order: VecDeque::new(), expected: BTreeMap::new(), closing: false };
         Outbox { kafka: Some(Mutex::new(out)), ..Outbox::default() }
     }
 
@@ -163,20 +177,23 @@ impl Outbox {
     pub(crate) fn kafka_reserve(&self, correlation_id: u32) -> bool {
         let Some(k) = &self.kafka else { return false };
         let mut k = k.lock().expect("kafka outbox lock");
-        if k.order.iter().any(|(id, answer)| *id == correlation_id && answer.is_none()) {
+        if k.closing || k.order.iter().any(|(id, answer)| *id == correlation_id && answer.is_none()) {
             return false;
         }
         k.order.push_back((correlation_id, None));
         true
     }
 
-    /// Gives the request `correlation_id` its answer, `None` for none, and
-    /// writes every answer no earlier request holds back any more.
-    pub(crate) fn kafka_fulfil(&self, correlation_id: u32, frame: Option<Bytes>) {
+    /// Gives the request `correlation_id` what it gets back, and writes
+    /// every answer no earlier request holds back any more.
+    pub(crate) fn kafka_fulfil(&self, correlation_id: u32, reply: Reply) {
         let Some(k) = &self.kafka else { return };
         let mut k = k.lock().expect("kafka outbox lock");
+        if k.closing {
+            return;
+        }
         match k.order.iter_mut().find(|(id, answer)| *id == correlation_id && answer.is_none()) {
-            Some(slot) => slot.1 = Some(frame),
+            Some(slot) => slot.1 = Some(reply),
             None => {
                 tracing::warn!(correlation_id, tenant = %k.listener.tenant, "a Kafka answer for no waiting request");
                 return;
@@ -190,7 +207,10 @@ impl Outbox {
     pub(crate) fn kafka_reply(&self, correlation_id: u32, frame: Bytes) {
         let Some(k) = &self.kafka else { return };
         let mut k = k.lock().expect("kafka outbox lock");
-        k.order.push_back((correlation_id, Some(Some(frame))));
+        if k.closing {
+            return;
+        }
+        k.order.push_back((correlation_id, Some(Reply::Frame(frame))));
         self.release(&mut k);
     }
 
@@ -199,8 +219,18 @@ impl Outbox {
     /// order.
     fn release(&self, k: &mut KafkaOut) {
         while let Some((_, Some(_))) = k.order.front() {
-            if let Some((_, Some(Some(frame)))) = k.order.pop_front() {
-                self.push_frame(frame);
+            match k.order.pop_front() {
+                Some((_, Some(Reply::Frame(frame)))) => self.push_frame(frame),
+                // What came after it is never answered: Kafka's client
+                // takes the closed connection as the answer to all of it.
+                Some((_, Some(Reply::Close))) => {
+                    k.closing = true;
+                    k.order.clear();
+                    self.ending.set();
+                    self.ready.set();
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -217,16 +247,16 @@ impl Outbox {
     pub(super) fn kafka_answer(&self, correlation_id: u32, response: &Response) {
         let Some(k) = &self.kafka else { return };
         let ctx = k.lock().expect("kafka outbox lock").expected.remove(&correlation_id);
-        let frame = match ctx {
+        let reply = match ctx {
             Some(ctx) => ctx.answer(response),
             // Nothing Kafka can be told; the request is not left holding up
             // the ones after it.
             None => {
                 tracing::warn!(correlation_id, "a native answer on a Kafka connection that no request expected");
-                None
+                Reply::Silent
             }
         };
-        self.kafka_fulfil(correlation_id, frame);
+        self.kafka_fulfil(correlation_id, reply);
     }
 }
 
@@ -242,14 +272,14 @@ pub(crate) enum KafkaCtx {
 }
 
 impl KafkaCtx {
-    /// Kafka's answer frame for the native `response`; `None` sends nothing.
-    pub(crate) fn answer(self, response: &Response) -> Option<Bytes> {
+    /// What Kafka's client gets back for the native `response`.
+    pub(crate) fn answer(self, response: &Response) -> Reply {
         let (header, kafka) = match self {
             KafkaCtx::Produce(c) => return c.answer(response),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
         };
-        Some(frame::encode_response(&header, &kafka))
+        Reply::Frame(frame::encode_response(&header, &kafka))
     }
 }
 
@@ -270,7 +300,7 @@ pub(crate) struct Plan {
 enum Then {
     /// Boxed: Kafka's answers are built from requests larger than an answer.
     Native(Box<(Request, KafkaCtx)>),
-    Answer(Option<Bytes>),
+    Answer(Reply),
 }
 
 /// What a translation reads.
@@ -328,7 +358,7 @@ impl Clients {
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
-                Plan { side: Vec::new(), then: Then::Answer(None), denied: Vec::new() }
+                Plan { side: Vec::new(), then: Then::Answer(Reply::Silent), denied: Vec::new() }
             }
         };
         for request in &plan.denied {
@@ -347,8 +377,8 @@ impl Clients {
                 outbox.expect(id, ctx);
                 self.handle_one(native(outbox, id, request, &principal, mechanism), view, groups).await
             }
-            Then::Answer(frame) => {
-                outbox.kafka_fulfil(id, frame);
+            Then::Answer(reply) => {
+                outbox.kafka_fulfil(id, reply);
                 Ok(())
             }
         }
@@ -779,7 +809,7 @@ fn describe_cluster<R: lotse_rt::Runtime, S: StateMachine>(
             ..Default::default()
         };
         let frame = frame::encode_response(&at.header, &KafkaResponse::DescribeCluster(answer));
-        return Plan { side: Vec::new(), then: Then::Answer(Some(frame)), denied: Vec::new() };
+        return Plan { side: Vec::new(), then: Then::Answer(Reply::Frame(frame)), denied: Vec::new() };
     }
     let ctx = DescribeClusterCtx {
         controller: at.controller(),

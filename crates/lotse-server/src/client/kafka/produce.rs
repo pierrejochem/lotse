@@ -27,7 +27,7 @@ use lotse_raft::NodeId;
 use lotse_record::Batch;
 
 use super::{
-    KafkaCtx, Plan, Then, Translating, advertised, code, kafka_error, kafka_name_ok, node_id, refusal, topic_id,
+    KafkaCtx, Plan, Reply, Then, Translating, advertised, code, kafka_error, kafka_name_ok, node_id, refusal, topic_id,
 };
 use crate::kafka::KafkaListener;
 use crate::replica::StateMachine;
@@ -292,11 +292,12 @@ fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Byt
 }
 
 impl ProduceCtx {
-    /// Kafka's answer; none for `acks=0`.
-    pub(super) fn answer(self, response: &Response) -> Option<Bytes> {
-        if self.acks == 0 {
-            return None;
-        }
+    /// Kafka's answer. With `acks=0` none: nothing at all when every
+    /// partition was written, and the connection closed when any was
+    /// refused, as Kafka's broker does, so the client asks for metadata at
+    /// once instead of writing to the wrong node until its metadata ages.
+    pub(super) fn answer(self, response: &Response) -> Reply {
+        let acks = self.acks;
         let version = self.header.api_version;
         let (native, refused) = match response {
             Response::Produce(r) => (Some(r), None),
@@ -383,6 +384,10 @@ impl ProduceCtx {
                 .map(|(node_id, host, port, rack)| NodeEndpoint { node_id, host, port, rack, ..Default::default() })
                 .collect();
         }
-        Some(frame::encode_response(&self.header, &KafkaResponse::Produce(out)))
+        if acks == 0 {
+            let refused = out.responses.iter().flat_map(|t| &t.partition_responses).any(|p| p.error_code != code::NONE);
+            return if refused { Reply::Close } else { Reply::Silent };
+        }
+        Reply::Frame(frame::encode_response(&self.header, &KafkaResponse::Produce(out)))
     }
 }
