@@ -514,12 +514,9 @@ impl AuditState {
     }
 }
 
-/// Bytes one batch of audit records takes at most: below the batch limit,
-/// with room for a record's framing.
-const BATCH_BYTES: usize = lotse_record::MAX_BATCH_LEN - 4096;
-/// An event larger than this loses its `before` and `after`, and its other
-/// text is cut to [`FIELD_BYTES`], so that it fits a batch on its own.
-const RECORD_BYTES: usize = BATCH_BYTES / 2;
+/// Room left in a batch of audit records below the batch limit, for a
+/// record's framing.
+const BATCH_SLACK: usize = 4096;
 /// What a field of an event too large keeps at most.
 const FIELD_BYTES: usize = 1024;
 /// What an event too large says in place of its `before` and `after`.
@@ -540,11 +537,16 @@ fn cut(s: &mut String, max: usize) {
 /// the leader's own copy, moved on past what it proposed), each chained to
 /// the one before and stamped with its event's time, as many batches as
 /// they need; empty if all were in. The events come off the wire, so their
-/// size is not trusted: a round that does not fit one batch is split, and
-/// an event that would not fit one alone is cut down, saying so.
-pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Vec<Bytes> {
+/// size is not trusted: a round that does not fit one batch of at most
+/// `limit` bytes, the audit group's batch limit (ADR 0150), is split, and
+/// an event larger than half of that loses its `before` and `after` and
+/// has its other text cut to [`FIELD_BYTES`], saying so.
+pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>, limit: usize) -> Vec<Bytes> {
+    let batch_bytes = limit.saturating_sub(BATCH_SLACK);
+    let record_bytes = batch_bytes / 2;
     let new = || lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
-    let finish = |b: lotse_record::BatchBuilder| b.finish().expect("an audit batch is kept below the batch limit");
+    let finish =
+        |b: lotse_record::BatchBuilder| b.finish_within(limit).expect("an audit batch is kept below the batch limit");
     let mut out = Vec::new();
     let mut b = new();
     for e in events {
@@ -553,7 +555,7 @@ pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Vec<Bytes> {
         }
         let mut c = Chained { event: e, prev_hash: state.last_hash };
         let mut value = c.encode();
-        if value.len() > RECORD_BYTES {
+        if value.len() > record_bytes {
             let ev = &mut c.event;
             ev.before = OMITTED.into();
             ev.after = OMITTED.into();
@@ -565,7 +567,7 @@ pub(crate) fn chain(state: &mut AuditState, events: Vec<Event>) -> Vec<Bytes> {
             }
             value = c.encode();
         }
-        if !b.is_empty() && b.encoded_len() + value.len() + 32 > BATCH_BYTES {
+        if !b.is_empty() && b.encoded_len() + value.len() + 32 > batch_bytes {
             out.push(finish(std::mem::replace(&mut b, new())));
         }
         state.note(&c);

@@ -177,6 +177,14 @@ pub struct Cluster {
     /// most half the election timeout.
     #[serde(default)]
     pub heartbeat_ms: Option<u64>,
+    /// The longest batch the cluster takes, bytes, header included, and the
+    /// most a stream's `max.message.bytes` may allow plus 4 (default
+    /// 1,048,592: Kafka's default `max.message.bytes` plus the 4 bytes
+    /// Lotse's header is longer; 1,048,576 to 16,777,216; ADR 0150). It
+    /// applies once the cluster runs at cluster version 0.5; before, the
+    /// limit is 1 MiB.
+    #[serde(default)]
+    pub max_batch_bytes: Option<usize>,
 }
 
 impl Cluster {
@@ -550,6 +558,15 @@ impl ClusterFile {
                  followers would elect between two heartbeats"
             ));
         }
+        if let Some(n) = self.cluster.max_batch_bytes
+            && !lotse_server::version::MAX_BATCH_BYTES_RANGE.contains(&n)
+        {
+            return invalid(format!(
+                "cluster.max_batch_bytes is {n}: give {} to {} (1 MiB to 16 MiB)",
+                lotse_server::version::MAX_BATCH_BYTES_RANGE.start(),
+                lotse_server::version::MAX_BATCH_BYTES_RANGE.end()
+            ));
+        }
         if self.cluster.follower_max_lag_ms == Some(0) {
             return invalid("cluster.follower_max_lag_ms must be at least 1".into());
         }
@@ -730,6 +747,7 @@ impl ClusterFile {
                 .limits
                 .connections_per_ip_per_s
                 .unwrap_or(lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S),
+            max_batch_bytes: self.cluster.max_batch_bytes.unwrap_or(lotse_server::DEFAULT_MAX_BATCH_BYTES),
             kafka: self.kafka.as_ref().filter(|_| cfg!(feature = "kafka")).map(KafkaSection::config),
             audit: lotse_server::AuditConfig {
                 group: Some(AUDIT_GROUP),

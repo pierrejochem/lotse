@@ -335,7 +335,7 @@ fn the_audit_state_survives_a_restart_and_a_snapshot() {
                 meta_index: None,
                 node_seq: Some(seq),
             };
-            r.propose_internal(chain(&mut leader, vec![e]).pop().unwrap()).unwrap();
+            r.propose_internal(chain(&mut leader, vec![e], r.batch_limit()).pop().unwrap()).unwrap();
             r.process().await.unwrap();
             r.process().await.unwrap();
         }
@@ -1454,5 +1454,88 @@ fn a_term_below_every_term_held_ends_where_the_log_starts() {
         assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 2)));
         r.compact().await.unwrap();
         assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((2, 0)), "and below the snapshot too");
+    });
+}
+
+/// A one-record batch exactly `len` bytes long, header included.
+fn batch_of_len(len: usize) -> Bytes {
+    let mut value = len - lotse_record::HEADER_LEN - 16;
+    loop {
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        b.push(0, None, Some(&vec![b'x'; value]), &[]);
+        let bytes = b.finish_within(lotse_record::BATCH_LEN_CEILING).unwrap();
+        match bytes.len().cmp(&len) {
+            std::cmp::Ordering::Equal => return bytes,
+            std::cmp::Ordering::Less => value += len - bytes.len(),
+            std::cmp::Ordering::Greater => value -= bytes.len() - len,
+        }
+    }
+}
+
+#[test]
+fn an_entry_of_the_cluster_limit_replicates_and_snapshots() {
+    Sim::new(41).run(|rt| async move {
+        let limit = 4 << 20;
+        let retention = Retention::Stream { ms: None, bytes: Some(800), compact: None };
+        let mut rs = Vec::new();
+        for id in 1..=3u64 {
+            let options = ReplicaOptions { retention, ..ReplicaOptions::default() };
+            let cfg = Config::new(id, vec![1, 2, 3]);
+            rs.push(
+                Replica::open_with(rt.node(&format!("n{id}")), "g", cfg, Recorder::default(), SMALL, options)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Node 3 is away while the others write and trim.
+        let up = [true, true, false];
+        rounds(&mut rs, &up, 80).await;
+        let l = (0..2).find(|&i| rs[i].raft_ref().role() == lotse_raft::Role::Leader).expect("1 or 2 leads");
+        // Until told otherwise a replica keeps to 1 MiB, the limit before 0.5.
+        let at_limit = batch_of_len(limit);
+        let legacy = batch_of_len(lotse_record::LEGACY_MAX_BATCH_LEN + 1);
+        assert!(matches!(rs[l].propose(legacy), Err(ProposeError::TooLarge { .. })));
+        assert!(rs[l].propose(batch_of_len(lotse_record::LEGACY_MAX_BATCH_LEN)).is_ok());
+        rs[l].set_batch_limit(limit);
+        assert!(matches!(rs[l].propose(batch_of_len(limit + 1)), Err(ProposeError::TooLarge { .. })));
+        rs[l].propose(at_limit).unwrap();
+        rounds(&mut rs, &up, 10).await;
+        let f = 1 - l;
+        assert_eq!(rs[f].state_machine().0.len(), 2, "the follower applied both large entries");
+        assert!(rs[f].state_machine().0[1].len() > limit - 100, "with its whole value");
+        assert_eq!(rs[f].state_machine().0, rs[l].state_machine().0);
+        for i in 0..20 {
+            rs[l].propose(batch(1, &format!("value-{i:02}"))).unwrap();
+            rounds(&mut rs, &up, 3).await;
+        }
+        let start = rs[l].retain(0).await.unwrap().expect("old segments go");
+        assert!(rs[l].log().start_offset() > 2, "the large entries are below the cut");
+
+        // Node 3 comes back with nothing: a snapshot of more than 4 MiB of
+        // state, in chunks, then the rest.
+        rounds(&mut rs, &[true, true, true], 200).await;
+        let back = &rs[2];
+        assert_eq!(back.raft_ref().log().snapshot_index(), start);
+        assert_eq!(back.log().next_offset(), rs[l].log().next_offset());
+        assert_eq!(applied(back), applied(&rs[l]), "the same state, the large values included");
+    });
+}
+
+#[test]
+fn a_retry_of_a_batch_taken_is_a_duplicate_under_a_lower_limit() {
+    Sim::new(42).run(|rt| async move {
+        let mut r = open(&rt).await;
+        elect(&mut r).await;
+        r.set_batch_limit(4 << 20);
+        let mut b = BatchBuilder::new(BatchOptions { producer_id: 9, base_sequence: 0, ..Default::default() });
+        b.push(0, None, Some(&vec![b'x'; 2 << 20]), &[]);
+        let big = b.finish_within(4 << 20).unwrap();
+        let first = commit(&mut r, big.clone()).await;
+        // The cluster file now says less, and the node restarted: the retry
+        // is still the batch taken, not one refused.
+        r.set_batch_limit(lotse_record::LEGACY_MAX_BATCH_LEN);
+        let again = r.propose(big).unwrap();
+        assert!(again.duplicate, "{again:?}");
+        assert_eq!((again.first, again.last), (first.first, first.last));
     });
 }

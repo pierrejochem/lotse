@@ -135,6 +135,13 @@ pub struct NodeConfig {
     /// before it makes the next one wait (ADR 0148); 0 is no limit.
     /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
     pub connections_per_ip_per_s: u32,
+    /// The longest batch, header included, the cluster takes once it runs
+    /// at cluster version 0.5, and the most a stream's `max.message.bytes`
+    /// may allow (plus 4 bytes, Kafka's header being shorter; ADR 0150).
+    /// [`crate::version::MAX_BATCH_BYTES_RANGE`];
+    /// [`DEFAULT_MAX_BATCH_BYTES`] by default. Before 0.5 the limit is
+    /// 1 MiB whatever this says.
+    pub max_batch_bytes: usize,
     /// Kafka listeners (ADR 0150), on the host of `client_listen`; `None`
     /// serves no Kafka clients.
     pub kafka: Option<crate::kafka::KafkaConfig>,
@@ -207,6 +214,11 @@ pub const DEFAULT_QUOTA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// default (ADR 0148): enough for any ordinary client, not for a reconnect
 /// storm.
 pub const DEFAULT_CONNECTIONS_PER_IP_PER_S: u32 = 100;
+
+/// The cluster's batch limit unless its file says otherwise (ADR 0150):
+/// Kafka's default `max.message.bytes` (1,048,588) plus the 4 bytes Lotse's
+/// header is longer.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = lotse_record::DEFAULT_MAX_BATCH_LEN;
 
 /// How long the audit log keeps its records by default: a year.
 pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 365 * 24 * 3_600_000;
@@ -1850,6 +1862,13 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             shared.stop.set();
         }
         report_version(rt, cfg, &known, &marker_client, shared, jobs, &reporting_version, &mut version_reported);
+        // The batch limit in force (ADR 0150): the file's from cluster
+        // version 0.5, 1 MiB before, which a node of the release before
+        // can follow. The version is never lowered, so neither is it.
+        let batch_limit = crate::version::batch_limit(cfg.max_batch_bytes, known.state.cluster_version);
+        for group in groups.values_mut() {
+            group.set_batch_limit(batch_limit);
+        }
         if known.state.turn.is_some_and(|t| t.node == cfg.id && t.instance != instance) {
             let ready = groups.iter().all(|(g, r)| {
                 let raft = r.raft_ref();
@@ -1894,6 +1913,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 configured_voters: &configured_voters,
                 client_cas: &cfg.auth.client_cas,
                 renewal: &cfg.auth.renewal,
+                max_batch_bytes: cfg.max_batch_bytes,
             },
             client_addrs: &known.client_addrs,
             zones: &known.zones,

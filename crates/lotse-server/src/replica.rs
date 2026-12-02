@@ -131,6 +131,14 @@ pub enum ProposeError {
     /// A storage limit over the resource is full (ADR 0147).
     #[error("{0}")]
     QuotaExceeded(String),
+    /// The batch is longer than the group or its resource takes (ADR 0150).
+    #[error("a batch of {len} bytes is longer than the {limit} bytes this takes")]
+    TooLarge {
+        /// The batch's length, header included.
+        len: usize,
+        /// The longest batch taken, header included.
+        limit: usize,
+    },
 }
 
 /// What became of a marker the coordinator asked for.
@@ -364,6 +372,10 @@ pub struct Replica<D: Disk, S> {
     state: PartitionState,
     /// Largest number of bytes per append message (at least one entry).
     pub max_fill_bytes: usize,
+    /// The longest batch this replica proposes as leader, header included
+    /// (ADR 0150): 1 MiB until its node, once the cluster runs at 0.5, sets
+    /// the cluster's limit ([`Replica::set_batch_limit`]).
+    batch_limit: usize,
     /// The tag of the move that removed this replica's log, if one did.
     moved_at: Option<u64>,
     /// As leader: how long each producer has been idle (ADR 0110).
@@ -514,6 +526,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             compactor: compaction::Compactor::default(),
             state,
             max_fill_bytes: 1 << 20,
+            batch_limit: lotse_record::LEGACY_MAX_BATCH_LEN,
             moved_at,
             idle: IdleClock::default(),
             oldest: None,
@@ -642,6 +655,28 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             .ok_or_else(|| Error::Corrupt(format!("no batch at offset {offset}")))
     }
 
+    /// Sets the longest batch this replica proposes as leader, header
+    /// included (ADR 0150): the cluster's limit in force
+    /// ([`crate::version::batch_limit`]). Followers take what their leader
+    /// sends, up to [`lotse_record::BATCH_LEN_CEILING`].
+    pub fn set_batch_limit(&mut self, limit: usize) {
+        self.batch_limit = limit;
+    }
+
+    /// The longest batch this replica proposes as leader.
+    pub fn batch_limit(&self) -> usize {
+        self.batch_limit
+    }
+
+    /// Refuses a batch longer than [`Replica::batch_limit`]: a node of a
+    /// release before 0.5 could not follow it (ADR 0150).
+    fn fits(&self, batch: &Bytes) -> Result<(), ProposeError> {
+        if batch.len() > self.batch_limit {
+            return Err(ProposeError::TooLarge { len: batch.len(), limit: self.batch_limit });
+        }
+        Ok(())
+    }
+
     /// Proposes a data batch as the leader. Returns the indices it occupies;
     /// it is stamped when it is persisted. An idempotent batch that is in
     /// the log already is not proposed again: the original is returned.
@@ -704,6 +739,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             Check::Fenced { current } => return Err(ProposeError::ProducerFenced { current }),
             Check::Full => return Err(ProposeError::ProducerLimit(self.state.producers.max())),
         }
+        // A duplicate is in the log already: only what is new here must fit
+        // the limit in force, which a lowered cluster file may have made
+        // shorter since the original was taken.
+        self.fits(&batch)?;
         admit(&parsed)?;
         let (first, last) =
             self.raft.propose(u64::from(parsed.record_count()), batch).map_err(ProposeError::NotLeader)?;
@@ -781,6 +820,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// Proposes one of the broker's own records (a coordinator record or a
     /// producer id allocation) as the leader.
     pub(crate) fn propose_internal(&mut self, batch: Bytes) -> Result<Proposed, ProposeError> {
+        self.fits(&batch)?;
         let parsed = Batch::parse(&batch)?.0;
         // One entry covers a batch's records: the broker's own records hold
         // one, a batch of dead letters many.

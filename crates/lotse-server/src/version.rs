@@ -65,6 +65,24 @@ pub const AUDIT_SINCE: u32 = cluster_version::of(0, 4);
 /// cluster version in force is at least this (ADR 0127).
 pub const KAFKA_SINCE: u32 = cluster_version::of(0, 5);
 
+/// The longest batch, header included, the cluster file may set
+/// (`[cluster] max_batch_bytes`, ADR 0150): from 1 MiB to 16 MiB.
+pub const MAX_BATCH_BYTES_RANGE: std::ops::RangeInclusive<usize> =
+    lotse_record::LEGACY_MAX_BATCH_LEN..=lotse_record::BATCH_LEN_CEILING;
+
+/// The longest batch, header included, a group takes in a cluster whose
+/// file sets `configured` and whose cluster version in force is
+/// `cluster_version` (ADR 0150): `configured` from 0.5, and 1 MiB before,
+/// whatever the file says, since a node of a release before 0.5 refuses a
+/// longer entry and would stop following its group.
+pub fn batch_limit(configured: usize, cluster_version: Option<u32>) -> usize {
+    if cluster_version.is_some_and(|v| v >= KAFKA_SINCE) {
+        configured.clamp(*MAX_BATCH_BYTES_RANGE.start(), *MAX_BATCH_BYTES_RANGE.end())
+    } else {
+        lotse_record::LEGACY_MAX_BATCH_LEN
+    }
+}
+
 // The window of ADR 0127: one minor release back, never more. A release
 // whose window is wrong does not build.
 const _: () = assert!(

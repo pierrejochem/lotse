@@ -418,6 +418,21 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_of_the_largest_batch_limit_travels() {
+        // A follower takes an entry up to the ceiling whatever its own
+        // limit: the leader checked it against the limit in force (ADR 0150).
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        b.push(0, None, Some(&vec![1u8; lotse_record::BATCH_LEN_CEILING - 100]), &[]);
+        let mut raw = BytesMut::from(&b.finish_within(lotse_record::BATCH_LEN_CEILING).unwrap()[..]);
+        lotse_record::stamp(&mut raw, 0, 1).unwrap();
+        let e = Entry { first: 1, last: 1, term: 1, kind: EntryKind::Normal, data: raw.freeze() };
+        assert!(e.data.len() > lotse_record::DEFAULT_MAX_BATCH_LEN);
+        let msg = Message::Append { term: 1, prev_index: 0, prev_term: 0, entries: vec![e], commit: 0, seq: 1 };
+        let (_, decoded) = decode(encode(1, &[(7, msg.clone())])).unwrap();
+        assert_eq!(decoded, vec![(7, msg)]);
+    }
+
+    #[test]
     fn damaged_frames_are_refused_not_misread() {
         let frame = encode(1, &every_message());
         for cut in [0, 1, 5, 12, 20, frame.len() / 2, frame.len() - 1] {

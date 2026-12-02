@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use index::{Entry, SegmentIndex};
-use lotse_record::{Batch, HEADER_LEN, LEN_PREFIX, MAX_BATCH_LEN};
+use lotse_record::{BATCH_LEN_CEILING, Batch, HEADER_LEN, LEN_PREFIX};
 use lotse_rt::{Disk, OpenMode, SegmentFile};
 
 /// Errors from the log.
@@ -544,7 +544,9 @@ impl<D: Disk> Log<D> {
         }
         let header = self.bytes_at(seg, window, pos, HEADER_LEN, ahead).await?;
         let (len, base, last) = lotse_record::peek_span(&header).expect("a whole header");
-        if !(HEADER_LEN..=MAX_BATCH_LEN).contains(&len) {
+        // Up to the ceiling, not the limit in force: a limit lowered in the
+        // cluster file must not make a stored batch look damaged.
+        if !(HEADER_LEN..=BATCH_LEN_CEILING).contains(&len) {
             return Err(corrupt("implausible batch length"));
         }
         if pos + len as u64 > seg.size {
@@ -831,7 +833,7 @@ async fn remove_index<D: Disk>(disk: &D, seg: &mut Segment<D::File>) -> Result<(
 async fn read_batch_at<F: SegmentFile>(file: &F, pos: u64) -> Result<Option<Batch>, ReadError> {
     let prefix = file.read_at(pos, LEN_PREFIX).await?;
     let Some(len) = lotse_record::peek_len(&prefix) else { return Ok(None) };
-    if !(HEADER_LEN..=MAX_BATCH_LEN).contains(&len) {
+    if !(HEADER_LEN..=BATCH_LEN_CEILING).contains(&len) {
         return Err(ReadError::Record(lotse_record::Error::Malformed("implausible batch length")));
     }
     let bytes = file.read_at(pos, len).await?;

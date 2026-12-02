@@ -31,6 +31,7 @@ use super::{
     stream_by_id,
 };
 use crate::kafka::KafkaListener;
+use crate::kafka_configs::LONGER_HEADER;
 use crate::replica::StateMachine;
 
 // Kafka's attribute bits a producer's batch may not carry together with
@@ -165,7 +166,11 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
             let partition = u32::try_from(pd.index).ok();
             let outcome = match (&topic, partition) {
                 (Err((c, why)), _) => Outcome::Decided(*c, why.clone()),
-                (Ok(r), Some(i)) if (i as usize) < r.partitions.len() => match translate(pd.records, cluster_version) {
+                (Ok(r), Some(i)) if (i as usize) < r.partitions.len() => match translate(
+                    pd.records,
+                    cluster_version,
+                    crate::client::batch_limit(view, at.groups, r.resource_id) - LONGER_HEADER,
+                ) {
                     Err((c, why)) => Outcome::Decided(c, why),
                     Ok(batch) => {
                         let group = view.group_of(r.resource_id, i);
@@ -216,11 +221,17 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
 /// is `INVALID_RECORD`; a header that does not hold together or a wrong
 /// CRC `CORRUPT_MESSAGE`; producer id 0, which Lotse never hands out,
 /// `UNKNOWN_PRODUCER_ID`, never a batch without a producer; a codec the
-/// cluster cannot store yet `UNSUPPORTED_COMPRESSION_TYPE`. The Lotse batch is parsed as the leader
-/// will parse it (record count against offsets, the size limit), so what
-/// the native produce would refuse as corrupt is refused here with Kafka's
-/// code.
-fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Bytes, (i16, String)> {
+/// cluster cannot store yet `UNSUPPORTED_COMPRESSION_TYPE`; a batch longer
+/// than the topic's `max.message.bytes` (`max_message_bytes`, Kafka's
+/// header counted, as Kafka counts it) `MESSAGE_TOO_LARGE`, before it is
+/// translated (ADR 0150). The Lotse batch is parsed as the leader will
+/// parse it (record count against offsets), so what the native produce
+/// would refuse as corrupt is refused here with Kafka's code.
+fn translate(
+    records: Option<Bytes>,
+    cluster_version: Option<u32>,
+    max_message_bytes: usize,
+) -> Result<Bytes, (i16, String)> {
     let invalid = |why: &str| (code::INVALID_RECORD, why.to_string());
     let Some(b) = records.filter(|r| !r.is_empty()) else {
         return Err(invalid("a produce carries exactly one record batch for each partition, and this has none"));
@@ -232,6 +243,16 @@ fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Byt
         if usize::try_from(length).is_ok_and(|l| b.len() > l + 12) {
             return Err(invalid("a produce carries exactly one record batch for each partition, and this has more"));
         }
+    }
+    if b.len() > max_message_bytes {
+        return Err((
+            code::MESSAGE_TOO_LARGE,
+            format!(
+                "The record batch is {} bytes, which exceeds the maximum configured value of {max_message_bytes} \
+                 (max.message.bytes)",
+                b.len()
+            ),
+        ));
     }
     // Magic 2's header, read before the batch is translated.
     if b.len() >= KAFKA_HEADER_LEN && b[16] == 2 {

@@ -185,7 +185,7 @@ fn a_gzip_bomb_is_refused() {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut enc, &zeros).unwrap();
     let gzip = enc.finish().unwrap();
-    assert!(gzip.len() < MAX_BATCH_LEN);
+    assert!(gzip.len() < DEFAULT_MAX_BATCH_LEN);
     let (batch, _) = Batch::parse(&with_block(Compression::Gzip, 1, &gzip)).unwrap();
     assert_eq!(batch.records().unwrap_err(), Error::DecompressedTooLarge);
 }
@@ -202,7 +202,7 @@ fn a_snappy_bomb_is_refused() {
         framed.extend_from_slice(&half);
     }
     for block in [raw, framed] {
-        assert!(block.len() < MAX_BATCH_LEN);
+        assert!(block.len() < DEFAULT_MAX_BATCH_LEN);
         let (batch, _) = Batch::parse(&with_block(Compression::Snappy, 1, &block)).unwrap();
         assert_eq!(batch.records().unwrap_err(), Error::DecompressedTooLarge);
     }
@@ -238,7 +238,7 @@ fn a_compressed_block_may_not_decode_beyond_the_limit() {
     std::io::Write::write_all(&mut enc, &zeros).unwrap();
     let lz4 = enc.finish().unwrap();
     for (codec, block) in [(Compression::Zstd, zstd), (Compression::Lz4, lz4)] {
-        assert!(block.len() < MAX_BATCH_LEN, "{codec:?} fits a batch");
+        assert!(block.len() < DEFAULT_MAX_BATCH_LEN, "{codec:?} fits a batch");
         let (batch, _) = Batch::parse(&with_block(codec, 1, &block)).unwrap();
         assert_eq!(batch.records().unwrap_err(), Error::DecompressedTooLarge, "{codec:?}");
     }
@@ -584,4 +584,45 @@ fn checkout_batches_round_trip() {
     assert_eq!(checkout(&empty).unwrap(), (1, vec![]));
     let (other, _) = Batch::parse(&queue_state_batch(&[(1, 1)]).unwrap()).unwrap();
     assert!(checkout(&other).is_err(), "only a checkout batch reads as one");
+}
+
+/// A one-record batch exactly `len` bytes long, header included, finished within `limit`.
+fn batch_of_len(len: usize, limit: usize) -> Bytes {
+    let mut value = len - HEADER_LEN - 16;
+    loop {
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        b.push(0, None, Some(&vec![7u8; value]), &[]);
+        let bytes = b.finish_within(limit).unwrap();
+        match bytes.len().cmp(&len) {
+            std::cmp::Ordering::Equal => return bytes,
+            std::cmp::Ordering::Less => value += len - bytes.len(),
+            std::cmp::Ordering::Greater => value -= bytes.len() - len,
+        }
+    }
+}
+
+#[test]
+fn a_batch_up_to_the_given_limit_parses() {
+    // Kafka's default max.message.bytes plus the 4 bytes Lotse's header is longer.
+    assert_eq!(DEFAULT_MAX_BATCH_LEN, 1_048_588 + 4);
+    assert_eq!(LEGACY_MAX_BATCH_LEN, 1024 * 1024);
+    assert_eq!(BATCH_LEN_CEILING, 16 * 1024 * 1024);
+    let limit = 4 * 1024 * 1024;
+    let at = batch_of_len(limit, limit);
+    let (b, rest) = Batch::parse_within(&at, limit).unwrap();
+    assert_eq!((b.len(), rest.len()), (limit, 0));
+    assert_eq!(Batch::parse_within(&at, limit - 1).unwrap_err(), Error::TooLarge(limit));
+    // Readers take anything up to the ceiling: a limit lowered in the cluster file never makes stored data unreadable.
+    assert!(Batch::parse(&at).is_ok());
+    let over = batch_of_len(BATCH_LEN_CEILING, BATCH_LEN_CEILING);
+    assert!(Batch::parse(&over).is_ok());
+    let mut longer = BytesMut::from(&over[..]);
+    longer.extend_from_slice(&[0]);
+    longer[8..12].copy_from_slice(&((BATCH_LEN_CEILING + 1 - LEN_PREFIX) as u32).to_le_bytes());
+    assert_eq!(Batch::parse(&longer.freeze()).unwrap_err(), Error::TooLarge(BATCH_LEN_CEILING + 1));
+    // A builder keeps to the default unless given a limit.
+    let mut b = BatchBuilder::new(BatchOptions::default());
+    b.push(0, None, Some(&vec![0u8; DEFAULT_MAX_BATCH_LEN]), &[]);
+    assert!(matches!(b.finish(), Err(Error::TooLarge(_))));
+    assert_eq!(batch_of_len(DEFAULT_MAX_BATCH_LEN, DEFAULT_MAX_BATCH_LEN).len(), DEFAULT_MAX_BATCH_LEN);
 }

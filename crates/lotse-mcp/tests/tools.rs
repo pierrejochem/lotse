@@ -74,6 +74,7 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
         kafka: None,
         audit: lotse_server::AuditConfig { group: Some(3), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
@@ -391,6 +392,11 @@ fn exchanges_bindings_settings_and_partitions_change_through_the_tools() {
             ok(&t, "alter_configs", json!({"name": "s", "set": {"retention.ms": "1000"}, "confirm": "s"})).await;
             let s = ok(&t, "describe_stream", json!({"name": "s"})).await;
             assert_eq!(s["configs"]["retention.ms"], "1000", "{s}");
+            // The stream's batch limit (ADR 0150): the cluster's by default, its own once set; no data goes.
+            assert_eq!(s["configs"]["max.message.bytes"], "1048588", "{s}");
+            ok(&t, "alter_configs", json!({"name": "s", "set": {"max.message.bytes": "2000"}})).await;
+            let s = ok(&t, "describe_stream", json!({"name": "s"})).await;
+            assert_eq!(s["configs"]["max.message.bytes"], "2000", "{s}");
             settle(&rt).await;
             let offsets = ok(&t, "list_offsets", json!({"stream": "s", "time_ms": 0})).await;
             assert_eq!(offsets["partitions"].as_array().unwrap().len(), 3, "{offsets}");

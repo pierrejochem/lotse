@@ -97,8 +97,8 @@ public final class BatchBuilder {
      *
      * <p>With a codec in the options, the record block is compressed; its library must be on the class path.
      *
-     * @throws RecordFormatException if the batch is empty, larger than {@link Batch#MAX_BATCH_LEN}, compressed with
-     *     records of more than {@link Batch#MAX_RECORDS_LEN} bytes, or compressed with a codec whose library is
+     * @throws RecordFormatException if the batch is empty, larger than {@link Batch#DEFAULT_MAX_BATCH_LEN}, compressed
+     *     with records of more than {@link Batch#MAX_RECORDS_LEN} bytes, or compressed with a codec whose library is
      *     missing
      */
     public ByteString finish() {
@@ -118,7 +118,7 @@ public final class BatchBuilder {
             blockLen = block.length;
         }
         long total = (long) Batch.HEADER_LEN + blockLen;
-        if (total > Batch.MAX_BATCH_LEN) {
+        if (total > Batch.DEFAULT_MAX_BATCH_LEN) {
             throw new RecordFormatException(
                     RecordFormatException.Kind.TOO_LARGE, "batch of " + total + " bytes exceeds the limit");
         }

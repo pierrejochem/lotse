@@ -119,6 +119,7 @@ fn config_with(listeners: Vec<KafkaListener>) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
         kafka: Some(KafkaConfig { port: None, listeners }),
         audit: lotse_server::AuditConfig { group: Some(AUDIT), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
@@ -1477,19 +1478,29 @@ fn only(r: &ProduceResponse) -> &PartitionProduceResponse {
     &r.responses[0].partition_responses[0]
 }
 
-/// Every data record of partition `partition` of `stream`, as a native client reads it.
+/// Every data record of partition `partition` of `stream`, as a native client reads it, fetch after fetch up to the
+/// end a reader sees (a fetch stops before a batch longer than what is left of its size).
 async fn native_records(c: &Client<SimRuntime>, stream: &str, partition: u32) -> Vec<lotse_record::Record> {
-    let fetched = c.fetch(stream, partition, 0, Duration::from_millis(100)).await.expect("the stream reads");
     let mut out = Vec::new();
-    let mut buf = fetched.records;
-    while !buf.is_empty() {
-        let (b, rest) = Batch::parse(&buf).expect("a stored batch parses");
-        if b.attributes().kind == lotse_record::BatchKind::Data && !b.attributes().control {
-            out.extend(b.records().expect("its records read"));
+    let mut offset = 0;
+    loop {
+        let fetched = c.fetch(stream, partition, offset, Duration::from_millis(100)).await.expect("the stream reads");
+        let mut buf = fetched.records;
+        if buf.is_empty() {
+            return out;
         }
-        buf = rest;
+        while !buf.is_empty() {
+            let (b, rest) = Batch::parse(&buf).expect("a stored batch parses");
+            if b.attributes().kind == lotse_record::BatchKind::Data && !b.attributes().control {
+                out.extend(b.records().expect("its records read"));
+            }
+            offset = b.next_offset();
+            buf = rest;
+        }
+        if offset >= fetched.last_stable_offset {
+            return out;
+        }
     }
-    out
 }
 
 /// Node 1 on `host` (whose disk it keeps across restarts), of `versions`, with a Kafka listener for the default
@@ -3768,6 +3779,207 @@ fn a_write_to_a_topic_a_node_has_not_applied_yet_is_carried_out() {
             assert_eq!(r.responses[0].error_code, 0, "{r:?}");
             hosts[&late].set_sync_delay(Duration::ZERO);
             stop_all(nodes).await;
+        })
+    });
+}
+
+// A cluster-wide batch limit and max.message.bytes per stream (ADR 0150).
+
+const MESSAGE_TOO_LARGE: i16 = 10;
+/// Kafka's default max.message.bytes.
+const KAFKA_DEFAULT_MAX: usize = 1_048_588;
+
+/// A Kafka v2 batch of one record exactly `len` bytes long, Kafka's header included.
+fn kafka_of_len(len: usize) -> Bytes {
+    let mut value = len - 61 - 16;
+    loop {
+        let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+        b.push(1000, None, Some(&vec![b'k'; value]), &[]);
+        let lotse = b.finish_within(lotse_record::BATCH_LEN_CEILING).unwrap();
+        let block = &lotse[lotse_record::HEADER_LEN..];
+        let batch = kafka_batch_raw(0, 0, 1000, 1000, NO_PRODUCER, 1, block);
+        match batch.len().cmp(&len) {
+            std::cmp::Ordering::Equal => return batch,
+            std::cmp::Ordering::Less => value += len - batch.len(),
+            std::cmp::Ordering::Greater => value -= batch.len() - len,
+        }
+    }
+}
+
+/// A native batch of one record exactly `len` bytes long, Lotse's header included.
+fn native_of_len(len: usize) -> Bytes {
+    let mut value = len - lotse_record::HEADER_LEN - 16;
+    loop {
+        let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+        b.push(1000, None, Some(&vec![b'n'; value]), &[]);
+        let batch = b.finish_within(lotse_record::BATCH_LEN_CEILING).unwrap();
+        match batch.len().cmp(&len) {
+            std::cmp::Ordering::Equal => return batch,
+            std::cmp::Ordering::Less => value += len - batch.len(),
+            std::cmp::Ordering::Greater => value -= batch.len() - len,
+        }
+    }
+}
+
+/// The native error of a produce the client sent, if it was refused.
+fn refused_with(r: Result<u64, lotse_client::ClientError>) -> Option<lotse_proto::ErrorCode> {
+    match r {
+        Ok(_) => None,
+        Err(lotse_client::ClientError::Broker { code, .. }) => Some(code),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn a_batch_of_kafka_s_default_limit_is_taken() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Kafka's producer makes batches up to its default max.message.bytes, Kafka's header counted.
+            let at = kafka_of_len(KAFKA_DEFAULT_MAX);
+            let r = produce(&conn, 4, 9, &produce_to("orders", 0, Some(at), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            let over = kafka_of_len(KAFKA_DEFAULT_MAX + 1);
+            let r = produce(&conn, 5, 9, &produce_to("orders", 0, Some(over), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, MESSAGE_TOO_LARGE, "{r:?}");
+            assert!(only(&r).error_message.as_deref().is_some_and(|m| m.contains("1048588")), "{r:?}");
+            let stored = native_records(&root, "orders", 0).await;
+            assert_eq!(stored.len(), 1, "only the batch at the limit");
+            assert!(stored[0].value.as_ref().unwrap().len() > KAFKA_DEFAULT_MAX - 100, "the whole value");
+            // A native client's batch of the same length, 4 bytes more with Lotse's header, too.
+            let native = native_of_len(KAFKA_DEFAULT_MAX + 4);
+            assert_eq!(native.len(), lotse_server::DEFAULT_MAX_BATCH_BYTES);
+            assert_eq!(refused_with(root.produce("orders", 0, native).await), None);
+            let one_more = native_of_len(KAFKA_DEFAULT_MAX + 5);
+            assert_eq!(
+                refused_with(root.produce("orders", 0, one_more).await),
+                Some(lotse_proto::ErrorCode::MESSAGE_TOO_LARGE)
+            );
+            // Both protocols report the limit as the stream's default.
+            let d = describe_configs(&conn, 6, TOPIC, "orders").await;
+            let c = kafka_config(&d, "max.message.bytes");
+            assert_eq!((c.value.as_deref(), c.config_source), (Some("1048588"), 5), "the default");
+            let native = root.describe_configs("orders").await.unwrap();
+            let e = native.iter().find(|e| e.key == "max.message.bytes").expect("reported natively");
+            assert_eq!((e.value.as_str(), e.source), ("1048588", lotse_proto::config_source::DEFAULT));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_batch_over_the_topic_s_limit_is_refused_with_10() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream_with("small", 1, 1, &[("max.message.bytes", "2000")]).await.unwrap();
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = produce(&conn, 4, 9, &produce_to("small", 0, Some(kafka_of_len(2000)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            let r = produce(&conn, 5, 9, &produce_to("small", 0, Some(kafka_of_len(2001)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, MESSAGE_TOO_LARGE, "{r:?}");
+            // Another stream keeps the cluster's limit.
+            let r = produce(&conn, 6, 9, &produce_to("orders", 0, Some(kafka_of_len(2001)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            // The leader compares a native batch's length less 4.
+            assert_eq!(refused_with(root.produce("small", 0, native_of_len(2004)).await), None);
+            assert_eq!(
+                refused_with(root.produce("small", 0, native_of_len(2005)).await),
+                Some(lotse_proto::ErrorCode::MESSAGE_TOO_LARGE)
+            );
+            // Set natively, read by both; the one value is what the leader enforces.
+            root.alter_configs("small", &[("max.message.bytes", "3000")], &[]).await.unwrap();
+            rt.sleep(TICK * 5).await;
+            let r = produce(&conn, 7, 9, &produce_to("small", 0, Some(kafka_of_len(3000)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            let d = describe_configs(&conn, 8, TOPIC, "small").await;
+            let c = kafka_config(&d, "max.message.bytes");
+            assert_eq!((c.value.as_deref(), c.config_source), (Some("3000"), 1), "the topic's own");
+            let native = root.describe_configs("small").await.unwrap();
+            let own: Vec<_> = native.iter().filter(|e| e.key == "max.message.bytes").collect();
+            assert_eq!(own.len(), 1, "one value: {native:?}");
+            assert_eq!((own[0].value.as_str(), own[0].source), ("3000", lotse_proto::config_source::DYNAMIC));
+            // Never more than the cluster's limit allows.
+            let too_much = root.alter_configs("small", &[("max.message.bytes", "1048589")], &[]).await;
+            assert!(too_much.is_err(), "{too_much:?}");
+            // Removed, the stream goes back to the cluster's limit.
+            root.alter_configs("small", &[], &["max.message.bytes"]).await.unwrap();
+            rt.sleep(TICK * 5).await;
+            let r = produce(&conn, 9, 9, &produce_to("small", 0, Some(kafka_of_len(5000)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn above_1_mib_needs_0_5() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let start = |host: SimRuntime, versions| {
+                let rt = rt.clone();
+                async move {
+                    rt.net().verify_peers(true);
+                    let config = NodeConfig {
+                        versions,
+                        max_batch_bytes: 4 << 20,
+                        ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+                    };
+                    let node = Node::start(host, config, |_| Nothing).await.unwrap();
+                    rt.sleep(TICK * 50).await;
+                    node
+                }
+            };
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = start(host.clone(), old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            // The file allows 4 MiB, but a node of 0.4 refuses an entry over 1 MiB: 1 MiB it is.
+            let mib = 1 << 20;
+            assert_eq!(refused_with(root.produce("orders", 0, native_of_len(mib)).await), None);
+            assert_eq!(
+                refused_with(root.produce("orders", 0, native_of_len(mib + 1)).await),
+                Some(lotse_proto::ErrorCode::MESSAGE_TOO_LARGE),
+                "a 0.4 node could not follow it"
+            );
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = produce(&conn, 4, 9, &produce_to("orders", 0, Some(kafka_of_len(mib - 3)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, MESSAGE_TOO_LARGE, "{r:?}");
+            stop(node).await;
+
+            // The same disk with this release, and the cluster version raised.
+            let node = start(host, Default::default()).await;
+            let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
+            let mut raised = false;
+            for _ in 0..100 {
+                if root.alter_upgrade(raise).await.is_ok() {
+                    raised = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(raised, "the cluster version was raised to 0.5");
+            cluster_version_is(&rt, &root, of(0, 5)).await;
+            rt.sleep(TICK * 5).await;
+            assert_eq!(refused_with(root.produce("orders", 0, native_of_len(mib + 1)).await), None);
+            assert_eq!(refused_with(root.produce("orders", 0, native_of_len(4 << 20)).await), None);
+            assert_eq!(
+                refused_with(root.produce("orders", 0, native_of_len((4 << 20) + 1)).await),
+                Some(lotse_proto::ErrorCode::MESSAGE_TOO_LARGE)
+            );
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = produce(&conn, 4, 9, &produce_to("orders", 0, Some(kafka_of_len((4 << 20) - 4)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            assert_eq!(native_records(&root, "orders", 0).await.len(), 4);
+            stop(node).await;
         })
     });
 }

@@ -13,15 +13,19 @@
 //! metadata group (`Change::CreateTopic`, `Change::AlterTopic`) and reported, so that tools
 //! that set them do not fail, though it changes nothing.
 
+use crate::metadata::MetadataState;
+
 /// What Lotse does with a Kafka topic config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigMapping {
     /// The native stream setting of this name.
     Native(&'static str),
     /// A setting Lotse acts on that Kafka has and Lotse had not:
-    /// `max.message.bytes` and `min.insync.replicas`. Until their own tasks
-    /// make them native settings, they are stored like [`Self::Stored`] and
-    /// reported with Kafka's defaults.
+    /// `max.message.bytes` and `min.insync.replicas`. Kept like
+    /// [`Self::Stored`], one value per stream, and set natively through
+    /// `AlterConfigs` too: `max.message.bytes` bounds the stream's batches
+    /// and is reported with the cluster's limit as its default;
+    /// `min.insync.replicas` is reported with Kafka's until its own task.
     Real(&'static str),
     /// Stored and reported; it changes nothing.
     Stored,
@@ -138,10 +142,36 @@ pub(crate) const MAX_VALUE_BYTES: usize = 32_767;
 /// The native stream settings Kafka configs of the same name map to.
 const NATIVE: [&str; 5] = ["retention.ms", "retention.bytes", "cleanup.policy", "segment.ms", "delete.retention.ms"];
 
-/// The configs that become real settings (ADR 0150): stored until they
-/// get native settings of their own, when [`stored`] stops naming them and
-/// the translation sends them as those settings.
-const REAL: [&str; 2] = ["max.message.bytes", "min.insync.replicas"];
+/// The configs that become real settings (ADR 0150). Each is kept where a
+/// stored config is, one value per stream, which is what Lotse acts on and
+/// reports: `max.message.bytes` bounds the stream's batches
+/// ([`batch_limit`]); `min.insync.replicas` is stored until its own task.
+const REAL: [&str; 2] = [MAX_MESSAGE_BYTES, "min.insync.replicas"];
+
+/// A stream's batch limit as Kafka counts it: Kafka's header included.
+pub(crate) const MAX_MESSAGE_BYTES: &str = "max.message.bytes";
+
+/// How many bytes Lotse's batch header is longer than Kafka's: a Lotse
+/// batch is that much longer than the Kafka batch it was translated from,
+/// so `max.message.bytes` allows a Lotse batch of its value plus this.
+pub(crate) const LONGER_HEADER: usize = lotse_record::HEADER_LEN - lotse_kafka::batch::KAFKA_HEADER_LEN;
+
+/// The longest batch, header included, a leader takes for resource
+/// `resource_id` now (ADR 0150): the cluster's limit in force
+/// ([`crate::version::batch_limit`] of the file's `configured`), and less
+/// when the stream sets `max.message.bytes`, its value plus
+/// [`LONGER_HEADER`]. One value, the stored one, is enforced and reported.
+pub(crate) fn batch_limit(state: Option<&MetadataState>, configured: usize, resource_id: u64) -> usize {
+    let cluster = crate::version::batch_limit(configured, state.and_then(|s| s.cluster_version));
+    let own = state.and_then(|s| s.kafka_configs.get(&resource_id)?.get(MAX_MESSAGE_BYTES)?.parse::<usize>().ok());
+    own.map_or(cluster, |m| cluster.min(m.saturating_add(LONGER_HEADER)))
+}
+
+/// `max.message.bytes` of a stream that sets none: the cluster's limit in
+/// force less [`LONGER_HEADER`]; Kafka's default, 1,048,588, by default.
+pub(crate) fn default_max_message_bytes(state: Option<&MetadataState>, configured: usize) -> usize {
+    crate::version::batch_limit(configured, state.and_then(|s| s.cluster_version)) - LONGER_HEADER
+}
 
 /// The documented topic config `name`, if it is one.
 pub(crate) fn config(name: &str) -> Option<&'static TopicConfig> {
@@ -172,9 +202,11 @@ pub(crate) fn unknown(name: &str) -> String {
 }
 
 /// `value` of the stored config `name` as it is kept, or why Kafka would
-/// refuse it: its type and range as `LogConfig` defines them. A native
-/// setting is checked where it is set.
-pub(crate) fn check(name: &str, value: &str) -> Result<String, String> {
+/// refuse it: its type and range as `LogConfig` defines them, and
+/// `max.message.bytes` at most what the cluster file's batch limit
+/// `max_batch_bytes` allows (ADR 0150). A native setting is checked where
+/// it is set.
+pub(crate) fn check(name: &str, value: &str, max_batch_bytes: usize) -> Result<String, String> {
     let Some(c) = config(name) else { return Err(unknown(name)) };
     // Kafka's longest string: a value kept in every snapshot of the
     // metadata group stays within it.
@@ -206,7 +238,13 @@ pub(crate) fn check(name: &str, value: &str) -> Result<String, String> {
         }
         _ => {}
     }
+    // Kafka configs are written from cluster version 0.5, when the file's
+    // limit is in force.
+    let most = crate::version::batch_limit(max_batch_bytes, Some(crate::version::KAFKA_SINCE)) - LONGER_HEADER;
     match c.valid {
+        _ if name == MAX_MESSAGE_BYTES && whole(v).is_some_and(|n| n > most as i64) => {
+            invalid(&format!("Value must be at most {most}, what the cluster's batch limit (max_batch_bytes) allows"))
+        }
         Valid::AtLeast(min) if whole(v).is_some_and(|n| n < min) => invalid(&format!("Value must be at least {min}")),
         Valid::Between(lo, hi, extra) if whole(v).is_some_and(|n| (n < lo || n > hi) && Some(n) != extra) => {
             invalid(&format!("Value must be between {lo} and {hi}"))

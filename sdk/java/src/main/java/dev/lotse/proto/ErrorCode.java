@@ -94,6 +94,11 @@ public record ErrorCode(int code) {
      * the connection closes. Retriable once one of its connections closes.
      */
     public static final ErrorCode CONNECTION_LIMIT = new ErrorCode(36);
+    /**
+     * The batch is longer than its resource takes: its {@code max.message.bytes}, or the cluster's batch limit
+     * (ADR 0150). Nothing was written; the same batch will not be taken.
+     */
+    public static final ErrorCode MESSAGE_TOO_LARGE = new ErrorCode(37);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -104,7 +109,7 @@ public record ErrorCode(int code) {
             "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
             "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT");
+            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE");
 
     /** Creates a code. */
     public ErrorCode {

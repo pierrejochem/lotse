@@ -30,6 +30,7 @@ fn config(peers: &[NodeId], id: NodeId, join: bool) -> NodeConfig {
         disk_check_interval: crate::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: crate::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: crate::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: crate::DEFAULT_MAX_BATCH_BYTES,
         kafka: None,
         audit: crate::AuditConfig::default(),
         versions: Default::default(),

@@ -119,6 +119,7 @@ impl Setup {
             disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
             quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
             connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+            max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
             kafka: None,
             audit: lotse_server::AuditConfig { group: Some(3), ..lotse_server::AuditConfig::default() },
             versions,

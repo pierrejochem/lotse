@@ -1801,7 +1801,10 @@ fn a_bind_or_alter_overtaken_by_a_delete_is_not_acknowledged() {
                 ("cleanup.policy", "compact,delete", lotse_proto::config_source::DYNAMIC),
                 ("delete.retention.ms", "0", lotse_proto::config_source::DYNAMIC),
                 ("replication.factor", "1", lotse_proto::config_source::DEFAULT),
-                ("segment.ms", "3600000", lotse_proto::config_source::DEFAULT)
+                ("segment.ms", "3600000", lotse_proto::config_source::DEFAULT),
+                // The batch limit every stream has (ADR 0150): no cluster
+                // version here, so 1 MiB less Kafka's shorter header.
+                ("max.message.bytes", "1048572", lotse_proto::config_source::DEFAULT)
             ]
         );
 

@@ -431,10 +431,14 @@ impl ErrorCode {
     /// allows (ADR 0148): the sign-in is refused and the connection closes.
     /// Retriable once one of its connections has closed.
     pub const CONNECTION_LIMIT: ErrorCode = ErrorCode(36);
+    /// The batch is longer than its resource takes: its `max.message.bytes`,
+    /// or the cluster's batch limit (ADR 0150). Nothing was written; the
+    /// same batch will not be taken.
+    pub const MESSAGE_TOO_LARGE: ErrorCode = ErrorCode(37);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 37] = [
+        const NAMES: [&str; 38] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -472,6 +476,7 @@ impl ErrorCode {
             "QUEUE_FULL",
             "TURN_UNAVAILABLE",
             "CONNECTION_LIMIT",
+            "MESSAGE_TOO_LARGE",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }

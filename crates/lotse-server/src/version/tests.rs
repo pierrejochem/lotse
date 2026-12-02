@@ -91,3 +91,13 @@ fn the_record_format_names_the_same_cluster_version_for_its_new_codecs() {
         assert_eq!(codec.needs_cluster_version(), KAFKA_SINCE, "{codec:?}");
     }
 }
+
+#[test]
+fn the_batch_limit_is_the_file_s_from_0_5_and_1_mib_before() {
+    let four = 4 << 20;
+    assert_eq!(batch_limit(four, Some(cluster_version::of(0, 5))), four);
+    assert_eq!(batch_limit(four, Some(cluster_version::of(0, 4))), 1 << 20);
+    assert_eq!(batch_limit(four, None), 1 << 20, "a node that knows no cluster version yet keeps to 1 MiB");
+    assert_eq!(batch_limit(lotse_record::DEFAULT_MAX_BATCH_LEN, Some(KAFKA_SINCE)), 1_048_592);
+    assert_eq!(batch_limit(64 << 20, Some(KAFKA_SINCE)), 16 << 20, "never past the ceiling");
+}

@@ -41,7 +41,8 @@ pub use kafka::{DEFAULT_ADVERTISE, KafkaConfig, KafkaListener};
 pub use metadata::{DYNAMIC_BASE, MAX_PARTITIONS};
 pub use node::{
     AuditConfig, DEFAULT_AUDIT_RETENTION_MS, DEFAULT_COMPACTION_MAP_BYTES, DEFAULT_CONNECTIONS_PER_IP_PER_S,
-    DEFAULT_QUOTA_CHECK_INTERVAL, DEFAULT_SEGMENT_MS, GroupStatus, Node, NodeConfig, NodeHandle, RetentionConfig,
+    DEFAULT_MAX_BATCH_BYTES, DEFAULT_QUOTA_CHECK_INTERVAL, DEFAULT_SEGMENT_MS, GroupStatus, Node, NodeConfig,
+    NodeHandle, RetentionConfig,
 };
 pub use producers::{DEFAULT_MAX_PRODUCERS, DEFAULT_PRODUCER_EXPIRATION};
 

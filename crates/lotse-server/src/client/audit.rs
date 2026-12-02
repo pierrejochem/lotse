@@ -118,7 +118,7 @@ impl super::Clients {
             }
         }
         let before = copy.clone();
-        let batches = chain(copy, events);
+        let batches = chain(copy, events, replica.batch_limit());
         if batches.is_empty() {
             // Everything was in already: a retry after a lost answer.
             return outbox.push(id, &answer(ErrorCode::NONE, None, None));

@@ -124,6 +124,12 @@ public readonly record struct ErrorCode(ushort Code)
     /// </summary>
     public static readonly ErrorCode ConnectionLimit = new(36);
 
+    /// <summary>
+    /// The batch is longer than its resource takes: its <c>max.message.bytes</c>, or the cluster's batch limit
+    /// (ADR 0150). Nothing was written; the same batch will not be taken.
+    /// </summary>
+    public static readonly ErrorCode MessageTooLarge = new(37);
+
     private static readonly string[] Names =
     {
         "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -134,7 +140,7 @@ public readonly record struct ErrorCode(ushort Code)
         "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
         "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
         "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-        "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT",
+        "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE",
     };
 
     /// <summary>Whether this is <see cref="None"/>.</summary>

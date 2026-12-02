@@ -148,7 +148,7 @@ fn chained(batch: &lotse_record::Batch) -> Vec<Chained> {
 
 /// [`chain`] for a round that fits one batch.
 fn chain_one(state: &mut AuditState, events: Vec<Event>) -> Option<Bytes> {
-    let mut batches = chain(state, events);
+    let mut batches = chain(state, events, lotse_record::DEFAULT_MAX_BATCH_LEN);
     assert!(batches.len() <= 1, "{} batches", batches.len());
     batches.pop()
 }
@@ -159,13 +159,13 @@ fn a_large_round_is_split_into_batches_that_fit() {
     let events: Vec<Event> =
         (0..8_000u64).map(|i| Event { resource: format!("{i:0>300}"), ..node_event(2, i + 1) }).collect();
     let mut leader = AuditState::default();
-    let batches = chain(&mut leader, events);
+    let batches = chain(&mut leader, events, lotse_record::DEFAULT_MAX_BATCH_LEN);
     assert!(batches.len() > 1, "split into batches");
     let mut applied = AuditState::default();
     let mut last = [0u8; 32];
     let mut n = 0;
     for b in &batches {
-        assert!(b.len() <= lotse_record::MAX_BATCH_LEN, "a batch of {} bytes", b.len());
+        assert!(b.len() <= lotse_record::DEFAULT_MAX_BATCH_LEN, "a batch of {} bytes", b.len());
         let batch = parse(b);
         for c in chained(&batch) {
             assert_eq!(c.prev_hash, last, "the chain goes on across batches");
@@ -289,4 +289,25 @@ fn numbers_numbered_from_an_earlier_start_are_told_apart_from_a_retry() {
     // Another node, or a change, says nothing about node 2.
     assert!(!s.numbered_from_an_earlier_start(&node_event(3, start(1, 1))));
     assert!(!s.numbered_from_an_earlier_start(&change_event(4)));
+}
+
+#[test]
+fn audit_batches_follow_the_cluster_limit() {
+    // About 4 MiB of events: several batches at the default limit, one at 8 MiB.
+    let events = || -> Vec<Event> {
+        (0..10_000u64).map(|i| Event { resource: format!("{i:0>300}"), ..node_event(2, i + 1) }).collect()
+    };
+    let small = chain(&mut AuditState::default(), events(), lotse_record::DEFAULT_MAX_BATCH_LEN);
+    assert!(small.len() >= 4, "{} batches", small.len());
+    assert!(small.iter().all(|b| b.len() <= lotse_record::DEFAULT_MAX_BATCH_LEN));
+    let limit = 8 << 20;
+    let large = chain(&mut AuditState::default(), events(), limit);
+    assert_eq!(large.len(), 1, "one batch within the larger limit");
+    assert!(large[0].len() > lotse_record::DEFAULT_MAX_BATCH_LEN && large[0].len() <= limit);
+    // An event of 2 MiB keeps its text within the larger limit, and is cut within the default.
+    let big = || vec![Event { before: format!("\"{}\"", "b".repeat(2 << 20)), ..node_event(2, 1) }];
+    let kept = chain(&mut AuditState::default(), big(), limit);
+    assert!(chained(&parse(&kept[0]))[0].event.before.len() > 2 << 20);
+    let cut = chain(&mut AuditState::default(), big(), lotse_record::DEFAULT_MAX_BATCH_LEN);
+    assert_eq!(chained(&parse(&cut[0]))[0].event.before, OMITTED);
 }

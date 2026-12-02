@@ -17,7 +17,7 @@ use lotse_proto::{
     Response, isolation, list_offsets,
 };
 use lotse_raft::Role;
-use lotse_record::{Batch, BatchKind, HEADER_LEN, MAX_BATCH_LEN};
+use lotse_record::{BATCH_LEN_CEILING, Batch, BatchKind, HEADER_LEN};
 use lotse_rt::{Disk, Runtime};
 
 use super::{Clients, ClusterView, Outbox, hint};
@@ -143,7 +143,7 @@ async fn max_time_scan<D: Disk>(log: &Log<D>, end: u64) -> Result<(Option<(u64, 
     // The batch lies before the index entry after the one the search starts
     // at: within an interval and a batch. A start the log's start cut
     // past may have dropped it; the bound holds then too.
-    let limit = interval.saturating_add(MAX_BATCH_LEN);
+    let limit = interval.saturating_add(BATCH_LEN_CEILING);
     let mut offset = log.time_search_start(seg.base_offset, at).unwrap_or(seg.base_offset).max(start);
     let (mut read, mut scanned) = (0usize, 0usize);
     while offset < seg.next_offset && scanned <= limit {

@@ -46,6 +46,11 @@ export const ErrorCode = {
    * connection closes. Retriable once one of its connections closes.
    */
   CONNECTION_LIMIT: 36,
+  /**
+   * The batch is longer than its resource takes: its `max.message.bytes`, or the cluster's batch limit (ADR 0150).
+   * Nothing was written; the same batch will not be taken.
+   */
+  MESSAGE_TOO_LARGE: 37,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */

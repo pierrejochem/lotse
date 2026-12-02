@@ -85,6 +85,9 @@ pub(crate) struct AdminView<'a> {
     pub(crate) client_cas: &'a crate::auth::ClientCas,
     /// The renewal CA, for renewed certificates (ADR 0123).
     pub(crate) renewal: &'a crate::auth::RenewalSlot,
+    /// The batch limit of the node's cluster file (ADR 0150), which applies
+    /// from cluster version 0.5 ([`crate::version::batch_limit`]).
+    pub(crate) max_batch_bytes: usize,
 }
 
 static NO_VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
@@ -107,7 +110,18 @@ impl Default for AdminView<'_> {
             configured_voters: &[],
             client_cas: &NO_CAS,
             renewal: &NO_RENEWAL,
+            max_batch_bytes: crate::DEFAULT_MAX_BATCH_BYTES,
         }
+    }
+}
+
+/// A stream's `max.message.bytes` when it sets none (ADR 0150): what the
+/// cluster's batch limit in force allows.
+fn max_message_bytes_default(state: Option<&metadata::MetadataState>, view: &ClusterView<'_>) -> ConfigEntry {
+    ConfigEntry {
+        key: kafka_configs::MAX_MESSAGE_BYTES.into(),
+        value: kafka_configs::default_max_message_bytes(state, view.admin.max_batch_bytes).to_string(),
+        source: config_source::DEFAULT,
     }
 }
 
@@ -656,7 +670,7 @@ impl Clients {
                     Err(why) => Err(why),
                 }
             } else if kafka_configs::stored(k) {
-                match kafka_configs::check(k, v) {
+                match kafka_configs::check(k, v, view.admin.max_batch_bytes) {
                     Ok(v) if !kafka.contains_key(k) => {
                         kafka.insert(k.clone(), v);
                         Ok(())
@@ -955,7 +969,7 @@ impl Clients {
                     }
                 } else if kafka_configs::stored(k) {
                     let value = match v {
-                        Some(v) => kafka_configs::check(k, v).map(Some),
+                        Some(v) => kafka_configs::check(k, v, view.admin.max_batch_bytes).map(Some),
                         None => Ok(None),
                     };
                     match value {
@@ -1494,17 +1508,24 @@ impl Clients {
                     all.push(replication(resource_id, st.partitions.first().map_or(0, |(_, v)| v.len())));
                     all.push(segment(resource_id));
                     // Kafka topic configs it stores (ADR 0150).
-                    let stored = state.kafka_configs.get(&resource_id).into_iter().flatten();
-                    all.extend(stored.map(|(key, value)| ConfigEntry {
+                    let stored = state.kafka_configs.get(&resource_id);
+                    all.extend(stored.into_iter().flatten().map(|(key, value)| ConfigEntry {
                         key: key.clone(),
                         value: value.clone(),
                         source: config_source::DYNAMIC,
                     }));
+                    // The batch limit every stream has: the cluster's unless
+                    // it sets its own.
+                    if !stored.is_some_and(|c| c.contains_key(kafka_configs::MAX_MESSAGE_BYTES)) {
+                        all.push(max_message_bytes_default(Some(state), view));
+                    }
                     Some(all)
                 } else if state.exchanges.contains_key(&resource_id) {
                     Some(Vec::new())
                 } else if configured(resource_id) && view.streams.iter().any(|st| st.resource_id == resource_id) {
-                    Some(stream_configs(StreamSettings::default(), view.admin.retention))
+                    let mut all = stream_configs(StreamSettings::default(), view.admin.retention);
+                    all.push(max_message_bytes_default(Some(state), view));
+                    Some(all)
                 } else if let Some(q) =
                     view.queues.iter().find(|q| q.resource_id == resource_id && configured(q.resource_id))
                 {

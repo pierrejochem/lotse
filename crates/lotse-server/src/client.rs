@@ -1078,6 +1078,7 @@ impl Clients {
         let mut held = Vec::new();
         for (ri, res) in req.resources.into_iter().enumerate() {
             let mut partitions = Vec::new();
+            let max_len = batch_limit(view, groups, res.resource_id);
             for (pi, p) in res.partitions.into_iter().enumerate() {
                 let mut out = ProducePartitionResponse {
                     partition: p.partition,
@@ -1124,7 +1125,8 @@ impl Clients {
                                 let qc = view.queues.iter().find(|q| q.group == g);
                                 let gate = qc.and_then(|qc| self.gate(qc, replica));
                                 let at = (ri, pi);
-                                let admission = Admission::of(view, g, replica, gate.as_ref(), cluster_version);
+                                let admission =
+                                    Admission::of(view, g, replica, gate.as_ref(), (cluster_version, max_len));
                                 let (w, end) = propose_one(replica, g, batch, bytes, &mut out, at, admission);
                                 waiting.extend(w);
                                 self.took_batch(g, end, &p.batch);
@@ -1339,6 +1341,18 @@ pub(crate) fn cluster_version<R: Runtime, S: StateMachine>(
     view.admin.metadata.and_then(|g| groups.get(&g)).and_then(|r| r.metadata().cluster_version)
 }
 
+/// The longest batch, header included, a leader takes for `resource_id`
+/// now, as this node's metadata state has it (ADR 0150):
+/// [`crate::kafka_configs::batch_limit`].
+pub(crate) fn batch_limit<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+    resource_id: u64,
+) -> usize {
+    let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    crate::kafka_configs::batch_limit(state, view.admin.max_batch_bytes, resource_id)
+}
+
 /// Whether a produced batch is marked transactional (an unparsable batch is
 /// refused later anyway).
 fn transactional(batch: &Bytes) -> bool {
@@ -1421,23 +1435,32 @@ struct Admission<'a> {
     /// The cluster version in force, as this node applied it: a codec newer
     /// than it is not written (ADR 0127).
     cluster_version: Option<u32>,
+    /// The longest batch the resource takes, header included (ADR 0150):
+    /// [`batch_limit`].
+    max_len: usize,
 }
 
 impl<'a> Admission<'a> {
     /// What a new batch to `replica`, group `g`, must pass, with `gate` for
-    /// a queue's length limit, in a cluster at `cluster_version`.
+    /// a queue's length limit, in a cluster at `cluster_version`, at most
+    /// `max_len` bytes long ([`batch_limit`]).
     fn of<R: Runtime, S: StateMachine>(
         view: &ClusterView<'_>,
         g: GroupId,
         replica: &Replica<R, S>,
         gate: Option<&'a length::Gate>,
-        cluster_version: Option<u32>,
+        (cluster_version, max_len): (Option<u32>, usize),
     ) -> Self {
         let quota = view.quota_full(g);
-        Admission { full: view.storage_full(replica.raft_ref().membership()), quota, gate, cluster_version }
+        Admission { full: view.storage_full(replica.raft_ref().membership()), quota, gate, cluster_version, max_len }
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
+        // A stream's `max.message.bytes` and the cluster's limit (ADR 0150);
+        // the replica refuses past the cluster's limit on its own too.
+        if b.len() > self.max_len {
+            return Err(ProposeError::TooLarge { len: b.len(), limit: self.max_len });
+        }
         // gzip and snappy from cluster version 0.5 (ADR 0150): a node of the
         // release before could not read them.
         let need = b.attributes().compression.needs_cluster_version();
@@ -1515,6 +1538,13 @@ fn propose_one<R: Runtime, S: StateMachine>(
         Err(ProposeError::QuotaExceeded(why)) => {
             out.error = ErrorCode::QUOTA_EXCEEDED;
             out.error_msg = Some(why);
+        }
+        Err(ProposeError::TooLarge { len, limit }) => {
+            out.error = ErrorCode::MESSAGE_TOO_LARGE;
+            out.error_msg = Some(format!(
+                "the batch is {len} bytes, longer than the {limit} taken here (a stream's max.message.bytes plus \
+                 4, within the cluster's batch limit); nothing was written"
+            ));
         }
         Err(e) => {
             out.error = ErrorCode::CORRUPT_BATCH;

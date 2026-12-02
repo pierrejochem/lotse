@@ -562,7 +562,7 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::UNSUPPORTED_VERSION => code::UNSUPPORTED_VERSION,
         ErrorCode::FENCED_MEMBER_EPOCH => code::FENCED_MEMBER_EPOCH,
         ErrorCode::UNKNOWN_MEMBER_ID => code::UNKNOWN_MEMBER_ID,
-        ErrorCode::FRAME_TOO_LARGE => code::MESSAGE_TOO_LARGE,
+        ErrorCode::FRAME_TOO_LARGE | ErrorCode::MESSAGE_TOO_LARGE => code::MESSAGE_TOO_LARGE,
         ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_NOT_AVAILABLE,
         ErrorCode::CONCURRENT_TRANSACTIONS => code::CONCURRENT_TRANSACTIONS,
         ErrorCode::COORDINATOR_FENCED => code::TRANSACTION_COORDINATOR_FENCED,

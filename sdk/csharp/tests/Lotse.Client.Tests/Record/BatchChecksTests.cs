@@ -225,6 +225,22 @@ public class BatchChecksTests
     }
 
     [Fact]
+    public void ABuilderKeepsToTheClustersDefaultLimitAndAReaderToTheLargest()
+    {
+        // Kafka's default max.message.bytes plus the 4 bytes Lotse's header is longer (ADR 0150).
+        Assert.Equal(1_048_588 + 4, Batch.DefaultMaxBatchLen);
+        Assert.Equal(16 * 1024 * 1024, Batch.MaxBatchLen);
+        var b = new BatchBuilder();
+        b.Push(1, (byte[]?)null, new byte[Batch.DefaultMaxBatchLen - Batch.HeaderLen]);
+        Assert.Equal(RecordFormatErrorKind.TooLarge, Assert.Throws<RecordFormatException>(() => b.Finish()).Kind);
+        var within = new BatchBuilder();
+        within.Push(1, (byte[]?)null, new byte[Batch.DefaultMaxBatchLen - Batch.HeaderLen - 16]);
+        ByteString batch = within.Finish();
+        Assert.True(batch.Size > 1024 * 1024, "over 1 MiB: " + batch.Size);
+        Assert.Equal(batch.Size, Batch.Parse(batch).Batch.Length);
+    }
+
+    [Fact]
     public void EditsRefuseBuffersThatAreNotWholeBatches()
     {
         byte[] b = Sample();

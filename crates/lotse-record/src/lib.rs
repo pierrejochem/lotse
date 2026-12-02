@@ -39,8 +39,19 @@ pub const HEADER_LEN: usize = 65;
 pub const LEN_PREFIX: usize = 12;
 /// Current format version.
 pub const MAGIC: u8 = 1;
-/// Largest batch accepted, header included.
-pub const MAX_BATCH_LEN: usize = 1024 * 1024;
+/// The longest batch a cluster takes unless its file says otherwise, header
+/// included: Kafka's default `max.message.bytes` (1,048,588) plus the 4
+/// bytes Lotse's header is longer than Kafka's (ADR 0150). Also what a
+/// [`BatchBuilder`] makes at most unless given a limit.
+pub const DEFAULT_MAX_BATCH_LEN: usize = 1_048_592;
+/// 1 MiB: the batch limit of releases before cluster version 0.5, which a
+/// cluster keeps until it runs at 0.5, and the smallest limit it may set.
+pub const LEGACY_MAX_BATCH_LEN: usize = 1024 * 1024;
+/// The largest batch limit a cluster may set, and what [`Batch::parse`]
+/// takes: a reader accepts anything up to it, so that a limit lowered in
+/// the cluster file never makes a batch already stored look damaged. Who
+/// takes new batches checks the limit in force ([`Batch::parse_within`]).
+pub const BATCH_LEN_CEILING: usize = 16 * 1024 * 1024;
 /// Largest record block of a compressed batch once decompressed: a batch
 /// that would decompress to more is refused, so a small batch cannot make
 /// a reader allocate without bound (ADR 0058).
@@ -70,7 +81,7 @@ pub enum Error {
         /// CRC computed over the content.
         computed: u32,
     },
-    /// A batch is larger than [`MAX_BATCH_LEN`].
+    /// A batch is longer than the limit it was checked against.
     #[error("batch of {0} bytes exceeds the limit")]
     TooLarge(usize),
     /// Header fields contradict each other or the records.
@@ -419,8 +430,14 @@ impl BatchBuilder {
     }
 
     /// Finishes the batch with `base_offset` and `term` set to zero; the
-    /// leader stamps them with [`stamp`] when appending.
+    /// leader stamps them with [`stamp`] when appending. At most
+    /// [`DEFAULT_MAX_BATCH_LEN`] bytes.
     pub fn finish(self) -> Result<Bytes, Error> {
+        self.finish_within(DEFAULT_MAX_BATCH_LEN)
+    }
+
+    /// [`BatchBuilder::finish`], at most `limit` bytes long.
+    pub fn finish_within(self, limit: usize) -> Result<Bytes, Error> {
         if self.count == 0 {
             return Err(Error::Malformed("empty batch"));
         }
@@ -430,7 +447,7 @@ impl BatchBuilder {
         }
         let body = if codec == Compression::None { self.body } else { codec.compress(&self.body)? };
         let total = HEADER_LEN + body.len();
-        if total > MAX_BATCH_LEN {
+        if total > limit {
             return Err(Error::TooLarge(total));
         }
         let mut buf = BytesMut::zeroed(HEADER_LEN);
@@ -570,10 +587,16 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// Splits the first batch off `buf`, checking framing, version and CRC.
+    /// Splits the first batch off `buf`, checking framing, version and CRC;
+    /// at most [`BATCH_LEN_CEILING`] bytes long.
     pub fn parse(buf: &Bytes) -> Result<(Batch, Bytes), Error> {
+        Self::parse_within(buf, BATCH_LEN_CEILING)
+    }
+
+    /// [`Batch::parse`] of a batch at most `limit` bytes long.
+    pub fn parse_within(buf: &Bytes, limit: usize) -> Result<(Batch, Bytes), Error> {
         let len = peek_len(buf).ok_or(Error::Truncated)?;
-        if len > MAX_BATCH_LEN {
+        if len > limit {
             return Err(Error::TooLarge(len));
         }
         if len < HEADER_LEN {

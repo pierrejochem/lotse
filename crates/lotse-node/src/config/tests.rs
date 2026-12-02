@@ -344,3 +344,19 @@ fn without_the_feature_kafka_is_refused() {
     let text = format!("{THREE}\n[kafka]\n\n[[kafka.listener]]\ntenant = \"payments\"\nport = 9092\n");
     assert!(err(&text).contains("this build has no Kafka support"), "{}", err(&text));
 }
+
+#[test]
+fn max_batch_bytes_has_kafka_s_default_and_bounds() {
+    let c = ClusterFile::parse(THREE, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(c.max_batch_bytes, 1_048_592, "Kafka's default max.message.bytes plus 4");
+    let set = THREE.replace("[cluster]\n", "[cluster]\nmax_batch_bytes = 4194304\n");
+    assert_eq!(ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap().max_batch_bytes, 4 << 20);
+    for ok in [1_048_576, 16_777_216] {
+        let set = THREE.replace("[cluster]\n", &format!("[cluster]\nmax_batch_bytes = {ok}\n"));
+        assert!(ClusterFile::parse(&set, "t").is_ok(), "{ok}");
+    }
+    for bad in [1_048_575, 16_777_217] {
+        let set = THREE.replace("[cluster]\n", &format!("[cluster]\nmax_batch_bytes = {bad}\n"));
+        assert!(err(&set).contains("cluster.max_batch_bytes"), "{}", err(&set));
+    }
+}

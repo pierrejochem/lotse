@@ -330,8 +330,8 @@ pub(crate) fn resolve(
         return Resolved::Answer(Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why }, Some(request));
     }
     if let (Some((ops, replace)), Request::AlterConfigs(r)) = (&topic.alter, &mut request) {
-        let wanted =
-            changes(ops, &own_configs(state, id), view.admin.retention, *replace).and_then(|c| checked(&c, false));
+        let wanted = changes(ops, &own_configs(state, id), view.admin.retention, *replace)
+            .and_then(|c| checked(&c, view.admin.max_batch_bytes));
         let wanted = match wanted {
             Ok(w) => w,
             Err((_, why)) => {
@@ -464,7 +464,7 @@ fn lotse_default(name: &str, retention: crate::RetentionConfig) -> Option<String
 /// native one as its setting does. `Err` is Kafka's code and message.
 fn checked(
     configs: &BTreeMap<String, Option<String>>,
-    _at_create: bool,
+    max_batch_bytes: usize,
 ) -> Result<BTreeMap<String, Option<String>>, (i16, String)> {
     let invalid = |why: String| (code::INVALID_CONFIG, why);
     let mut native = StreamChange::default();
@@ -482,7 +482,7 @@ fn checked(
                 v
             }
             ConfigMapping::Stored | ConfigMapping::Real(_) => match value {
-                Some(v) => Some(kafka_configs::check(name, v).map_err(invalid)?),
+                Some(v) => Some(kafka_configs::check(name, v, max_batch_bytes).map_err(invalid)?),
                 None => None,
             },
         };
@@ -576,7 +576,7 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
                     return Decided::fail(code::INVALID_CONFIG, format!("{} is given twice", c.name));
                 }
             }
-            let configs = match checked(&configs, true) {
+            let configs = match checked(&configs, at.view.admin.max_batch_bytes) {
                 Ok(c) => c,
                 Err((e, why)) => return Decided::fail(e, why),
             };
@@ -1070,11 +1070,11 @@ fn changes(
 /// What can be checked of an alter's operations without the topic: their
 /// form, the names, and the values a SET gives. What an APPEND or SUBTRACT
 /// comes to depends on the topic's configs, which the leader holds.
-fn precheck(ops: &[Op], retention: crate::RetentionConfig) -> Result<(), (i16, String)> {
+fn precheck(ops: &[Op], retention: crate::RetentionConfig, max_batch_bytes: usize) -> Result<(), (i16, String)> {
     changes(ops, &BTreeMap::new(), retention, false)?;
     let set: BTreeMap<String, Option<String>> =
         ops.iter().filter(|(_, op, _)| *op == SET).map(|(n, _, v)| (n.clone(), v.clone())).collect();
-    checked(&set, false).map(|_| ())
+    checked(&set, max_batch_bytes).map(|_| ())
 }
 
 /// The topics of an `AlterConfigs` (`replace`) or
@@ -1109,7 +1109,7 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
                 return Decided::fail(code::INVALID_REQUEST, "Error due to duplicate config keys");
             }
             // What needs no topic: the operations and the values they set.
-            if let Err((e, why)) = precheck(&ops, retention) {
+            if let Err((e, why)) = precheck(&ops, retention, at.view.admin.max_batch_bytes) {
                 return Decided::fail(e, why);
             }
             if !writes_kafka && ops.iter().any(|o| kafka_configs::stored(&o.0)) {
@@ -1128,7 +1128,8 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
             if let Some(refused) = at.refused(alter(id), &mut denied) {
                 return refused;
             }
-            match changes(&ops, &own_configs(state, id), retention, replace).and_then(|c| checked(&c, false)) {
+            let most = at.view.admin.max_batch_bytes;
+            match changes(&ops, &own_configs(state, id), retention, replace).and_then(|c| checked(&c, most)) {
                 Ok(_) => Decided::ok(),
                 Err((e, why)) => Decided::fail(e, why),
             }

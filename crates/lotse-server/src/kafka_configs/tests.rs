@@ -1,5 +1,10 @@
 use super::*;
 
+/// [`super::check`] in a cluster with the default batch limit.
+fn check(name: &str, value: &str) -> Result<String, String> {
+    super::check(name, value, crate::DEFAULT_MAX_BATCH_BYTES)
+}
+
 /// Kafka 4.4.0's documented topic configs, written out from `LogConfig.java` (the `define` calls of its `CONFIG`
 /// after the broker's own), not taken from the table under test.
 const KAFKA_4_4_TOPIC_CONFIGS: [&str; 37] = [
@@ -96,4 +101,32 @@ fn stored_values_are_checked_as_kafka_checks_them() {
     let over = "x".repeat(MAX_VALUE_BYTES + 1);
     assert!(check("leader.replication.throttled.replicas", &over).is_err());
     assert!(check("compression.type", &over).is_err());
+}
+
+#[test]
+fn max_message_bytes_is_at_most_what_the_cluster_s_limit_allows() {
+    assert_eq!(LONGER_HEADER, 4);
+    assert_eq!(check(MAX_MESSAGE_BYTES, "1048588").as_deref(), Ok("1048588"), "Kafka's default fits the default");
+    let over = check(MAX_MESSAGE_BYTES, "1048589").unwrap_err();
+    assert!(over.contains("at most 1048588"), "{over}");
+    assert_eq!(super::check(MAX_MESSAGE_BYTES, "4194300", 4 << 20).as_deref(), Ok("4194300"));
+    assert!(super::check(MAX_MESSAGE_BYTES, "4194301", 4 << 20).is_err());
+    assert_eq!(check(MAX_MESSAGE_BYTES, "0").as_deref(), Ok("0"), "Kafka's lower bound");
+}
+
+#[test]
+fn a_stream_s_batch_limit_is_its_max_message_bytes_plus_4_within_the_cluster_s() {
+    use lotse_proto::cluster_version::of;
+    let mut state = MetadataState { cluster_version: Some(of(0, 5)), ..MetadataState::default() };
+    let four = 4 << 20;
+    assert_eq!(batch_limit(Some(&state), four, 7), four, "the cluster's limit for a stream that sets none");
+    assert_eq!(default_max_message_bytes(Some(&state), crate::DEFAULT_MAX_BATCH_BYTES), 1_048_588);
+    state.kafka_configs.insert(7, [(MAX_MESSAGE_BYTES.to_string(), "2000".to_string())].into());
+    assert_eq!(batch_limit(Some(&state), four, 7), 2004);
+    assert_eq!(batch_limit(Some(&state), four, 8), four, "another stream keeps the cluster's");
+    state.kafka_configs.insert(7, [(MAX_MESSAGE_BYTES.to_string(), "9000000".to_string())].into());
+    assert_eq!(batch_limit(Some(&state), four, 7), four, "never past the cluster's limit");
+    state.cluster_version = Some(of(0, 4));
+    assert_eq!(batch_limit(Some(&state), four, 8), 1 << 20, "1 MiB before 0.5");
+    assert_eq!(batch_limit(None, four, 8), 1 << 20, "and before the node knows a version");
 }
