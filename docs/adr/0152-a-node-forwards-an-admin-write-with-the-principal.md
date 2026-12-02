@@ -17,7 +17,7 @@ In Lotse, a Kafka client that spoke only to a node that does not lead the metada
 
 - `ForwardRequest { principal, mechanism, idp_groups, peer, request }`: the user's name (empty for anonymous), how the session signed in, the groups its identity provider listed, the client's address, and the write as a whole native request frame. `ForwardResponse { response }` carries the leader's whole answer frame to that write (`crates/lotse-proto`).
 - `Forward` is internal: nodes decode it (`ApiKey::INTERNAL`), but it is not in `ApiKey::SUPPORTED`, so no `ApiVersions` answer names it, and no SDK has it.
-- Only node identities may send it; on plain TCP, where nodes prove no identity and reach each other as anonymous, anonymous peers too, as for `AppendAudit` (ADR 0149). The access check refuses anyone else, and the refusal is in the audit log; the handler checks the sender again.
+- Only node identities may send it; on plain TCP, where nodes prove no identity and reach each other as anonymous, anonymous peers too, as for `AppendAudit` (ADR 0149). The access check refuses anyone else, and the refusal is in the audit log; the handler checks the sender again. A node identity counts only while the leader's metadata state lists that node, draining or not: a node certificate is valid for a year and outlives a drained and removed node, so the leader refuses a node it does not list with `UNAUTHORIZED` and records the denial.
 - Only `CreateStream`, `DeleteResource`, `CreatePartitions` and `AlterConfigs` ride a `Forward`, and the Kafka config change when it comes; any other inner request, another `Forward` among them, is refused with `INVALID_REQUEST` and nothing runs.
 - A forward naming no principal runs as anonymous only on a cluster that does not require authentication, where anyone who connects is anonymous anyway; elsewhere it is refused with `UNAUTHORIZED`. A node's own requests are never forwarded.
 - The leader runs the write with the client's address as the connection's peer, so a denial names the principal and the client's address, and the change record names the principal as actor, never `node:<id>`. Change records carry no client address, forwarded or not.
@@ -28,7 +28,7 @@ In Lotse, a Kafka client that spoke only to a node that does not lead the metada
 
 ### The trust it adds
 
-A node may act as any principal for these four writes. That is no new power: a node already votes in the metadata group and could write any change into it. What is new is a way to ask for it over the client protocol, which only node identities and, on plain TCP, anonymous peers have. A client, however privileged, never acts as another principal through it.
+A node may act as any principal for these four writes, and only while the metadata state lists it. That is no new power: a listed node votes in the metadata group, or follows it as a learner on its way in, and could write any change into it. What is new is a way to ask for it over the client protocol, which only the listed nodes' identities and, on plain TCP, anonymous peers have. A removed node keeps its certificate until it expires or the CRL file names it, so the leader checks the list for every `Forward`; without that, the holder of a drained node's certificate could act as a cluster admin. A client, however privileged, never acts as another principal through it, whether its certificate was renewed (ADR 0123) or its name looks like a node's URI: only a certificate the cluster's CA signed as a node certificate names a node (ADR 0037, ADR 0123).
 
 ### Alternatives weighed
 

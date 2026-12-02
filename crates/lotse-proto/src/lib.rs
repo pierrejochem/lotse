@@ -1123,7 +1123,7 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
         ApiKey::DESCRIBE_AUDIT => Request::DescribeAudit(DescribeAuditRequest::get(&mut r)?),
         ApiKey::PUBLISH => Request::Publish(PublishRequest::get(&mut r)?),
         ApiKey::FORWARD => Request::Forward(ForwardRequest::get(&mut r)?),
-        _ => unreachable!("checked against SUPPORTED"),
+        _ => unreachable!("checked against SUPPORTED and INTERNAL"),
     };
     r.finish()?;
     Ok((header, tags, request))

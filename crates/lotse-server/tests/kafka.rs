@@ -1222,7 +1222,6 @@ fn auto_create_works_from_any_node() {
                     last = Some(t);
                     break;
                 }
-                last = None;
             }
             let fresh =
                 last.unwrap_or_else(|| panic!("node {other} (leader {leader}) shows the topic within two retries"));
@@ -1256,6 +1255,98 @@ fn below_0_5_a_create_is_not_forwarded() {
             // A 0.4 metadata leader does not know `Forward`: nothing is sent, and nothing created.
             let native_view = root.metadata(&["fresh"]).await.unwrap();
             assert_eq!(native_view.resources[0].error, lotse_proto::ErrorCode::UNKNOWN_RESOURCE);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// One `Forward` from a host proving node `id`, sent to the client port of each node in turn until the metadata
+/// leader takes it: its outer answer.
+async fn forward_as_node(rt: &SimRuntime, id: NodeId, inner: &lotse_proto::Request) -> lotse_proto::Response {
+    use lotse_proto::{ErrorCode, ForwardRequest, Request, Response};
+    let forward = Request::Forward(ForwardRequest {
+        principal: "alice".into(),
+        mechanism: lotse_proto::session_mechanism::SCRAM_SHA_512,
+        idp_groups: Vec::new(),
+        peer: "10.1.1.1:5000".into(),
+        request: lotse_proto::encode_request(3, inner),
+    });
+    for _ in 0..100 {
+        for n in 1..=NODES {
+            let host = rt.node(&format!("as-node-{id}")).with_identity(Some(PeerIdentity::Node(id)));
+            let Ok(conn) = host.connect(&format!("n{n}:9000"), Link::Client).await else { continue };
+            if conn.send(lotse_proto::encode_request(1, &forward)).await.is_err() {
+                continue;
+            }
+            let Ok(Some(frame)) = conn.recv().await else { continue };
+            match lotse_proto::decode_response(frame, forward.api_key()).unwrap().1 {
+                Response::Refused { code: ErrorCode::NOT_LEADER, .. } => continue,
+                other => return other,
+            }
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("a metadata leader answers the forward");
+}
+
+/// A drained node's certificate outlives its membership: once the metadata state no longer lists the node, its
+/// identity forwards nothing, though it did while it was a member (ADR 0152).
+#[test]
+fn a_removed_node_cannot_forward() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::{CreateStreamRequest, ErrorCode, Request, Response};
+            let mut nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let create = |name: &str| {
+                Request::CreateStream(CreateStreamRequest {
+                    name: name.into(),
+                    tenant: lotse_server::DEFAULT_TENANT.into(),
+                    partitions: 1,
+                    replication: 3,
+                    configs: Vec::new(),
+                })
+            };
+            // A member forwards for alice, a cluster admin.
+            match forward_as_node(&rt, 4, &create("while-a-member")).await {
+                Response::Forward(_) => {}
+                other => panic!("a member's forward is taken: {other:?}"),
+            }
+            // Drain node 4 until it stops by itself (ADR 0051).
+            root.remove_node(4).await.expect("node 4 is drained");
+            let node4 = nodes.remove(&4).unwrap();
+            let mut stopped = false;
+            for _ in 0..600 {
+                if node4.handle().removed() {
+                    stopped = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(stopped, "a drained node stops");
+            node4.join().await.unwrap();
+            // Once drained, the metadata leader forgets it.
+            let mut listed = true;
+            for _ in 0..600 {
+                listed = root.describe_nodes().await.unwrap().iter().any(|n| n.node_id == 4);
+                if !listed {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(!listed, "node 4 is no longer listed");
+            // Its identity, still valid, acts as nobody any more.
+            let got = forward_as_node(&rt, 4, &create("after-removal")).await;
+            assert!(matches!(got, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "{got:?}");
+            rt.sleep(TICK * 50).await;
+            let after = root.metadata(&["after-removal"]).await.unwrap();
+            assert_eq!(after.resources[0].error, ErrorCode::UNKNOWN_RESOURCE, "nothing was created");
+            // A listed node still forwards.
+            match forward_as_node(&rt, 2, &create("by-node-2")).await {
+                Response::Forward(_) => {}
+                other => panic!("a member's forward is taken: {other:?}"),
+            }
             stop_all(nodes).await;
         })
     });

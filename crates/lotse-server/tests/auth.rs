@@ -2256,3 +2256,55 @@ fn a_client_that_ignores_throttle_ms_is_held() {
         });
     });
 }
+
+/// A renewed certificate (ADR 0123) names a user, never a node: it cannot send the node-internal `Forward` (ADR
+/// 0152), which would let it act as anyone.
+#[test]
+fn a_renewed_certificate_cannot_send_forward() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let ca = renewal_ca();
+            let nodes =
+                cluster_with(&rt, AuthConfig { renewal: lotse_server::RenewalSlot::new(Some(ca)), ..auth() }).await;
+            let day = 86_400_000u64;
+            let now = u64::try_from(rt.unix_time().as_millis()).unwrap();
+            let old = CertInfo {
+                issuer: [1; 32],
+                serial: vec![2],
+                not_before_ms: now - 355 * day,
+                not_after_ms: now + 10 * day,
+            };
+            let renewed =
+                shown(&client_with_cert(&rt, "a", "alice", &old).renew_certificate().await.unwrap().chain_pem);
+            rt.sleep(TICK * 20).await;
+            let meta = Request::Metadata(lotse_proto::MetadataRequest { names: vec![] });
+            let forward = Request::Forward(lotse_proto::ForwardRequest {
+                principal: "admin".into(),
+                mechanism: lotse_proto::session_mechanism::SCRAM_SHA_512,
+                idp_groups: Vec::new(),
+                peer: "10.0.0.1:1".into(),
+                request: lotse_proto::encode_request(
+                    1,
+                    &Request::DeleteResource(lotse_proto::DeleteResourceRequest { resource_id: 7, if_empty: false }),
+                ),
+            });
+            for n in 1..=3 {
+                let host = format!("fr{n}");
+                let rt2 = rt
+                    .node(&host)
+                    .with_identity(Some(PeerIdentity::Principal("alice".into())))
+                    .with_cert(renewed.clone());
+                let conn = rt2.connect(&format!("n{n}:9000"), Link::Client).await.unwrap();
+                assert!(
+                    matches!(call(&rt, &conn, 1, &meta).await, Response::Metadata(_)),
+                    "the renewed certificate signs in"
+                );
+                let got = call(&rt, &conn, 2, &forward).await;
+                assert!(matches!(got, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "node {n}: {got:?}");
+            }
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            assert!(admin.metadata(&["s"]).await.unwrap().resources[0].error == ErrorCode::NONE, "nothing was deleted");
+            stop(nodes).await;
+        });
+    });
+}

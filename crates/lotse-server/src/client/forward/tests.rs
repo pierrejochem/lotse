@@ -45,6 +45,8 @@ struct Parts {
     lagging: BTreeSet<GroupId>,
     current: BTreeMap<GroupId, BTreeSet<NodeId>>,
     deleted: crate::metadata::Deleted,
+    /// The nodes the metadata state lists: 1 and 2.
+    members: BTreeMap<NodeId, (String, String)>,
 }
 
 impl Parts {
@@ -60,6 +62,7 @@ impl Parts {
             lagging: BTreeSet::new(),
             current: BTreeMap::new(),
             deleted: crate::metadata::Deleted::NONE,
+            members: [1, 2].into_iter().map(|n| (n, (format!("n{n}:7000"), format!("n{n}:9000")))).collect(),
         }
     }
 
@@ -76,6 +79,7 @@ impl Parts {
                 nodes: &[1],
                 configured_groups: 1,
                 voters: &self.voters,
+                members: &self.members,
                 ..super::super::AdminView::default()
             },
             client_addrs: &self.addrs,
@@ -128,7 +132,7 @@ async fn serve(
 ) -> Arc<Outbox> {
     let outbox = Arc::new(Outbox::default());
     let req = forward_of(principal, inner);
-    clients.serve_forward(outbox.clone(), 9, req, &Principal::Node(2), view, groups).await.unwrap();
+    clients.serve_forward(outbox.clone(), 9, req, (&Principal::Node(2), 1), view, groups).await.unwrap();
     outbox
 }
 
@@ -193,7 +197,7 @@ fn a_forward_inside_a_forward_is_refused() {
         let mut garbage = forward_of("ada", &create("x"));
         garbage.request = Bytes::from_static(b"\x00\x13");
         let outbox = Arc::new(Outbox::default());
-        clients.serve_forward(outbox.clone(), 9, garbage, &Principal::Node(2), &view, &mut groups).await.unwrap();
+        clients.serve_forward(outbox.clone(), 9, garbage, (&Principal::Node(2), 1), &view, &mut groups).await.unwrap();
         assert!(matches!(answers(&outbox).as_slice(), [Response::Refused { code: ErrorCode::INVALID_REQUEST, .. }]));
     });
 }
@@ -212,13 +216,13 @@ fn anonymous_is_forwarded_only_where_nobody_must_sign_in() {
         // On a network that proves who peers are, an anonymous peer is no node.
         let outbox = Arc::new(Outbox::default());
         let req = forward_of("ada", &create("b"));
-        clients.serve_forward(outbox.clone(), 9, req, &Principal::Anonymous, &view, &mut groups).await.unwrap();
+        clients.serve_forward(outbox.clone(), 9, req, (&Principal::Anonymous, 0), &view, &mut groups).await.unwrap();
         assert!(matches!(answers(&outbox).as_slice(), [Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }]));
         // Nor is a user, whatever reached the handler: it checks the sender itself.
         let outbox = Arc::new(Outbox::default());
         let req = forward_of("ada", &create("c"));
         let root = Principal::User { name: "root".into(), groups: Vec::new() };
-        clients.serve_forward(outbox.clone(), 9, req, &root, &view, &mut groups).await.unwrap();
+        clients.serve_forward(outbox.clone(), 9, req, (&root, 1), &view, &mut groups).await.unwrap();
         assert!(matches!(answers(&outbox).as_slice(), [Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }]));
         assert!(clients.admin_writes.is_empty(), "nothing was proposed");
     });
@@ -243,4 +247,40 @@ fn a_failed_forward_releases_its_pending_create() {
     }
     clients.admin_forwarded(4, None);
     assert!(got.lock().unwrap().is_none(), "answered once");
+}
+
+/// A node certificate outlives the node's membership: a node the metadata state no longer lists (drained and
+/// removed) or never listed forwards nothing, and the refusal is in the audit log.
+#[test]
+fn a_node_the_cluster_does_not_list_cannot_forward() {
+    lotse_sim::Sim::new(4).run(|rt| async move {
+        let mut groups = led(&rt).await;
+        let parts = Parts::new();
+        let view = parts.view(rt.now(), false);
+        let mut clients = Clients::default();
+        clients.audit_sink.set_active(true);
+        for gone in [3, 9] {
+            let outbox = Arc::new(Outbox::default());
+            let req = forward_of("root", &create("by-a-stranger"));
+            clients
+                .serve_forward(outbox.clone(), 9, req, (&Principal::Node(gone), 1), &view, &mut groups)
+                .await
+                .unwrap();
+            match answers(&outbox).as_slice() {
+                [Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }] => {}
+                other => panic!("node {gone} is refused: {other:?}"),
+            }
+        }
+        assert!(clients.admin_writes.is_empty(), "nothing was proposed");
+        let denied = clients.audit_sink.take(0);
+        assert_eq!(denied.len(), 2, "both refusals are audited: {denied:?}");
+        for e in &denied {
+            assert_eq!((e.kind, e.action.as_str()), (crate::audit::Kind::Denied, "Forward"));
+            assert!(e.actor.principal == "node:3" || e.actor.principal == "node:9", "{e:?}");
+        }
+        // A listed node forwards.
+        let outbox = serve(&mut clients, &view, &mut groups, "", &create("by-a-member")).await;
+        assert_eq!(clients.admin_writes.len(), 1, "the create is proposed");
+        assert!(answers(&outbox).is_empty());
+    });
 }

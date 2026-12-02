@@ -6,8 +6,9 @@
 //! request takes, as that principal: the access check, the audit log and
 //! the answer are those the client would have had there.
 //!
-//! Only node identities send `Forward`, and on plain TCP, where nodes prove
-//! no identity, anonymous peers too, as for `AppendAudit`. Only the writes
+//! Only node identities the metadata state lists send `Forward`, and on
+//! plain TCP, where nodes prove no identity, anonymous peers too, as for
+//! `AppendAudit`. Only the writes
 //! [`forwardable`] lists ride one, never another `Forward`.
 
 use std::collections::BTreeMap;
@@ -202,7 +203,7 @@ impl Clients {
         outbox: Arc<Outbox>,
         id: u32,
         req: ForwardRequest,
-        sender: &Principal,
+        (sender, sender_mechanism): (&Principal, u8),
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
@@ -215,6 +216,7 @@ impl Clients {
             Principal::Node(_) => {}
             Principal::Anonymous if !view.node.verifies_peers => {}
             _ => {
+                self.deny_forward(&outbox, (sender, sender_mechanism), view, "only broker nodes forward admin writes");
                 refuse(ErrorCode::UNAUTHORIZED, "only broker nodes forward admin writes");
                 return Ok(());
             }
@@ -224,6 +226,19 @@ impl Clients {
         if !leads {
             // Nothing was done: the forwarding node may send it again.
             refuse(ErrorCode::NOT_LEADER, "this node does not lead the metadata group");
+            return Ok(());
+        }
+        // Only a node the metadata state lists, draining ones included: a
+        // node certificate outlives the node's membership (a year), and a
+        // removed node no longer votes in the metadata group, so it must not
+        // act as anyone through it. Judged on the leader, whose state
+        // decides.
+        if let Principal::Node(n) = sender
+            && !view.admin.members.contains_key(n)
+        {
+            let why = format!("node {n} is not a member of the cluster: only its nodes forward admin writes");
+            self.deny_forward(&outbox, (sender, sender_mechanism), view, &why);
+            refuse(ErrorCode::UNAUTHORIZED, &why);
             return Ok(());
         }
         let (header, inner) = match lotse_proto::decode_request(req.request) {
@@ -255,6 +270,19 @@ impl Clients {
         });
         let inner = native(answer, header.correlation_id, inner, principal, req.mechanism);
         Box::pin(self.handle_one(inner, view, groups)).await
+    }
+}
+
+impl Clients {
+    /// Records a refused `Forward` in the audit log (ADR 0149), as the
+    /// access check records the requests it refuses.
+    fn deny_forward(&self, outbox: &Outbox, (sender, mechanism): (&Principal, u8), view: &ClusterView<'_>, why: &str) {
+        let actor = crate::audit::actor(sender, mechanism, view.access);
+        let mut e = crate::audit::node_event(crate::audit::Kind::Denied, actor, view.unix_ms, &outbox.peer);
+        e.action = "Forward".into();
+        e.outcome = Some(ErrorCode::UNAUTHORIZED);
+        tracing::debug!(principal = %sender, "a Forward was refused: {why}");
+        self.audit_sink.record(e);
     }
 }
 

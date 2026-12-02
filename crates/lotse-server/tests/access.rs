@@ -1126,6 +1126,10 @@ fn a_client_cannot_send_forward() {
                 let addr = format!("n{n}:9000");
                 let got = raw_call_at(&rt, "rogue", &addr, Some(PeerIdentity::Principal("root".into())), &fwd).await;
                 assert!(matches!(got, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "node {n}: {got:?}");
+                // A client certificate whose name looks like a node's URI names a user all the same.
+                let lookalike = Some(PeerIdentity::Principal("lotse://node/2".into()));
+                let got = raw_call_at(&rt, "lookalike", &addr, lookalike, &fwd).await;
+                assert!(matches!(got, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "node {n}: {got:?}");
             }
             let log = audit_until(&rt, &root, |log| {
                 log.iter().any(|r| r.kind == "denied" && r.action == "Forward" && r.principal == "user:root")
