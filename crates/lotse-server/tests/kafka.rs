@@ -3505,6 +3505,9 @@ fn a_topic_the_principal_may_not_see_is_unknown() {
             assert_eq!(code, TOPIC_AUTHORIZATION_FAILED);
             let d = describe_configs(&b, 6, TOPIC, "secret").await;
             assert_eq!(d.error_code, 0, "a viewer reads configs");
+            // An alter that would change nothing still needs the right to alter: authorization comes first.
+            let (code, _) = alter_incrementally(&b, 7, "mine-a", &[], false).await;
+            assert_eq!(code, TOPIC_AUTHORIZATION_FAILED, "a viewer's no-op alter is refused");
 
             rt.sleep(TICK * 20).await;
             assert!(resource_id_of(&root, "secret").await.is_some(), "nothing was deleted");
@@ -3528,6 +3531,12 @@ fn a_topic_the_principal_may_not_see_is_unknown() {
                     && denied(log, "user:carol", "CreatePartitions", "c2")
                     && denied(log, "user:bob", "DeleteResource", "c3")
                     && denied(log, "user:bob", "AlterConfigs", "c3")
+                    && log.iter().any(|r| {
+                        r.kind == "denied"
+                            && r.principal == "user:bob"
+                            && r.action == "AlterConfigs"
+                            && r.resource == "mine-a"
+                    })
             };
             let mut log = Vec::new();
             for _ in 0..300 {

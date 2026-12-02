@@ -322,6 +322,13 @@ pub(crate) fn resolve(
     if !view.access.may(principal, Operation::Describe, &topic.tenant, &name) {
         return Resolved::Answer(unknown, Some(request));
     }
+    // Authorization first, then the comparison, as Kafka orders them: an
+    // alter that would change nothing still needs the right to alter.
+    if topic.alter.is_some()
+        && let Err(why) = view.access.check(principal, &request)
+    {
+        return Resolved::Answer(Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why }, Some(request));
+    }
     if let (Some((ops, replace)), Request::AlterConfigs(r)) = (&topic.alter, &mut request) {
         let wanted =
             changes(ops, &own_configs(state, id), view.admin.retention, *replace).and_then(|c| checked(&c, false));

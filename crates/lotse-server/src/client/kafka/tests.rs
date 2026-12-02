@@ -312,3 +312,92 @@ fn topic_writes_map_refusals_and_lost_answers() {
     assert_eq!(write_error(ErrorCode::RESOURCE_EXISTS), code::TOPIC_ALREADY_EXISTS);
     assert_eq!(write_error(ErrorCode::UNKNOWN_RESOURCE), code::UNKNOWN_TOPIC_OR_PARTITION);
 }
+
+/// A `validate_only` write is judged from this node's state alone: a name it lacks while that state may be behind
+/// (ADR 0145) is answered `LEADER_NOT_AVAILABLE`, which a client retries, never unknown.
+#[test]
+fn validate_only_on_a_node_behind_asks_again() {
+    use lotse_kafka::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
+    use lotse_kafka::messages::{IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse};
+    use lotse_kafka::wire::Decode;
+    use lotse_rt::Clock;
+
+    for behind in [true, false] {
+        lotse_sim::Sim::new(4).run(|rt| async move {
+            const G: GroupId = 1;
+            let cfg = lotse_raft::Config::new(1, vec![1]);
+            let r = Replica::open(rt.clone(), "m", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+            let mut groups: BTreeMap<GroupId, Replica<lotse_sim::SimRuntime, Nothing>> = BTreeMap::from([(G, r)]);
+            for _ in 0..40 {
+                let replica = groups.get_mut(&G).unwrap();
+                replica.raft().tick();
+                replica.process().await.unwrap();
+            }
+            let access = crate::access::Access::build(
+                &crate::AuthConfig::none(),
+                &[],
+                &crate::metadata::MetadataState::default(),
+            );
+            let (addrs, voters, zones) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+            let (lagging, current) = (BTreeSet::new(), BTreeMap::new());
+            let deleted = crate::metadata::Deleted::NONE;
+            let view = ClusterView {
+                streams: &[],
+                queues: &[],
+                exchanges: &[],
+                deleted: &deleted,
+                group_session: std::time::Duration::from_secs(1),
+                group_heartbeat: std::time::Duration::from_millis(100),
+                admin: super::super::AdminView {
+                    metadata: Some(G),
+                    nodes: &[1],
+                    configured_groups: 1,
+                    voters: &voters,
+                    ..super::super::AdminView::default()
+                },
+                client_addrs: &addrs,
+                zones: &zones,
+                coordinator: None,
+                node: super::super::NodeView::default(),
+                now: rt.now(),
+                unix_ms: 0,
+                access: &access,
+                lagging: &lagging,
+                current_voters: &current,
+                metadata_behind: behind,
+            };
+            let listener = Arc::new(KafkaListener { tenant: crate::DEFAULT_TENANT.into(), ..(*listener()).clone() });
+            let outbox = Arc::new(Outbox::kafka(listener.clone()));
+            let mut clients = Clients::default();
+            let header = RequestHeader { api_key: 44, api_version: 1, correlation_id: 4, client_id: None };
+            // A native setting: nothing here needs cluster version 0.5.
+            let configs = vec![AlterableConfig {
+                name: "retention.ms".into(),
+                config_operation: 0,
+                value: Some("60000".into()),
+                ..Default::default()
+            }];
+            let resources = vec![AlterConfigsResource {
+                resource_type: 2,
+                resource_name: "fresh".into(),
+                configs,
+                ..Default::default()
+            }];
+            let request = KafkaRequest::IncrementalAlterConfigs(IncrementalAlterConfigsRequest {
+                resources,
+                validate_only: true,
+                ..Default::default()
+            });
+            assert!(outbox.kafka_reserve(4));
+            let call = KafkaCall { header, request, listener: listener.clone() };
+            let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
+            clients.handle(req, &view, &mut groups).await.unwrap();
+            assert!(clients.take_admin_forward_jobs().is_empty() && clients.admin_writes.is_empty(), "nothing sent");
+            let mut frame = outbox.queue.lock().unwrap().pop_front().expect("an answer");
+            let _ = frame.split_to(5);
+            let r = IncrementalAlterConfigsResponse::decode(&mut frame, 1).unwrap();
+            let expected = if behind { code::LEADER_NOT_AVAILABLE } else { code::UNKNOWN_TOPIC_OR_PARTITION };
+            assert_eq!(r.responses[0].error_code, expected, "behind: {behind}");
+        });
+    }
+}
