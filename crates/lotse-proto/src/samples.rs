@@ -583,6 +583,24 @@ pub fn requests() -> Vec<Request> {
             since_ms: Some(1_764_547_200_000),
             until_ms: Some(1_764_633_600_000),
         }),
+        // Node-internal (ADR 0152), left out of the client vectors.
+        Request::Forward(ForwardRequest {
+            principal: "ada".into(),
+            mechanism: session_mechanism::OAUTHBEARER,
+            idp_groups: vec!["ops".into(), "dev".into()],
+            peer: "10.0.0.7:52144".into(),
+            request: encode_request(
+                9,
+                &Request::DeleteResource(DeleteResourceRequest { resource_id: 7, if_empty: false }),
+            ),
+        }),
+        Request::Forward(ForwardRequest {
+            principal: String::new(),
+            mechanism: 0,
+            idp_groups: vec![],
+            peer: String::new(),
+            request: Bytes::new(),
+        }),
     ]
 }
 
@@ -1584,6 +1602,17 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 next: 0,
             }),
         ),
+        // Node-internal (ADR 0152), left out of the client vectors.
+        (
+            ApiKey::FORWARD,
+            Response::Forward(ForwardResponse {
+                response: encode_response(
+                    9,
+                    &Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None }),
+                ),
+            }),
+        ),
+        (ApiKey::FORWARD, Response::Refused { code: ErrorCode::UNAUTHORIZED, message: "only nodes".into() }),
     ]
 }
 

@@ -1181,3 +1181,82 @@ fn below_0_5_no_report_is_sent() {
         })
     });
 }
+
+// Forwarded admin writes (ADR 0152): only the metadata leader proposes a create, so a node that is not it forwards
+// the create a Kafka client's Metadata asked for, as the client's principal.
+
+/// The node leading the metadata group, once one does.
+async fn metadata_leader(rt: &SimRuntime, nodes: &BTreeMap<NodeId, Node<SimRuntime>>) -> NodeId {
+    for _ in 0..300 {
+        let leader = nodes.iter().find_map(|(id, n)| {
+            n.handle().status(1).is_some_and(|s| s.role == lotse_raft::Role::Leader).then_some(*id)
+        });
+        if let Some(id) = leader {
+            return id;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("a node leads the metadata group");
+}
+
+#[test]
+fn auto_create_works_from_any_node() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            let first = metadata(&conn, 4, 12, Some(&["fresh"]), true).await;
+            assert_eq!(topic(&first, "fresh").error_code, LEADER_NOT_AVAILABLE, "created, not ready yet");
+            // A Kafka client asks again after its retry backoff, which grows to a second.
+            let mut last = None;
+            for id in 5..7 {
+                rt.sleep(Duration::from_secs(1)).await;
+                let m = metadata(&conn, id, 12, Some(&["fresh"]), true).await;
+                let t = topic(&m, "fresh").clone();
+                if t.error_code == 0 && !t.partitions.is_empty() && t.partitions.iter().all(|p| p.leader_id > 0) {
+                    last = Some(t);
+                    break;
+                }
+                last = None;
+            }
+            let fresh =
+                last.unwrap_or_else(|| panic!("node {other} (leader {leader}) shows the topic within two retries"));
+            assert_eq!(fresh.partitions.len(), DEFAULT_PARTITIONS);
+            let native_view = root.metadata(&["fresh"]).await.unwrap();
+            assert_eq!(native_view.resources[0].tenant, lotse_server::DEFAULT_TENANT);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn below_0_5_a_create_is_not_forwarded() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let nodes = cluster(&rt, |id| if id == 4 { old.clone() } else { Default::default() }).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            // A node of this release that does not lead the metadata group.
+            let other = (1..NODES).find(|n| *n != leader).unwrap();
+
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            for id in 4..8 {
+                let m = metadata(&conn, id, 12, Some(&["fresh"]), true).await;
+                assert_eq!(topic(&m, "fresh").error_code, LEADER_NOT_AVAILABLE);
+                rt.sleep(Duration::from_secs(1)).await;
+            }
+            // A 0.4 metadata leader does not know `Forward`: nothing is sent, and nothing created.
+            let native_view = root.metadata(&["fresh"]).await.unwrap();
+            assert_eq!(native_view.resources[0].error, lotse_proto::ErrorCode::UNKNOWN_RESOURCE);
+            stop_all(nodes).await;
+        })
+    });
+}

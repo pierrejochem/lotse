@@ -168,7 +168,8 @@ impl Access {
                 | Request::DeadLetter(_)
                 | Request::VerifyTxn(_)
                 | Request::CheckEmpty(_)
-                | Request::AppendAudit(_),
+                | Request::AppendAudit(_)
+                | Request::Forward(_),
             ) => {
                 return Ok(());
             }
@@ -197,9 +198,12 @@ impl Access {
             (_, Request::VerifyTxn(_)) => return Err("only broker nodes verify transactions".into()),
             (_, Request::CheckEmpty(_)) => return Err("only broker nodes ask whether a partition is empty".into()),
             (_, Request::AppendAudit(_)) => return Err("only broker nodes write to the audit log".into()),
+            // A node may act as any principal through it, so a client never
+            // may (ADR 0152).
+            (_, Request::Forward(_)) => return Err("only broker nodes forward admin writes".into()),
             (Principal::Node(id), _) => {
                 return Err(format!(
-                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters, verify transactions, check partitions for a delete, write what it publishes and write audit events"
+                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, check partitions for a delete, write what it publishes and write audit events"
                 ));
             }
             (Principal::Anonymous, _) => return Ok(()),
@@ -230,6 +234,7 @@ impl Access {
             Request::Fetch(r) => on(Read, &mut r.resources.iter().map(|x| x.resource_id)),
             // Only nodes, and they were let through above.
             Request::AppendAudit(_) => Err("only broker nodes write to the audit log".into()),
+            Request::Forward(_) => Err("only broker nodes forward admin writes".into()),
             // The queues a message routes to are checked when it is routed:
             // the roles must allow each of them too (ADR 0079).
             Request::Publish(r) => on(Write, &mut r.entries.iter().map(|e| e.exchange_id)),

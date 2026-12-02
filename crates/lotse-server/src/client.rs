@@ -70,6 +70,8 @@ mod conn;
 pub(crate) use conn::{Commands, Connection};
 mod coord;
 mod empty;
+mod forward;
+pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT};
 mod groups;
 pub(crate) mod hold;
 mod ids;
@@ -133,6 +135,9 @@ pub(crate) struct Outbox {
     /// their requests, and how each native answer becomes Kafka's
     /// ([`Outbox::kafka`]).
     kafka: Option<Mutex<kafka::KafkaOut>>,
+    /// For a request run on another's behalf, a forwarded admin write: where
+    /// its one answer goes instead of a connection (ADR 0152).
+    relay: Option<forward::Relay>,
 }
 
 impl Outbox {
@@ -166,6 +171,9 @@ impl Outbox {
     /// group, the index the node had applied when it answered (zone reads
     /// design, section 2). Empty writes no tag.
     pub(crate) fn push_applied(&self, correlation_id: u32, response: &Response, applied: &[GroupIndex]) {
+        if let Some(relay) = &self.relay {
+            return relay.answer(correlation_id, response, applied);
+        }
         if self.kafka.is_some() {
             return self.kafka_answer(correlation_id, response);
         }
@@ -698,6 +706,8 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::CheckEmpty(_)
         | Request::PurgeQueue(_)
         | Request::Requeue(_) => [None, None],
+        // The answer it carries names what was applied where it ran.
+        Request::Forward(_) => [None, None],
     };
     let mut out: Vec<GroupId> = groups.into_iter().flatten().collect();
     out.dedup();
@@ -814,6 +824,9 @@ pub(crate) struct Clients {
     /// groups Kafka's `Metadata` names and this node does not host; fed by
     /// the node.
     pub(crate) leaders: crate::leaders::Leaders,
+    /// Admin writes forwarded to the metadata leader and not yet answered
+    /// (ADR 0152).
+    forwards: forward::Forwards,
 }
 
 impl Clients {
@@ -1004,6 +1017,7 @@ impl Clients {
             Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
+            Request::Forward(req) => self.serve_forward(outbox, id, req, &principal, view, groups).await?,
             // Answered by the connection's own task, never forwarded.
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,

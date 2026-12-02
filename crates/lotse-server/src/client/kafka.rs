@@ -15,7 +15,6 @@
 //! whatever order the native answers come in.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -295,11 +294,12 @@ impl Clients {
                 Plan { side: Vec::new(), then: Then::Answer(None) }
             }
         };
-        // Answers to these go nowhere: an outbox no connection reads.
-        let detached =
-            || Arc::new(Outbox { peer: outbox.peer.clone(), closed: AtomicBool::new(true), ..Outbox::default() });
+        // Admin writes whose answers are not Kafka's: only the metadata
+        // leader carries them out, so they are forwarded to it from any
+        // other node, as the principal (ADR 0152). The pending-create guard
+        // ([`Clients::creating_in`]) holds until the answer comes back.
         for request in plan.side {
-            self.handle_one(native(detached(), 0, request, &principal, mechanism), view, groups).await?;
+            self.forward(request, &principal, mechanism, &outbox.peer, Box::new(|_| {}), view, groups).await?;
         }
         match plan.then {
             Then::Native(native_request) => {

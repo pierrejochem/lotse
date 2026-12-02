@@ -164,9 +164,9 @@ pub(super) struct AdminWrite {
 }
 
 impl Clients {
-    /// The names this node has proposed to create in `tenant` and not yet
-    /// answered: a Kafka client asking again for a topic it is creating
-    /// does not propose it again.
+    /// The names this node has proposed or forwarded to create in `tenant`
+    /// and not yet answered (ADR 0152): a Kafka client asking again for a
+    /// topic it is creating does not propose it again.
     pub(super) fn creating_in(&self, tenant: &str) -> std::collections::BTreeSet<String> {
         self.admin_writes
             .iter()
@@ -174,6 +174,7 @@ impl Clients {
                 AdminThen::Created { name, tenant: t, .. } if t == tenant => Some(name.clone()),
                 _ => None,
             })
+            .chain(self.forwarding_creates(tenant))
             .collect()
     }
 }

@@ -52,6 +52,9 @@ pub(crate) struct NodeView<'a> {
     /// Whether its network proves who each peer is: off on plain TCP,
     /// where nodes reach each other as anonymous (ADR 0149).
     pub(crate) verifies_peers: bool,
+    /// Whether every client must authenticate: then nobody acts as
+    /// anonymous, not even through a forwarded request (ADR 0152).
+    pub(crate) auth_required: bool,
     pub(crate) started: Instant,
     pub(crate) net: &'a NetStats,
     /// The host as last read (every few seconds).
@@ -104,6 +107,7 @@ impl Default for NodeView<'_> {
         NodeView {
             id: 0,
             verifies_peers: false,
+            auth_required: false,
             started: Instant::ZERO,
             net: &NO_NET,
             host: HostStats::default(),

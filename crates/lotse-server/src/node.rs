@@ -831,6 +831,12 @@ enum Command {
         key: crate::client::VerifyKey,
         error: lotse_proto::ErrorCode,
     },
+    /// The metadata leader answered a forwarded admin write, or did not in
+    /// time (ADR 0152).
+    AdminForwarded {
+        key: u64,
+        response: Option<lotse_proto::Response>,
+    },
     /// The partitions of a conditional delete were asked (ADR 0063).
     EmptyChecked {
         key: u64,
@@ -1516,6 +1522,26 @@ async fn verify_txn<R: Runtime>(
     shared.work.set();
 }
 
+/// Sends an admin write a client gave this node to the metadata leader, as
+/// the principal it names, and hands the leader's answer to the main loop
+/// (ADR 0152); `None` if it did not come within the forward timeout.
+async fn forward_admin<R: Runtime>(
+    rt: R,
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::AdminForwardJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let call = before(client.forward(Some(job.leader as u32), job.request), rt.sleep(crate::client::FORWARD_TIMEOUT));
+    let Some(result) = race(call, &stop).await else { return };
+    let response = match result {
+        Some(Ok(frame)) => lotse_proto::decode_response(frame, job.api_key).ok().map(|(_, r)| r),
+        _ => None,
+    };
+    shared.commands.lock().expect("commands lock").push_back(Command::AdminForwarded { key: job.key, response });
+    shared.work.set();
+}
+
 /// Asks each partition of a conditional delete whether it is empty, and
 /// hands the answer to the main loop (ADR 0063). The first partition that
 /// is not ends the asking; a failure to ask refuses the delete, which the
@@ -1854,6 +1880,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             node: NodeView {
                 id: cfg.id,
                 verifies_peers: rt.verifies_peers(),
+                auth_required: cfg.auth.required,
                 started,
                 net: &shared.net,
                 host,
@@ -1903,6 +1930,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 }
                 Command::Verified { key, error } => {
                     clients.verified(key, error, &view, groups);
+                    continue;
+                }
+                Command::AdminForwarded { key, response } => {
+                    clients.admin_forwarded(key, response);
                     continue;
                 }
                 Command::EmptyChecked { key, answer } => {
@@ -2006,6 +2037,9 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for job in clients.take_verify_jobs() {
             jobs.spawn(rt, verify_txn(marker_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_admin_forward_jobs() {
+            jobs.spawn(rt, forward_admin(rt.clone(), marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_empty_jobs() {
             jobs.spawn(rt, check_empty(marker_client.clone(), job, shared.clone()));
