@@ -836,6 +836,8 @@ pub(crate) struct Clients {
     /// Kafka clients' requests for producer ids, which the node gets from
     /// the coordinator.
     producer_ids: kafka::ProducerIds,
+    /// Kafka's fetch sessions on this node (KIP-227).
+    fetch_sessions: kafka::SharedSessions,
 }
 
 impl Clients {

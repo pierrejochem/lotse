@@ -70,6 +70,7 @@ mod code {
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
     pub(super) const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
+    pub(super) const INVALID_FETCH_SESSION_EPOCH: i16 = 71;
     pub(super) const FENCED_LEADER_EPOCH: i16 = 74;
     pub(super) const UNKNOWN_LEADER_EPOCH: i16 = 75;
     pub(super) const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
@@ -78,6 +79,8 @@ mod code {
     pub(super) const UNSTABLE_OFFSET_COMMIT: i16 = 88;
     pub(super) const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
     pub(super) const UNKNOWN_TOPIC_ID: i16 = 100;
+    /// A session made by topic name continued by id, or the other way.
+    pub(super) const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106;
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
 }
@@ -358,6 +361,10 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     creating: BTreeSet<String>,
     /// Each group's leader as the leaders report it (ADR 0151).
     leaders: &'a Leaders,
+    /// The node's fetch sessions (KIP-227).
+    fetch_sessions: &'a SharedSessions,
+    /// The runtime's random source, for session ids; none in unit tests.
+    random: Option<&'a (dyn Fn() -> u64 + Send + Sync)>,
 }
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
@@ -394,6 +401,8 @@ impl Clients {
             groups: &*groups,
             creating,
             leaders: &self.leaders,
+            fetch_sessions: &self.fetch_sessions,
+            random: self.random.as_deref(),
         };
         let plan = match request {
             KafkaRequest::Produce(p) => produce::produce(at, p),
@@ -900,6 +909,11 @@ mod fetch;
 mod offsets;
 mod produce;
 mod producer_id;
+pub(crate) mod sessions;
+
+/// A node's fetch sessions, shared by the main loop, which takes a fetch's
+/// session fields, and the answers, which judge what has news.
+pub(crate) type SharedSessions = Arc<Mutex<sessions::FetchSessions>>;
 pub(crate) use producer_id::{ProducerIdJob, ProducerIds};
 
 #[cfg(test)]

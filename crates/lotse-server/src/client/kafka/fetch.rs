@@ -11,8 +11,11 @@
 //! From version 11 a follower answers too, with the committed data it has
 //! (ADR 0104), as a Kafka follower serves a consumer; a client that names
 //! its rack gets the voter in that zone as `preferred_read_replica`
-//! (ADR 0141). Fetch sessions (KIP-227) come later: every answer has
-//! session id 0, which Kafka's clients read as "no session".
+//! (ADR 0141).
+//!
+//! Fetch sessions (KIP-227, [`sessions`](super::sessions)): a fetch's session fields are
+//! taken before it is translated, so an incremental fetch fetches every
+//! partition of its session; its answer names only those with news.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -20,6 +23,7 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use lotse_kafka::batch;
 use lotse_kafka::frame::{self, KafkaResponse, RequestHeader};
+use lotse_kafka::messages::fetch_request::FetchTopic;
 use lotse_kafka::messages::fetch_response::{
     AbortedTransaction, FetchableTopicResponse, LeaderIdAndEpoch, NodeEndpoint, PartitionData,
 };
@@ -28,9 +32,10 @@ use lotse_proto::{ErrorCode, FetchResource, MetadataRequest, Request, Response, 
 use lotse_raft::NodeId;
 use lotse_record::Batch;
 
+use super::sessions::{FetchChanges, Owner, Sent, SessionView, Topic};
 use super::{
-    KafkaCtx, Plan, Reply, Then, Translating, advertised, code, epoch_check, kafka_error, kafka_name_ok, node_id,
-    refusal, stream_by_id,
+    KafkaCtx, Plan, Reply, SharedSessions, Then, Translating, advertised, code, epoch_check, kafka_error,
+    kafka_name_ok, node_id, refusal, stream_by_id,
 };
 use crate::kafka::KafkaListener;
 use crate::replica::StateMachine;
@@ -45,10 +50,16 @@ pub(crate) struct FetchCtx {
     /// The nodes and their client addresses, for the endpoints of leaders
     /// a refusal names (KIP-951).
     brokers: Vec<lotse_proto::Broker>,
+    /// The node's fetch sessions, and the one this fetch is answered
+    /// within.
+    sessions: SharedSessions,
+    session: SessionView,
 }
 
 /// A topic of the request, in the client's order.
 struct TopicOut {
+    /// As the session names it.
+    key: Topic,
     name: String,
     topic_id: [u8; 16],
     partitions: Vec<PartitionOut>,
@@ -71,16 +82,60 @@ enum Outcome {
 }
 
 /// `Fetch`: a native `Fetch` of the partitions the principal may read.
-pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, f: FetchRequest) -> Plan {
+pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, mut f: FetchRequest) -> Plan {
     let view = at.view;
     let tenant = at.listener.tenant.clone();
     let version = at.header.api_version;
     let by_id = version >= 13;
-    if f.session_id != 0 {
-        // This node hands out no sessions yet, so none can be named.
-        let answer = FetchResponse { error_code: code::FETCH_SESSION_ID_NOT_FOUND, ..Default::default() };
-        let frame = frame::encode_response(&at.header, &KafkaResponse::Fetch(answer));
-        return Plan { side: Vec::new(), then: Then::Answer(Reply::Frame(frame)), denied: Vec::new() };
+    let key = |name: &str, id: [u8; 16]| if by_id { Topic::Id(id) } else { Topic::Name(name.to_owned()) };
+    let changes = FetchChanges {
+        owner: Owner::new(&tenant, at.principal),
+        version,
+        wanted: f
+            .topics
+            .iter()
+            .flat_map(|t| t.partitions.iter().map(|p| (key(&t.topic, t.topic_id), p.clone())))
+            .collect(),
+        forgotten: f
+            .forgotten_topics_data
+            .iter()
+            .flat_map(|t| t.partitions.iter().map(|p| (key(&t.topic, t.topic_id), *p)))
+            .collect(),
+    };
+    // Without a runtime (unit tests) distinct ids are enough.
+    let mut drawn = 0u64;
+    let mut draw = || match at.random {
+        Some(random) => random(),
+        None => {
+            drawn += 1;
+            drawn
+        }
+    };
+    let applied = at.fetch_sessions.lock().expect("fetch sessions lock").apply(
+        f.session_id,
+        f.session_epoch,
+        &changes,
+        &mut draw,
+    );
+    let applied = match applied {
+        Ok(a) => a,
+        Err(error_code) => {
+            let answer = FetchResponse { error_code, ..Default::default() };
+            let frame = frame::encode_response(&at.header, &KafkaResponse::Fetch(answer));
+            return Plan { side: Vec::new(), then: Then::Answer(Reply::Frame(frame)), denied: Vec::new() };
+        }
+    };
+    // What to fetch: an incremental fetch's whole session, topic by topic.
+    f.topics = Vec::new();
+    for (topic, p) in applied.fetch {
+        let (name, topic_id) = match &topic {
+            Topic::Name(n) => (n.clone(), [0; 16]),
+            Topic::Id(id) => (String::new(), *id),
+        };
+        match f.topics.last_mut() {
+            Some(t) if t.topic == name && t.topic_id == topic_id => t.partitions.push(p),
+            _ => f.topics.push(FetchTopic { topic: name, topic_id, partitions: vec![p], ..Default::default() }),
+        }
     }
 
     let names: Vec<Option<String>> = f
@@ -139,6 +194,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
             _ => Err(unknown),
         };
         let mut out = TopicOut {
+            key: key(&t.topic, t.topic_id),
             name: name.unwrap_or_else(|| if by_id { String::new() } else { t.topic.clone() }),
             topic_id: t.topic_id,
             partitions: Vec::new(),
@@ -179,7 +235,15 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
         topics.push(out);
     }
 
-    let ctx = FetchCtx { header: at.header, listener: at.listener, committed, topics, brokers: known.brokers };
+    let ctx = FetchCtx {
+        header: at.header,
+        listener: at.listener,
+        committed,
+        topics,
+        brokers: known.brokers,
+        sessions: at.fetch_sessions.clone(),
+        session: applied.view,
+    };
     let then = if resources.is_empty() {
         let none = Response::Fetch(lotse_proto::FetchResponse { throttle_ms: 0, resources: Vec::new() });
         Then::Answer(ctx.answer(&none))
@@ -226,6 +290,8 @@ impl FetchCtx {
         };
         let mut leaders: BTreeSet<NodeId> = BTreeSet::new();
         let mut responses = Vec::new();
+        // What each partition's answer says, for the session to judge.
+        let mut sent = Vec::new();
         for t in self.topics {
             let mut partitions = Vec::new();
             for p in t.partitions {
@@ -298,6 +364,17 @@ impl FetchCtx {
                     };
                     leaders.insert(node);
                 }
+                sent.push(Sent {
+                    key: (t.key.clone(), o.partition_index),
+                    high_watermark: o.high_watermark,
+                    last_stable_offset: o.last_stable_offset,
+                    log_start_offset: o.log_start_offset,
+                    // A batch that is not data has bytes too, and must reach
+                    // the consumer so it moves on.
+                    records: o.records.as_ref().is_some_and(|r| !r.is_empty()),
+                    error: o.error_code,
+                    preferred_replica: o.preferred_read_replica != -1,
+                });
                 partitions.push(o);
             }
             responses.push(FetchableTopicResponse {
@@ -307,7 +384,20 @@ impl FetchCtx {
                 ..Default::default()
             });
         }
+        let answered = self.sessions.lock().expect("fetch sessions lock").answered(&self.session, &sent);
+        let mut include = answered.include.into_iter();
+        for t in &mut responses {
+            t.partitions.retain(|_| include.next().unwrap_or(false));
+        }
+        if matches!(self.session, SessionView::Incremental { .. }) {
+            responses.retain(|t| !t.partitions.is_empty());
+        }
+        if answered.error != code::NONE {
+            leaders.clear();
+        }
         let mut out = FetchResponse {
+            error_code: answered.error,
+            session_id: answered.session_id,
             responses,
             throttle_time_ms: native.map_or(0, |r| i32::try_from(r.throttle_ms).unwrap_or(i32::MAX)),
             ..Default::default()

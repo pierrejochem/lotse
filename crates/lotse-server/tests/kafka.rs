@@ -2760,3 +2760,147 @@ fn a_stale_leader_epoch_is_fenced() {
         })
     });
 }
+
+const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
+const INVALID_FETCH_SESSION_EPOCH: i16 = 71;
+
+/// A fetch within session `id` at `epoch` of the `partitions` of `topic` at their positions; `topic_id` from
+/// version 13.
+fn session_fetch(id: i32, epoch: i32, topic: &str, topic_id: [u8; 16], partitions: &[(i32, i64)]) -> FetchRequest {
+    FetchRequest {
+        max_wait_ms: 0,
+        min_bytes: 1,
+        max_bytes: 50 << 20,
+        session_id: id,
+        session_epoch: epoch,
+        topics: if partitions.is_empty() {
+            Vec::new()
+        } else {
+            vec![FetchTopic {
+                topic: topic.into(),
+                topic_id,
+                partitions: partitions
+                    .iter()
+                    .map(|&(partition, fetch_offset)| FetchPartition {
+                        partition,
+                        fetch_offset,
+                        partition_max_bytes: 1 << 20,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }]
+        },
+        ..Default::default()
+    }
+}
+
+/// Reads what an answer names, as a consumer does: the records from each partition's position on, then the
+/// position after its last batch, which is the high watermark when the answer holds everything.
+fn take(r: &FetchResponse, topic: (&str, [u8; 16]), positions: &mut [i64; 3], read: &mut [Vec<String>; 3]) {
+    for t in &r.responses {
+        assert_eq!((t.topic.as_str(), t.topic_id), topic, "the topic named as asked");
+        for p in &t.partitions {
+            assert_eq!(p.error_code, 0, "{p:?}");
+            let at = p.partition_index as usize;
+            for b in kafka_batches(p.records.as_deref().unwrap_or_default()) {
+                let records = b.records.iter().filter(|r| r.offset >= positions[at]);
+                read[at].extend(records.map(|r| String::from_utf8(r.value.clone().unwrap()).unwrap()));
+                positions[at] = positions[at].max(b.next_offset());
+            }
+            assert_eq!(positions[at], p.high_watermark, "read to the end");
+        }
+    }
+}
+
+/// The partitions an answer names, in its order.
+fn named(r: &FetchResponse) -> Vec<i32> {
+    r.responses.iter().flat_map(|t| t.partitions.iter().map(|p| p.partition_index)).collect()
+}
+
+#[test]
+fn a_consumer_with_sessions_reads_everything() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            let resource_id = root.create_stream("events", 3, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Each partition's position, as Java's consumer keeps it, the second session going on from the first.
+            let mut positions = [0i64; 3];
+            for (version, cid) in [(12i16, 100), (18, 1000)] {
+                let topic_id = if version >= 13 { topic_id_of(resource_id) } else { [0; 16] };
+                let name = if version >= 13 { "" } else { "events" };
+                let start = positions;
+                let mut read: [Vec<String>; 3] = Default::default();
+                // The full fetch makes the session and names every partition.
+                let all: Vec<(i32, i64)> = (0..3).map(|p| (p as i32, positions[p])).collect();
+                let r = kafka_fetch(&conn, cid, version, &session_fetch(0, 0, name, topic_id, &all)).await;
+                assert_eq!(r.error_code, 0, "{r:?}");
+                assert_ne!(r.session_id, 0, "a full fetch with epoch 0 makes a session");
+                assert_eq!(named(&r), [0, 1, 2]);
+                take(&r, (name, topic_id), &mut positions, &mut read);
+                let id = r.session_id;
+                let (mut epoch, mut asked) = (1, start);
+                for round in 0..10 {
+                    // Rounds 3 and 7 produce nothing: an answer without news names nothing.
+                    let target = (round % 3) as usize;
+                    let produced = round != 3 && round != 7;
+                    if produced {
+                        let value = format!("v{version}-r{round}");
+                        root.produce("events", target as u32, native_batch(&[(1000, None, value.as_bytes())]))
+                            .await
+                            .unwrap();
+                    }
+                    // Only the partitions whose position moved since the last request are named, as Java's
+                    // FetchSessionHandler names them.
+                    let moved: Vec<(i32, i64)> =
+                        (0..3).filter(|&p| positions[p] != asked[p]).map(|p| (p as i32, positions[p])).collect();
+                    asked = positions;
+                    let r =
+                        kafka_fetch(&conn, cid + 1 + round, version, &session_fetch(id, epoch, name, topic_id, &moved))
+                            .await;
+                    assert_eq!((r.error_code, r.session_id), (0, id), "round {round}: {r:?}");
+                    epoch += 1;
+                    let want: Vec<i32> = if produced { vec![target as i32] } else { Vec::new() };
+                    assert_eq!(named(&r), want, "round {round}: only the partition with news");
+                    take(&r, (name, topic_id), &mut positions, &mut read);
+                }
+                // A consumer that seeks back is answered from there: records are news, though nothing else changed.
+                let back = session_fetch(id, epoch, name, topic_id, &[(0, start[0])]);
+                let r = kafka_fetch(&conn, cid + 40, version, &back).await;
+                assert_eq!((r.error_code, named(&r)), (0, vec![0]), "{r:?}");
+                epoch += 1;
+                let want: Vec<Vec<String>> = (0..3)
+                    .map(|p| {
+                        (0..10i32)
+                            .filter(|r| (r % 3) as usize == p && *r != 3 && *r != 7)
+                            .map(|r| format!("v{version}-r{r}"))
+                            .collect()
+                    })
+                    .collect();
+                assert_eq!(read.to_vec(), want, "every record, once, from {start:?}");
+
+                // Another principal naming the session finds none, and cannot end it.
+                let bob = kafka_as(&rt, "c2", KAFKA_ADDR, "bob", "bob-pw").await;
+                let r = kafka_fetch(&bob, cid + 50, version, &session_fetch(id, epoch, name, topic_id, &[])).await;
+                assert_eq!((r.error_code, r.session_id), (FETCH_SESSION_ID_NOT_FOUND, 0));
+                assert!(r.responses.is_empty());
+                let r = kafka_fetch(&bob, cid + 51, version, &session_fetch(id, -1, name, topic_id, &all)).await;
+                assert_eq!(r.session_id, 0, "epoch -1: no session");
+                // A repeated epoch is refused; the right one goes on.
+                let r = kafka_fetch(&conn, cid + 52, version, &session_fetch(id, epoch - 1, name, topic_id, &[])).await;
+                assert_eq!((r.error_code, r.responses.len()), (INVALID_FETCH_SESSION_EPOCH, 0));
+                let r = kafka_fetch(&conn, cid + 53, version, &session_fetch(id, epoch, name, topic_id, &[])).await;
+                assert_eq!((r.error_code, r.session_id), (0, id), "{r:?}");
+                // Epoch -1 closes it.
+                let r = kafka_fetch(&conn, cid + 54, version, &session_fetch(id, -1, name, topic_id, &all)).await;
+                assert_eq!((r.error_code, r.session_id, named(&r)), (0, 0, vec![0, 1, 2]), "a sessionless answer");
+                let r = kafka_fetch(&conn, cid + 55, version, &session_fetch(id, epoch + 1, name, topic_id, &[])).await;
+                assert_eq!(r.error_code, FETCH_SESSION_ID_NOT_FOUND);
+            }
+            stop(node).await;
+        })
+    });
+}
