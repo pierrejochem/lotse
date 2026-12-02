@@ -12,7 +12,26 @@ fn part(topic: &str, partition: i32, fetch_offset: i64) -> (Topic, FetchPartitio
 }
 
 fn changes(owner: &Owner, version: i16, wanted: Vec<(Topic, FetchPartition)>, forgotten: Vec<Key>) -> FetchChanges {
-    FetchChanges { owner: owner.clone(), version, wanted, forgotten }
+    FetchChanges { owner: owner.clone(), version, wanted, forgotten, now: Instant::ZERO }
+}
+
+/// `n` seconds on the runtime's clock.
+fn secs(n: u64) -> Instant {
+    Instant::ZERO + Duration::from_secs(n)
+}
+
+/// An incremental fetch at `now` that names nothing.
+fn nothing_at(owner: &Owner, now: Instant) -> FetchChanges {
+    FetchChanges { now, ..changes(owner, 12, Vec::new(), Vec::new()) }
+}
+
+/// A full fetch at `now` asking for a session of one partition; the answer's session id.
+fn try_open_at(s: &mut FetchSessions, owner: &Owner, now: Instant, draw: &mut dyn FnMut() -> u64) -> i32 {
+    let full = FetchChanges { now, ..changes(owner, 12, vec![part("a", 0, 0)], Vec::new()) };
+    let applied = s.apply(0, 0, &full, draw).unwrap();
+    let answered = s.answered(&applied.view, &[sent("a", 0, 10, true)]);
+    assert_eq!((answered.error, answered.include.as_slice()), (0, &[true][..]), "a full answer, whatever comes");
+    answered.session_id
 }
 
 /// What a partition's answer says, for [`FetchSessions::answered`].
@@ -169,6 +188,9 @@ fn a_wrong_epoch_is_refused() {
     let other = open(&mut s, &alice, vec![part("a", 0, 0)], &mut draw);
     s.apply(other, 0, &changes(&alice, 12, vec![part("a", 0, 0)], Vec::new()), &mut draw).unwrap();
     assert_eq!(s.apply(other, 1, &none(), &mut draw).unwrap_err(), NOT_FOUND);
+    // A full fetch of nothing would only take a place: none is made.
+    let empty = s.apply(0, 0, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).unwrap();
+    assert!(matches!(empty.view, SessionView::None));
     // Before version 7 a fetch has no session fields, and none is made.
     let old = s.apply(0, 0, &changes(&alice, 6, vec![part("a", 0, 0)], Vec::new()), &mut draw).unwrap();
     assert!(matches!(old.view, SessionView::None));
@@ -179,17 +201,56 @@ fn the_oldest_session_goes_first() {
     let mut s = FetchSessions::default();
     let alice = user("alice");
     let mut draw = counter();
-    let ids: Vec<i32> =
-        (0..MAX_FETCH_SESSIONS).map(|_| open(&mut s, &alice, vec![part("a", 0, 0)], &mut draw)).collect();
-    // The first one is used again, so the second is now the least recently used.
-    s.apply(ids[0], 1, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).unwrap();
-    let newest = open(&mut s, &alice, vec![part("a", 0, 0)], &mut draw);
+    let ids: Vec<i32> = (0..MAX_FETCH_SESSIONS).map(|_| try_open_at(&mut s, &alice, secs(0), &mut draw)).collect();
+    assert!(ids.iter().all(|id| *id != 0));
+    // The first one is used again; the others stay idle.
+    s.apply(ids[0], 1, &nothing_at(&alice, secs(60)), &mut draw).unwrap();
+    // Past the window the session idle longest goes for a new one.
+    let newest = try_open_at(&mut s, &alice, secs(130), &mut draw);
+    assert_ne!(newest, 0);
     assert_eq!(s.sessions.len(), MAX_FETCH_SESSIONS);
-    let none = || changes(&alice, 12, Vec::new(), Vec::new());
-    assert_eq!(s.apply(ids[1], 1, &none(), &mut draw).unwrap_err(), NOT_FOUND, "the oldest went");
-    s.apply(ids[0], 2, &none(), &mut draw).expect("the one used again stays");
-    s.apply(ids[2], 1, &none(), &mut draw).expect("the others stay");
-    s.apply(newest, 1, &none(), &mut draw).expect("the new one is there");
+    let at = secs(131);
+    assert_eq!(s.apply(ids[1], 1, &nothing_at(&alice, at), &mut draw).unwrap_err(), NOT_FOUND, "the oldest went");
+    s.apply(ids[0], 2, &nothing_at(&alice, at), &mut draw).expect("the one used again stays");
+    s.apply(ids[2], 1, &nothing_at(&alice, at), &mut draw).expect("the others stay");
+    s.apply(newest, 1, &nothing_at(&alice, at), &mut draw).expect("the new one is there");
+}
+
+#[test]
+fn with_nothing_idle_long_enough_a_new_fetch_gets_no_session() {
+    let mut s = FetchSessions::default();
+    let alice = user("alice");
+    let mut draw = counter();
+    let ids: Vec<i32> = (0..MAX_FETCH_SESSIONS).map(|_| try_open_at(&mut s, &alice, secs(0), &mut draw)).collect();
+    // Just inside the window nothing may go: the fetch is served without a session, and nothing went.
+    let inside = Instant::from_nanos(secs(120).as_nanos() - 1);
+    assert_eq!(try_open_at(&mut s, &alice, inside, &mut draw), 0);
+    assert_eq!(s.sessions.len(), MAX_FETCH_SESSIONS);
+    assert!(ids.iter().all(|id| s.sessions.contains_key(id)));
+    // At the window the oldest may go.
+    assert_ne!(try_open_at(&mut s, &alice, secs(120), &mut draw), 0);
+    assert!(!s.sessions.contains_key(&ids[0]));
+    assert!(ids[1..].iter().all(|id| s.sessions.contains_key(id)));
+}
+
+#[test]
+fn a_full_cache_under_churn_keeps_the_sessions_that_fetch() {
+    let mut s = FetchSessions::default();
+    let (alice, mallory) =
+        (user("alice"), Owner::new("other", &Principal::User { name: "m".into(), groups: Vec::new() }));
+    let mut draw = counter();
+    let ids: Vec<i32> = (0..MAX_FETCH_SESSIONS).map(|_| try_open_at(&mut s, &alice, secs(0), &mut draw)).collect();
+    // Every consumer fetches every 10 s for ten minutes, while another tenant's client asks for new sessions
+    // between them.
+    for round in 1..=60u64 {
+        for (i, id) in ids.iter().enumerate() {
+            let now = secs(round * 10) + Duration::from_millis(i as u64);
+            let applied = s.apply(*id, round as i32, &nothing_at(&alice, now), &mut draw);
+            applied.unwrap_or_else(|e| panic!("session {i} in round {round}: {e}"));
+            assert_eq!(try_open_at(&mut s, &mallory, now, &mut draw), 0, "no room, and nothing taken");
+        }
+    }
+    assert_eq!(s.sessions.len(), MAX_FETCH_SESSIONS);
 }
 
 #[test]
@@ -230,24 +291,46 @@ fn sessions_hold_a_bounded_number_of_partitions() {
     assert!(matches!(grown.view, SessionView::None));
     assert_eq!(offsets(&grown.fetch), [("b".into(), 0, 0)]);
     assert_eq!(s.apply(id, 2, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).unwrap_err(), NOT_FOUND);
-    // All sessions together hold at most MAX_CACHED_PARTITIONS: the oldest go to make room.
+    // All sessions together hold at most MAX_CACHED_PARTITIONS; idle ones go to make room.
+    let at = |n: u64, c: FetchChanges| FetchChanges { now: secs(n), ..c };
     let full: Vec<i32> = (0..MAX_CACHED_PARTITIONS / MAX_SESSION_PARTITIONS)
         .map(|_| open(&mut s, &alice, many(MAX_SESSION_PARTITIONS), &mut draw))
         .collect();
     assert_eq!(s.cached, MAX_CACHED_PARTITIONS);
-    let tiny = open(&mut s, &alice, many(1), &mut draw);
+    // Within the window nothing may go: no session, and nothing gone.
+    assert_eq!(try_open_at(&mut s, &alice, secs(119), &mut draw), 0);
+    assert_eq!(s.cached, MAX_CACHED_PARTITIONS);
+    let tiny = try_open_at(&mut s, &alice, secs(120), &mut draw);
+    assert_ne!(tiny, 0);
     assert!(s.cached <= MAX_CACHED_PARTITIONS, "{}", s.cached);
-    assert_eq!(s.apply(full[0], 1, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).unwrap_err(), NOT_FOUND);
+    assert!(!s.sessions.contains_key(&full[0]), "the one idle longest went");
     // Room for one partition less than a session's worth is there now, so nothing more goes.
-    open(&mut s, &alice, many(MAX_SESSION_PARTITIONS - 1), &mut draw);
+    let wanted = at(120, changes(&alice, 12, many(MAX_SESSION_PARTITIONS - 1), Vec::new()));
+    let applied = s.apply(0, 0, &wanted, &mut draw).unwrap();
+    let sents: Vec<Sent> = (0..MAX_SESSION_PARTITIONS - 1).map(|i| sent("a", i as i32, 1, false)).collect();
+    assert_ne!(s.answered(&applied.view, &sents).session_id, 0);
     assert_eq!(s.cached, MAX_CACHED_PARTITIONS);
     // Growing a session makes room the same way.
     let grow: Vec<(Topic, FetchPartition)> = (0..10).map(|i| part("z", i, 0)).collect();
-    s.apply(tiny, 1, &changes(&alice, 12, grow, Vec::new()), &mut draw).unwrap();
+    s.apply(tiny, 1, &at(120, changes(&alice, 12, grow, Vec::new())), &mut draw).unwrap();
     assert!(s.cached <= MAX_CACHED_PARTITIONS, "{}", s.cached);
-    assert_eq!(s.apply(full[1], 1, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).unwrap_err(), NOT_FOUND);
-    s.apply(full[2], 1, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).expect("only as many as needed went");
-    s.apply(tiny, 2, &changes(&alice, 12, Vec::new(), Vec::new()), &mut draw).expect("the grown one stays");
+    assert!(!s.sessions.contains_key(&full[1]));
+    // The others fetch again; then a growth finds nothing idle long enough, and its session ends.
+    for id in &full[2..] {
+        s.apply(*id, 1, &nothing_at(&alice, secs(200)), &mut draw).expect("only as many as needed went");
+    }
+    // Fill what the growth above left free.
+    let rest = MAX_CACHED_PARTITIONS - s.cached;
+    let applied = s.apply(0, 0, &at(200, changes(&alice, 12, many(rest), Vec::new())), &mut draw).unwrap();
+    let sents: Vec<Sent> = (0..rest).map(|i| sent("a", i as i32, 1, false)).collect();
+    assert_ne!(s.answered(&applied.view, &sents).session_id, 0);
+    assert_eq!(s.cached, MAX_CACHED_PARTITIONS);
+    let grow: Vec<(Topic, FetchPartition)> = (10..20).map(|i| part("z", i, 0)).collect();
+    let ended = s.apply(tiny, 2, &at(200, changes(&alice, 12, grow, Vec::new())), &mut draw).unwrap();
+    assert!(matches!(ended.view, SessionView::None));
+    assert!(s.cached <= MAX_CACHED_PARTITIONS, "{}", s.cached);
+    assert_eq!(s.apply(tiny, 3, &nothing_at(&alice, secs(200)), &mut draw).unwrap_err(), NOT_FOUND);
+    assert!(full[2..].iter().all(|id| s.sessions.contains_key(id)), "nothing in use went");
 }
 
 #[test]

@@ -101,6 +101,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
             .iter()
             .flat_map(|t| t.partitions.iter().map(|p| (key(&t.topic, t.topic_id), *p)))
             .collect(),
+        now: view.now,
     };
     // Without a runtime (unit tests) distinct ids are enough.
     let mut drawn = 0u64;
@@ -385,6 +386,9 @@ impl FetchCtx {
             });
         }
         let answered = self.sessions.lock().expect("fetch sessions lock").answered(&self.session, &sent);
+        // Built in step with the partitions: a shorter list would leave
+        // partitions out without a sound.
+        debug_assert_eq!(answered.include.len(), sent.len());
         let mut include = answered.include.into_iter();
         for t in &mut responses {
             t.partitions.retain(|_| include.next().unwrap_or(false));

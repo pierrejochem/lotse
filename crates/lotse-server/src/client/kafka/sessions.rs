@@ -16,12 +16,22 @@
 //! Memory is bounded three ways: at most [`MAX_FETCH_SESSIONS`] sessions,
 //! [`MAX_SESSION_PARTITIONS`] partitions in one (a larger fetch is served
 //! without a session, as Kafka serves one when its cache has no room), and
-//! [`MAX_CACHED_PARTITIONS`] in all; the least recently used sessions go to
-//! make room. A cached partition is its key and Kafka's request fields,
-//! about 200 bytes with a short topic name, so all of them together take
-//! tens of megabytes at most.
+//! [`MAX_CACHED_PARTITIONS`] in all. A cached partition is its key and
+//! Kafka's request fields, about 200 bytes with a short topic name, so all
+//! of them together take about 40 MB at most.
+//!
+//! Room is made as Kafka's `FetchSessionCache` makes it: only a session
+//! idle for at least [`EVICTION_WINDOW`] may go, the one idle longest
+//! first; when none may, a new session is not made and its full fetch is
+//! served without one. So a full cache does not thrash, each new session
+//! evicting the consumer about to fetch next, and no principal can push
+//! out sessions that are in use, whatever its tenant. Idle time is
+//! measured on the runtime's clock.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+use lotse_rt::Instant;
 
 use lotse_kafka::messages::fetch_request::FetchPartition;
 
@@ -32,8 +42,7 @@ use super::code::{
 use crate::auth::Principal;
 
 /// The sessions a node keeps at most (Kafka's default for
-/// `max.incremental.fetch.session.cache.slots`); the least recently used
-/// goes for a new one.
+/// `max.incremental.fetch.session.cache.slots`).
 pub(crate) const MAX_FETCH_SESSIONS: usize = 1000;
 
 /// The partitions one session holds at most: a consumer reads more than
@@ -42,7 +51,11 @@ pub(crate) const MAX_FETCH_SESSIONS: usize = 1000;
 pub(crate) const MAX_SESSION_PARTITIONS: usize = 5000;
 
 /// The partitions all sessions of a node hold together at most.
-pub(crate) const MAX_CACHED_PARTITIONS: usize = 50_000;
+pub(crate) const MAX_CACHED_PARTITIONS: usize = 200_000;
+
+/// How long a session must have been idle before it may go to make room:
+/// Kafka's `MIN_INCREMENTAL_FETCH_SESSION_EVICTION_MS`.
+pub(crate) const EVICTION_WINDOW: Duration = Duration::from_millis(120_000);
 
 /// The first fetch version with session fields.
 const SESSIONS_FROM: i16 = 7;
@@ -91,6 +104,8 @@ pub(crate) struct FetchChanges {
     pub(crate) wanted: Vec<(Topic, FetchPartition)>,
     /// The partitions it forgets (incremental fetches only).
     pub(crate) forgotten: Vec<Key>,
+    /// The runtime's clock when the fetch came.
+    pub(crate) now: Instant,
 }
 
 /// What a fetch is answered within.
@@ -108,6 +123,8 @@ pub(crate) enum SessionView {
         uses_ids: bool,
         /// Its partitions.
         wanted: Vec<(Topic, FetchPartition)>,
+        /// When the fetch came: the session's first use.
+        at: Instant,
     },
     /// An incremental fetch of session `id`, which this fetch moved to
     /// `epoch`.
@@ -128,7 +145,10 @@ pub(crate) struct Applied {
     pub(crate) fetch: Vec<(Topic, FetchPartition)>,
 }
 
-/// What a partition's answer says.
+/// What a partition's answer says: every field of Kafka's answer that a
+/// client acts on must be here, or an incremental answer may leave out a
+/// partition whose only news it is (Kafka also counts a diverging epoch,
+/// which the translation does not set).
 #[derive(Debug, Clone)]
 pub(crate) struct Sent {
     /// The partition.
@@ -182,8 +202,8 @@ struct Session {
     uses_ids: bool,
     partitions: BTreeMap<Key, Cached>,
     next_order: u64,
-    /// When it was last used, by the sessions' counter.
-    used: u64,
+    /// When it was last used, and a count that orders uses at one instant.
+    used: (Instant, u64),
 }
 
 impl Session {
@@ -214,8 +234,8 @@ impl Session {
 pub(crate) struct FetchSessions {
     sessions: BTreeMap<i32, Session>,
     /// Sessions by last use, oldest first.
-    lru: BTreeMap<u64, i32>,
-    /// Counts uses, for [`FetchSessions::lru`]: deterministic, unlike a clock.
+    lru: BTreeMap<(Instant, u64), i32>,
+    /// Counts uses, ordering those at one instant.
     uses: u64,
     /// The partitions all sessions hold.
     cached: usize,
@@ -246,11 +266,19 @@ impl FetchSessions {
                 self.remove(id);
             }
             let fetch = changes.wanted.clone();
-            if epoch != 0 || changes.version < SESSIONS_FROM || fetch.len() > MAX_SESSION_PARTITIONS {
+            // A full fetch of nothing would only take a place.
+            if epoch != 0 || changes.version < SESSIONS_FROM || fetch.is_empty() || fetch.len() > MAX_SESSION_PARTITIONS
+            {
                 return Ok(Applied { view: SessionView::None, fetch });
             }
             let id = self.new_id(draw);
-            let view = SessionView::Create { id, owner: changes.owner.clone(), uses_ids, wanted: fetch.clone() };
+            let view = SessionView::Create {
+                id,
+                owner: changes.owner.clone(),
+                uses_ids,
+                wanted: fetch.clone(),
+                at: changes.now,
+            };
             return Ok(Applied { view, fetch });
         }
         let session = match self.sessions.get_mut(&id) {
@@ -276,15 +304,15 @@ impl FetchSessions {
         let view = SessionView::Incremental { id, epoch: session.epoch };
         let fetch = session.fetch();
         self.cached = self.cached + after - before;
-        if after == 0 || after > MAX_SESSION_PARTITIONS {
-            // Kafka closes a session left empty and answers without one; a
-            // session grown past its bound ends the same way, and the
-            // client starts over with a full fetch, served without one.
+        self.touch(id, changes.now);
+        // Kafka closes a session left empty and answers without one; a
+        // session grown past its bound, or past what the node holds when no
+        // idle session can go, ends the same way, and the client starts
+        // over with a full fetch, served without one.
+        if after == 0 || after > MAX_SESSION_PARTITIONS || !self.make_room(0, id, changes.now) {
             self.remove(id);
             return Ok(Applied { view: SessionView::None, fetch: changes.wanted.clone() });
         }
-        self.touch(id);
-        self.make_room(0, id);
         Ok(Applied { view, fetch })
     }
 
@@ -302,7 +330,7 @@ impl FetchSessions {
         let all = Answered { session_id: 0, error: 0, include: vec![true; sent.len()] };
         match view {
             SessionView::None => all,
-            SessionView::Create { id, owner, uses_ids, wanted } => {
+            SessionView::Create { id, owner, uses_ids, wanted, at } => {
                 if self.sessions.contains_key(id) {
                     // Drawn twice before either was answered: served without.
                     return all;
@@ -313,7 +341,7 @@ impl FetchSessions {
                     uses_ids: *uses_ids,
                     partitions: BTreeMap::new(),
                     next_order: 0,
-                    used: 0,
+                    used: (*at, 0),
                 };
                 for (topic, p) in wanted {
                     session.put(topic.clone(), p.clone());
@@ -324,10 +352,14 @@ impl FetchSessions {
                     }
                 }
                 let size = session.partitions.len();
-                self.make_room(size, *id);
+                if !self.make_room(size, *id, *at) {
+                    // Every session is in use: served without one, as Kafka
+                    // serves a full fetch when its cache has no room.
+                    return all;
+                }
                 self.cached += size;
                 self.sessions.insert(*id, session);
-                self.touch(*id);
+                self.touch(*id, *at);
                 Answered { session_id: *id, ..all }
             }
             SessionView::Incremental { id, epoch } => {
@@ -371,28 +403,32 @@ impl FetchSessions {
         }
     }
 
-    /// Marks session `id` used now.
-    fn touch(&mut self, id: i32) {
+    /// Marks session `id` used at `now`.
+    fn touch(&mut self, id: i32, now: Instant) {
         self.uses += 1;
-        let now = self.uses;
+        let used = (now, self.uses);
         if let Some(s) = self.sessions.get_mut(&id) {
             self.lru.remove(&s.used);
-            s.used = now;
-            self.lru.insert(now, id);
+            s.used = used;
+            self.lru.insert(used, id);
         }
     }
 
-    /// Removes the least recently used sessions other than `keep` until
-    /// there is room for one more session (`adding` > 0) of `adding`
-    /// partitions, or until the partitions held fit.
-    fn make_room(&mut self, adding: usize, keep: i32) {
+    /// Removes sessions other than `keep` that have been idle at least
+    /// [`EVICTION_WINDOW`] at `now`, the one idle longest first, until there
+    /// is room for one more session (`adding` > 0) of `adding` partitions, or
+    /// until the partitions held fit. False when no more may go and there
+    /// is still no room.
+    fn make_room(&mut self, adding: usize, keep: i32, now: Instant) -> bool {
         loop {
             let sessions = self.sessions.len() + usize::from(adding > 0);
-            let over = sessions > MAX_FETCH_SESSIONS || self.cached + adding > MAX_CACHED_PARTITIONS;
-            let oldest = self.lru.values().copied().find(|id| *id != keep);
-            match (over, oldest) {
-                (true, Some(id)) => self.remove(id),
-                _ => return,
+            if sessions <= MAX_FETCH_SESSIONS && self.cached + adding <= MAX_CACHED_PARTITIONS {
+                return true;
+            }
+            let idle = self.lru.iter().find(|(_, id)| **id != keep).map(|((used, _), id)| (*used, *id));
+            match idle {
+                Some((used, id)) if now - used >= EVICTION_WINDOW => self.remove(id),
+                _ => return false,
             }
         }
     }

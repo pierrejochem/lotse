@@ -2904,3 +2904,48 @@ fn a_consumer_with_sessions_reads_everything() {
         })
     });
 }
+
+/// A session caches positions, never a right: every fetch in it is checked again, both by the translation and by
+/// the native handler it runs through, so a principal that lost its role reads nothing more.
+#[test]
+fn a_session_does_not_outlast_the_right_to_read() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("events", 1, 1).await.unwrap();
+            let tenant = lotse_server::DEFAULT_TENANT;
+            let (reads, sees) =
+                (user_binding("carol", role::CONSUMER, tenant), user_binding("carol", role::VIEWER, tenant));
+            root.alter_role_bindings(vec![reads.clone(), sees.clone()], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let first = root.produce("events", 0, native_batch(&[(1000, None, b"before")])).await.unwrap() as i64;
+
+            let carol = kafka_as(&rt, "c1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let r = kafka_fetch(&carol, 10, 12, &session_fetch(0, 0, "events", [0; 16], &[(0, first)])).await;
+            assert_ne!(r.session_id, 0, "{r:?}");
+            let p = &r.responses[0].partitions[0];
+            assert_eq!(p.error_code, 0, "{p:?}");
+            let read: Vec<KRecord> =
+                kafka_batches(p.records.as_deref().unwrap()).into_iter().flat_map(|b| b.records).collect();
+            assert_eq!(values(&read), ["before"]);
+            let (id, position) = (r.session_id, p.high_watermark);
+
+            // Carol may still see the stream but no longer read it; new data arrives.
+            root.alter_role_bindings(Vec::new(), vec![reads]).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            root.produce("events", 0, native_batch(&[(1001, None, b"after")])).await.unwrap();
+            let r = kafka_fetch(&carol, 11, 12, &session_fetch(id, 1, "events", [0; 16], &[(0, position)])).await;
+            assert_eq!((r.error_code, r.session_id), (0, id), "the session goes on: {r:?}");
+            assert_eq!(named(&r), [0], "the refusal is news");
+            let p = &r.responses[0].partitions[0];
+            assert_eq!(p.error_code, TOPIC_AUTHORIZATION_FAILED, "{p:?}");
+            assert!(p.records.as_deref().unwrap_or_default().is_empty(), "no records: {p:?}");
+            // And again, from the session alone.
+            let r = kafka_fetch(&carol, 12, 12, &session_fetch(id, 2, "events", [0; 16], &[])).await;
+            assert_eq!(r.responses[0].partitions[0].error_code, TOPIC_AUTHORIZATION_FAILED, "{r:?}");
+            assert!(r.responses[0].partitions[0].records.as_deref().unwrap_or_default().is_empty());
+            stop(node).await;
+        })
+    });
+}
