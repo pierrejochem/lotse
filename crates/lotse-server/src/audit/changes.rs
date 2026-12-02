@@ -296,6 +296,15 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             let was = state.segment_ms.get(resource_id).map_or(Value::Null, |m| json!({ "ms": m }));
             d(&tenant, "set_segment_ms", name, was, json!({ "ms": ms }))
         }
+        // Topic configs hold no secrets: names and values as set.
+        Change::SetKafkaConfigs { resource_id, configs } => {
+            let (name, tenant) = resource(state, *resource_id);
+            let own = state.kafka_configs.get(resource_id);
+            let was: serde_json::Map<String, Value> =
+                configs.keys().filter_map(|k| own.and_then(|o| o.get(k)).map(|v| (k.clone(), json!(v)))).collect();
+            let was = if was.is_empty() { Value::Null } else { Value::Object(was) };
+            d(&tenant, "set_kafka_configs", name, was, json!({ "configs": configs }))
+        }
         Change::SetQuota { tenant, prefix, bytes, .. } => {
             let was = state
                 .quotas

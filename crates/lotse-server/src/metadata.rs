@@ -225,6 +225,11 @@ pub(crate) enum Change {
     /// The metadata leader's pump copied every change up to `index` into
     /// the audit log; the log is trimmed only below it (ADR 0149).
     AuditCopied { index: u64 },
+    /// Sets (`Some`) or removes (`None`) Kafka topic configs of a runtime
+    /// stream that Lotse stores and reports but has no setting for (ADR
+    /// 0150, [`crate::kafka_configs`]); configs not named stay. Does nothing
+    /// for a stream that is gone. Written only from cluster version 0.5.
+    SetKafkaConfigs { resource_id: u64, configs: BTreeMap<String, Option<String>> },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -646,6 +651,9 @@ pub(crate) struct MetadataState {
     pub(crate) connection_limits: BTreeMap<Option<Subject>, u32>,
     /// Every change up to this index is in the audit log (ADR 0149).
     pub(crate) audit_copied: u64,
+    /// Runtime streams' stored Kafka topic configs (ADR 0150), where one is
+    /// set: name to value.
+    pub(crate) kafka_configs: BTreeMap<u64, BTreeMap<String, String>>,
     /// The index of the `AuditCopied` record that said so: itself nothing
     /// the audit log waits for.
     pub(crate) audit_copied_at: u64,
@@ -964,6 +972,7 @@ impl MetadataState {
                 }
                 self.replication.remove(&resource_id);
                 self.segment_ms.remove(&resource_id);
+                self.kafka_configs.remove(&resource_id);
                 let groups = if let Some(s) = self.streams.remove(&resource_id) {
                     for (g, _) in &s.partitions {
                         self.pins.remove(g);
@@ -1144,6 +1153,21 @@ impl MetadataState {
                     self.connection_limits.insert(subject, max);
                 }
             },
+            Change::SetKafkaConfigs { resource_id, configs } => {
+                if !self.streams.contains_key(&resource_id) {
+                    return Ok(());
+                }
+                let own = self.kafka_configs.entry(resource_id).or_default();
+                for (name, value) in configs {
+                    match value {
+                        Some(v) => own.insert(name, v),
+                        None => own.remove(&name),
+                    };
+                }
+                if own.is_empty() {
+                    self.kafka_configs.remove(&resource_id);
+                }
+            }
             Change::SetSegmentMs { resource_id, ms } => {
                 if !self.streams.contains_key(&resource_id) && !self.queues.contains_key(&resource_id) {
                     return Ok(());
@@ -1465,8 +1489,9 @@ impl MetadataState {
         // disk (ADR 0122), renewed certificates (ADR 0123), access tokens (ADR
         // 0133, written only once the cluster version allows), resources'
         // segment ages (ADR 0146, the same), storage limits (ADR 0147, the
-        // same). A later
-        // section needs the ones before it, empty or not.
+        // same), rates and connection limits (ADR 0148, the same), the audit
+        // copy (ADR 0149, the same), streams' stored Kafka configs (ADR 0150,
+        // the same). A later section needs the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
         let levels: Vec<(u64, u8)> = self
@@ -1488,7 +1513,9 @@ impl MetadataState {
             .filter(|q| q.limits.length != lotse_queue::LengthLimit::default())
             .map(|q| (q.resource_id, q.limits.length))
             .collect();
-        let sections = if self.audit_copied > 0 && self.writes(crate::version::AUDIT_SINCE) {
+        let sections = if !self.kafka_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            24
+        } else if self.audit_copied > 0 && self.writes(crate::version::AUDIT_SINCE) {
             23
         } else if (!self.rates.is_empty() || !self.connection_limits.is_empty())
             && self.writes(crate::version::THROTTLING_SINCE)
@@ -1733,6 +1760,17 @@ impl MetadataState {
         if sections >= 23 {
             b.put_u64_le(self.audit_copied);
             b.put_u64_le(self.audit_copied_at);
+        }
+        if sections >= 24 {
+            b.put_u32_le(self.kafka_configs.len() as u32);
+            for (id, configs) in &self.kafka_configs {
+                b.put_u64_le(*id);
+                b.put_u32_le(configs.len() as u32);
+                for (name, value) in configs {
+                    put_str(&mut b, name);
+                    put_str(&mut b, value);
+                }
+            }
         }
         b.freeze()
     }
@@ -2038,6 +2076,17 @@ impl MetadataState {
             s.audit_copied_at = b.get_u64_le();
         }
         if b.has_remaining() {
+            for _ in 0..count(b)? {
+                need(b, 8)?;
+                let id = b.get_u64_le();
+                let mut configs = BTreeMap::new();
+                for _ in 0..count(b)? {
+                    configs.insert(get_str(b)?, get_str(b)?);
+                }
+                s.kafka_configs.insert(id, configs);
+            }
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2300,6 +2349,18 @@ fn change_bytes(change: &Change) -> Bytes {
         Change::AuditCopied { index } => {
             b.put_u8(43);
             b.put_u64_le(*index);
+        }
+        Change::SetKafkaConfigs { resource_id, configs } => {
+            b.put_u8(44);
+            b.put_u64_le(*resource_id);
+            b.put_u32_le(configs.len() as u32);
+            for (name, value) in configs {
+                put_str(&mut b, name);
+                b.put_u8(u8::from(value.is_some()));
+                if let Some(v) = value {
+                    put_str(&mut b, v);
+                }
+            }
         }
         Change::Reassign { group, voters } => {
             b.put_u8(26);
@@ -2740,6 +2801,18 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
         43 => {
             need(b, 8)?;
             Change::AuditCopied { index: b.get_u64_le() }
+        }
+        44 => {
+            need(b, 8)?;
+            let resource_id = b.get_u64_le();
+            let mut configs = BTreeMap::new();
+            for _ in 0..count(b)? {
+                let name = get_str(b)?;
+                need(b, 1)?;
+                let value = if b.get_u8() != 0 { Some(get_str(b)?) } else { None };
+                configs.insert(name, value);
+            }
+            Change::SetKafkaConfigs { resource_id, configs }
         }
         _ => return Err("unknown metadata change".into()),
     };

@@ -49,6 +49,52 @@ pub(crate) fn unavailable(why: &str) -> Response {
     Response::Refused { code: ErrorCode::NOT_LEADER, message: why.to_string() }
 }
 
+/// The answer to a write whose `Forward` went out and whose answer did not
+/// come back (it timed out, or the connection broke after it was sent): the
+/// leader may have carried it out, so the client is not told that nothing
+/// happened. A Kafka client is told `REQUEST_TIMED_OUT`.
+pub(crate) fn lost(why: &str) -> Response {
+    Response::Refused {
+        code: ErrorCode::REQUEST_TIMED_OUT,
+        message: format!("{why}; the write may have been carried out, look before sending it again"),
+    }
+}
+
+/// What came of a forward the node sent ([`Clients::admin_forwarded`]).
+#[derive(Debug)]
+pub(crate) enum Forwarded {
+    /// The metadata leader's answer to the inner write.
+    Answer(Response),
+    /// The forward was refused or never reached a leader: nothing was
+    /// written.
+    NotSent(String),
+    /// The forward went out and its answer was lost: the write may have
+    /// been carried out.
+    Lost(String),
+}
+
+impl Forwarded {
+    /// What came of a forward from the client's result: `None` if it did
+    /// not end within [`FORWARD_TIMEOUT`]. Only a forward known never to
+    /// have been carried out is [`Forwarded::NotSent`], which a Kafka client
+    /// sends again; a timeout, an unknown outcome and an answer that does
+    /// not decode may each hide a write that was made.
+    pub(crate) fn of(
+        result: Option<Result<bytes::Bytes, lotse_client::ClientError>>,
+        api_key: lotse_proto::ApiKey,
+    ) -> Forwarded {
+        match result {
+            Some(Ok(frame)) => match lotse_proto::decode_response(frame, api_key) {
+                Ok((_, r)) => Forwarded::Answer(r),
+                Err(e) => Forwarded::Lost(format!("the metadata leader's answer does not decode: {e}")),
+            },
+            Some(Err(lotse_client::ClientError::Unknown(why))) => Forwarded::Lost(why),
+            Some(Err(e)) => Forwarded::NotSent(format!("the write could not be forwarded: {e}")),
+            None => Forwarded::Lost("the metadata leader did not answer the forwarded write in time".into()),
+        }
+    }
+}
+
 /// Where the one answer of a request run on another's behalf goes, instead
 /// of a connection ([`Outbox::push_applied`]).
 pub(crate) struct Relay(Mutex<Option<RelayFn>>);
@@ -176,12 +222,15 @@ impl Clients {
         std::mem::take(&mut self.forwards.jobs)
     }
 
-    /// The metadata leader answered forward `key`, or `None`: it could not
-    /// be reached in time.
-    pub(crate) fn admin_forwarded(&mut self, key: u64, response: Option<Response>) {
+    /// What came of forward `key`: the metadata leader's answer, or why
+    /// there is none.
+    pub(crate) fn admin_forwarded(&mut self, key: u64, forwarded: Forwarded) {
         if let Some(p) = self.forwards.pending.remove(&key) {
-            let response =
-                response.unwrap_or_else(|| unavailable("the metadata leader did not answer the forwarded write"));
+            let response = match forwarded {
+                Forwarded::Answer(r) => r,
+                Forwarded::NotSent(why) => unavailable(&why),
+                Forwarded::Lost(why) => lost(&why),
+            };
             (p.then)(response);
         }
     }

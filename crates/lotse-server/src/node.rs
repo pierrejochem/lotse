@@ -841,7 +841,7 @@ enum Command {
     /// time (ADR 0152).
     AdminForwarded {
         key: u64,
-        response: Option<lotse_proto::Response>,
+        forwarded: crate::client::Forwarded,
     },
     /// The partitions of a conditional delete were asked (ADR 0063).
     EmptyChecked {
@@ -1558,11 +1558,8 @@ async fn forward_admin<R: Runtime>(
     let stop = [&shared.stop];
     let call = before(client.forward(Some(job.leader as u32), job.request), rt.sleep(crate::client::FORWARD_TIMEOUT));
     let Some(result) = race(call, &stop).await else { return };
-    let response = match result {
-        Some(Ok(frame)) => lotse_proto::decode_response(frame, job.api_key).ok().map(|(_, r)| r),
-        _ => None,
-    };
-    shared.commands.lock().expect("commands lock").push_back(Command::AdminForwarded { key: job.key, response });
+    let forwarded = crate::client::Forwarded::of(result, job.api_key);
+    shared.commands.lock().expect("commands lock").push_back(Command::AdminForwarded { key: job.key, forwarded });
     shared.work.set();
 }
 
@@ -1960,8 +1957,8 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                     clients.producer_id_got(key, result);
                     continue;
                 }
-                Command::AdminForwarded { key, response } => {
-                    clients.admin_forwarded(key, response);
+                Command::AdminForwarded { key, forwarded } => {
+                    clients.admin_forwarded(key, forwarded);
                     continue;
                 }
                 Command::EmptyChecked { key, answer } => {

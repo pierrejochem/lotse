@@ -64,7 +64,7 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 10] = [
+    let cases: [(i16, (i16, i16), Body); 16] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
         (1, (4, 18), |v| body_of(&FetchRequest::default(), v)),
         (2, (1, 11), |v| body_of(&crate::messages::ListOffsetsRequest::default(), v)),
@@ -75,6 +75,12 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         (36, (0, 2), |v| body_of(&SaslAuthenticateRequest::default(), v)),
         (3, (0, 13), |v| body_of(&metadata_request(), v)),
         (60, (0, 2), |v| body_of(&DescribeClusterRequest::default(), v)),
+        (19, (2, 7), |v| body_of(&crate::messages::CreateTopicsRequest::default(), v)),
+        (20, (1, 6), |v| body_of(&crate::messages::DeleteTopicsRequest::default(), v)),
+        (37, (0, 3), |v| body_of(&crate::messages::CreatePartitionsRequest::default(), v)),
+        (32, (1, 4), |v| body_of(&crate::messages::DescribeConfigsRequest::default(), v)),
+        (33, (0, 2), |v| body_of(&crate::messages::AlterConfigsRequest::default(), v)),
+        (44, (0, 1), |v| body_of(&crate::messages::IncrementalAlterConfigsRequest::default(), v)),
     ];
     for (key, (lowest, highest), body) in cases {
         for version in [lowest, highest] {
@@ -88,6 +94,11 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
                 17 => false,
                 36 => version >= 2,
                 3 => version >= 9,
+                19 => version >= 5,
+                20 => version >= 4,
+                37 | 33 => version >= 2,
+                32 => version >= 4,
+                44 => version >= 1,
                 _ => true,
             };
             let bytes = frame(key, version, 1, Some("c"), flexible, &body(version));
@@ -177,8 +188,18 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(1), Some((4, 18)), "Fetch");
     assert_eq!(range(2), Some((1, 11)), "ListOffsets");
     assert_eq!(range(23), Some((2, 4)), "OffsetForLeaderEpoch");
+    assert_eq!(range(19), Some((2, 7)), "CreateTopics");
+    assert_eq!(range(20), Some((1, 6)), "DeleteTopics");
+    assert_eq!(range(32), Some((1, 4)), "DescribeConfigs");
+    assert_eq!(range(33), Some((0, 2)), "AlterConfigs");
+    assert_eq!(range(37), Some((0, 3)), "CreatePartitions");
+    assert_eq!(range(44), Some((0, 1)), "IncrementalAlterConfigs");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
-    assert_eq!(keys, [0, 1, 2, 3, 17, 18, 22, 23, 36, 60], "only what is answered, in key order");
+    assert_eq!(
+        keys,
+        [0, 1, 2, 3, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60],
+        "only what is answered, in key order"
+    );
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));
 }
 

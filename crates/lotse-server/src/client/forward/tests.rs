@@ -239,14 +239,33 @@ fn a_failed_forward_releases_its_pending_create() {
     clients.forwards.pending.insert(4, Pending { then, creating });
     assert!(clients.creating_in(crate::DEFAULT_TENANT).contains("fresh"), "held while the forward is out");
     assert!(clients.creating_in("other").is_empty());
-    clients.admin_forwarded(4, None);
+    clients.admin_forwarded(4, Forwarded::NotSent("no leader".into()));
     assert!(clients.creating_in(crate::DEFAULT_TENANT).is_empty(), "released when it fails");
     match got.lock().unwrap().take() {
         Some(Response::Refused { code: ErrorCode::NOT_LEADER, .. }) => {}
         other => panic!("told to ask again: {other:?}"),
     }
-    clients.admin_forwarded(4, None);
+    clients.admin_forwarded(4, Forwarded::NotSent("no leader".into()));
     assert!(got.lock().unwrap().is_none(), "answered once");
+}
+
+/// A forward whose answer was lost may have been carried out: never told that nothing happened.
+#[test]
+fn a_lost_answer_is_not_told_to_ask_again() {
+    let mut clients = Clients::default();
+    let got: Arc<Mutex<Option<Response>>> = Arc::default();
+    let into = got.clone();
+    let then: Then = Box::new(move |r| *into.lock().unwrap() = Some(r));
+    let creating = Some((crate::DEFAULT_TENANT.to_string(), "fresh".to_string()));
+    clients.forwards.pending.insert(5, Pending { then, creating });
+    clients.admin_forwarded(5, Forwarded::Lost("timed out".into()));
+    assert!(clients.creating_in(crate::DEFAULT_TENANT).is_empty(), "released: the next ask finds or creates it");
+    match got.lock().unwrap().take() {
+        Some(Response::Refused { code: ErrorCode::REQUEST_TIMED_OUT, message }) => {
+            assert!(message.contains("may have been carried out"), "{message}");
+        }
+        other => panic!("the outcome is unknown: {other:?}"),
+    }
 }
 
 /// A node certificate outlives the node's membership: a node the metadata state no longer lists (drained and
@@ -283,4 +302,20 @@ fn a_node_the_cluster_does_not_list_cannot_forward() {
         assert_eq!(clients.admin_writes.len(), 1, "the create is proposed");
         assert!(answers(&outbox).is_empty());
     });
+}
+
+/// Only a forward known not to have reached a leader is told to ask again.
+#[test]
+fn what_came_of_a_forward() {
+    use lotse_client::ClientError;
+    let key = ApiKey::CREATE_STREAM;
+    let created =
+        lotse_proto::CreateResponse { error: ErrorCode::NONE, resource_id: 9, error_msg: None, leader_hint: None };
+    let answer = lotse_proto::encode_response(7, &Response::Create(created));
+    assert!(matches!(Forwarded::of(Some(Ok(answer)), key), Forwarded::Answer(_)));
+    assert!(matches!(Forwarded::of(Some(Ok(Bytes::from_static(b"x"))), key), Forwarded::Lost(_)), "undecodable");
+    assert!(matches!(Forwarded::of(Some(Err(ClientError::Unknown("lost".into()))), key), Forwarded::Lost(_)));
+    assert!(matches!(Forwarded::of(None, key), Forwarded::Lost(_)), "timed out");
+    let refused = ClientError::Broker { code: ErrorCode::UNAUTHORIZED, message: None };
+    assert!(matches!(Forwarded::of(Some(Err(refused)), key), Forwarded::NotSent(_)));
 }

@@ -132,3 +132,31 @@ fn a_tenant_s_binding_change_shows_only_that_tenant_s_bindings() {
     assert!(d.before.contains("viewer"), "{}", d.before);
     assert!(!d.before.contains("lab") && !d.before.contains("cluster-admin"), "{}", d.before);
 }
+
+#[test]
+fn stored_kafka_configs_show_before_and_after() {
+    let mut state = at(crate::version::KAFKA_SINCE);
+    let s = Change::CreateStream {
+        name: "orders".into(),
+        tenant: "shop".into(),
+        partitions: vec![vec![1]],
+        settings: Default::default(),
+    };
+    state.apply(5, &record_payload(&s)).unwrap();
+    let id = state.id_of("orders").unwrap();
+    let set = |name: &str, value: Option<&str>| Change::SetKafkaConfigs {
+        resource_id: id,
+        configs: std::collections::BTreeMap::from([(name.to_string(), value.map(str::to_string))]),
+    };
+    let first = describe(&state, &set("compression.type", Some("zstd")));
+    assert_eq!(
+        (first.tenant.as_str(), first.action.as_str(), first.resource.as_str()),
+        ("shop", "set_kafka_configs", "orders")
+    );
+    assert_eq!(first.before, "", "nothing was set");
+    assert!(first.after.contains("\"compression.type\":\"zstd\""), "{}", first.after);
+    state.apply(6, &record_payload(&set("compression.type", Some("zstd")))).unwrap();
+    let removed = describe(&state, &set("compression.type", None));
+    assert!(removed.before.contains("\"compression.type\":\"zstd\""), "{}", removed.before);
+    assert!(removed.after.contains("\"compression.type\":null"), "{}", removed.after);
+}

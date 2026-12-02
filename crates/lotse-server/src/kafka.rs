@@ -385,7 +385,13 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)
         | KafkaRequest::Metadata(_)
-        | KafkaRequest::DescribeCluster(_) => None,
+        | KafkaRequest::DescribeCluster(_)
+        | KafkaRequest::CreateTopics(_)
+        | KafkaRequest::DeleteTopics(_)
+        | KafkaRequest::CreatePartitions(_)
+        | KafkaRequest::DescribeConfigs(_)
+        | KafkaRequest::AlterConfigs(_)
+        | KafkaRequest::IncrementalAlterConfigs(_) => None,
     }
 }
 

@@ -50,6 +50,7 @@ mod code {
     pub(super) const MESSAGE_TOO_LARGE: i16 = 10;
     pub(super) const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
     pub(super) const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    pub(super) const INVALID_TOPIC_EXCEPTION: i16 = 17;
     pub(super) const NOT_ENOUGH_REPLICAS: i16 = 19;
     pub(super) const INVALID_REQUIRED_ACKS: i16 = 21;
     pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
@@ -58,6 +59,9 @@ mod code {
     pub(super) const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
     pub(super) const UNSUPPORTED_VERSION: i16 = 35;
     pub(super) const TOPIC_ALREADY_EXISTS: i16 = 36;
+    pub(super) const INVALID_PARTITIONS: i16 = 37;
+    pub(super) const INVALID_REPLICATION_FACTOR: i16 = 38;
+    pub(super) const INVALID_CONFIG: i16 = 40;
     pub(super) const INVALID_REQUEST: i16 = 42;
     pub(super) const POLICY_VIOLATION: i16 = 44;
     pub(super) const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
@@ -311,6 +315,8 @@ pub(crate) enum KafkaCtx {
     Metadata(MetadataCtx),
     /// `DescribeCluster`.
     DescribeCluster(DescribeClusterCtx),
+    /// `DescribeConfigs`.
+    DescribeConfigs(topics::DescribeConfigsCtx),
 }
 
 impl KafkaCtx {
@@ -322,6 +328,7 @@ impl KafkaCtx {
             KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
+            KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
         };
         Reply::Frame(frame::encode_response(&header, &kafka))
     }
@@ -348,6 +355,12 @@ enum Then {
     /// A producer id the node gets from the coordinator, then answers
     /// ([`producer_id`]).
     ProducerId(RequestHeader),
+    /// Admin writes forwarded to the metadata leader (ADR 0152), answered
+    /// once every one of them is ([`topics`]).
+    Writes(topics::Writes),
+    /// A native read served by this node's replica of a group once it has
+    /// applied the indexes given, as a zone read is (ADR 0141).
+    Read(Box<(Request, KafkaCtx)>, Vec<lotse_proto::GroupIndex>),
 }
 
 /// What a translation reads.
@@ -412,6 +425,12 @@ impl Clients {
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
             KafkaRequest::OffsetForLeaderEpoch(o) => offsets::offset_for_leader_epoch(at, o).await?,
+            KafkaRequest::CreateTopics(r) => topics::create_topics(at, r),
+            KafkaRequest::DeleteTopics(r) => topics::delete_topics(at, r),
+            KafkaRequest::CreatePartitions(r) => topics::create_partitions(at, r),
+            KafkaRequest::DescribeConfigs(r) => topics::describe_configs(at, r),
+            KafkaRequest::AlterConfigs(r) => topics::alter_configs(at, r),
+            KafkaRequest::IncrementalAlterConfigs(r) => topics::incremental_alter_configs(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -433,6 +452,39 @@ impl Clients {
                 let (request, ctx) = *native_request;
                 outbox.expect(id, ctx);
                 self.handle_one(native(outbox, id, request, &principal, mechanism), view, groups).await
+            }
+            Then::Read(native_request, read_at_least) => {
+                let (request, ctx) = *native_request;
+                outbox.expect(id, ctx);
+                let mut req = native(outbox, id, request, &principal, mechanism);
+                req.read_at_least = read_at_least;
+                self.handle_one(req, view, groups).await
+            }
+            Then::Writes(writes) => {
+                let topics::Writes { requests, answer } = writes;
+                // Each answer lands in its place; the last one in writes
+                // Kafka's answer, in line.
+                let gathered = Arc::new(Mutex::new((
+                    (0..requests.len()).map(|_| None).collect::<Vec<Option<Response>>>(),
+                    Some(answer),
+                )));
+                for (i, request) in requests.into_iter().enumerate() {
+                    let gathered = gathered.clone();
+                    let into = outbox.clone();
+                    let then: super::forward::Then = Box::new(move |response| {
+                        let mut g = gathered.lock().expect("gathered lock");
+                        g.0[i] = Some(response);
+                        if g.0.iter().all(Option::is_some)
+                            && let Some(answer) = g.1.take()
+                        {
+                            let responses: Vec<Response> = g.0.iter_mut().filter_map(Option::take).collect();
+                            drop(g);
+                            into.kafka_fulfil(id, answer(&responses));
+                        }
+                    });
+                    self.forward(request, &principal, mechanism, &outbox.peer, then, view, groups).await?;
+                }
+                Ok(())
             }
             Then::ProducerId(header) => {
                 self.ask_producer_id(outbox, header);
@@ -910,6 +962,7 @@ mod offsets;
 mod produce;
 mod producer_id;
 pub(crate) mod sessions;
+mod topics;
 
 /// A node's fetch sessions, shared by the main loop, which takes a fetch's
 /// session fields, and the answers, which judge what has news.

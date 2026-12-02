@@ -71,7 +71,7 @@ pub(crate) use conn::{Commands, Connection};
 mod coord;
 mod empty;
 mod forward;
-pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT};
+pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT, Forwarded};
 mod groups;
 pub(crate) mod hold;
 mod ids;

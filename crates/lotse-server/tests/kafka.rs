@@ -2949,3 +2949,721 @@ fn a_session_does_not_outlast_the_right_to_read() {
         })
     });
 }
+
+// Topics: CreateTopics, DeleteTopics, CreatePartitions and the topic configs (DescribeConfigs, AlterConfigs and
+// IncrementalAlterConfigs). Every write is carried out by the metadata leader, forwarded from any node (ADR 0152).
+
+use lotse_kafka::messages::alter_configs_request::{AlterConfigsResource, AlterableConfig};
+use lotse_kafka::messages::create_partitions_request::{CreatePartitionsAssignment, CreatePartitionsTopic};
+use lotse_kafka::messages::create_topics_request::{CreatableReplicaAssignment, CreatableTopic, CreatableTopicConfig};
+use lotse_kafka::messages::delete_topics_request::DeleteTopicState;
+use lotse_kafka::messages::describe_configs_request::DescribeConfigsResource;
+use lotse_kafka::messages::describe_configs_response::{DescribeConfigsResourceResult, DescribeConfigsResult};
+use lotse_kafka::messages::incremental_alter_configs_request as incremental;
+use lotse_kafka::messages::{
+    AlterConfigsRequest, AlterConfigsResponse, CreatePartitionsRequest, CreatePartitionsResponse, CreateTopicsRequest,
+    CreateTopicsResponse, DeleteTopicsRequest, DeleteTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse,
+    IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse,
+};
+
+const INVALID_TOPIC_EXCEPTION: i16 = 17;
+const TOPIC_ALREADY_EXISTS: i16 = 36;
+const INVALID_PARTITIONS: i16 = 37;
+const INVALID_REPLICATION_FACTOR: i16 = 38;
+const INVALID_CONFIG: i16 = 40;
+const INVALID_REQUEST: i16 = 42;
+
+/// Kafka's config resource type of a topic, and of a broker.
+const TOPIC: i8 = 2;
+const BROKER: i8 = 4;
+/// Kafka's config sources: a topic's own value, and the default.
+const DYNAMIC_TOPIC_CONFIG: i8 = 1;
+const DEFAULT_CONFIG: i8 = 5;
+/// IncrementalAlterConfigs' operations.
+const SET: i8 = 0;
+const DELETE: i8 = 1;
+const APPEND: i8 = 2;
+
+fn creatable(name: &str, partitions: i32, replication: i16, configs: &[(&str, &str)]) -> CreatableTopic {
+    CreatableTopic {
+        name: name.into(),
+        num_partitions: partitions,
+        replication_factor: replication,
+        configs: configs
+            .iter()
+            .map(|(n, v)| CreatableTopicConfig {
+                name: n.to_string(),
+                value: Some(v.to_string()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// `CreateTopics` v7.
+async fn create_topics(
+    conn: &SimConn,
+    id: i32,
+    topics: Vec<CreatableTopic>,
+    validate_only: bool,
+) -> CreateTopicsResponse {
+    let req = CreateTopicsRequest { topics, timeout_ms: 30_000, validate_only, ..Default::default() };
+    send(conn, 19, 7, id, 5, &req).await;
+    answer(conn, id, 7, true).await
+}
+
+/// `DeleteTopics` v6.
+async fn delete_topics(conn: &SimConn, id: i32, topics: Vec<DeleteTopicState>) -> DeleteTopicsResponse {
+    let req = DeleteTopicsRequest { topics, timeout_ms: 30_000, ..Default::default() };
+    send(conn, 20, 6, id, 4, &req).await;
+    answer(conn, id, 6, true).await
+}
+
+fn by_name(name: &str) -> DeleteTopicState {
+    DeleteTopicState { name: Some(name.into()), topic_id: [0; 16], ..Default::default() }
+}
+
+fn by_id(id: [u8; 16]) -> DeleteTopicState {
+    DeleteTopicState { name: None, topic_id: id, ..Default::default() }
+}
+
+/// `CreatePartitions` v3 for one topic.
+async fn create_partitions(
+    conn: &SimConn,
+    id: i32,
+    name: &str,
+    count: i32,
+    assignments: Option<Vec<CreatePartitionsAssignment>>,
+    validate_only: bool,
+) -> CreatePartitionsResponse {
+    let topics = vec![CreatePartitionsTopic { name: name.into(), count, assignments, ..Default::default() }];
+    let req = CreatePartitionsRequest { topics, timeout_ms: 30_000, validate_only, ..Default::default() };
+    send(conn, 37, 3, id, 2, &req).await;
+    answer(conn, id, 3, true).await
+}
+
+/// `DescribeConfigs` v4 of one resource.
+async fn describe_configs(conn: &SimConn, id: i32, resource_type: i8, name: &str) -> DescribeConfigsResult {
+    let resources = vec![DescribeConfigsResource {
+        resource_type,
+        resource_name: name.into(),
+        configuration_keys: None,
+        ..Default::default()
+    }];
+    let req = DescribeConfigsRequest {
+        resources,
+        include_synonyms: false,
+        include_documentation: false,
+        ..Default::default()
+    };
+    send(conn, 32, 4, id, 4, &req).await;
+    let mut r: DescribeConfigsResponse = answer(conn, id, 4, true).await;
+    assert_eq!(r.results.len(), 1, "{r:?}");
+    r.results.remove(0)
+}
+
+fn kafka_config<'a>(r: &'a DescribeConfigsResult, name: &str) -> &'a DescribeConfigsResourceResult {
+    r.configs.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name} in {r:?}"))
+}
+
+/// `IncrementalAlterConfigs` v1 of one topic: `(name, operation, value)`.
+async fn alter_incrementally(
+    conn: &SimConn,
+    id: i32,
+    name: &str,
+    ops: &[(&str, i8, Option<&str>)],
+    validate_only: bool,
+) -> (i16, Option<String>) {
+    let configs = ops
+        .iter()
+        .map(|(n, op, v)| incremental::AlterableConfig {
+            name: n.to_string(),
+            config_operation: *op,
+            value: v.map(str::to_string),
+            ..Default::default()
+        })
+        .collect();
+    let resources = vec![incremental::AlterConfigsResource {
+        resource_type: TOPIC,
+        resource_name: name.into(),
+        configs,
+        ..Default::default()
+    }];
+    send(conn, 44, 1, id, 1, &IncrementalAlterConfigsRequest { resources, validate_only, ..Default::default() }).await;
+    let r: IncrementalAlterConfigsResponse = answer(conn, id, 1, true).await;
+    assert_eq!(r.responses.len(), 1, "{r:?}");
+    assert_eq!((r.responses[0].resource_type, r.responses[0].resource_name.as_str()), (TOPIC, name));
+    (r.responses[0].error_code, r.responses[0].error_message.clone())
+}
+
+/// A native config of `name`: its value and source.
+async fn native_config(c: &Client<SimRuntime>, stream: &str, key: &str) -> Option<(String, u8)> {
+    let all = c.describe_configs(stream).await.unwrap();
+    all.into_iter().find(|e| e.key == key).map(|e| (e.value, e.source))
+}
+
+const NATIVE_DEFAULT: u8 = lotse_proto::config_source::DEFAULT;
+const NATIVE_DYNAMIC: u8 = lotse_proto::config_source::DYNAMIC;
+
+/// One node for the default tenant at cluster version 0.5, a native client and a Kafka connection as alice.
+async fn topics_node(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>, SimConn) {
+    let node = node(rt, lotse_server::DEFAULT_TENANT).await;
+    let root = native(rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+    cluster_version_is(rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+    let conn = kafka_as(rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+    (node, root, conn)
+}
+
+async fn resource_id_of(root: &Client<SimRuntime>, name: &str) -> Option<u64> {
+    let m = root.metadata(&[name]).await.unwrap();
+    (m.resources[0].error == lotse_proto::ErrorCode::NONE).then_some(m.resources[0].resource_id)
+}
+
+#[test]
+fn create_topics_with_configs_shows_them_to_native_clients() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            let orders = creatable(
+                "orders",
+                3,
+                -1,
+                &[("retention.ms", "3600000"), ("cleanup.policy", "compact"), ("compression.type", "zstd")],
+            );
+            let r = create_topics(&conn, 4, vec![orders, creatable("plain", -1, -1, &[])], false).await;
+            let made = &r.topics[0];
+            assert_eq!((made.name.as_str(), made.error_code), ("orders", 0), "{made:?}");
+            assert_eq!((made.num_partitions, made.replication_factor), (3, 1), "one node: one replica");
+            let id = resource_id_of(&root, "orders").await.expect("a native client sees the stream");
+            assert_eq!(made.topic_id, topic_id_of(id));
+            let configs = made.configs.as_ref().expect("the configs from version 5");
+            let shown = |n: &str| configs.iter().find(|c| c.name == n).map(|c| (c.value.clone(), c.config_source));
+            assert_eq!(shown("retention.ms"), Some((Some("3600000".into()), DYNAMIC_TOPIC_CONFIG)));
+            assert_eq!(shown("compression.type"), Some((Some("zstd".into()), DYNAMIC_TOPIC_CONFIG)));
+            assert_eq!(shown("min.insync.replicas"), Some((Some("1".into()), DEFAULT_CONFIG)));
+            let plain = &r.topics[1];
+            assert_eq!((plain.error_code, plain.num_partitions, plain.replication_factor), (0, 1, 1), "the defaults");
+
+            // A native client sees the stream with its settings and the stored config.
+            let native_view = root.metadata(&["orders"]).await.unwrap();
+            assert_eq!(native_view.resources[0].partitions.len(), 3);
+            assert_eq!(native_config(&root, "orders", "retention.ms").await, Some(("3600000".into(), NATIVE_DYNAMIC)));
+            assert_eq!(
+                native_config(&root, "orders", "cleanup.policy").await,
+                Some(("compact".into(), NATIVE_DYNAMIC))
+            );
+            assert_eq!(native_config(&root, "orders", "compression.type").await, Some(("zstd".into(), NATIVE_DYNAMIC)));
+
+            // Kafka's DescribeConfigs: every documented config, each with where its value comes from.
+            let d = describe_configs(&conn, 5, TOPIC, "orders").await;
+            assert_eq!(d.error_code, 0, "{d:?}");
+            assert_eq!(d.configs.len(), 37, "Kafka 4.4.0's topic configs");
+            let c = kafka_config(&d, "compression.type");
+            assert_eq!((c.value.as_deref(), c.config_source, c.config_type), (Some("zstd"), DYNAMIC_TOPIC_CONFIG, 2));
+            let c = kafka_config(&d, "cleanup.policy");
+            assert_eq!((c.value.as_deref(), c.config_source), (Some("compact"), DYNAMIC_TOPIC_CONFIG));
+            let c = kafka_config(&d, "preallocate");
+            assert_eq!((c.value.as_deref(), c.config_source), (Some("false"), DEFAULT_CONFIG));
+            assert_eq!(kafka_config(&d, "retention.bytes").config_source, DEFAULT_CONFIG);
+
+            // Refusals, each with Kafka's code; nothing of them is created.
+            let r = create_topics(
+                &conn,
+                6,
+                vec![
+                    creatable("orders", 1, 1, &[]),
+                    creatable("bad name!", 1, 1, &[]),
+                    creatable("nope", 1, 1, &[("nope", "1")]),
+                    creatable("zero", 0, 1, &[]),
+                    creatable("wide", 1, 3, &[]),
+                    creatable("short", 1, 1, &[("compression.type", "brotli")]),
+                    creatable("again", 1, 1, &[]),
+                    creatable("again", 1, 1, &[]),
+                ],
+                false,
+            )
+            .await;
+            let codes: Vec<(&str, i16)> = r.topics.iter().map(|t| (t.name.as_str(), t.error_code)).collect();
+            assert_eq!(
+                codes,
+                [
+                    ("orders", TOPIC_ALREADY_EXISTS),
+                    ("bad name!", INVALID_TOPIC_EXCEPTION),
+                    ("nope", INVALID_CONFIG),
+                    ("zero", INVALID_PARTITIONS),
+                    ("wide", INVALID_REPLICATION_FACTOR),
+                    ("short", INVALID_CONFIG),
+                    ("again", INVALID_REQUEST),
+                    ("again", INVALID_REQUEST),
+                ]
+            );
+            assert_eq!(r.topics[2].error_message.as_deref(), Some("Unknown topic config name: nope"));
+            for name in ["nope", "zero", "wide", "short", "again"] {
+                assert_eq!(resource_id_of(&root, name).await, None, "{name} was not created");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn create_topics_validate_only_writes_nothing() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            let r = create_topics(&conn, 4, vec![creatable("dry", 2, -1, &[("compression.type", "lz4")])], true).await;
+            let t = &r.topics[0];
+            assert_eq!((t.error_code, t.num_partitions, t.replication_factor), (0, 2, 1), "{t:?}");
+            let r = create_topics(&conn, 5, vec![creatable("dry", 2, -1, &[("nope", "1")])], true).await;
+            assert_eq!(r.topics[0].error_code, INVALID_CONFIG, "checked as a real create is");
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "c2", KAFKA_ADDR, "bob", "bob-pw").await;
+            let r = create_topics(&bob, 4, vec![creatable("dry", 2, -1, &[])], true).await;
+            assert_eq!(r.topics[0].error_code, TOPIC_AUTHORIZATION_FAILED, "and as to who may");
+            rt.sleep(TICK * 50).await;
+            assert_eq!(resource_id_of(&root, "dry").await, None, "nothing was created");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn manual_assignments_are_refused_for_now() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            let mut placed = creatable("placed", -1, -1, &[]);
+            placed.assignments =
+                vec![CreatableReplicaAssignment { partition_index: 0, broker_ids: vec![1], ..Default::default() }];
+            let r = create_topics(&conn, 4, vec![placed], false).await;
+            assert_eq!(r.topics[0].error_code, INVALID_REQUEST);
+            let why = r.topics[0].error_message.clone().unwrap_or_default();
+            assert!(why.contains("AlterPartitionReassignments"), "{why}");
+            root.create_stream("grow", 1, 1).await.unwrap();
+            let manual = Some(vec![CreatePartitionsAssignment { broker_ids: vec![1], ..Default::default() }]);
+            let r = create_partitions(&conn, 5, "grow", 2, manual, false).await;
+            assert_eq!(r.results[0].error_code, INVALID_REQUEST, "{r:?}");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(resource_id_of(&root, "placed").await, None);
+            assert_eq!(root.metadata(&["grow"]).await.unwrap().resources[0].partitions.len(), 1);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_topics_by_id() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            let gone = root.create_stream("gone", 1, 1).await.unwrap();
+            root.create_stream("named", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let r = delete_topics(&conn, 4, vec![by_id(topic_id_of(gone)), by_name("named")]).await;
+            let got: Vec<(Option<&str>, [u8; 16], i16)> =
+                r.responses.iter().map(|t| (t.name.as_deref(), t.topic_id, t.error_code)).collect();
+            assert_eq!(got[0], (Some("gone"), topic_id_of(gone), 0), "{r:?}");
+            assert_eq!((got[1].0, got[1].2), (Some("named"), 0));
+            assert_eq!(resource_id_of(&root, "gone").await, None, "deleted");
+            assert_eq!(resource_id_of(&root, "named").await, None, "deleted");
+            // Once more: unknown, by id and by name.
+            let r = delete_topics(&conn, 5, vec![by_id(topic_id_of(gone)), by_name("named")]).await;
+            assert_eq!(r.responses[0].error_code, UNKNOWN_TOPIC_ID);
+            assert_eq!(r.responses[0].name, None, "an id it does not know gets no name");
+            assert_eq!(r.responses[1].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // Version 5 names topics only.
+            root.create_stream("old", 1, 1).await.unwrap();
+            let req = DeleteTopicsRequest { topic_names: vec!["old".into()], timeout_ms: 30_000, ..Default::default() };
+            send(&conn, 20, 5, 6, 4, &req).await;
+            let r: DeleteTopicsResponse = answer(&conn, 6, 5, true).await;
+            assert_eq!((r.responses[0].name.as_deref(), r.responses[0].error_code), (Some("old"), 0));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn create_partitions_raises_the_count() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            root.create_stream("grow", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let r = create_partitions(&conn, 4, "grow", 3, None, false).await;
+            assert_eq!((r.results[0].name.as_str(), r.results[0].error_code), ("grow", 0), "{r:?}");
+            assert_eq!(root.metadata(&["grow"]).await.unwrap().resources[0].partitions.len(), 3);
+            let r = create_partitions(&conn, 5, "grow", 2, None, false).await;
+            assert_eq!(r.results[0].error_code, INVALID_PARTITIONS, "fewer than it has");
+            let r = create_partitions(&conn, 6, "grow", 5, None, true).await;
+            assert_eq!(r.results[0].error_code, 0, "would be taken");
+            let r = create_partitions(&conn, 7, "missing", 5, None, false).await;
+            assert_eq!(r.results[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            rt.sleep(TICK * 20).await;
+            assert_eq!(root.metadata(&["grow"]).await.unwrap().resources[0].partitions.len(), 3, "validated only");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn incremental_alter_configs_sets_and_deletes() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            let r = create_topics(&conn, 4, vec![creatable("conf", 1, 1, &[("retention.ms", "3600000")])], false).await;
+            assert_eq!(r.topics[0].error_code, 0);
+            let ops = [
+                ("retention.bytes", SET, Some("1048576")),
+                ("compression.type", SET, Some("lz4")),
+                ("segment.ms", SET, Some("120000")),
+                ("retention.ms", DELETE, None),
+                ("cleanup.policy", APPEND, Some("compact")),
+            ];
+            assert_eq!(alter_incrementally(&conn, 5, "conf", &ops, false).await, (0, None));
+            assert_eq!(native_config(&root, "conf", "retention.bytes").await, Some(("1048576".into(), NATIVE_DYNAMIC)));
+            assert_eq!(native_config(&root, "conf", "retention.ms").await.map(|c| c.1), Some(NATIVE_DEFAULT));
+            assert_eq!(native_config(&root, "conf", "segment.ms").await, Some(("120000".into(), NATIVE_DYNAMIC)));
+            assert_eq!(
+                native_config(&root, "conf", "cleanup.policy").await,
+                Some(("compact,delete".into(), NATIVE_DYNAMIC)),
+                "appended to the default"
+            );
+            assert_eq!(native_config(&root, "conf", "compression.type").await, Some(("lz4".into(), NATIVE_DYNAMIC)));
+            let d = describe_configs(&conn, 6, TOPIC, "conf").await;
+            assert_eq!(kafka_config(&d, "compression.type").value.as_deref(), Some("lz4"));
+            assert_eq!(kafka_config(&d, "segment.ms").config_source, DYNAMIC_TOPIC_CONFIG);
+
+            // A stored config deleted: back to Kafka's default.
+            assert_eq!(alter_incrementally(&conn, 7, "conf", &[("compression.type", DELETE, None)], false).await.0, 0);
+            let d = describe_configs(&conn, 8, TOPIC, "conf").await;
+            let c = kafka_config(&d, "compression.type");
+            assert_eq!((c.value.as_deref(), c.config_source), (Some("producer"), DEFAULT_CONFIG));
+            assert_eq!(native_config(&root, "conf", "compression.type").await, None);
+
+            // Refusals change nothing.
+            let (code, _) =
+                alter_incrementally(&conn, 9, "conf", &[("compression.type", APPEND, Some("gzip"))], false).await;
+            assert_eq!(code, INVALID_CONFIG, "only lists take APPEND");
+            let (code, _) =
+                alter_incrementally(&conn, 10, "conf", &[("compression.type", 7, Some("gzip"))], false).await;
+            assert_eq!(code, INVALID_REQUEST, "no such operation");
+            let (code, why) = alter_incrementally(&conn, 11, "conf", &[("nope", SET, Some("1"))], false).await;
+            assert_eq!((code, why.as_deref()), (INVALID_CONFIG, Some("Unknown topic config name: nope")));
+            let (code, _) = alter_incrementally(&conn, 12, "conf", &[("retention.ms", SET, Some("-7"))], false).await;
+            assert_eq!(code, INVALID_CONFIG);
+            let (code, _) = alter_incrementally(&conn, 13, "conf", &[("preallocate", SET, Some("true"))], true).await;
+            assert_eq!(code, 0, "validated");
+            assert_eq!(native_config(&root, "conf", "preallocate").await, None, "and not written");
+            let (code, _) =
+                alter_incrementally(&conn, 14, "missing", &[("preallocate", SET, Some("true"))], false).await;
+            assert_eq!(code, UNKNOWN_TOPIC_OR_PARTITION);
+            // A broker's configs come later.
+            let d = describe_configs(&conn, 15, BROKER, "1").await;
+            assert_eq!(d.error_code, INVALID_REQUEST);
+
+            // AlterConfigs replaces a topic's own configs: what it does not name returns to the default.
+            let set = vec![AlterableConfig {
+                name: "retention.ms".into(),
+                value: Some("7200000".into()),
+                ..Default::default()
+            }];
+            let resources = vec![AlterConfigsResource {
+                resource_type: TOPIC,
+                resource_name: "conf".into(),
+                configs: set,
+                ..Default::default()
+            }];
+            send(&conn, 33, 2, 16, 2, &AlterConfigsRequest { resources, validate_only: false, ..Default::default() })
+                .await;
+            let r: AlterConfigsResponse = answer(&conn, 16, 2, true).await;
+            assert_eq!(r.responses[0].error_code, 0, "{r:?}");
+            assert_eq!(native_config(&root, "conf", "retention.ms").await, Some(("7200000".into(), NATIVE_DYNAMIC)));
+            assert_eq!(native_config(&root, "conf", "retention.bytes").await.map(|c| c.1), Some(NATIVE_DEFAULT));
+            assert_eq!(native_config(&root, "conf", "segment.ms").await.map(|c| c.1), Some(NATIVE_DEFAULT));
+            assert_eq!(native_config(&root, "conf", "cleanup.policy").await.map(|c| c.1), Some(NATIVE_DEFAULT));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_stored_config_is_reported_but_changes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            root.create_stream("times", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let ops = [("message.timestamp.type", SET, Some("LogAppendTime"))];
+            assert_eq!(alter_incrementally(&conn, 4, "times", &ops, false).await.0, 0);
+            let d = describe_configs(&conn, 5, TOPIC, "times").await;
+            let c = kafka_config(&d, "message.timestamp.type");
+            assert_eq!(
+                (c.value.as_deref(), c.config_source),
+                (Some("LogAppendTime"), DYNAMIC_TOPIC_CONFIG),
+                "reported"
+            );
+            // Kafka would stamp the broker's time; Lotse keeps the producer's.
+            let r = produce(&conn, 6, 9, &produce_to("times", 0, Some(one(b"v")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0);
+            let read = native_records(&root, "times", 0).await;
+            assert_eq!(read.iter().map(|r| r.timestamp).collect::<Vec<_>>(), [1000], "changes nothing");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn stored_configs_need_0_5() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("old", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (code, why) =
+                alter_incrementally(&conn, 4, "old", &[("compression.type", SET, Some("zstd"))], false).await;
+            assert_eq!(code, UNSUPPORTED_VERSION, "a 0.4 node could not read it");
+            assert!(why.is_some_and(|w| w.contains("0.5")), "the refusal says from when");
+            let r =
+                create_topics(&conn, 5, vec![creatable("fresh", 1, 1, &[("compression.type", "zstd")])], false).await;
+            assert_eq!(r.topics[0].error_code, UNSUPPORTED_VERSION);
+            assert_eq!(resource_id_of(&root, "fresh").await, None, "not created without its configs");
+            // Checked before anything is sent, so validate_only says the same.
+            let (code, _) =
+                alter_incrementally(&conn, 7, "old", &[("compression.type", SET, Some("zstd"))], true).await;
+            assert_eq!(code, UNSUPPORTED_VERSION, "validated as a write is");
+            let r = create_topics(&conn, 8, vec![creatable("dry", 1, 1, &[("compression.type", "zstd")])], true).await;
+            assert_eq!(r.topics[0].error_code, UNSUPPORTED_VERSION);
+            // A native setting needs nothing new.
+            assert_eq!(alter_incrementally(&conn, 6, "old", &[("retention.ms", SET, Some("60000"))], false).await.0, 0);
+            // A native client is refused the same: the metadata leader checks it too.
+            let unsupported = |r: Result<_, lotse_client::ClientError>| {
+                matches!(
+                    r,
+                    Err(lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::UNSUPPORTED_VERSION, .. })
+                )
+            };
+            assert!(unsupported(root.alter_configs("old", &[("compression.type", "zstd")], &[]).await));
+            let created = root.create_stream_with("native", 1, 1, &[("compression.type", "zstd")]).await;
+            assert!(unsupported(created.map(|_| ())));
+            assert_eq!(resource_id_of(&root, "native").await, None);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_topic_the_principal_may_not_see_is_unknown() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, _) = topics_node(&rt).await;
+            let secret = root.create_stream("secret", 1, 1).await.unwrap();
+            root.create_stream("mine-a", 1, 1).await.unwrap();
+            let carol = RoleBindingData {
+                prefix: "mine-".into(),
+                ..user_binding("carol", role::TENANT_ADMIN, lotse_server::DEFAULT_TENANT)
+            };
+            let bob = user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT);
+            root.alter_role_bindings(vec![carol, bob], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            // Carol administers mine-* and does not see `secret`: it is unknown to her, by name and by id.
+            let c = kafka_as(&rt, "c2", KAFKA_ADDR, "carol", "carol-pw").await;
+            let r = delete_topics(&c, 4, vec![by_name("secret"), by_id(topic_id_of(secret))]).await;
+            assert_eq!(
+                (r.responses[0].error_code, r.responses[1].error_code),
+                (UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_TOPIC_ID)
+            );
+            assert_eq!(r.responses[1].name, None, "no name for an id she may not see");
+            let d = describe_configs(&c, 5, TOPIC, "secret").await;
+            assert_eq!((d.error_code, d.configs.len()), (UNKNOWN_TOPIC_OR_PARTITION, 0));
+            let (code, _) = alter_incrementally(&c, 6, "secret", &[("preallocate", SET, Some("true"))], false).await;
+            assert_eq!(code, UNKNOWN_TOPIC_OR_PARTITION);
+            let r = create_partitions(&c, 7, "secret", 4, None, false).await;
+            assert_eq!(r.results[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            let r = create_topics(&c, 8, vec![creatable("secret", 1, 1, &[])], false).await;
+            assert_eq!(r.topics[0].error_code, TOPIC_AUTHORIZATION_FAILED, "she may not create the name either");
+            // Her own she changes.
+            let (code, _) = alter_incrementally(&c, 9, "mine-a", &[("preallocate", SET, Some("true"))], false).await;
+            assert_eq!(code, 0);
+
+            // Bob sees every topic and may change none: refused as Kafka refuses, since he sees the name.
+            let b = kafka_as(&rt, "c3", KAFKA_ADDR, "bob", "bob-pw").await;
+            let r = delete_topics(&b, 4, vec![by_name("secret")]).await;
+            assert_eq!(r.responses[0].error_code, TOPIC_AUTHORIZATION_FAILED);
+            let (code, _) = alter_incrementally(&b, 5, "secret", &[("preallocate", SET, Some("true"))], false).await;
+            assert_eq!(code, TOPIC_AUTHORIZATION_FAILED);
+            let d = describe_configs(&b, 6, TOPIC, "secret").await;
+            assert_eq!(d.error_code, 0, "a viewer reads configs");
+
+            rt.sleep(TICK * 20).await;
+            assert!(resource_id_of(&root, "secret").await.is_some(), "nothing was deleted");
+            assert_eq!(native_config(&root, "secret", "preallocate").await, None, "nor changed");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn changing_a_topic_s_configs_is_in_the_audit_log() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = topics_node(&rt).await;
+            let r =
+                create_topics(&conn, 4, vec![creatable("audited", 1, 1, &[("compression.type", "gzip")])], false).await;
+            assert_eq!(r.topics[0].error_code, 0);
+            let ops = [("compression.type", SET, Some("zstd")), ("retention.ms", SET, Some("60000"))];
+            assert_eq!(alter_incrementally(&conn, 5, "audited", &ops, false).await.0, 0);
+            let found = |log: &[lotse_proto::AuditRecord], action: &str, after: &str| {
+                log.iter().any(|r| {
+                    r.kind == "change"
+                        && r.principal == "user:alice"
+                        && r.action == action
+                        && r.resource == "audited"
+                        && r.tenant == lotse_server::DEFAULT_TENANT
+                        && r.after.contains(after)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if found(&log, "set_kafka_configs", "zstd") && found(&log, "alter_stream", "60000") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(found(&log, "set_kafka_configs", "gzip"), "the configs it was created with: {log:?}");
+            assert!(found(&log, "set_kafka_configs", "zstd"), "the stored config, by alice: {log:?}");
+            let changed = log.iter().find(|r| r.action == "set_kafka_configs" && r.after.contains("zstd")).unwrap();
+            assert!(changed.before.contains("gzip"), "with what it was: {changed:?}");
+            assert!(found(&log, "alter_stream", "60000"), "the native setting: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn topic_writes_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+
+            let r = create_topics(&conn, 4, vec![creatable("far", 2, 3, &[("compression.type", "zstd")])], false).await;
+            assert_eq!(r.topics[0].error_code, 0, "{r:?}");
+            assert_eq!((r.topics[0].num_partitions, r.topics[0].replication_factor), (2, 3));
+            // This node names topics as it has applied the metadata group: a client waits until it lists the new
+            // topic, as Kafka's clients wait for a new topic's metadata.
+            let mut listed = false;
+            for id in 400..600 {
+                let m = metadata(&conn, id, 12, Some(&["far"]), false).await;
+                if topic(&m, "far").error_code == 0 {
+                    listed = true;
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert!(listed, "node {other} lists the topic");
+            let r = create_partitions(&conn, 5, "far", 3, None, false).await;
+            assert_eq!(r.results[0].error_code, 0, "{r:?}");
+            let ops = [("retention.ms", SET, Some("60000")), ("preallocate", SET, Some("true"))];
+            assert_eq!(alter_incrementally(&conn, 6, "far", &ops, false).await, (0, None));
+            // Read from this node, which follows the metadata group.
+            let mut seen = None;
+            for id in 7..200 {
+                let d = describe_configs(&conn, id, TOPIC, "far").await;
+                if d.error_code == 0 && kafka_config(&d, "preallocate").value.as_deref() == Some("true") {
+                    seen = Some(d);
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            let d = seen.expect("the follower shows the change");
+            assert_eq!(kafka_config(&d, "retention.ms").value.as_deref(), Some("60000"));
+            assert_eq!(root.metadata(&["far"]).await.unwrap().resources[0].partitions.len(), 3);
+            let r = delete_topics(&conn, 300, vec![by_name("far")]).await;
+            assert_eq!(r.responses[0].error_code, 0, "{r:?}");
+            // Any node the native client asks shows it gone once it has applied the delete.
+            let mut gone = false;
+            for _ in 0..200 {
+                if resource_id_of(&root, "far").await.is_none() {
+                    gone = true;
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert!(gone, "deleted");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn below_0_5_a_topic_write_from_another_node_asks_again() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let nodes = cluster(&rt, |id| if id == 4 { old.clone() } else { Default::default() }).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..NODES).find(|n| *n != leader).unwrap();
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            // Refused before anything was written: LEADER_NOT_AVAILABLE, which a Kafka client retries.
+            let r = create_topics(&conn, 4, vec![creatable("fresh", 1, 1, &[])], false).await;
+            assert_eq!(r.topics[0].error_code, LEADER_NOT_AVAILABLE, "{r:?}");
+            assert_eq!(resource_id_of(&root, "fresh").await, None);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// A listener reaches only its own tenant's topics (AGENTS.md rule 8): a stream of another tenant is unknown through
+/// it, whatever the principal may do there.
+#[test]
+fn another_tenant_s_topic_is_unknown_through_a_listener() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            let billing = native(&rt, "admin", "alice", "alice-pw", "billing");
+            let theirs = billing.create_stream("theirs", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            // Alice administers the cluster, through the payments listener.
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let r = delete_topics(&conn, 4, vec![by_name("theirs"), by_id(topic_id_of(theirs))]).await;
+            assert_eq!(
+                (r.responses[0].error_code, r.responses[1].error_code),
+                (UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_TOPIC_ID)
+            );
+            assert_eq!(describe_configs(&conn, 5, TOPIC, "theirs").await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            let (code, _) = alter_incrementally(&conn, 6, "theirs", &[("preallocate", SET, Some("true"))], false).await;
+            assert_eq!(code, UNKNOWN_TOPIC_OR_PARTITION);
+            let r = create_partitions(&conn, 7, "theirs", 3, None, false).await;
+            assert_eq!(r.results[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            rt.sleep(TICK * 20).await;
+            let m = billing.metadata(&["theirs"]).await.unwrap();
+            assert_eq!(m.resources[0].partitions.len(), 1, "untouched");
+            assert_eq!(native_config(&billing, "theirs", "preallocate").await, None);
+            stop(node).await;
+        })
+    });
+}

@@ -292,3 +292,23 @@ fn a_producer_id_or_kafka_s_code_for_why_not() {
     // A refusal that stays one keeps its own code.
     assert_eq!(producer_id_answer(Err(ErrorCode::INVALID_REQUEST)).error_code, code::INVALID_REQUEST);
 }
+
+/// A topic write refused before anything was written is retried by Kafka's clients; one whose answer was lost may
+/// have been carried out and is not.
+#[test]
+fn topic_writes_map_refusals_and_lost_answers() {
+    use super::topics::write_error;
+    use crate::client::forward::{lost, unavailable};
+    // A forward that was not sent, or a leader that took nothing.
+    let not_sent = unavailable("no metadata leader");
+    let Response::Refused { code: native, .. } = not_sent else { panic!("a refusal") };
+    assert_eq!(write_error(native), code::LEADER_NOT_AVAILABLE);
+    assert_eq!(write_error(ErrorCode::COORDINATOR_NOT_AVAILABLE), code::LEADER_NOT_AVAILABLE, "nothing applied yet");
+    // A forward whose answer did not come back.
+    let Response::Refused { code: native, .. } = lost("timed out") else { panic!("a refusal") };
+    assert_eq!(write_error(native), code::REQUEST_TIMED_OUT);
+    // The rest as every translation answers them.
+    assert_eq!(write_error(ErrorCode::UNAUTHORIZED), code::TOPIC_AUTHORIZATION_FAILED);
+    assert_eq!(write_error(ErrorCode::RESOURCE_EXISTS), code::TOPIC_ALREADY_EXISTS);
+    assert_eq!(write_error(ErrorCode::UNKNOWN_RESOURCE), code::UNKNOWN_TOPIC_OR_PARTITION);
+}
