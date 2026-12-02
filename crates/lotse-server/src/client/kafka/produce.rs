@@ -66,6 +66,9 @@ struct PartitionOut {
     /// The leader and its term reported for a group this node does not
     /// host (ADR 0151), for a refusal to name.
     elsewhere: Option<(NodeId, u64)>,
+    /// The Kafka batch's length and the topic's `max.message.bytes` as
+    /// this node had it, for a `MESSAGE_TOO_LARGE` in Kafka's terms.
+    sizes: Option<(usize, usize)>,
 }
 
 enum Outcome {
@@ -162,17 +165,18 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
         let ri = resources.len();
         let mut native = Vec::new();
         for pd in t.partition_data {
-            let (mut log_start, mut elsewhere) = (None, None);
+            let (mut log_start, mut elsewhere, mut sizes) = (None, None, None);
             let partition = u32::try_from(pd.index).ok();
             let outcome = match (&topic, partition) {
                 (Err((c, why)), _) => Outcome::Decided(*c, why.clone()),
-                (Ok(r), Some(i)) if (i as usize) < r.partitions.len() => match translate(
-                    pd.records,
-                    cluster_version,
-                    crate::client::batch_limit(view, at.groups, r.resource_id) - LONGER_HEADER,
-                ) {
+                (Ok(r), Some(i)) if (i as usize) < r.partitions.len() => match translate(pd.records, cluster_version) {
                     Err((c, why)) => Outcome::Decided(c, why),
                     Ok(batch) => {
+                        // The topic's max.message.bytes is the leader's to
+                        // check, after its duplicate check (ADR 0150): a
+                        // retry of a batch taken is never refused.
+                        let max = crate::client::batch_limit(view, at.groups, r.resource_id) - LONGER_HEADER;
+                        sizes = Some((batch.len() - LONGER_HEADER, max));
                         let group = view.group_of(r.resource_id, i);
                         log_start = group.and_then(|g| at.groups.get(&g)).map(|rep| rep.log().start_offset());
                         elsewhere =
@@ -186,7 +190,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
                     format!("the topic has {} partitions", r.partitions.len()),
                 ),
             };
-            out.partitions.push(PartitionOut { index: pd.index, outcome, log_start, elsewhere });
+            out.partitions.push(PartitionOut { index: pd.index, outcome, log_start, elsewhere, sizes });
         }
         if let (Ok(r), false) = (&topic, native.is_empty()) {
             resources.push(ProduceResource { resource_id: r.resource_id, partitions: native });
@@ -221,17 +225,13 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
 /// is `INVALID_RECORD`; a header that does not hold together or a wrong
 /// CRC `CORRUPT_MESSAGE`; producer id 0, which Lotse never hands out,
 /// `UNKNOWN_PRODUCER_ID`, never a batch without a producer; a codec the
-/// cluster cannot store yet `UNSUPPORTED_COMPRESSION_TYPE`; a batch longer
-/// than the topic's `max.message.bytes` (`max_message_bytes`, Kafka's
-/// header counted, as Kafka counts it) `MESSAGE_TOO_LARGE`, before it is
-/// translated (ADR 0150). The Lotse batch is parsed as the leader will
-/// parse it (record count against offsets), so what the native produce
-/// would refuse as corrupt is refused here with Kafka's code.
-fn translate(
-    records: Option<Bytes>,
-    cluster_version: Option<u32>,
-    max_message_bytes: usize,
-) -> Result<Bytes, (i16, String)> {
+/// cluster cannot store yet `UNSUPPORTED_COMPRESSION_TYPE`. The Lotse batch
+/// is parsed as the leader will parse it (record count against offsets),
+/// so what the native produce would refuse as corrupt is refused here with
+/// Kafka's code. Its length is not checked here: the leader compares it with
+/// the topic's `max.message.bytes` only once it knows the batch is new
+/// (ADR 0150), and its `MESSAGE_TOO_LARGE` becomes Kafka's.
+fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Bytes, (i16, String)> {
     let invalid = |why: &str| (code::INVALID_RECORD, why.to_string());
     let Some(b) = records.filter(|r| !r.is_empty()) else {
         return Err(invalid("a produce carries exactly one record batch for each partition, and this has none"));
@@ -243,16 +243,6 @@ fn translate(
         if usize::try_from(length).is_ok_and(|l| b.len() > l + 12) {
             return Err(invalid("a produce carries exactly one record batch for each partition, and this has more"));
         }
-    }
-    if b.len() > max_message_bytes {
-        return Err((
-            code::MESSAGE_TOO_LARGE,
-            format!(
-                "The record batch is {} bytes, which exceeds the maximum configured value of {max_message_bytes} \
-                 (max.message.bytes)",
-                b.len()
-            ),
-        ));
     }
     // Magic 2's header, read before the batch is translated.
     if b.len() >= KAFKA_HEADER_LEN && b[16] == 2 {
@@ -346,7 +336,14 @@ impl ProduceCtx {
                         match (answered, &refused) {
                             (Some(np), _) => {
                                 o.error_code = kafka_error(np.error, code::TOPIC_AUTHORIZATION_FAILED);
-                                o.error_message = np.error_msg.clone().map(wire::fit);
+                                o.error_message = match (np.error, p.sizes) {
+                                    // Kafka's terms: its batch, its limit.
+                                    (ErrorCode::MESSAGE_TOO_LARGE, Some((len, max))) => Some(format!(
+                                        "The record batch is {len} bytes, which exceeds the maximum configured \
+                                         value of {max} (max.message.bytes)"
+                                    )),
+                                    _ => np.error_msg.clone().map(wire::fit),
+                                };
                                 if np.error == ErrorCode::NONE {
                                     o.base_offset = i64::try_from(np.base_offset).unwrap_or(i64::MAX);
                                     o.log_start_offset =

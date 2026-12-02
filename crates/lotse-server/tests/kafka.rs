@@ -3983,3 +3983,33 @@ fn above_1_mib_needs_0_5() {
         })
     });
 }
+
+#[test]
+fn a_kafka_retry_of_a_batch_taken_is_a_duplicate_under_a_lowered_limit() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let init = init_producer_id(&conn, 3, None, (-1, -1)).await;
+            assert_eq!(init.error_code, 0, "{init:?}");
+            let value = vec![b'v'; 2900];
+            let batch = kafka_batch(&[(1000, None, Some(&value), &[])], (init.producer_id, 0, 0), 0, false);
+            assert!(batch.len() > 2000, "{} bytes", batch.len());
+            let first = produce(&conn, 4, 9, &produce_to("orders", 0, Some(batch.clone()), -1, 5000)).await;
+            assert_eq!(only(&first).error_code, 0, "{first:?}");
+            // The limit goes down while the producer has not heard its answer; it sends the same batch again.
+            root.alter_configs("orders", &[("max.message.bytes", "2000")], &[]).await.unwrap();
+            rt.sleep(TICK * 5).await;
+            let again = produce(&conn, 5, 9, &produce_to("orders", 0, Some(batch), -1, 5000)).await;
+            assert_eq!(only(&again).error_code, 0, "a duplicate is never refused: {again:?}");
+            assert_eq!(only(&again).base_offset, only(&first).base_offset, "the offset of the batch taken");
+            assert_eq!(native_records(&root, "orders", 0).await.len(), 1, "written once");
+            // A new batch over the lowered limit is refused, in Kafka's terms.
+            let next = kafka_batch(&[(1001, None, Some(&value), &[])], (init.producer_id, 0, 1), 0, false);
+            let r = produce(&conn, 6, 9, &produce_to("orders", 0, Some(next), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, MESSAGE_TOO_LARGE, "{r:?}");
+            assert!(only(&r).error_message.as_deref().is_some_and(|m| m.contains("2000")), "{r:?}");
+            stop(node).await;
+        })
+    });
+}
