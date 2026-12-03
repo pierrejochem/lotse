@@ -146,11 +146,12 @@ pub fn node_certs(file: &ClusterFile, days: u32) -> Result<Vec<Outcome>, CertErr
             .iter()
             .filter_map(|a| host_of(a))
             .filter(|h| h.parse::<std::net::IpAddr>().map_or(true, |ip| !ip.is_unspecified()));
-        let mut hosts: Vec<&str> =
-            [&node.peer, &node.client].iter().filter_map(|a| host_of(a)).chain(metrics).collect();
+        let mut hosts: Vec<String> =
+            [&node.peer, &node.client].iter().filter_map(|a| host_of(a)).chain(metrics).map(String::from).collect();
+        hosts.extend(kafka_names(file, node.id, host_of(&node.client).unwrap_or_default()));
         hosts.sort_unstable();
         hosts.dedup();
-        for h in hosts {
+        for h in &hosts {
             sans.push(san(h)?);
         }
         let (pem, key_pem) = issue(&ca, &format!("node-{}", node.id), sans, true, days)?;
@@ -499,6 +500,24 @@ fn client_params(principal: &str, days: u32) -> CertificateParams {
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     params.use_authority_key_identifier_extension = true;
     params
+}
+
+/// The names a Kafka client may check node `id`'s certificate for (ADR 0150): the host each listener advertises for
+/// it, which is what a client connects to and names in TLS, and each listener's server names that a certificate can
+/// carry, for a client that bootstraps by one. A server name with a `*` that is not its whole first label matches
+/// names no certificate wildcard does; nodes are reached by their advertised hosts all the same.
+fn kafka_names(file: &ClusterFile, id: u64, client_host: &str) -> Vec<String> {
+    let Some(kafka) = &file.kafka else { return Vec::new() };
+    let mut names = Vec::new();
+    for l in &kafka.config().listeners {
+        let port = l.port_in(kafka.port).unwrap_or_default();
+        if let Some(host) = host_of(&l.advertised(id, client_host, port)) {
+            names.push(host.to_owned());
+        }
+        let carried = |n: &&String| !n.contains('*') || (n.starts_with("*.") && n.matches('*').count() == 1);
+        names.extend(l.server_names.iter().filter(carried).map(|n| n.to_ascii_lowercase()));
+    }
+    names
 }
 
 fn san(host: &str) -> Result<SanType, CertError> {
