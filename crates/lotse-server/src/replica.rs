@@ -721,6 +721,21 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         Ok(Some((self.batch_at(lo - 1).await?.term(), lo)))
     }
 
+    /// The term of the entry at the log's start, which Kafka names as the
+    /// leader epoch of the earliest offset; `None` for an empty log. Offset
+    /// `o` is Raft index `o + 1`: the core knows it after its snapshot, the
+    /// log's batch header below it.
+    pub(crate) async fn start_term(&self) -> Result<Option<u64>, Error> {
+        let start = self.log.start_offset();
+        if start >= self.log.next_offset() {
+            return Ok(None);
+        }
+        if let Some(term) = self.raft.log().term_at(start + 1) {
+            return Ok(Some(term));
+        }
+        Ok(Some(self.batch_at(start).await?.term()))
+    }
+
     /// The offset after the last one a reader may see: the commit index, or
     /// for read_committed the last stable offset below it. `Fetch` and
     /// `ListOffsets` bound what they answer by it.

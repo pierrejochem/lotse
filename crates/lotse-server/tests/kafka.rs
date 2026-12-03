@@ -2687,10 +2687,10 @@ fn list_offsets_names_the_leader_epoch() {
                     (0, a, 1000, first),     // a time: the term of the batch that holds the record
                     (0, a + 1, 9000, first), // the next record of that batch
                     (0, b + 1, -1, now),     // latest: the leader's term
-                    (0, 0, -1, now),         // earliest
-                    (0, a + 1, 9000, now), // the largest timestamp, written in the first term: still the leader's term
-                    (0, 0, -1, now),       // earliest local
-                    (0, -1, -1, -1),       // no record that late: Kafka's -1
+                    (0, 0, -1, first),       // earliest: the term of the entry at the log start
+                    (0, a + 1, 9000, first), // the largest timestamp: its batch's term
+                    (0, 0, -1, first),       // earliest local
+                    (0, -1, -1, -1),         // no record that late: Kafka's -1
                 ]
             );
             stop(node).await;
