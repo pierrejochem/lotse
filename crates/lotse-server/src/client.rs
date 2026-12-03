@@ -348,6 +348,10 @@ async fn write_to<C: Conn>(conn: Arc<C>, outbox: Arc<Outbox>, net: Arc<NetStats>
             Some(frame) => {
                 NetStats::add(&net.client_out, frame.len());
                 if race(conn.send(frame), &[&stop]).await.is_none_or(|r| r.is_err()) {
+                    // An answer that cannot be written leaves the client
+                    // waiting for it: the connection ends, so the client
+                    // connects again at once instead of at its timeout.
+                    outbox.ending.set();
                     return;
                 }
             }
@@ -1699,7 +1703,14 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
     let req = &p.request;
     // Bytes per group, counted only if this try answers.
     let mut served: Vec<(GroupId, usize)> = Vec::new();
-    let mut budget = req.max_bytes as usize;
+    // The answer goes out in one frame: what it carries stays within a
+    // frame less the headroom (ADR 0150), less what each partition adds
+    // around its records, as Kafka's broker keeps an answer within
+    // `fetch.max.bytes`. Asked for more, a reader gets what fits and the
+    // rest from its next fetch, instead of an answer no frame can carry.
+    let partitions: usize = req.resources.iter().map(|r| r.partitions.len()).sum();
+    let fits = FETCH_RECORDS_MAX.saturating_sub(partitions.saturating_mul(FETCH_PARTITION_OVERHEAD));
+    let mut budget = (req.max_bytes as usize).min(fits);
     let mut total = 0usize;
     let mut any_error = false;
     let mut response = FetchResponse { throttle_ms: 0, resources: Vec::new() };
@@ -1754,7 +1765,17 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                         if fp.fetch_offset < limit && budget > 0 {
                             let max = (fp.max_bytes as usize).min(budget);
                             let read = replica.log().read(fp.fetch_offset, max).await?;
-                            out.records = committed_prefix(read, limit)?;
+                            let mut records = committed_prefix(read, limit)?;
+                            // A log read returns its first batch whole, over
+                            // the size asked for, so a reader always moves on;
+                            // that is right for the first data of an answer
+                            // (a batch is at most the cluster's limit, which
+                            // fits a frame), but after it, only whole batches
+                            // within what is left go.
+                            if total > 0 {
+                                records = whole_batches_within(records, budget)?;
+                            }
+                            out.records = records;
                             served.extend(group.map(|g| (g, out.records.len())));
                             let end = fp.fetch_offset.max(next_offset_of(&out.records));
                             out.aborted_txns = replica
@@ -1778,7 +1799,9 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                 }
             }
             any_error |= out.error != ErrorCode::NONE;
-            budget = budget.saturating_sub(out.records.len());
+            budget = budget
+                .saturating_sub(out.records.len())
+                .saturating_sub(out.aborted_txns.len().saturating_mul(FETCH_ABORTED_OVERHEAD));
             total += out.records.len();
             partitions.push(out);
         }
@@ -1821,6 +1844,34 @@ fn next_offset_of(records: &Bytes) -> u64 {
         }
     }
     next
+}
+
+/// The most record bytes one fetch answer carries: a frame less the
+/// headroom kept for everything around them (ADR 0150).
+const FETCH_RECORDS_MAX: usize = lotse_rt::MAX_FRAME - crate::version::FRAME_HEADROOM;
+
+/// What a partition adds to a fetch answer besides its records, at most:
+/// its index, error, offsets, preferred replica, the records' length and
+/// tagged fields, in the native answer and in Kafka's, with room to spare.
+const FETCH_PARTITION_OVERHEAD: usize = 128;
+
+/// What an aborted transaction adds to a fetch answer, at most: its
+/// producer id and first offset, and a tagged field section.
+const FETCH_ABORTED_OVERHEAD: usize = 24;
+
+/// The whole batches at the start of `records` that fit in `max` bytes.
+fn whole_batches_within(records: Bytes, max: usize) -> Result<Bytes, Error> {
+    let mut rest = records.clone();
+    let mut len = 0;
+    while !rest.is_empty() {
+        let (batch, next) = Batch::parse(&rest)?;
+        if len + batch.len() > max {
+            break;
+        }
+        len += batch.len();
+        rest = next;
+    }
+    Ok(records.slice(..len))
 }
 
 /// The whole batches of `read` that end below `hw`: nothing uncommitted

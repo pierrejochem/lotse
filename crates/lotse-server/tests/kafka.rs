@@ -3958,6 +3958,119 @@ fn above_1_mib_needs_0_5() {
     });
 }
 
+/// The answer to `correlation_id` if one comes within 5 s, `None` if none does.
+async fn answer_within<T: Decode>(
+    rt: &SimRuntime,
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    tagged: bool,
+) -> Option<T> {
+    let mut recv = std::pin::pin!(conn.recv());
+    let mut wait = std::pin::pin!(rt.sleep(Duration::from_secs(5)));
+    let frame = std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(r) = recv.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(r));
+        }
+        wait.as_mut().poll(cx).map(|()| None)
+    })
+    .await?;
+    let frame = frame.unwrap().expect("an answer, not a closed connection");
+    assert!(frame.len() <= lotse_rt::MAX_FRAME);
+    Some(testing::decode_answer(frame, correlation_id, version, tagged).expect("the answer reads whole"))
+}
+
+/// Fetches every partition of `topic` from `positions` with Kafka's consumer defaults (`fetch.max.bytes` 50 MiB,
+/// `max.partition.fetch.bytes` 1 MiB) until each has returned a data batch; how many fetches that took. Panics
+/// if a fetch goes unanswered.
+async fn fetch_all(rt: &SimRuntime, conn: &SimConn, topic: &str, partitions: i32, ids: std::ops::Range<i32>) -> usize {
+    let mut positions = vec![0i64; partitions as usize];
+    let mut done = vec![false; partitions as usize];
+    for (n, id) in ids.enumerate() {
+        let req = FetchRequest {
+            max_wait_ms: 0,
+            min_bytes: 1,
+            max_bytes: 50 << 20,
+            topics: vec![FetchTopic {
+                topic: topic.into(),
+                partitions: (0..partitions)
+                    .map(|p| FetchPartition {
+                        partition: p,
+                        fetch_offset: positions[p as usize],
+                        partition_max_bytes: 1 << 20,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        send(conn, 1, 12, id, 12, &req).await;
+        let r: FetchResponse = answer_within(rt, conn, id, 12, true)
+            .await
+            .unwrap_or_else(|| panic!("fetch {n} of {topic} is answered, at {positions:?}"));
+        let mut bytes = 0;
+        for p in &r.responses[0].partitions {
+            assert_eq!(p.error_code, 0, "{p:?}");
+            let records = p.records.as_deref().unwrap_or_default();
+            bytes += records.len();
+            for b in kafka_batches(records) {
+                positions[p.partition_index as usize] = b.next_offset();
+                done[p.partition_index as usize] |= !b.records.is_empty();
+            }
+        }
+        assert!(bytes <= lotse_rt::MAX_FRAME - lotse_server::version::FRAME_HEADROOM, "{bytes} bytes of records");
+        if done.iter().all(|d| *d) {
+            return n + 1;
+        }
+    }
+    panic!("every partition of {topic} returned its data: {done:?}");
+}
+
+#[test]
+fn a_fetch_whose_data_exceeds_a_frame_is_answered_and_the_consumer_goes_on() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("wide", 20, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            // 20 MiB waiting on one node, 1 MiB a partition: more than one frame carries.
+            for p in 0..20 {
+                assert_eq!(refused_with(root.produce("wide", p, native_of_len(1 << 20)).await), None);
+            }
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let fetches = fetch_all(&rt, &conn, "wide", 20, 10..20).await;
+            assert!(fetches >= 2, "no single answer carried 20 MiB");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_batch_at_the_cluster_limit_is_fetched_whole() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let limit = lotse_rt::MAX_FRAME - lotse_server::version::FRAME_HEADROOM;
+            rt.net().verify_peers(true);
+            let config =
+                NodeConfig { max_batch_bytes: limit, ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)]) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("big", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            assert_eq!(refused_with(root.produce("big", 0, native_of_len(limit)).await), None);
+            assert_eq!(refused_with(root.produce("big", 1, native_of_len(1000)).await), None);
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Over what is left of the answer's size, the batch still comes as the first data of an answer.
+            fetch_all(&rt, &conn, "big", 2, 10..20).await;
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn a_kafka_retry_of_a_batch_taken_is_a_duplicate_under_a_lowered_limit() {
     lotse_sim::check_few_seeds(2, |seed| {
