@@ -1,6 +1,6 @@
 # 82. Simulations run on pull requests; merging needs a green CI
 
-- Status: Accepted; where the simulations run is changed by [ADR 0088](0088-simulations-gate-the-release.md): only in the release workflow, before every release
+- Status: Accepted; where the simulations run is changed by [ADR 0088](0088-simulations-gate-the-release.md): only in the release workflow, before every release; the required checks are amended by [ADR 0153](0153-the-kafka-client-suite-is-a-required-check.md)
 - Date: 2026-11-08
 
 ## Context
