@@ -739,6 +739,28 @@ impl Batch {
         }
     }
 
+    /// Checks that the record block holds exactly the records the header
+    /// counts, as a leader must before it writes a produced batch: a
+    /// compressed block is decoded (what does not decode never reaches the
+    /// log), a plain one is walked by record lengths alone, which is all the
+    /// count needs, so it is not decoded twice.
+    pub fn validate_records(&self) -> Result<(), Error> {
+        if self.attributes.compression != Compression::None {
+            return self.records().map(drop);
+        }
+        let mut rest = &self.bytes[HEADER_LEN..];
+        for _ in 0..self.record_count() {
+            let (len, n) = varint::get_i64(rest)?;
+            rest = &rest[n..];
+            let len = usize::try_from(len).map_err(|_| Error::Malformed("negative record length"))?;
+            rest = rest.get(len..).ok_or(Error::Truncated)?;
+        }
+        if !rest.is_empty() {
+            return Err(Error::Malformed("trailing bytes after records"));
+        }
+        Ok(())
+    }
+
     /// Decodes the records, decompressing the block first if need be.
     pub fn records(&self) -> Result<Vec<Record>, Error> {
         let block = self.record_block()?;

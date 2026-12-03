@@ -2071,6 +2071,34 @@ fn a_compressed_batch_that_does_not_decode_is_never_written() {
     });
 }
 
+/// An uncompressed batch whose header claims other records than its block
+/// holds is refused like a block that does not decode, and never written.
+#[test]
+fn a_native_produce_with_a_wrong_record_count_is_refused_and_nothing_is_written() {
+    Sim::new(5).run(|rt| async move {
+        let mut r = single(&rt).await;
+        lead(&mut r).await;
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        for _ in 0..3 {
+            b.push(0, None, Some(b"x"), &[]);
+        }
+        let good = b.finish().unwrap();
+        let last = r.raft_ref().last_index();
+        for claimed in [2u32, 4] {
+            let mut bad = bytes::BytesMut::from(&good[..]);
+            bad[61..65].copy_from_slice(&claimed.to_le_bytes());
+            bad[27..31].copy_from_slice(&(claimed - 1).to_le_bytes());
+            let crc = crc32c::crc32c(&bad[25..]);
+            bad[21..25].copy_from_slice(&crc.to_le_bytes());
+            let bad = bad.freeze();
+            assert!(Batch::parse(&bad).is_ok(), "header and checksum are fine");
+            assert!(matches!(r.propose(bad), Err(ProposeError::Invalid(_))), "claiming {claimed} is refused");
+            assert_eq!(r.raft_ref().last_index(), last, "and not written");
+        }
+        r.propose(good).expect("the honest batch");
+    });
+}
+
 fn timed_batch(ts: i64, records: u32) -> Bytes {
     let mut b = BatchBuilder::new(BatchOptions::default());
     for i in 0..records {
