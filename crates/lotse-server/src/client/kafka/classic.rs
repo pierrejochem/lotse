@@ -14,9 +14,11 @@
 //!
 //! When this node stops leading the coordinator group, or leads it in a new term, everything of the old term goes:
 //! every waiting request is answered `NOT_COORDINATOR`, so the client finds the new coordinator and joins again,
-//! and records still on their way are forgotten. The next load reads what the applied state holds, which by then
-//! includes every record of the old term that was written, and numbers each group's records afresh; a record of
-//! an earlier load never reaches a group loaded later.
+//! and records still on their way are forgotten. Only that drops anything: a leader that is handing over (a leader
+//! transfer) still leads in its term and refuses proposals meanwhile, and a record it refuses waits and is proposed
+//! again, while the group, its members and its records already on their way stay as they are. A node leads again only in a later term, and loads once it has applied an
+//! entry of that term, so the state it loads holds every record of the old term that was written; it numbers each
+//! group's records afresh, and a record of an earlier load never reaches a group loaded later.
 //!
 //! A group is native, classic or KIP-848 at a time: a classic join for a group that has members of another kind is
 //! refused with `INCONSISTENT_GROUP_PROTOCOL`, as is a native heartbeat for a group with classic members (in the
@@ -213,6 +215,11 @@ impl Clients {
         let version = header.api_version;
         let waiter = Waiter { outbox, header };
         if let Err(code) = self.classic_ready(view, groups) {
+            // A heartbeat to a coordinator still loading its groups is answered NONE, as Kafka's
+            // `GroupCoordinatorService.heartbeat` does ("blindly respond"): the member keeps its place until it can
+            // be told otherwise.
+            let loading = code == code::COORDINATOR_LOAD_IN_PROGRESS;
+            let code = if loading && matches!(call, ClassicCall::Heartbeat(_)) { code::NONE } else { code };
             return waiter.refuse(code);
         }
         let now = millis(view.now);
@@ -493,7 +500,12 @@ impl Clients {
                 self.classic.writes.insert(key.to_string(), Write { last, generation, seq });
             }
             Ok(_) => unreachable!("a classic group record is never a duplicate"),
-            Err(ProposeError::NotLeader(_)) => self.classic_drop_all(),
+            // A leader handing over refuses proposals in its term (a leader transfer); the record waits and is
+            // proposed again next round. A leadership that is really lost is dropped by `classic_ready`; dropping
+            // here would free the group's busy key while this term's records of it may still commit.
+            Err(ProposeError::NotLeader(_)) => {
+                self.classic.queued.insert(key.to_string(), (record, seq));
+            }
             // Not written, nor ever will be (too long for a batch): the group goes back to its record, as Kafka
             // reverts a group whose write failed.
             Err(e) => {

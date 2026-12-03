@@ -295,3 +295,200 @@ fn no_classic_record_is_written_below_0_5() {
     assert!(classic_record("g", &g, false).is_none());
     assert!(classic_record("g", &g, true).is_some());
 }
+
+/// Two replicas of group `G` on their own disks.
+async fn two(rt: &SimRuntime) -> BTreeMap<NodeId, Groups<SimRuntime, Nothing>> {
+    let mut nodes = BTreeMap::new();
+    for id in 1..=2 {
+        let cfg = Config { pre_vote: false, ..Config::new(id, vec![1, 2]) };
+        let r = Replica::open(rt.node(&format!("n{id}")), "c", cfg, Nothing, LogConfig::default()).await.unwrap();
+        nodes.insert(id, BTreeMap::from([(G, r)]));
+    }
+    nodes
+}
+
+/// One round of both replicas: each ticks and processes, and their messages are delivered, but for a leader's
+/// `TimeoutNow`, so a transfer never completes.
+async fn pump(nodes: &mut BTreeMap<NodeId, Groups<SimRuntime, Nothing>>, tick: bool) {
+    let mut sent = Vec::new();
+    for (id, groups) in nodes.iter_mut() {
+        let r = groups.get_mut(&G).unwrap();
+        if tick {
+            r.raft().tick();
+        }
+        let out = r.process().await.unwrap();
+        sent.extend(out.messages.into_iter().map(|s| (*id, s.to, s.msg)));
+    }
+    for (from, to, msg) in sent {
+        if !matches!(msg, lotse_raft::Message::TimeoutNow { .. }) {
+            nodes.get_mut(&to).unwrap().get_mut(&G).unwrap().raft().step(from, msg);
+        }
+    }
+}
+
+/// A classic record refused because the coordinator's leader is handing over in its term (a leader transfer) is
+/// proposed again and written once the transfer is over, and meanwhile the group keeps its kind: a native heartbeat
+/// for it is refused.
+#[test]
+fn a_record_refused_during_a_leader_transfer_is_written_afterwards_and_the_group_keeps_its_kind() {
+    Sim::new(5).run(|rt| async move {
+        let mut nodes = two(&rt).await;
+        nodes.get_mut(&1).unwrap().get_mut(&G).unwrap().raft().campaign_soon();
+        for _ in 0..30 {
+            pump(&mut nodes, true).await;
+        }
+        let leads = |nodes: &BTreeMap<NodeId, Groups<SimRuntime, Nothing>>| {
+            let raft = nodes[&1][&G].raft_ref();
+            (raft.role() == lotse_raft::Role::Leader).then_some(raft.term())
+        };
+        let term = leads(&nodes).expect("node 1 leads");
+        let version = crate::version::KAFKA_SINCE;
+        let leader = nodes.get_mut(&1).unwrap().get_mut(&G).unwrap();
+        leader
+            .propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version }))
+            .unwrap();
+        for _ in 0..5 {
+            pump(&mut nodes, false).await;
+        }
+
+        let mut clients = Clients::default();
+        let listener = Arc::new(KafkaListener {
+            tenant: crate::DEFAULT_TENANT.into(),
+            port: Some(9092),
+            server_names: Vec::new(),
+            advertise: DEFAULT_ADVERTISE.into(),
+            auto_create_topics: true,
+        });
+        let outbox = Arc::new(Outbox::kafka(listener));
+        let start = rt.now();
+        let at = |ms: u64| view(start + Duration::from_millis(ms));
+        let call =
+            |clients: &mut Clients, groups: &mut Groups<SimRuntime, Nothing>, ms: u64, h: RequestHeader, call| {
+                assert!(outbox.kafka_reserve(h.correlation_id as u32));
+                let req = ClassicRequest { header: h, key: "g".into(), call };
+                clients.classic(outbox.clone(), req, &at(ms), groups);
+            };
+        let join = JoinGroupRequest {
+            group_id: "g".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 10_000,
+            protocol_type: "consumer".into(),
+            protocols: vec![JoinGroupRequestProtocol { name: "range".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        call(&mut clients, nodes.get_mut(&1).unwrap(), 0, header(11, 3, 1), ClassicCall::Join(join));
+        clients.classic_round(&at(3_001), nodes.get_mut(&1).unwrap());
+        let [j] = &frames(&outbox)[..] else { panic!("one join answer") };
+        let j = JoinGroupResponse::decode(&mut j.clone(), 3).unwrap();
+        assert_eq!((j.error_code, j.generation_id), (0, 1), "{j:?}");
+
+        // The leader hands over to node 2, which never gets the word to campaign: the leader refuses proposals
+        // until the transfer times out, still leading in its term.
+        nodes.get_mut(&1).unwrap().get_mut(&G).unwrap().raft().transfer_leadership(2).unwrap();
+        let sync = SyncGroupRequest {
+            group_id: "g".into(),
+            generation_id: 1,
+            member_id: j.member_id.clone(),
+            assignments: vec![SyncGroupRequestAssignment { member_id: j.member_id.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        call(&mut clients, nodes.get_mut(&1).unwrap(), 3_010, header(14, 3, 2), ClassicCall::Sync(sync));
+        assert!(frames(&outbox).is_empty(), "the sync waits for its record");
+
+        // Meanwhile a native consumer may not take the group.
+        let native = Arc::new(Outbox::default());
+        let heartbeat = lotse_proto::Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+            group_id: "g".into(),
+            tenant: crate::DEFAULT_TENANT.into(),
+            member_id: String::new(),
+            member_epoch: 0,
+            rebalance_timeout_ms: 10_000,
+            subscribed: Some(Vec::new()),
+            owned: None,
+            instance_id: None,
+            subscribed_pattern: None,
+        });
+        let header_native = lotse_proto::RequestHeader {
+            api_key: lotse_proto::ApiKey::GROUP_HEARTBEAT,
+            api_version: 0,
+            correlation_id: 1,
+            flags: 0,
+        };
+        let req = crate::client::ClientRequest {
+            outbox: native.clone(),
+            header: header_native,
+            request: heartbeat,
+            principal: crate::auth::Principal::Anonymous,
+            mechanism: 0,
+            read_at_least: Vec::new(),
+            dialect: crate::client::Dialect::Native,
+        };
+        clients.handle(req, &at(3_020), nodes.get_mut(&1).unwrap()).await.unwrap();
+        let frame = native.queue.lock().unwrap().pop_front().expect("the heartbeat is answered");
+        let (_, answer) = lotse_proto::decode_response(frame, lotse_proto::ApiKey::GROUP_HEARTBEAT).unwrap();
+        let lotse_proto::Response::GroupHeartbeat(h) = answer else { panic!("{answer:?}") };
+        assert_eq!(h.error, lotse_proto::ErrorCode::INCONSISTENT_GROUP_PROTOCOL, "{h:?}");
+
+        // The transfer times out; the record is proposed again, written, and the sync answered.
+        for i in 0..60 {
+            pump(&mut nodes, true).await;
+            clients.classic_round(&at(3_030 + i), nodes.get_mut(&1).unwrap());
+        }
+        assert_eq!(leads(&nodes), Some(term), "node 1 still leads in its term");
+        let [s] = &frames(&outbox)[..] else { panic!("the sync answered once its record is written") };
+        let s = SyncGroupResponse::decode(&mut s.clone(), 3).unwrap();
+        assert_eq!(s.error_code, 0, "{s:?}");
+        let state = nodes[&1][&G].coordinator().groups();
+        assert_eq!(state.classic["g"].generation, 1);
+        assert!(!state.groups.get("g").is_some_and(|g| !g.members.is_empty()), "no native member: {state:?}");
+    });
+}
+
+/// A coordinator that leads but has not applied an entry of its term is still loading: a heartbeat is answered
+/// NONE, as Kafka's service answers it, and a join `COORDINATOR_LOAD_IN_PROGRESS`.
+#[test]
+fn a_heartbeat_to_a_coordinator_still_loading_is_answered_none() {
+    Sim::new(6).run(|rt| async move {
+        drop(coordinator(&rt).await);
+        let r = Replica::open(rt.clone(), "c", Config::new(1, vec![1]), Nothing, LogConfig::default()).await.unwrap();
+        let mut groups = BTreeMap::from([(G, r)]);
+        let replica = groups.get_mut(&G).unwrap();
+        for _ in 0..40 {
+            if replica.raft_ref().role() == lotse_raft::Role::Leader {
+                break;
+            }
+            replica.raft().tick();
+        }
+        let raft = replica.raft_ref();
+        assert_eq!(raft.role(), lotse_raft::Role::Leader);
+        assert_ne!(raft.log().term_at(replica.applied()), Some(raft.term()), "nothing of its term applied yet");
+        let mut clients = Clients::default();
+        let listener = Arc::new(KafkaListener {
+            tenant: crate::DEFAULT_TENANT.into(),
+            port: Some(9092),
+            server_names: Vec::new(),
+            advertise: DEFAULT_ADVERTISE.into(),
+            auto_create_topics: true,
+        });
+        let outbox = Arc::new(Outbox::kafka(listener));
+        let now = rt.now();
+        let heartbeat = lotse_kafka::messages::HeartbeatRequest {
+            group_id: "g".into(),
+            generation_id: 1,
+            member_id: "m".into(),
+            ..Default::default()
+        };
+        assert!(outbox.kafka_reserve(1));
+        let req = ClassicRequest { header: header(12, 3, 1), key: "g".into(), call: ClassicCall::Heartbeat(heartbeat) };
+        clients.classic(outbox.clone(), req, &view(now), &mut groups);
+        let join = JoinGroupRequest { group_id: "g".into(), session_timeout_ms: 10_000, ..Default::default() };
+        assert!(outbox.kafka_reserve(2));
+        let req = ClassicRequest { header: header(11, 3, 2), key: "g".into(), call: ClassicCall::Join(join) };
+        clients.classic(outbox.clone(), req, &view(now), &mut groups);
+        let [h, j] = &frames(&outbox)[..] else { panic!("both answered") };
+        let h = lotse_kafka::messages::HeartbeatResponse::decode(&mut h.clone(), 3).unwrap();
+        assert_eq!(h.error_code, 0, "{h:?}");
+        let j = JoinGroupResponse::decode(&mut j.clone(), 3).unwrap();
+        assert_eq!(j.error_code, code::COORDINATOR_LOAD_IN_PROGRESS, "{j:?}");
+    });
+}
