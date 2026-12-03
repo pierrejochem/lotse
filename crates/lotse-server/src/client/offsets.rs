@@ -84,6 +84,30 @@ impl Clients {
 /// record is older are skipped whole, and within a segment the search
 /// starts where its index says every batch before is older (ADR 0094).
 pub(crate) async fn by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<Option<(u64, i64)>, Error> {
+    let found = time_scan(log, at, end, |batch| Ok(Some((batch.base_offset(), batch.max_timestamp())))).await?;
+    Ok(found.map(|(offset, timestamp, _)| (offset, timestamp)))
+}
+
+/// Kafka's answer to a time (`LogSegment.findOffsetByTimestamp`): the first
+/// record below `end` at or after `at`, its offset and timestamp and its
+/// batch's term. The batch [`by_time`] finds may begin with older records,
+/// which Kafka passes over; one whose newer records compaction removed
+/// answers nothing, and the search goes on.
+pub(crate) async fn record_by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
+    time_scan(log, at, end, |batch| {
+        Ok(batch.records()?.into_iter().find(|r| r.timestamp >= at).map(|r| (r.offset, r.timestamp)))
+    })
+    .await
+}
+
+/// The first data batch below `end` whose newest record is at or after `at`
+/// and for which `pick` gives an offset and timestamp, with the batch's term.
+async fn time_scan<D: Disk>(
+    log: &Log<D>,
+    at: i64,
+    end: u64,
+    pick: impl Fn(&Batch) -> Result<Option<(u64, i64)>, Error>,
+) -> Result<Option<(u64, i64, u64)>, Error> {
     let start = log.start_offset();
     let candidates: Vec<_> =
         log.segments().filter(|s| s.max_timestamp >= at && s.next_offset > start && s.base_offset < end).collect();
@@ -103,8 +127,12 @@ pub(crate) async fn by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<
                 }
                 let readable = !batch.attributes().control
                     && matches!(batch.attributes().kind, BatchKind::Data | BatchKind::DeadLetter);
-                if readable && first >= start && batch.max_timestamp() >= at {
-                    return Ok(Some((first, batch.max_timestamp())));
+                if readable
+                    && first >= start
+                    && batch.max_timestamp() >= at
+                    && let Some((offset, timestamp)) = pick(&batch)?
+                {
+                    return Ok(Some((offset, timestamp, batch.term())));
                 }
                 offset = batch.next_offset();
                 bytes = rest;

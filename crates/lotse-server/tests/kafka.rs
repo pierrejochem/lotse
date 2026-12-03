@@ -2603,7 +2603,7 @@ fn list_offsets_answers_all_five_specials() {
             let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
             let epoch = epoch_of(&conn, 4, "orders").await;
             let end = c + 1;
-            let req = list_offsets_of("orders", -1, &[-1, -2, -3, -4, -5, -6, 1003, 5000]);
+            let req = list_offsets_of("orders", -1, &[-1, -2, -3, -4, -5, -6, 1003, 5000, 2700]);
             let got = offsets(&list_offsets(&conn, 5, 11, &req).await);
             assert_eq!(
                 got,
@@ -2614,8 +2614,9 @@ fn list_offsets_answers_all_five_specials() {
                     (0, 0, -1, -1),          // earliest local: no tiered storage, the log start
                     (0, -1, -1, -1),         // latest tiered: nothing is tiered
                     (0, -1, -1, -1),         // earliest pending upload: nothing is
-                    (0, a, 1005, -1),        // a time: the first batch with a record at or after it
+                    (0, a + 1, 1005, epoch), // a time: the first record at or after it, not its batch's first
                     (0, -1, -1, -1),         // a time after every record: none
+                    (0, b + 1, 3000, epoch), // the first in offset order, though a later batch is older
                 ]
             );
             // The oldest version: no leader epoch on the wire.

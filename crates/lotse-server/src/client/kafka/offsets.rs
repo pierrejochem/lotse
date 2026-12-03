@@ -3,10 +3,12 @@
 //! partition's leader as Kafka's are.
 //!
 //! `ListOffsets` becomes the native `ListOffsets` (ADR 0059) for the log's
-//! ends and for a time: −1 latest, −2 earliest, −4 (earliest local) as −2;
-//! a time no record reaches is answered with offset −1, as Kafka answers it.
-//! −3 asks for the record with the largest timestamp (KIP-734), which the
-//! leader finds in its log here. −5 and −6 ask about tiered storage, which
+//! ends: −1 latest, −2 earliest, −4 (earliest local) as −2. A time the
+//! leader answers from its log here, by Kafka's rule: the first record at or
+//! after it, where the native answer names its batch; a time no record
+//! reaches is answered with offset −1, as Kafka answers it. −3 asks for the
+//! record with the largest timestamp (KIP-734), which the leader finds in
+//! its log here too. −5 and −6 ask about tiered storage, which
 //! Lotse does not have: offset −1, as a Kafka broker without it answers.
 //!
 //! `OffsetForLeaderEpoch` has no native request: the leader answers from
@@ -173,10 +175,11 @@ pub(super) async fn list_offsets<R: lotse_rt::Runtime, S: StateMachine>(
                         None => match p.timestamp {
                             LATEST_TIERED_TIMESTAMP | EARLIEST_PENDING_UPLOAD_TIMESTAMP => Outcome::Decided(NOTHING),
                             MAX_TIMESTAMP => Outcome::Decided(largest_timestamp(replica, committed).await?),
+                            t if t >= 0 => Outcome::Decided(record_at(replica, t, committed).await?),
                             t => {
                                 let timestamp = if t == EARLIEST_LOCAL_TIMESTAMP { list_offsets::EARLIEST } else { t };
                                 native.push(ListOffsetsPartition { partition: p.partition_index as u32, timestamp });
-                                Outcome::Native { resource: ri, partition: native.len() - 1, by_time: t >= 0 }
+                                Outcome::Native { resource: ri, partition: native.len() - 1, by_time: false }
                             }
                         },
                     },
@@ -214,6 +217,25 @@ async fn largest_timestamp<R: lotse_rt::Runtime, S: StateMachine>(
     // The same bounds as the native `Fetch` and `ListOffsets`.
     let end = replica.readable_end(committed);
     Ok(match crate::client::offsets::by_max_time(replica.log(), end).await? {
+        Some((offset, timestamp, term)) => {
+            (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
+        }
+        None => NOTHING,
+    })
+}
+
+/// A time from the leader's log, below the end a reader of that isolation
+/// sees: the first record at or after it, its timestamp and its batch's
+/// leader epoch, as Kafka answers. The native answer names the batch, which
+/// may begin with older records (ADR 0059); a Kafka consumer that seeks to
+/// it would read those too.
+async fn record_at<R: lotse_rt::Runtime, S: StateMachine>(
+    replica: &Replica<R, S>,
+    at: i64,
+    committed: bool,
+) -> Result<Found, Error> {
+    let end = replica.readable_end(committed);
+    Ok(match crate::client::offsets::record_by_time(replica.log(), at, end).await? {
         Some((offset, timestamp, term)) => {
             (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
         }

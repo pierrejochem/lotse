@@ -64,3 +64,27 @@ fn a_largest_timestamp_past_the_reader_s_end_is_none() {
         assert_eq!(max_time_scan(&log, peak + 1).await.unwrap().0.map(|f| f.0), Some(peak + 1));
     });
 }
+
+#[test]
+fn a_time_finds_its_record_where_the_native_answer_finds_its_batch() {
+    Sim::new(82).run(|rt| async move {
+        let config = LogConfig { segment_bytes: 16 * 1024, index_interval_bytes: INTERVAL };
+        let mut log = Log::open(rt.clone(), "time", config).await.unwrap();
+        let a = log.next_offset();
+        log.append(batch(a, &[1_000, 1_005, 1_010])).await.unwrap();
+        let b = log.next_offset();
+        log.append(batch(b, &[2_500, 3_000])).await.unwrap();
+        let c = log.next_offset();
+        log.append(batch(c, &[2_000])).await.unwrap();
+        let end = log.next_offset();
+        // The native answer: the batch, with its newest timestamp (ADR 0059).
+        assert_eq!(by_time(&log, 1_003, end).await.unwrap(), Some((a, 1_010)));
+        // Kafka's: the record (ADR 0150), with its batch's term.
+        assert_eq!(record_by_time(&log, 1_003, end).await.unwrap(), Some((a + 1, 1_005, 1)));
+        assert_eq!(record_by_time(&log, 1_000, end).await.unwrap(), Some((a, 1_000, 1)));
+        assert_eq!(record_by_time(&log, 2_700, end).await.unwrap(), Some((b + 1, 3_000, 1)));
+        assert_eq!(record_by_time(&log, 3_001, end).await.unwrap(), None);
+        // Only below the reader's end.
+        assert_eq!(record_by_time(&log, 2_700, b).await.unwrap(), None);
+    });
+}
