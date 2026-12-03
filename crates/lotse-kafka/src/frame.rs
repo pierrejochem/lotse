@@ -171,9 +171,8 @@ pub fn decode_request(frame: Bytes) -> Result<Decoded, WireError> {
     let Some(request) = decode_body(header.api_key, header.api_version, &mut buf)? else {
         return Ok(Decoded::Unsupported(header));
     };
-    if !buf.is_empty() {
-        return Err(WireError::Invalid("bytes after the request"));
-    }
+    // Bytes after the request are left unread, as a Kafka broker leaves them: librdkafka 2.12 sends three after
+    // some `Metadata` requests, and Kafka answers them.
     Ok(Decoded::Request(header, request))
 }
 
