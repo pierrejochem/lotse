@@ -21,6 +21,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::groups::{GroupsState, get_opt, get_str, need, put_opt, put_str};
 
+pub(crate) mod group;
+
 /// The record's version.
 const VERSION: u8 = 1;
 
