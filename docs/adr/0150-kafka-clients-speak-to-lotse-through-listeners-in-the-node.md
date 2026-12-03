@@ -20,6 +20,7 @@ The other ways to serve Kafka clients cost more. Storing Kafka's format next to 
 - The matched release is Apache Kafka 4.4.0: its message definitions generate the codecs, and `ApiVersions` lists the request versions that release serves (versions marked unstable left out), for the APIs Lotse answers. The classic group protocol, KIP-848 (`ConsumerGroupHeartbeat`, server-side `uniform` and `range` assignors) and share groups (KIP-932) are in; Kerberos, ZooKeeper, KRaft controller APIs, broker-to-broker requests and request versions older than 4.4.0 serves are not.
 - Produce and fetch translate the batch header in the node: byte order, the 64-bit term to the 32-bit leader epoch and back, and the CRC arithmetically (a CRC32C over the same records under another header derives from the old CRC, the two headers and the block's length, without reading the block). The record block is not copied and not recompressed. gzip and snappy join zstd and lz4 as stored codecs, written only from cluster version 0.5 and read either way.
 - The leader epoch a client sees is the Raft term, and `OffsetForLeaderEpoch` reads it from the log's terms.
+- Kafka's answers where Lotse's native ones differ: `ListOffsets` for a time names the first record at or after it, as Kafka's does, where the native answer names that record's batch (ADR 0059), since a Kafka consumer that seeks there would read the older records before it; bytes after a request are left unread, as a Kafka broker leaves them, since librdkafka sends some.
 
 ### Listeners and namespace
 
@@ -44,7 +45,7 @@ The other ways to serve Kafka clients cost more. Storing Kafka's format next to 
 
 ### Migration
 
-Moving a running Kafka cluster to Lotse is a later project and works as MirrorMaker 2 does: a Lotse cluster follows the Kafka cluster live (topics, consumer groups, ACLs), translating committed offsets, and clients reconnect to Lotse at cutover. This project needs no offset mapping layer: Kafka clients see Lotse's own offsets, topic ids (derived stably from the stream's resource id and incarnation) and Raft terms.
+Moving a running Kafka cluster to Lotse is a later project and works as MirrorMaker 2 does: a Lotse cluster follows the Kafka cluster live (topics, consumer groups, ACLs), translating committed offsets, and clients reconnect to Lotse at cutover. This project needs no offset mapping layer: Kafka clients see Lotse's own offsets, topic ids (derived stably from the stream's resource id, which is never reused (ADR 0100), so a topic created again under its name gets a new id) and Raft terms.
 
 ## Consequences
 

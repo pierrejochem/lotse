@@ -192,3 +192,21 @@ jobs:
               echo "::endgroup::"
             fi
           done
+
+  # A real Kafka client against real nodes (ADR 0150): librdkafka, through
+  # confluent-kafka, against three nodes on loopback with a Kafka listener over
+  # TLS, signed in with SCRAM-SHA-512. The listener is behind lotse-node's
+  # `kafka` feature until the Kafka protocol is complete.
+  kafka-clients:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          save-if: false
+      # The runner's Python is managed by the system: confluent-kafka goes into a venv. Its wheels bundle librdkafka.
+      - run: python3 -m venv "$RUNNER_TEMP/venv" && echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: pip install 'confluent-kafka==2.12.*'
+      - run: make kafka-clients-test
