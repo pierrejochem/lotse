@@ -10,6 +10,9 @@
 //! record with the largest timestamp (KIP-734), which the leader finds in
 //! its log here too. −5 and −6 ask about tiered storage, which
 //! Lotse does not have: offset −1, as a Kafka broker without it answers.
+//! The leader epoch is the Raft term: the batch's for a time, the leader's
+//! current one for −1, −2, −3 and −4, so a consumer can check its position
+//! with `OffsetForLeaderEpoch`; −1 only where no offset is found.
 //!
 //! `OffsetForLeaderEpoch` has no native request: the leader answers from
 //! its replica's terms ([`Replica::end_offset_for_term`]), the leader epoch
@@ -128,10 +131,13 @@ enum Outcome {
     Decided(Found),
     /// Answered by the native answer, at these positions; `by_time` when
     /// the client asked for a time, whose miss Kafka answers with −1.
+    /// `epoch` is the leader's term when this node leads (what Kafka names
+    /// for either end of the log), −1 when it answers only to say who does.
     Native {
         resource: usize,
         partition: usize,
         by_time: bool,
+        epoch: i32,
     },
 }
 
@@ -162,12 +168,17 @@ pub(super) async fn list_offsets<R: lotse_rt::Runtime, S: StateMachine>(
                     Err(code::NOT_LEADER_OR_FOLLOWER) if p.timestamp >= list_offsets::EARLIEST => {
                         native
                             .push(ListOffsetsPartition { partition: p.partition_index as u32, timestamp: p.timestamp });
-                        Outcome::Native { resource: ri, partition: native.len() - 1, by_time: p.timestamp >= 0 }
+                        Outcome::Native {
+                            resource: ri,
+                            partition: native.len() - 1,
+                            by_time: p.timestamp >= 0,
+                            epoch: -1,
+                        }
                     }
                     Err(code::NOT_LEADER_OR_FOLLOWER) if p.timestamp == EARLIEST_LOCAL_TIMESTAMP => {
                         let timestamp = list_offsets::EARLIEST;
                         native.push(ListOffsetsPartition { partition: p.partition_index as u32, timestamp });
-                        Outcome::Native { resource: ri, partition: native.len() - 1, by_time: false }
+                        Outcome::Native { resource: ri, partition: native.len() - 1, by_time: false, epoch: -1 }
                     }
                     Err(c) => decided(c),
                     Ok(replica) => match epoch_check(replica, p.current_leader_epoch) {
@@ -179,7 +190,8 @@ pub(super) async fn list_offsets<R: lotse_rt::Runtime, S: StateMachine>(
                             t => {
                                 let timestamp = if t == EARLIEST_LOCAL_TIMESTAMP { list_offsets::EARLIEST } else { t };
                                 native.push(ListOffsetsPartition { partition: p.partition_index as u32, timestamp });
-                                Outcome::Native { resource: ri, partition: native.len() - 1, by_time: false }
+                                let epoch = i32::try_from(replica.raft_ref().term()).unwrap_or(i32::MAX);
+                                Outcome::Native { resource: ri, partition: native.len() - 1, by_time: false, epoch }
                             }
                         },
                     },
@@ -209,7 +221,7 @@ pub(super) async fn list_offsets<R: lotse_rt::Runtime, S: StateMachine>(
 
 /// Kafka's `MAX_TIMESTAMP` from the leader's log, below the end a reader of
 /// that isolation sees, as Kafka bounds it: the record's offset and
-/// timestamp and its batch's leader epoch.
+/// timestamp and the leader's current epoch, as Kafka names it.
 async fn largest_timestamp<R: lotse_rt::Runtime, S: StateMachine>(
     replica: &Replica<R, S>,
     committed: bool,
@@ -217,8 +229,10 @@ async fn largest_timestamp<R: lotse_rt::Runtime, S: StateMachine>(
     // The same bounds as the native `Fetch` and `ListOffsets`.
     let end = replica.readable_end(committed);
     Ok(match crate::client::offsets::by_max_time(replica.log(), end).await? {
-        Some((offset, timestamp, term)) => {
-            (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
+        // Kafka names the leader's latest epoch here, not the batch's.
+        Some((offset, timestamp, _)) => {
+            let term = i32::try_from(replica.raft_ref().term()).unwrap_or(i32::MAX);
+            (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, term)
         }
         None => NOTHING,
     })
@@ -253,6 +267,7 @@ impl ListOffsetsCtx {
                 (None, Some(c))
             }
         };
+        let versioned = self.header.api_version >= 4;
         let topics = self
             .topics
             .into_iter()
@@ -262,7 +277,7 @@ impl ListOffsetsCtx {
                     .map(|p| {
                         let (error_code, offset, timestamp, leader_epoch) = match p.outcome {
                             Outcome::Decided(found) => found,
-                            Outcome::Native { resource, partition, by_time } => {
+                            Outcome::Native { resource, partition, by_time, epoch } => {
                                 match native.and_then(|r| r.resources.get(resource)?.partitions.get(partition)) {
                                     Some(np) if np.error != ErrorCode::NONE => {
                                         (kafka_error(np.error, code::TOPIC_AUTHORIZATION_FAILED), -1, -1, -1)
@@ -270,12 +285,14 @@ impl ListOffsetsCtx {
                                     // A time no record reaches.
                                     Some(np) if by_time && np.timestamp == -1 => NOTHING,
                                     Some(np) => {
-                                        (code::NONE, i64::try_from(np.offset).unwrap_or(i64::MAX), np.timestamp, -1)
+                                        (code::NONE, i64::try_from(np.offset).unwrap_or(i64::MAX), np.timestamp, epoch)
                                     }
                                     None => (refused.unwrap_or(code::UNKNOWN_SERVER_ERROR), -1, -1, -1),
                                 }
                             }
                         };
+                        // Before version 4 the field is not on the wire.
+                        let leader_epoch = if versioned { leader_epoch } else { -1 };
                         ListOffsetsPartitionResponse {
                             partition_index: p.index,
                             error_code,

@@ -2635,10 +2635,10 @@ fn list_offsets_answers_all_five_specials() {
             assert_eq!(
                 got,
                 vec![
-                    (0, end, -1, -1),        // latest: the high watermark
-                    (0, 0, -1, -1),          // earliest: the log start
+                    (0, end, -1, epoch),     // latest: the high watermark
+                    (0, 0, -1, epoch),       // earliest: the log start
                     (0, b + 1, 3000, epoch), // the largest timestamp: its record, and its batch's leader epoch
-                    (0, 0, -1, -1),          // earliest local: no tiered storage, the log start
+                    (0, 0, -1, epoch),       // earliest local: no tiered storage, the log start
                     (0, -1, -1, -1),         // latest tiered: nothing is tiered
                     (0, -1, -1, -1),         // earliest pending upload: nothing is
                     (0, a + 1, 1005, epoch), // a time: the first record at or after it, not its batch's first
@@ -2648,9 +2648,51 @@ fn list_offsets_answers_all_five_specials() {
             );
             // The oldest version: no leader epoch on the wire.
             let got = offsets(&list_offsets(&conn, 6, 1, &list_offsets_of("orders", -1, &[-1, -2])).await);
-            assert_eq!(got, vec![(0, end, -1, -1), (0, 0, -1, -1)]);
+            assert_eq!(got, vec![(0, end, -1, -1), (0, 0, -1, -1)]); // version 1 has no epoch on the wire
             let got = offsets(&list_offsets(&conn, 7, 11, &list_offsets_of("missing", -1, &[-1])).await);
             assert_eq!(got[0].0, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_offsets_names_the_leader_epoch() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, Default::default()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let a = root
+                .produce("orders", 0, native_batch(&[(1000, None, b"first term"), (9000, None, b"largest")]))
+                .await
+                .unwrap() as i64;
+            // A restart starts a new term.
+            stop(node).await;
+            let node = node_at(&rt, &host, Default::default()).await;
+            let b = root.produce("orders", 0, native_batch(&[(2000, None, b"second term")])).await.unwrap() as i64;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let now = epoch_of(&conn, 4, "orders").await;
+            let r = kafka_fetch(&conn, 5, 12, &fetch_of("orders", 0, 0, 1 << 20)).await;
+            let first = kafka_batches(fetched(&r).records.as_deref().unwrap())[0].leader_epoch;
+            assert!(first < now, "the restart started a new term");
+
+            let req = list_offsets_of("orders", -1, &[1000, 9000, -1, -2, -3, -4, 9001]);
+            let got = offsets(&list_offsets(&conn, 6, 11, &req).await);
+            assert_eq!(
+                got,
+                vec![
+                    (0, a, 1000, first),     // a time: the term of the batch that holds the record
+                    (0, a + 1, 9000, first), // the next record of that batch
+                    (0, b + 1, -1, now),     // latest: the leader's term
+                    (0, 0, -1, now),         // earliest
+                    (0, a + 1, 9000, now), // the largest timestamp, written in the first term: still the leader's term
+                    (0, 0, -1, now),       // earliest local
+                    (0, -1, -1, -1),       // no record that late: Kafka's -1
+                ]
+            );
             stop(node).await;
         })
     });
