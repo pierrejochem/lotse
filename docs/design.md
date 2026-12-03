@@ -879,6 +879,20 @@ ADR 0150. Lotse soll Kafka ersetzen können: Eine Anwendung zeigt mit ihrer vorh
 
 `lotse mcp` bekommt in diesem Teil keine Werkzeuge; die ACL-Werkzeuge kommen mit dem vierten Plan.
 
+### Consumer Groups
+
+ADR 0154. Kafka-Gruppen liegen in der Koordinator-Gruppe neben den nativen, unter denselben Gruppen-IDs je Mandant und mit denselben committeten Offsets: Ein nativer Leser setzt dort fort, wo ein Kafka-Consumer committet hat, und umgekehrt.
+
+| Thema | Entscheidung |
+| --- | --- |
+| Arten | Eine Gruppe ist nativ, klassisch (Kafkas `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`) oder KIP-848 (`ConsumerGroupHeartbeat`). Die Art wechselt nur, solange die Gruppe keine Mitglieder hat, wie bei Kafka mit `group.consumer.migration.policy = disabled`; sonst `INCONSISTENT_GROUP_PROTOCOL` (23), und die Mitglieder behalten ihre Partitionen. Eine Migration mit Mitgliedern ist eine bekannte Lücke |
+| KIP-848 | Läuft auf dem nativen Gruppenzustand (`GroupMeta`) mit der Art `Kafka` und je Mitglied Client-ID, Client-Host, Rack und gewünschtem Assignor. Der Client wählt seine Member-ID; eine gewählte ID ersetzt nie ein anderes Mitglied. Serverseitige Assignors `uniform` (der native) und `range` (zusammenhängende Bereiche je Topic über die nach ID sortierten Mitglieder); es gilt der, den die meisten Mitglieder nennen, ohne Nennung `uniform`; andere `UNSUPPORTED_ASSIGNOR` (112) |
+| Klassisch | Eine Zustandsmaschine ohne I/O (`classic.rs`: `Empty`, `PreparingRebalance`, `CompletingRebalance`, `Stable`) mit Kafkas Regeln (erste Verzögerung 3.000 ms, Rebalance- und Session-Timeouts, Wahl des Protokolls, statische Mitglieder nach KIP-345), die der Leader der Koordinator-Gruppe mit der Uhr der Laufzeit treibt. Joins und Syncs warten im Speicher; jede abgeschlossene Generation wird als ein Datensatz gespeichert und erst nach dessen Anwendung beantwortet. Ein neuer Leader lädt die gespeicherten Gruppen als `Stable` (ohne Mitglieder `Empty`); ein laufendes Rebalance geht bei einem Leaderwechsel verloren, wie bei Kafka, und die Mitglieder treten mit ihren IDs neu bei |
+| Offsets | Die nativen committeten Offsets (`GroupOffsets`), nach Gruppen-ID und Ressourcen-ID; ein Commit wird nach Art geprüft (klassisch: Member-ID und Generation in `Stable`; KIP-848: Besitz der Partition und Epoch; Generation −1 ohne Member-ID nur ohne Mitglieder) |
+| Koordinator | `FindCoordinator` nennt den Leader der Koordinator-Gruppe unter der beworbenen Adresse des Listeners, aus der eigenen Replica oder den Berichten der Leader (ADR 0151); jeder andere Node beantwortet Gruppen-Requests mit `NOT_COORDINATOR` (16) |
+| Verwaltung | `ListGroups`, `DescribeGroups`, `ConsumerGroupDescribe`, `DeleteGroups` und `OffsetDelete` für alle drei Arten; nativ `DeleteGroups` (Schlüssel 77) und `DeleteOffsets` (78): Eine Gruppe wird nur ohne Mitglieder gelöscht, mit ihren Offsets; Offsets nur für Partitionen, die kein Mitglied abonniert hat. `lotse mcp` bekommt `delete_consumer_group` und `delete_consumer_group_offsets` (mit `confirm`) |
+| Formate | Ab Cluster-Version 0.5 geschrieben, immer gelesen: Gruppen-Datensatz Version 5 (Art, Angaben der Mitglieder, Flags für „existierte“ und „gelöscht“; vor 0.5 eine native Gruppe als Version 4, eine Kafka-Gruppe oder Löschung gar nicht), der Datensatz einer klassischen Gruppe (interner Kontroll-Typ 11, die ganze stabile Gruppe; ohne Mitglieder mit Generation −1 entfernt er sie) und Version 3 des Koordinator-Snapshots (beginnt mit `u32::MAX` und der Version, dann Transaktionen, Gruppen mit Art und Mitgliedern, Offsets, klassische Gruppen; nur geschrieben, wenn der Zustand enthält, was erst Datensätze von 0.5 erzeugen) |
+
 ## Offene Punkte
 
 Die Designentscheidungen für Broker und Console sind getroffen. Offen für die Console:

@@ -776,7 +776,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
 
     /// Proposes a data batch as the leader. Returns the indices it occupies;
     /// it is stamped when it is persisted. An idempotent batch that is in
-    /// the log already is not proposed again: the original is returned.
+    /// the log already is not proposed again: the original is returned. A
+    /// batch whose records differ from what its header counts is refused,
+    /// compressed or plain: a compressed block is decoded once, a plain one
+    /// walked for its count (ADR 0058).
     pub fn propose(&mut self, batch: Bytes) -> Result<Proposed, ProposeError> {
         self.propose_admitted(batch, |_| Ok(()))
     }

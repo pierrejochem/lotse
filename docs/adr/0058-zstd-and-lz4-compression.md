@@ -3,6 +3,8 @@
 - Status: Accepted
 - Date: 2026-11-05
 
+> Amended 2026-12-03: the leader now also walks a plain batch's record block when it is produced and refuses one whose record count differs from its header, with `CORRUPT_BATCH`, as it refuses a compressed block that does not decode (`Batch::validate_records`); "plain batches keep the checks they had" below no longer holds.
+
 ## Context
 
 The batch format reserved three bits for the codec of the record block, zstd (1) and lz4 (2), and the design document said the header stays uncompressed so that Raft, the indexes and the transaction logic never decompress. Nothing implemented them: a compressed batch was refused when built and when read. Producers of repetitive data paid for every byte on the wire, in Raft and on disk.

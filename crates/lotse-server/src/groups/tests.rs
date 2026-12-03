@@ -119,7 +119,7 @@ fn no_partition_ever_has_two_holders() {
 
 #[test]
 fn records_and_state_round_trip() {
-    let mut g = GroupMeta { epoch: 3, members: BTreeMap::new() };
+    let mut g = GroupMeta { epoch: 3, ..GroupMeta::default() };
     let mut m = member(&[7]);
     m.epoch = 2;
     m.target = [(7, 0), (7, 1)].into();
@@ -146,7 +146,7 @@ fn records_and_state_round_trip() {
         assert!(GroupsState::decode(&mut &bytes[..cut]).is_err(), "cut at {cut}");
     }
     // A group without members is gone.
-    let rec = group_record("billing", &GroupMeta { epoch: 4, members: BTreeMap::new() });
+    let rec = group_record("billing", &GroupMeta { epoch: 4, ..GroupMeta::default() });
     let batch = lotse_record::Batch::parse(&rec).unwrap().0;
     let Ok(Some(lotse_record::Control::Internal(_, payload))) = lotse_record::control(&batch) else { panic!() };
     s.apply_group(&payload).unwrap();
@@ -210,7 +210,7 @@ fn payload_of(record: &Bytes) -> Bytes {
 /// what changed, as the coordinator does, and returns the record's size.
 fn step(s: &mut GroupsState, id: &str, after: &GroupMeta) -> usize {
     let before = s.groups.get(id).cloned();
-    let record = group_change_record(id, before.as_ref(), after);
+    let record = group_change_record(id, before.as_ref(), after, false).expect("a native group");
     s.apply_group(&payload_of(&record)).unwrap();
     record.len()
 }
@@ -279,7 +279,7 @@ fn a_reconcile_writes_only_the_member_it_moves() {
     // one, plus the batch's own header.
     let whole = group_record("g", &after).len();
     assert!(one * 25 < whole, "one member: {one} bytes, the whole group: {whole} bytes");
-    let payload = payload_of(&group_change_record("g", Some(&g), &after));
+    let payload = payload_of(&group_change_record("g", Some(&g), &after, false).unwrap());
     assert_eq!(payload[0], VERSION_DELTA);
 }
 
@@ -291,12 +291,12 @@ fn a_change_to_a_forgotten_group_leaves_it_forgotten() {
     let mut after = g.clone();
     after.members.get_mut("a").expect("a").epoch = 2;
     // Computed while the group existed; applied after a Forget dropped it.
-    let record = group_change_record("g", Some(&g), &after);
+    let record = group_change_record("g", Some(&g), &after, false).unwrap();
     let mut s = GroupsState::default();
     s.apply_group(&payload_of(&record)).unwrap();
     assert!(!s.groups.contains_key("g"), "not back with only member a");
     // A group that did not exist is created by its first record.
-    let record = group_change_record("g", None, &after);
+    let record = group_change_record("g", None, &after, false).unwrap();
     s.apply_group(&payload_of(&record)).unwrap();
     assert_eq!(s.groups["g"], after);
 }
@@ -306,8 +306,8 @@ fn a_damaged_change_record_is_refused() {
     let mut g = GroupMeta { epoch: 2, ..GroupMeta::default() };
     g.members.insert("a".into(), MemberMeta { pattern: Some("p".into()), ..member(&[7]) });
     g.members.insert("b".into(), MemberMeta { instance_id: Some("i".into()), ..member(&[7]) });
-    let before = GroupMeta { epoch: 1, members: [("z".to_string(), member(&[7]))].into() };
-    let payload = payload_of(&group_change_record("g", Some(&before), &g));
+    let before = GroupMeta { epoch: 1, members: [("z".to_string(), member(&[7]))].into(), ..GroupMeta::default() };
+    let payload = payload_of(&group_change_record("g", Some(&before), &g, false).unwrap());
     for cut in 1..payload.len() {
         let mut s = GroupsState { groups: [("g".to_string(), before.clone())].into(), ..GroupsState::default() };
         assert!(s.apply_group(&payload[..cut]).is_err(), "cut at {cut}");
@@ -315,4 +315,123 @@ fn a_damaged_change_record_is_refused() {
     let mut longer = payload.to_vec();
     longer.push(0);
     assert!(GroupsState::default().apply_group(&longer).is_err(), "trailing bytes");
+}
+
+/// A KIP-848 member as Kafka describes it (ADR 0154).
+fn kafka_member(subscribed: &[u64], rack: Option<&str>) -> MemberMeta {
+    MemberMeta {
+        epoch: 1,
+        client_id: "rdkafka".into(),
+        client_host: "/10.0.0.7".into(),
+        rack: rack.map(str::to_string),
+        server_assignor: Some("range".into()),
+        ..member(subscribed)
+    }
+}
+
+#[test]
+fn group_record_version_5_round_trips_kind_and_member_details() {
+    let mut g = GroupMeta { epoch: 2, kind: GroupKind::Kafka, ..GroupMeta::default() };
+    g.members.insert("Zk3x-member".into(), kafka_member(&[7], Some("eu-1a")));
+    g.members.insert(
+        "other".into(),
+        MemberMeta { instance_id: Some("w1".into()), pattern: Some("orders-.*".into()), ..kafka_member(&[7, 8], None) },
+    );
+    g.retarget(four);
+    let mut s = GroupsState::default();
+    let record = group_change_record("g", None, &g, true).expect("written from 0.5");
+    let payload = payload_of(&record);
+    assert_eq!(payload[0], VERSION_KAFKA);
+    s.apply_group(&payload).unwrap();
+    assert_eq!(s.groups["g"], g, "kind and every member detail come back");
+    // A later change writes only the member it changes, details and all.
+    let mut after = g.clone();
+    after.members.get_mut("other").expect("other").client_host = "/10.0.0.8".into();
+    s.apply_group(&payload_of(&group_change_record("g", Some(&g), &after, true).unwrap())).unwrap();
+    assert_eq!(s.groups["g"], after);
+    // A native group is written as version 5 too once 0.5 is in force, and
+    // stays native.
+    let mut native = GroupMeta { epoch: 1, ..GroupMeta::default() };
+    native.members.insert("n".into(), member(&[7]));
+    let payload = payload_of(&group_change_record("n", None, &native, true).unwrap());
+    assert_eq!(payload[0], VERSION_KAFKA);
+    s.apply_group(&payload).unwrap();
+    assert_eq!(s.groups["n"], native);
+    // Damaged: every cut is refused, as are trailing bytes.
+    let payload = payload_of(&record);
+    for cut in 1..payload.len() {
+        assert!(GroupsState::default().apply_group(&payload[..cut]).is_err(), "cut at {cut}");
+    }
+    let mut longer = payload.to_vec();
+    longer.push(0);
+    assert!(GroupsState::default().apply_group(&longer).is_err(), "trailing bytes");
+}
+
+#[test]
+fn a_deleted_group_record_removes_the_group_and_its_offsets() {
+    let mut s = GroupsState::default();
+    let mut g = GroupMeta { epoch: 4, kind: GroupKind::Kafka, ..GroupMeta::default() };
+    g.members.insert("m".into(), kafka_member(&[7], None));
+    s.groups.insert("g".into(), g.clone());
+    s.groups.insert("h".into(), GroupMeta { epoch: 1, members: [("x".to_string(), member(&[7]))].into(), ..g });
+    let c = Committed { offset: 9, leader_term: 2, metadata: None };
+    for key in [("g".to_string(), 7, 0), ("g".to_string(), 7, 1), ("h".to_string(), 7, 0)] {
+        s.offsets.insert(key, c.clone());
+    }
+    s.classic.insert("g".into(), crate::classic::ClassicStable { generation: 3, ..Default::default() });
+    assert!(group_delete_record("g", false).is_none(), "not while 0.4 is in force");
+    let record = group_delete_record("g", true).expect("written from 0.5");
+    let payload = payload_of(&record);
+    assert_eq!(payload[0], VERSION_KAFKA);
+    s.apply_group(&payload).unwrap();
+    assert!(!s.groups.contains_key("g") && !s.classic.contains_key("g"), "the group is gone, whatever its kind");
+    assert_eq!(s.offsets.keys().collect::<Vec<_>>(), [&("h".to_string(), 7, 0)], "only its own offsets go");
+    assert!(s.groups.contains_key("h"));
+    // Deleting a group that is not there changes nothing.
+    let before = s.clone();
+    s.apply_group(&payload).unwrap();
+    assert_eq!(s, before);
+}
+
+#[test]
+fn group_records_before_version_5_read_as_native() {
+    let mut g = GroupMeta { epoch: 1, ..GroupMeta::default() };
+    g.members.insert("a".into(), MemberMeta { instance_id: Some("w".into()), ..member(&[7]) });
+    for payload in [payload_of(&group_record("g", &g)), payload_of(&group_change_record("g", None, &g, false).unwrap())]
+    {
+        assert!(payload[0] < VERSION_KAFKA);
+        // Even over a Kafka group of the same id: an older record cannot
+        // name a kind, and only native groups are written in one.
+        let mut kafka = g.clone();
+        kafka.kind = GroupKind::Kafka;
+        let mut s = GroupsState { groups: [("g".to_string(), kafka)].into(), ..GroupsState::default() };
+        s.apply_group(&payload).unwrap();
+        let back = &s.groups["g"];
+        assert_eq!(back.kind, GroupKind::Native);
+        assert!(back.members.values().all(|m| m.client_id.is_empty() && m.rack.is_none()));
+    }
+}
+
+#[test]
+fn a_native_group_is_written_as_version_4_while_0_4_is_in_force() {
+    let mut g = GroupMeta { epoch: 1, ..GroupMeta::default() };
+    g.members.insert("a".into(), member(&[7]));
+    let payload = payload_of(&group_change_record("g", None, &g, false).expect("a native group is written"));
+    assert_eq!(payload[0], VERSION_DELTA);
+    let mut s = GroupsState::default();
+    s.apply_group(&payload).unwrap();
+    assert_eq!(s.groups["g"], g);
+}
+
+#[test]
+fn a_kafka_group_is_not_written_while_0_4_is_in_force() {
+    let mut g = GroupMeta { epoch: 1, kind: GroupKind::Kafka, ..GroupMeta::default() };
+    g.members.insert("a".into(), kafka_member(&[7], None));
+    assert!(group_change_record("g", None, &g, false).is_none(), "a new Kafka group");
+    let mut after = g.clone();
+    after.members.get_mut("a").expect("a").epoch = 2;
+    assert!(group_change_record("g", Some(&g), &after, false).is_none(), "a change to one");
+    let mut emptied = g.clone();
+    emptied.members.clear();
+    assert!(group_change_record("g", Some(&g), &emptied, false).is_none(), "its last member leaving");
 }

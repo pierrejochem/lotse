@@ -927,6 +927,9 @@ pub enum InternalControl {
     /// Producers a partition's leader found idle long enough to forget
     /// (ADR 0110): `(producer id, last write)` pairs.
     ExpireProducers,
+    /// The stable generation of one classic Kafka consumer group (ADR
+    /// 0154), written only from cluster version 0.5.
+    ClassicGroup,
 }
 
 /// Builds an internal control batch carrying `payload`.
@@ -950,6 +953,7 @@ pub fn internal_control_batch(kind: InternalControl, payload: &[u8]) -> Result<B
         InternalControl::Metadata => 8,
         InternalControl::Forget => 9,
         InternalControl::ExpireProducers => 10,
+        InternalControl::ClassicGroup => 11,
     };
     let mut key = [0u8; 4]; // version u16 | type u16
     key[2..].copy_from_slice(&ty.to_le_bytes());
@@ -1456,6 +1460,7 @@ pub fn control(batch: &Batch) -> Result<Option<Control>, Error> {
         8 => Control::Internal(InternalControl::Metadata, value),
         9 => Control::Internal(InternalControl::Forget, value),
         10 => Control::Internal(InternalControl::ExpireProducers, value),
+        11 => Control::Internal(InternalControl::ClassicGroup, value),
         _ => return Err(Error::Malformed("unknown control type")),
     }))
 }

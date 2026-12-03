@@ -470,6 +470,9 @@ fn control_batches_are_classified() {
     let (t, _) = Batch::parse(&txn).unwrap();
     assert_eq!(control(&t).unwrap(), Some(Control::Internal(InternalControl::TxnState, Bytes::from_static(b"state"))));
     assert_eq!(raft_control(&t).unwrap(), None, "a coordinator record is a normal Raft entry");
+    let classic = internal_control_batch(InternalControl::ClassicGroup, b"g").unwrap();
+    let (c, _) = Batch::parse(&classic).unwrap();
+    assert_eq!(control(&c).unwrap(), Some(Control::Internal(InternalControl::ClassicGroup, Bytes::from_static(b"g"))));
     let mut b = BatchBuilder::new(BatchOptions::default());
     b.push(0, None, Some(b"v"), &[]);
     let data = b.finish().unwrap();

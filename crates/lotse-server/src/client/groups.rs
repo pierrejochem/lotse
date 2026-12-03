@@ -42,6 +42,7 @@ use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::{Committed, GroupMeta, MemberMeta, Tp, group_change_record, offsets_record};
 use crate::replica::{Replica, StateMachine};
+use crate::version::KAFKA_SINCE;
 use crate::wire::GroupId;
 use lotse_auth::roles::Operation;
 
@@ -111,6 +112,12 @@ fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
 
 fn as_tps(resources: &[TxnResource]) -> BTreeSet<Tp> {
     resources.iter().flat_map(|r| r.partitions.iter().map(|p| (r.resource_id, *p))).collect()
+}
+
+/// Whether group records may take the form of cluster version 0.5 (ADR
+/// 0154), by the metadata state this node has applied.
+fn writes_kafka<R: Runtime, S: StateMachine>(view: &ClusterView<'_>, groups: &Groups<R, S>) -> bool {
+    view.admin.metadata.and_then(|g| groups.get(&g)).is_some_and(|r| r.metadata().writes(KAFKA_SINCE))
 }
 
 fn partitions_of(view: &ClusterView<'_>) -> impl Fn(u64) -> u32 {
@@ -197,6 +204,7 @@ impl Clients {
                 assignment: None,
             })
         };
+        let writes_kafka = writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => return outbox.push(id, &refuse(code)),
@@ -327,7 +335,9 @@ impl Clients {
                 g.retarget(partitions_of(view));
                 self.group_timers.forget(&req.group_id, &req.member_id);
                 let resp = GroupHeartbeatResponse { member_epoch: -1, ..refuse_resp(&req, interval) };
-                let record = group_change_record(&req.group_id, before.as_ref(), &g);
+                let Some(record) = group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) else {
+                    return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION));
+                };
                 return self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
             }
             epoch => {
@@ -361,7 +371,9 @@ impl Clients {
         if !changed {
             return outbox.push(id, &Response::GroupHeartbeat(resp));
         }
-        let record = group_change_record(&req.group_id, before.as_ref(), &g);
+        let Some(record) = group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) else {
+            return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION));
+        };
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
     }
 
@@ -522,6 +534,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
+        let writes_kafka = writes_kafka(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else {
             self.group_timers.seen.clear();
             self.group_timers.revoking.clear();
@@ -565,7 +578,9 @@ impl Clients {
             }
             g.epoch += 1;
             g.retarget(partitions_of(view));
-            let record = group_change_record(&gid, Some(before), &g);
+            let Some(record) = group_change_record(&gid, Some(before), &g, writes_kafka) else {
+                continue;
+            };
             self.propose_record(replica, view.now, record, key, None, Then::Nothing);
         }
     }
