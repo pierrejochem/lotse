@@ -86,12 +86,12 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0079 | [Publish: routed by the node](0079-publish-routed-by-the-node.md) | Accepted; changed by 0101 |
 | 0080 | [Kotlin layer: suspend functions on Dispatchers.IO](0080-kotlin-layer-on-dispatchers-io.md) | Accepted |
 | 0081 | [User guides with mdBook on GitHub Pages](0081-user-guides-with-mdbook-on-github-pages.md) | Accepted |
-| 0082 | [Simulations run on pull requests; merging needs a green CI](0082-simulations-run-on-pull-requests-and-merging-needs-green.md) | Accepted; amends 0027 and 0030; where the simulations run changed by 0088 |
+| 0082 | [Simulations run on pull requests; merging needs a green CI](0082-simulations-run-on-pull-requests-and-merging-needs-green.md) | Accepted; amends 0027 and 0030; where the simulations run changed by 0088; required checks amended by 0153 |
 | 0083 | [Client SDKs for C# and Node.js](0083-client-sdks-for-csharp-and-nodejs.md) | Accepted |
 | 0084 | [Codecs in the C# SDK](0084-codecs-in-the-csharp-sdk.md) | Accepted |
 | 0085 | [Codecs in the Node.js SDK](0085-codecs-in-the-nodejs-sdk.md) | Accepted |
 | 0087 | [Group subscriptions are kept as named](0087-group-subscriptions-are-kept-as-named.md) | Accepted |
-| 0088 | [Simulations gate the release, not the pull request](0088-simulations-gate-the-release.md) | Accepted; changes 0082 |
+| 0088 | [Simulations gate the release, not the pull request](0088-simulations-gate-the-release.md) | Accepted; changes 0082; required checks amended by 0153 |
 | 0089 | [Console users and access](0089-console-users-and-access.md) | Accepted |
 | 0090 | [Revoking client certificates in the metadata group](0090-revoking-client-certificates-in-the-metadata-group.md) | Accepted |
 | 0091 | [Client certificate inventory](0091-client-certificate-inventory.md) | Accepted |
@@ -156,5 +156,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0150 | [Kafka clients speak to Lotse through listeners in the node](0150-kafka-clients-speak-to-lotse-through-listeners-in-the-node.md) | Accepted |
 | 0151 | [Nodes tell each other which groups they lead](0151-nodes-tell-each-other-which-groups-they-lead.md) | Accepted |
 | 0152 | [A node forwards an admin write with the principal](0152-a-node-forwards-an-admin-write-with-the-principal.md) | Accepted |
+| 0153 | [The Kafka client suite is a required check](0153-the-kafka-client-suite-is-a-required-check.md) | Accepted; amends 0082 and 0088 |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.
