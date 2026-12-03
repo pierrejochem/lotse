@@ -4751,3 +4751,23 @@ fn a_topic_s_create_and_alter_are_one_record_each() {
         });
     }
 }
+
+/// min.insync.replicas (ADR 0150): when a committed produce is answered.
+#[test]
+fn a_committed_produce_waits_for_copies_only_above_a_majority() {
+    use CopiesWait::{Answer, TooFew, Wait};
+    let never = || -> Option<usize> { panic!("nothing to count up to a majority") };
+    // Up to a majority, commit alone proves the copies: answered, also by a
+    // node deposed since, which can no longer count them. Without this a
+    // Kafka producer without idempotence would send it again and write it twice.
+    assert_eq!(copies_wait(1, 2, never, false), Answer);
+    assert_eq!(copies_wait(2, 2, never, false), Answer, "RF 3, min 2");
+    assert_eq!(copies_wait(2, 2, || None, true), Answer, "RF 3, min 2, deposed");
+    assert_eq!(copies_wait(3, 3, || None, false), Answer, "RF 5, min 3, deposed");
+    // Above a majority: answered once that many hold it, else wait, and at
+    // the deadline or once they can no longer be counted, too few.
+    assert_eq!(copies_wait(3, 2, || Some(3), false), Answer);
+    assert_eq!(copies_wait(3, 2, || Some(2), false), Wait);
+    assert_eq!(copies_wait(3, 2, || Some(2), true), TooFew);
+    assert_eq!(copies_wait(3, 2, || None, false), TooFew, "deposed: cannot count");
+}

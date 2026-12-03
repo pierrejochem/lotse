@@ -4272,6 +4272,12 @@ fn with_min_3_a_produce_waits_for_three_copies_and_answers_20_without_them() {
             // Written and committed all the same.
             let stored = native_records(&root, "copies", 0).await;
             let b = stored.iter().find(|r| r.value.as_deref() == Some(&b"b"[..])).expect("b is committed");
+            // A retry while the follower is still away is the duplicate, and it promises what the first answer would
+            // have: never success on fewer than three copies, so 20 again at its timeout.
+            let early = rt.now();
+            let r = produce(&conn, 50, 9, &produce_to("copies", 0, Some(batch(1, b"b")), -1, 300)).await;
+            assert_eq!(only(&r).error_code, NOT_ENOUGH_REPLICAS_AFTER_APPEND, "the duplicate waits: {r:?}");
+            assert!(rt.now() - early >= Duration::from_millis(300), "answered at the timeout");
 
             // Back: a retry is the batch taken, answered with its offset once three voters hold it.
             rt.net().heal();

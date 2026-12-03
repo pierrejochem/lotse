@@ -1417,23 +1417,25 @@ fn settle<R: Runtime, S: StateMachine>(
             // Committed here, so final: the entry at `last` is ours exactly
             // if it carries the term we proposed in.
             match raft.log().term_at(w.last) {
-                // Committed; under `min.insync.replicas` above 1 also on that
-                // many voters (ADR 0150), else NOT_ENOUGH_REPLICAS_AFTER_APPEND
-                // at the deadline, or at once from a node no longer leading,
-                // which cannot count. Written either way.
-                Some(t) if t == w.term => match (w.copies > 1).then(|| replica.copies(w.last)) {
-                    None => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
-                    Some(Some(n)) if n >= w.copies => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
-                    Some(Some(_)) if !timed_out => return true,
-                    Some(_) => {
-                        out.error = ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND;
-                        out.error_msg = Some(format!(
-                            "written and committed, but fewer than the {} voters min.insync.replicas asks for hold \
+                // Committed, so on a majority of the voters; a
+                // `min.insync.replicas` above that waits until as many hold it
+                // (ADR 0150), else NOT_ENOUGH_REPLICAS_AFTER_APPEND at the
+                // deadline, or at once from a node no longer leading, which
+                // cannot count. Written either way.
+                Some(t) if t == w.term => {
+                    match copies_wait(w.copies, majority(raft), || replica.copies(w.last), timed_out) {
+                        CopiesWait::Answer => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
+                        CopiesWait::Wait => return true,
+                        CopiesWait::TooFew => {
+                            out.error = ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND;
+                            out.error_msg = Some(format!(
+                                "written and committed, but fewer than the {} voters min.insync.replicas asks for hold \
                              it; sending it again is answered once they do",
-                            w.copies
-                        ));
+                                w.copies
+                            ));
+                        }
                     }
-                },
+                }
                 Some(_) => {
                     out.error = ErrorCode::NOT_LEADER;
                     out.error_msg = Some("leadership changed before the batch was committed".into());
@@ -1465,6 +1467,42 @@ fn settle<R: Runtime, S: StateMachine>(
         return None;
     }
     Some(p)
+}
+
+/// What a committed produce under `min.insync.replicas` still waits for
+/// (ADR 0150).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiesWait {
+    /// Enough voters hold it: answer with its offset.
+    Answer,
+    /// Fewer hold it, and there is time left: keep waiting.
+    Wait,
+    /// Fewer hold it and time is up, or they can no longer be counted:
+    /// NOT_ENOUGH_REPLICAS_AFTER_APPEND, the batch written.
+    TooFew,
+}
+
+/// Whether a batch committed in the term it was proposed in may be answered,
+/// when `needed` voters must hold it, a majority of the voters is
+/// `majority`, `held` counts those that hold it (`None` on a node no longer
+/// leading) and the produce has `timed_out`.
+fn copies_wait(needed: usize, majority: usize, held: impl FnOnce() -> Option<usize>, timed_out: bool) -> CopiesWait {
+    // Commit puts a batch on a majority of the voters: up to that many, it
+    // proves the copies, whoever answers, even a node deposed since.
+    if needed <= majority {
+        return CopiesWait::Answer;
+    }
+    match held() {
+        Some(n) if n >= needed => CopiesWait::Answer,
+        Some(_) if !timed_out => CopiesWait::Wait,
+        _ => CopiesWait::TooFew,
+    }
+}
+
+/// A majority of the voters of `raft`'s incoming configuration: how many
+/// hold any committed entry.
+fn majority(raft: &lotse_raft::RaftGroup) -> usize {
+    raft.membership().voters.len() / 2 + 1
 }
 
 /// What a batch new to a partition must pass before it is written.
