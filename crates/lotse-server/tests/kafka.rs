@@ -5106,3 +5106,274 @@ mod simulation {
         check_seeds(10, |seed| Sim::new(seed).run(run));
     }
 }
+
+// Kafka's FindCoordinator (ADR 0154): one coordinator for groups and transactional ids, the leader of the coordinator
+// group (2), named at the address the listener advertises for it.
+
+use lotse_kafka::messages::FindCoordinatorRequest;
+use lotse_kafka::messages::FindCoordinatorResponse;
+
+const INVALID_GROUP_ID: i16 = 24;
+const GROUP_AUTHORIZATION_FAILED: i16 = 30;
+const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
+const COORDINATOR_GROUP: u64 = 2;
+
+/// What `FindCoordinator` answers for one key: the key, Kafka's error, and the node, host and port named.
+type Coordinated = (String, i16, i32, String, i32);
+
+/// Kafka's `FindCoordinator` at `version` for `keys` of `key_type`, written as the client of that version does
+/// (one key before version 4), and its answers by key.
+async fn find_coordinator(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    key_type: i8,
+    keys: &[&str],
+) -> Vec<Coordinated> {
+    // A version writes only the fields it has: the one key before version 4, the list from it.
+    let req = if version >= 4 {
+        FindCoordinatorRequest {
+            key_type,
+            coordinator_keys: keys.iter().map(|k| k.to_string()).collect(),
+            ..Default::default()
+        }
+    } else {
+        FindCoordinatorRequest { key: keys[0].to_string(), key_type, ..Default::default() }
+    };
+    send(conn, 10, version, correlation_id, 3, &req).await;
+    let r: FindCoordinatorResponse = answer(conn, correlation_id, version, version >= 3).await;
+    if version >= 4 {
+        assert_eq!(r.error_code, 0, "the answer itself carries no error from version 4: {r:?}");
+        r.coordinators.into_iter().map(|c| (c.key, c.error_code, c.node_id, c.host, c.port)).collect()
+    } else {
+        assert!(r.coordinators.is_empty(), "{r:?}");
+        vec![(keys[0].to_string(), r.error_code, r.node_id, r.host, r.port)]
+    }
+}
+
+#[test]
+fn find_coordinator_names_the_coordinator_groups_leader_at_its_advertised_address() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt, |_| Default::default()).await;
+            let all: Vec<NodeId> = (1..=NODES).collect();
+            // The leader of group 2, as the nodes themselves know it.
+            let (leader, _) = loop {
+                if let Some(l) = leader_of(&nodes, &all, COORDINATOR_GROUP) {
+                    break l;
+                }
+                rt.sleep(TICK * 10).await;
+            };
+            // Ask a node that is not the leader, so the answer is another node's address.
+            let asked = if leader == 1 { 2 } else { 1 };
+            let conn = kafka_as(&rt, "c1", &format!("n{asked}:9092"), "alice", "alice-pw").await;
+            let mut id = 4;
+            // Every version of the API, both key types: the address the listener advertises for the leader.
+            for version in 0..=6 {
+                for key_type in [0, 1] {
+                    if version == 0 && key_type == 1 {
+                        continue; // version 0 has no key type: it asks for a group
+                    }
+                    id += 1;
+                    let got = find_coordinator(&conn, id, version, key_type, &["orders"]).await;
+                    assert_eq!(
+                        got,
+                        vec![("orders".to_string(), 0, leader as i32, format!("n{leader}"), 9092)],
+                        "version {version}, key type {key_type}"
+                    );
+                }
+            }
+
+            // A leader transfer of group 2: the node leaves, handing the groups it leads to another voter.
+            nodes[&leader].handle().leave(Duration::from_secs(30));
+            let gone = nodes.remove(&leader).unwrap();
+            gone.join().await.unwrap();
+            let survivors: Vec<NodeId> = all.iter().copied().filter(|n| *n != leader).collect();
+            let conn = kafka_as(&rt, "c2", &format!("n{}:9092", survivors[0]), "alice", "alice-pw").await;
+            let mut named = None;
+            for _ in 0..600 {
+                id += 1;
+                let got = find_coordinator(&conn, id, 4, 0, &["orders"]).await;
+                let (key, error, node, host, port) = got.into_iter().next().unwrap();
+                assert_eq!(key, "orders");
+                if error == 0
+                    && let Some((now, _)) = leader_of(&nodes, &survivors, COORDINATOR_GROUP)
+                    && node == now as i32
+                {
+                    assert_eq!((host, port), (format!("n{now}"), 9092));
+                    named = Some(now);
+                    break;
+                }
+                assert!(error == 0 || error == 15, "no leader yet is COORDINATOR_NOT_AVAILABLE, not {error}");
+                rt.sleep(TICK * 10).await;
+            }
+            let now = named.expect("the new leader of group 2 is named");
+            assert_ne!(now, leader, "a request after the transfer names the new coordinator");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn find_coordinator_answers_each_batched_key() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let long = "x".repeat(32_768);
+            let keys = ["a", "", "b\0c", &long, "d"];
+            for (i, version) in (4..=6).enumerate() {
+                let got = find_coordinator(&conn, 4 + i as i32, version, 0, &keys).await;
+                let want: Vec<Coordinated> = keys
+                    .iter()
+                    .map(|k| {
+                        let good = !k.is_empty() && *k != "b\0c" && k.len() < 32_768;
+                        if good {
+                            (k.to_string(), 0, 1, "n1".to_string(), 9092)
+                        } else {
+                            (k.to_string(), INVALID_GROUP_ID, -1, String::new(), -1)
+                        }
+                    })
+                    .collect();
+                assert_eq!(got, want, "version {version}: each key in the client's order");
+            }
+            // Transactional ids as well.
+            let got = find_coordinator(&conn, 9, 6, 1, &["t1", "t2"]).await;
+            assert_eq!(
+                got,
+                vec![
+                    ("t1".to_string(), 0, 1, "n1".to_string(), 9092),
+                    ("t2".to_string(), 0, 1, "n1".to_string(), 9092),
+                ]
+            );
+            // Share groups come with plan 5, and a key type Kafka does not have is no request.
+            for (id, key_type) in [(10, 2), (11, 3), (12, -1)] {
+                let got = find_coordinator(&conn, id, 6, key_type, &["g"]).await;
+                assert_eq!(got[0].1, INVALID_REQUEST, "key type {key_type}: {got:?}");
+            }
+            // No keys, no answers.
+            send(
+                &conn,
+                10,
+                6,
+                13,
+                3,
+                &FindCoordinatorRequest { key_type: 0, coordinator_keys: Vec::new(), ..Default::default() },
+            )
+            .await;
+            let r: FindCoordinatorResponse = answer(&conn, 13, 6, true).await;
+            assert!(r.coordinators.is_empty() && r.error_code == 0, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn find_coordinator_refuses_a_group_the_principal_may_not_read() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            audit_on(&rt, &root).await;
+            root.create_tenant("payments").await.unwrap();
+            let bind = |who: &str, role: u8, prefix: &str| RoleBindingData {
+                prefix: prefix.into(),
+                ..user_binding(who, role, "payments")
+            };
+            // Bob only views; carol consumes under the prefix `app-` and produces under `tx-`, so a group id and a transactional id
+            // need different roles.
+            root.alter_role_bindings(
+                vec![
+                    bind("bob", role::VIEWER, ""),
+                    bind("carol", role::CONSUMER, "app-"),
+                    bind("carol", role::PRODUCER, "tx-"),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let bob = kafka_as(&rt, "c1", "n1:9092", "bob", "bob-pw").await;
+            let got = find_coordinator(&bob, 4, 6, 0, &["orders"]).await;
+            assert_eq!(got[0], ("orders".to_string(), GROUP_AUTHORIZATION_FAILED, -1, String::new(), -1));
+            // Version 0 has no batch: the one key's refusal is the answer's own.
+            let got = find_coordinator(&bob, 5, 0, 0, &["orders"]).await;
+            assert_eq!(got[0].1, GROUP_AUTHORIZATION_FAILED);
+            let got = find_coordinator(&bob, 6, 3, 1, &["tx"]).await;
+            assert_eq!(got[0].1, TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
+
+            // Carol's binding names a prefix: a batch answers each key by its own right.
+            let carol = kafka_as(&rt, "c3", "n1:9092", "carol", "carol-pw").await;
+            let got = find_coordinator(&carol, 4, 6, 0, &["app-1", "other"]).await;
+            assert_eq!((got[0].1, got[1].1), (0, GROUP_AUTHORIZATION_FAILED), "{got:?}");
+            let got = find_coordinator(&carol, 5, 6, 1, &["tx-1", "app-1"]).await;
+            assert_eq!((got[0].1, got[1].1), (0, TRANSACTIONAL_ID_AUTHORIZATION_FAILED), "{got:?}");
+            let got = find_coordinator(&carol, 6, 6, 0, &["tx-1"]).await;
+            assert_eq!(got[0].1, GROUP_AUTHORIZATION_FAILED, "a producer's prefix is no group's");
+
+            // Each refusal is in the audit log as denied, with who asked, what, in which tenant and from where.
+            let denied = |log: &[lotse_proto::AuditRecord], who: &str, resource: &str, peer: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == who
+                        && r.action == "FindCoordinator"
+                        && r.resource == resource
+                        && r.tenant == "payments"
+                        && r.peer.starts_with(peer)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if denied(&log, "user:carol", "app-1", "c3") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            for (who, resource, peer) in [
+                ("user:bob", "orders", "c1"),
+                ("user:bob", "tx", "c1"),
+                ("user:carol", "other", "c3"),
+                ("user:carol", "app-1", "c3"),
+                ("user:carol", "tx-1", "c3"),
+            ] {
+                assert!(denied(&log, who, resource, peer), "{who} {resource}: {log:?}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn find_coordinator_refuses_an_empty_group_id() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            for (i, version) in (0..=6).enumerate() {
+                let got = find_coordinator(&conn, 4 + i as i32, version, 0, &[""]).await;
+                assert_eq!(got[0], (String::new(), INVALID_GROUP_ID, -1, String::new(), -1), "version {version}");
+            }
+            // An empty transactional id is no request either.
+            let got = find_coordinator(&conn, 20, 6, 1, &[""]).await;
+            assert_eq!(got[0].1, INVALID_REQUEST);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn find_coordinator_is_in_the_api_versions_table() {
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = connect(&rt, "c1").await;
+            send(&conn, 18, 4, 1, 3, &ApiVersionsRequest::default()).await;
+            let r: ApiVersionsResponse = answer(&conn, 1, 4, false).await;
+            let fc = r.api_keys.iter().find(|a| a.api_key == 10).expect("FindCoordinator is listed");
+            assert_eq!((fc.min_version, fc.max_version), (0, 6));
+            stop(node).await;
+        })
+    });
+}

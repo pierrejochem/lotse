@@ -54,8 +54,10 @@ mod code {
     pub(super) const NOT_ENOUGH_REPLICAS: i16 = 19;
     pub(super) const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
     pub(super) const INVALID_REQUIRED_ACKS: i16 = 21;
+    pub(super) const INVALID_GROUP_ID: i16 = 24;
     pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
     pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+    pub(super) const GROUP_AUTHORIZATION_FAILED: i16 = 30;
     pub(super) const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
     pub(super) const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
     pub(super) const UNSUPPORTED_VERSION: i16 = 35;
@@ -406,6 +408,7 @@ impl Clients {
         let Dialect::Kafka(call) = dialect else { unreachable!("only Kafka requests come here") };
         let KafkaCall { header, request, listener } = *call;
         let id = header.correlation_id as u32;
+        let tenant = listener.tenant.clone();
         let creating = self.creating_in(&listener.tenant);
         let at = Translating {
             header,
@@ -422,6 +425,7 @@ impl Clients {
             KafkaRequest::Produce(p) => produce::produce(at, p),
             KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at.header, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
+            KafkaRequest::FindCoordinator(r) => groups::find_coordinator(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
@@ -439,7 +443,7 @@ impl Clients {
             }
         };
         for request in &plan.denied {
-            self.record_denied(&principal, mechanism, view, &outbox.peer, request);
+            self.record_denied(&principal, mechanism, view, &outbox.peer, request, Some(&tenant));
         }
         // Admin writes whose answers are not Kafka's: only the metadata
         // leader carries them out, so they are forwarded to it from any
@@ -596,17 +600,23 @@ fn refusal(response: &Response) -> Option<(ErrorCode, Option<String>)> {
 /// The brokers of a native `Metadata` answer, each at the address the
 /// listener advertises for it: `(node, host, port, rack)`.
 fn advertised(listener: &KafkaListener, brokers: &[lotse_proto::Broker]) -> Vec<(i32, String, i32, Option<String>)> {
-    // At runtime a listener names its port (`KafkaConfig::ports`).
-    let port = listener.port.unwrap_or(0);
     brokers
         .iter()
         .filter_map(|b| {
-            let addr = listener.advertised(u64::from(b.node_id), &b.host, port);
-            let (host, port) = addr.rsplit_once(':')?;
+            let (host, port) = advertised_at(listener, u64::from(b.node_id), &b.host)?;
             let rack = (!b.rack.is_empty()).then(|| b.rack.clone());
-            Some((node_id(b.node_id), host.to_string(), port.parse().ok()?, rack))
+            Some((node_id(b.node_id), host, port, rack))
         })
         .collect()
+}
+
+/// The host and port the listener advertises for `node`, whose client address has host `host`.
+fn advertised_at(listener: &KafkaListener, node: u64, host: &str) -> Option<(String, i32)> {
+    // At runtime a listener names its port (`KafkaConfig::ports`).
+    let port = listener.port.unwrap_or(0);
+    let addr = listener.advertised(node, host, port);
+    let (host, port) = addr.rsplit_once(':')?;
+    Some((host.to_string(), port.parse().ok()?))
 }
 
 /// A topic of a `Metadata` request: what it asked for, and its answer when
@@ -1006,6 +1016,7 @@ impl DescribeClusterCtx {
 }
 
 mod fetch;
+mod groups;
 mod offsets;
 mod produce;
 mod producer_id;

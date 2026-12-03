@@ -186,6 +186,7 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(0), Some((3, 13)), "Produce");
     assert_eq!(range(22), Some((0, 5)), "InitProducerId");
     assert_eq!(range(1), Some((4, 18)), "Fetch");
+    assert_eq!(range(10), Some(crate::messages::FindCoordinatorRequest::VERSIONS), "FindCoordinator");
     assert_eq!(range(2), Some((1, 11)), "ListOffsets");
     assert_eq!(range(23), Some((2, 4)), "OffsetForLeaderEpoch");
     assert_eq!(range(19), Some((2, 7)), "CreateTopics");
@@ -197,7 +198,7 @@ fn the_table_lists_kafka_s_stable_ranges() {
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
-        [0, 1, 2, 3, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60],
+        [0, 1, 2, 3, 10, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60],
         "only what is answered, in key order"
     );
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));

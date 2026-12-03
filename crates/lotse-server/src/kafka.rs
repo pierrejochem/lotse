@@ -390,6 +390,7 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)
         | KafkaRequest::Metadata(_)
+        | KafkaRequest::FindCoordinator(_)
         | KafkaRequest::DescribeCluster(_)
         | KafkaRequest::CreateTopics(_)
         | KafkaRequest::DeleteTopics(_)

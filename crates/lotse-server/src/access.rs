@@ -430,6 +430,17 @@ impl Access {
         Ok(())
     }
 
+    /// Whether `p` may use the consumer group `id` in `tenant`: the consumer role with the binding's prefix
+    /// (ADR 0062). For a Kafka client's `FindCoordinator`, which the native one is not asked this for.
+    pub(crate) fn check_group_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Read, tenant, id, "the group id")
+    }
+
+    /// Whether `p` may use the transactional id `id` in `tenant`: the producer role with the binding's prefix.
+    pub(crate) fn check_transactional_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Write, tenant, id, "the transactional id")
+    }
+
     fn create(&self, p: &Principal, tenant: &str, name: &str) -> Result<(), String> {
         if !self.may(p, Operation::Admin, tenant, name) {
             return Err(format!("{p} has no role that allows creating {name} in tenant {tenant}"));

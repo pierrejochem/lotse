@@ -143,6 +143,7 @@ apis! {
     SaslHandshake(SaslHandshakeRequest, SaslHandshakeResponse, lowest = 1),
     SaslAuthenticate(SaslAuthenticateRequest, SaslAuthenticateResponse),
     Metadata(MetadataRequest, MetadataResponse),
+    FindCoordinator(FindCoordinatorRequest, FindCoordinatorResponse),
     InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
     OffsetForLeaderEpoch(OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse),
     DescribeCluster(DescribeClusterRequest, DescribeClusterResponse),

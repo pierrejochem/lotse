@@ -639,6 +639,8 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::CreatePartitions(r) => by_id(r.resource_id),
         Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        // Only a Kafka client's is ever denied; the listener names the tenant.
+        Request::FindCoordinator(r) => (r.key.clone(), String::new()),
         _ => (String::new(), String::new()),
     }
 }
@@ -940,7 +942,7 @@ impl Clients {
         };
         if !behind && let Err(why) = view.access.check(&principal, &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
-            self.record_denied(&principal, mechanism, view, &outbox.peer, &request);
+            self.record_denied(&principal, mechanism, view, &outbox.peer, &request, None);
             return Ok(());
         }
         self.acting = crate::audit::actor(&principal, mechanism, view.access);
@@ -1065,6 +1067,7 @@ impl Clients {
         view: &ClusterView<'_>,
         peer: &str,
         request: &Request,
+        tenant: Option<&str>,
     ) {
         let mut e = crate::audit::node_event(
             crate::audit::Kind::Denied,
@@ -1074,6 +1077,12 @@ impl Clients {
         );
         e.action = request_name(request);
         (e.resource, e.tenant) = request_resource(request, view.access);
+        // A Kafka listener acts in one tenant, which a request that names none (a coordinator key) is in.
+        if e.tenant.is_empty()
+            && let Some(tenant) = tenant
+        {
+            e.tenant = tenant.to_string();
+        }
         e.outcome = Some(ErrorCode::UNAUTHORIZED);
         self.audit_sink.record(e);
     }
