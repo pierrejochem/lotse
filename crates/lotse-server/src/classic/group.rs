@@ -12,9 +12,15 @@
 //!
 //! As in Kafka, a generation's assignments and a static member's new id are
 //! given out only once their record is written: the coordinator calls
-//! [`ClassicGroup::persisted`] when it applies the record, and until then
-//! the group stays where it was (syncs wait, a new rebalance supersedes
-//! the held answers). An append that fails means the coordinator lost its
+//! [`ClassicGroup::persisted`] with the record's generation and sequence
+//! number when it applies the record, and until then the group stays where
+//! it was (syncs wait, a new rebalance supersedes the held answers). Each
+//! held answer is released by its own record or a later one of the same
+//! generation, which holds its state too, since every record is the whole
+//! group and records apply in the order they were asked for. A held static
+//! join that a rebalance supersedes takes part in that rebalance and is
+//! answered once, at its end, with the new generation; Kafka would still
+//! answer it with the old one and let the member's sync be refused. An append that fails means the coordinator lost its
 //! leadership; the next leader rebuilds the group with
 //! [`ClassicGroup::loaded`], so nothing held needs undoing.
 //!
@@ -107,8 +113,13 @@ pub(crate) enum Completion<W> {
         assignment: Bytes,
     },
     /// The group to write as a `ClassicGroup` record; once it is applied,
-    /// the coordinator calls [`ClassicGroup::persisted`] with its generation.
-    Persist(ClassicStable),
+    /// the coordinator calls [`ClassicGroup::persisted`] with its generation
+    /// and `seq`, which numbers this group's records from 1 since it was
+    /// loaded.
+    Persist {
+        record: ClassicStable,
+        seq: u64,
+    },
 }
 
 /// A static member's join answer, held until the record with its new
@@ -116,6 +127,8 @@ pub(crate) enum Completion<W> {
 #[derive(Debug, Clone)]
 struct HeldJoin {
     generation: i32,
+    /// The record that holds the new member id.
+    seq: u64,
     member_id: String,
     /// Named leader in an answer below v9.
     leader_before: Option<String>,
@@ -174,9 +187,11 @@ pub(crate) struct ClassicGroup<W> {
     sync_timer: Option<(u64, i32)>,
     /// A member joined during the initial delay, which extends it.
     new_member_added: bool,
-    /// The leader's assignments for a generation, every member's, held
-    /// until the generation's record is written.
-    held_assignments: Option<(i32, BTreeMap<String, Bytes>)>,
+    /// The leader's assignments for a generation, every member's, and the
+    /// record that holds them, held until it is written.
+    held_assignments: Option<(i32, u64, BTreeMap<String, Bytes>)>,
+    /// The sequence number of the last record asked for.
+    last_seq: u64,
     /// Static replacements whose join answers wait for their record.
     held_joins: Vec<HeldJoin>,
 }
@@ -212,6 +227,7 @@ impl<W: Clone> ClassicGroup<W> {
             sync_timer: None,
             new_member_added: false,
             held_assignments: None,
+            last_seq: 0,
             held_joins: Vec::new(),
         }
     }
@@ -285,9 +301,9 @@ impl<W: Clone> ClassicGroup<W> {
     }
 
     /// Handles a `SyncGroup`: the leader's carries the assignments.
-    #[expect(clippy::too_many_arguments, reason = "one per field of the request")]
     /// Takes `_now` like the other requests, though a sync renews no
     /// session: an answer given later, through [`Self::persisted`], does.
+    #[expect(clippy::too_many_arguments, reason = "one per field of the request")]
     pub(crate) fn sync(
         &mut self,
         _now: u64,
@@ -333,8 +349,11 @@ impl<W: Clone> ClassicGroup<W> {
                         m.assignment = named.remove(id).unwrap_or_default();
                     }
                     let held = record.members.iter().map(|(id, m)| (id.clone(), m.assignment.clone())).collect();
-                    self.held_assignments = Some((self.stable.generation, held));
-                    out.push(Completion::Persist(record));
+                    // A second sync of the leader replaces the first: its
+                    // own record, a later one, releases it.
+                    let persist = self.persist(record);
+                    self.held_assignments = Some((self.stable.generation, self.last_seq, held));
+                    out.push(persist);
                 }
             }
             ClassicState::Stable => {
@@ -349,18 +368,20 @@ impl<W: Clone> ClassicGroup<W> {
         out
     }
 
-    /// The record of `generation` that a [`Completion::Persist`] asked for is
-    /// written: the leader's assignments take effect and the waiting syncs
-    /// are answered, or a static member's held join is answered, but only
-    /// while the group is still at that generation and state; otherwise
-    /// what was held has been superseded and nothing happens.
-    pub(crate) fn persisted(&mut self, now: u64, generation: i32) -> Vec<Completion<W>> {
+    /// The record `seq` of `generation` that a [`Completion::Persist`] asked
+    /// for is written: what it holds, and what earlier records of the
+    /// generation held, is given out (the leader's assignments take effect
+    /// and the waiting syncs are answered, or a static member's held join is
+    /// answered), but only while the group is still at that generation and
+    /// state; otherwise what was held has been superseded and nothing
+    /// happens. What a later record holds keeps waiting for it.
+    pub(crate) fn persisted(&mut self, now: u64, generation: i32, seq: u64) -> Vec<Completion<W>> {
         let mut out = Vec::new();
         if generation != self.stable.generation {
             return out;
         }
         if self.state == ClassicState::CompletingRebalance
-            && let Some((_, held)) = self.held_assignments.take_if(|(g, _)| *g == generation)
+            && let Some((_, _, held)) = self.held_assignments.take_if(|(g, s, _)| *g == generation && *s <= seq)
         {
             for (id, m) in &mut self.stable.members {
                 m.assignment = held.get(id).cloned().unwrap_or_default();
@@ -370,7 +391,10 @@ impl<W: Clone> ClassicGroup<W> {
             self.propagate(now, NONE, &mut out);
         }
         if self.state == ClassicState::Stable {
-            for h in std::mem::take(&mut self.held_joins) {
+            let (due, later): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.held_joins).into_iter().partition(|h| h.seq <= seq);
+            self.held_joins = later;
+            for h in due {
                 if h.generation != generation {
                     continue;
                 }
@@ -623,6 +647,12 @@ impl<W: Clone> ClassicGroup<W> {
         }
     }
 
+    /// Asks for `record` to be written, as the next record.
+    fn persist(&mut self, record: ClassicStable) -> Completion<W> {
+        self.last_seq += 1;
+        Completion::Persist { record, seq: self.last_seq }
+    }
+
     fn renew(&mut self, now: u64, id: &str) {
         let timeout = self.stable.members[id].session_timeout_ms;
         if let Some(live) = self.live.get_mut(id) {
@@ -717,9 +747,11 @@ impl<W: Clone> ClassicGroup<W> {
             // generation once that is written (`persisted`) and its
             // assignment with its sync.
             ClassicState::Stable if Some(self.select_protocol()) == self.stable.protocol => {
-                out.push(Completion::Persist(self.stable.clone()));
+                let persist = self.persist(self.stable.clone());
+                out.push(persist);
                 self.held_joins.push(HeldJoin {
                     generation: self.stable.generation,
+                    seq: self.last_seq,
                     member_id: id,
                     leader_before,
                     skip_assignment: supports_skip_assignment,
@@ -840,7 +872,8 @@ impl<W: Clone> ClassicGroup<W> {
             self.stable.leader = None;
             self.state = ClassicState::Empty;
             self.joined.clear();
-            out.push(Completion::Persist(self.stable.clone()));
+            let persist = self.persist(self.stable.clone());
+            out.push(persist);
             return;
         }
         self.stable.protocol = Some(self.select_protocol());
