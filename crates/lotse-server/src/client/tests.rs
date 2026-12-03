@@ -4771,3 +4771,87 @@ fn a_committed_produce_waits_for_copies_only_above_a_majority() {
     assert_eq!(copies_wait(3, 2, || Some(2), true), TooFew);
     assert_eq!(copies_wait(3, 2, || None, false), TooFew, "deposed: cannot count");
 }
+
+/// A new metadata leader that has not applied an entry of its term yet may
+/// still list a node whose removal committed under the old one (ADR 0152):
+/// it refuses a `Forward` with `NOT_LEADER`, which the forwarding node
+/// takes as "nothing done", before it judges who sent it.
+#[test]
+fn a_metadata_leader_behind_refuses_a_forward() {
+    Sim::new(11).run(|rt| async move {
+        let cfg = Config::new(1, vec![1]);
+        let r = Replica::open(rt.clone(), "m", cfg, Nothing, LogConfig::default()).await.unwrap();
+        let mut groups: Groups = BTreeMap::from([(G, r)]);
+        for _ in 0..40 {
+            let replica = groups.get_mut(&G).unwrap();
+            replica.raft().tick();
+            replica.process().await.unwrap();
+        }
+        assert_eq!(groups[&G].raft_ref().role(), Role::Leader);
+        let (addrs, voters) = (BTreeMap::new(), BTreeMap::new());
+        // Node 2 is still listed in this leader's state.
+        let members =
+            BTreeMap::from([(1, ("n1:7000".into(), "n1:9000".into())), (2, ("n2:7000".into(), "n2:9000".into()))]);
+        let inner = Request::CreateStream(lotse_proto::CreateStreamRequest {
+            name: "orders".into(),
+            tenant: crate::DEFAULT_TENANT.into(),
+            partitions: 1,
+            replication: 1,
+            configs: Vec::new(),
+        });
+        let forward = Request::Forward(lotse_proto::ForwardRequest {
+            principal: "alice".into(),
+            mechanism: lotse_proto::session_mechanism::SCRAM_SHA_512,
+            idp_groups: Vec::new(),
+            peer: "10.1.1.1:5000".into(),
+            request: lotse_proto::encode_request(3, &inner),
+            kafka_topic: None,
+        });
+        for behind in [true, false] {
+            let view = ClusterView {
+                zones: &NO_ZONES,
+                streams: &[],
+                queues: &[],
+                exchanges: &[],
+                deleted: &NOTHING_DELETED,
+                group_session: Duration::from_secs(1),
+                group_heartbeat: Duration::from_millis(100),
+                admin: AdminView {
+                    metadata: Some(G),
+                    nodes: &[1, 2],
+                    configured_groups: 1,
+                    voters: &voters,
+                    members: &members,
+                    ..AdminView::default()
+                },
+                client_addrs: &addrs,
+                coordinator: None,
+                node: NodeView::default(),
+                now: rt.now(),
+                unix_ms: 0,
+                access: &OPEN,
+                lagging: &NOT_LAGGING,
+                current_voters: &NO_CURRENT,
+                metadata_behind: behind,
+            };
+            let (outbox, key) = (Arc::new(Outbox::default()), forward.api_key());
+            let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
+            let req = ClientRequest {
+                outbox: outbox.clone(),
+                header,
+                request: forward.clone(),
+                principal: Principal::Node(2),
+                mechanism: 0,
+                read_at_least: Vec::new(),
+                dialect: Dialect::Native,
+            };
+            let mut clients = Clients::default();
+            clients.handle(req, &view, &mut groups).await.unwrap();
+            let refused_not_leader = drain(&outbox, key)
+                .0
+                .iter()
+                .any(|r| matches!(r, Response::Refused { code, .. } if *code == ErrorCode::NOT_LEADER));
+            assert_eq!(refused_not_leader, behind, "behind: {behind}");
+        }
+    });
+}

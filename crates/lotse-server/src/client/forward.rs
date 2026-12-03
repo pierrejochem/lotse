@@ -294,6 +294,14 @@ impl Clients {
             refuse(ErrorCode::NOT_LEADER, "this node does not lead the metadata group");
             return Ok(());
         }
+        // A new leader that has not applied an entry of its term may still
+        // list a node whose removal committed under the old one (ADR 0145):
+        // until it has, it judges no membership, and nothing was done, so
+        // the forwarding node may send it again.
+        if view.metadata_behind {
+            refuse(ErrorCode::NOT_LEADER, "this node's metadata state may be behind: it has not applied its term yet");
+            return Ok(());
+        }
         // Only a node the metadata state lists, draining ones included: a
         // node certificate outlives the node's membership (a year), and a
         // removed node no longer votes in the metadata group, so it must not
