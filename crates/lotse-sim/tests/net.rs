@@ -111,3 +111,20 @@ fn a_receiver_waits_for_frames_without_busy_looping() {
         assert!(b.now() - start >= Duration::from_secs(3));
     });
 }
+
+#[test]
+fn with_tls_the_listener_learns_the_host_dialled() {
+    Sim::new(5).run(|rt| async move {
+        let b = rt.node("b").with_identity(Some(lotse_rt::PeerIdentity::Node(2)));
+        let listener = b.listen("b:9092", Link::Client).await.unwrap();
+        rt.net().verify_peers(true);
+        let conn = rt.node("a").connect("b:9092", Link::Client).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        assert_eq!(accepted.server_name().as_deref(), Some("b"), "the server name the client sent (SNI)");
+        assert_eq!(conn.server_name(), None, "the dialling end was asked for nothing");
+        rt.net().verify_peers(false);
+        let _plain = rt.node("a").connect("b:9092", Link::Client).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        assert_eq!(accepted.server_name(), None, "plain TCP carries no server name");
+    });
+}

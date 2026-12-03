@@ -142,6 +142,8 @@ async fn three_nodes_replicate_over_tcp_and_survive_a_restart() {
                     disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
                     quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
                     connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+                    max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+                    kafka: None,
                     audit: lotse_server::AuditConfig::default(),
                     versions: Default::default(),
                     retention: lotse_server::RetentionConfig::keep(),
@@ -201,5 +203,116 @@ async fn three_nodes_replicate_over_tcp_and_survive_a_restart() {
         handle.stop();
         node.join().await.unwrap();
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Opens TLS to `port` on localhost sending `server_name` as SNI, trusting `ca`.
+async fn tls_to(ca: &DevCa, port: u16, server_name: &str) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca.ca_pem().as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_owned()).unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.expect("the TLS handshake passes")
+}
+
+/// Sends an `ApiVersions` v3 request as a Kafka client writes it; the answer's error code, or `None` if the
+/// connection closed instead.
+async fn kafka_api_versions<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: &mut S) -> Option<i16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Header v2: key 18, version 3, correlation id 5, client id "t", no tags; body: two compact strings, no tags.
+    let mut frame = vec![0, 18, 0, 3, 0, 0, 0, 5, 0, 1, b't', 0];
+    frame.extend([5, b't', b'e', b's', b't', 4, b'1', b'.', b'0', 0]);
+    let mut out = (frame.len() as u32).to_be_bytes().to_vec();
+    out.extend(frame);
+    // A write into a connection the other end closed may still succeed: the read below tells.
+    let _ = s.write_all(&out).await;
+    let _ = s.flush().await;
+    let mut len = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut len))
+        .await
+        .expect("no answer and no close")
+        .ok()?;
+    let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+    s.read_exact(&mut body).await.ok()?;
+    assert_eq!(&body[..4], &[0, 0, 0, 5], "the answer names the request");
+    Some(i16::from_be_bytes([body[4], body[5]]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kafka_listeners_are_chosen_by_server_name() {
+    let root = std::env::temp_dir().join(format!("lotse-tokio-kafka-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (peer, client, kafka) = (free_port(), free_port(), free_port());
+    let listener = |tenant: &str, names: &[&str]| lotse_server::KafkaListener {
+        tenant: tenant.into(),
+        port: None,
+        server_names: names.iter().map(|n| n.to_string()).collect(),
+        advertise: "{host}:{port}".into(),
+        auto_create_topics: true,
+    };
+    let cfg = NodeConfig {
+        id: 1,
+        listen: format!("127.0.0.1:{peer}"),
+        peers: [(1, format!("127.0.0.1:{peer}"))].into(),
+        groups: vec![1],
+        tick: Duration::from_millis(10),
+        election_timeout: lotse_server::DEFAULT_ELECTION_TIMEOUT,
+        heartbeat_interval: lotse_server::DEFAULT_HEARTBEAT_INTERVAL,
+        pre_vote: true,
+        log: LogConfig::default(),
+        client_listen: Some(format!("127.0.0.1:{client}")),
+        client_addrs: [(1, format!("127.0.0.1:{client}"))].into(),
+        zones: Default::default(),
+        streams: Vec::new(),
+        queues: Vec::new(),
+        exchanges: Vec::new(),
+        group_session_timeout: lotse_server::DEFAULT_GROUP_SESSION_TIMEOUT,
+        group_heartbeat_interval: lotse_server::DEFAULT_GROUP_HEARTBEAT_INTERVAL,
+        metadata: None,
+        coordinator: None,
+        max_producers: lotse_server::DEFAULT_MAX_PRODUCERS,
+        producer_expiration: lotse_server::DEFAULT_PRODUCER_EXPIRATION,
+        leader_settle: lotse_server::DEFAULT_LEADER_SETTLE,
+        follower_max_lag: lotse_server::DEFAULT_FOLLOWER_MAX_LAG,
+        disk_free_limit: lotse_server::FreeLimit::OFF,
+        disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
+        quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
+        connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        kafka: Some(lotse_server::KafkaConfig {
+            port: Some(kafka),
+            listeners: vec![
+                listener("payments", &["payments-*.kafka.example.com"]),
+                listener("billing", &["billing.kafka.example.com"]),
+            ],
+        }),
+        audit: lotse_server::AuditConfig::default(),
+        versions: Default::default(),
+        retention: lotse_server::RetentionConfig::keep(),
+        join: false,
+        auth: lotse_server::AuthConfig::none(),
+    };
+    let ca = DevCa::new();
+    // The certificate names every server name dialled, so only the node can refuse one.
+    let tls = ca.node_tls(1, &["127.0.0.1", "payments-1.kafka.example.com", "other.example.com"]).unwrap();
+    let rt = TokioRuntime::new(root.join("node-1")).with_tls(tls);
+    std::fs::create_dir_all(rt.root()).unwrap();
+    let node = Node::start(rt, cfg, |_| Recorder::default()).await.unwrap();
+
+    let mut payments = tls_to(&ca, kafka, "payments-1.kafka.example.com").await;
+    assert_eq!(kafka_api_versions(&mut payments).await, Some(0), "a listener's server name is served");
+    let mut other = tls_to(&ca, kafka, "other.example.com").await;
+    assert_eq!(kafka_api_versions(&mut other).await, None, "a server name no listener has is closed");
+
+    node.handle().stop();
+    node.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

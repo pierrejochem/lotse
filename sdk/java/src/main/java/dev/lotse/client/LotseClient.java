@@ -452,6 +452,9 @@ public final class LotseClient implements AutoCloseable {
     <T> T retrying(Supplier<T> attempt) {
         long start = System.nanoTime();
         boolean maybeDone = false;
+        // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the batch (ADR 0150), whatever the attempts
+        // after it are answered: the produce ends with that code, so its sequence stays taken.
+        String written = null;
         while (true) {
             String why;
             ErrorCode refused = null;
@@ -470,7 +473,7 @@ public final class LotseClient implements AutoCloseable {
                                         && (b.code().equals(ErrorCode.UNAUTHORIZED)
                                                 || b.code().equals(ErrorCode.QUEUE_FULL)
                                                 || b.code().equals(ErrorCode.QUOTA_EXCEEDED)));
-                        if (maybeDone && refusal) {
+                        if ((maybeDone || written != null) && refusal) {
                             throw new ClientException.Unknown(
                                     "an earlier attempt may have been carried out; then " + e.getMessage());
                         }
@@ -482,6 +485,9 @@ public final class LotseClient implements AutoCloseable {
                         why = a.getMessage();
                     }
                     case REFUSED -> {
+                        if (a.code.equals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND)) {
+                            written = a.getMessage();
+                        }
                         refused = a.code;
                         why = a.getMessage();
                     }
@@ -491,7 +497,7 @@ public final class LotseClient implements AutoCloseable {
             // A connection that could not authenticate: the same credentials will not do better on the next try.
             ClientException failedLogin = fatal.getAndSet(null);
             if (failedLogin != null) {
-                throw maybeDone
+                throw maybeDone || written != null
                         ? new ClientException.Unknown(
                                 "an earlier attempt may have been carried out; then " + failedLogin.getMessage())
                         : failedLogin;
@@ -500,12 +506,15 @@ public final class LotseClient implements AutoCloseable {
                 if (maybeDone) {
                     throw new ClientException.Unknown("still unknown after " + cfg.retryFor() + ": " + why);
                 }
+                if (written != null) {
+                    throw new ClientException.Broker(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, written + "; then " + why);
+                }
                 throw refused != null
                         ? new ClientException.Broker(refused, why)
                         : new ClientException.GaveUp(cfg.retryFor(), why);
             }
             if (!pause()) {
-                throw maybeDone
+                throw maybeDone || written != null
                         ? new ClientException.Unknown("interrupted while the outcome was unknown: " + why)
                         : new ClientException.GaveUp(elapsed(start), "interrupted");
             }
@@ -641,6 +650,12 @@ public final class LotseClient implements AutoCloseable {
                     if (startOver && session != null && session.producerId == stamp.producerId()) {
                         session = null;
                     }
+                    // Written, if on fewer voters than asked for (ADR 0150): the sequence is taken.
+                    boolean written = e instanceof ClientException.Broker w
+                            && w.code().equals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND);
+                    if (written && session != null && session.producerId == stamp.producerId()) {
+                        session.next.put(incarnation, stamp.sequence() + (int) records);
+                    }
                 }
                 throw e;
             }
@@ -734,13 +749,20 @@ public final class LotseClient implements AutoCloseable {
             // Not written either: the partition takes a new producer once it has forgotten an idle one (ADR 0110).
             throw Attempt.retry(p.errorMsg() != null ? p.errorMsg() : code.toString());
         }
-        if (code.equals(ErrorCode.STORAGE_FULL)) {
-            // Not written: the partition takes new data once its voters have room again (ADR 0122).
+        if (code.equals(ErrorCode.STORAGE_FULL) || code.equals(ErrorCode.NOT_ENOUGH_REPLICAS)) {
+            // Not written: the partition takes new data once its voters have room again (ADR 0122), and once
+            // enough of them are in sync for its stream's min.insync.replicas (ADR 0150).
             throw Attempt.refused(code, p.errorMsg() != null ? p.errorMsg() : code.toString());
         }
         if (code.equals(ErrorCode.REQUEST_TIMED_OUT)) {
             forget(stream, partition);
             throw unknown(idempotent, p.errorMsg() != null ? p.errorMsg() : code.toString());
+        }
+        if (code.equals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND) && idempotent) {
+            // Written and committed, on fewer voters than min.insync.replicas asks for (ADR 0150). The same batch sent
+            // again is the duplicate, answered once enough voters hold it; out of time, the produce ends with this
+            // code, the batch written. A batch without a producer would be written twice: the caller decides.
+            throw Attempt.refused(code, p.errorMsg() != null ? p.errorMsg() : code.toString());
         }
         if (code.equals(ErrorCode.UNKNOWN_RESOURCE)) {
             // Deleted: the name may come back as a new resource.

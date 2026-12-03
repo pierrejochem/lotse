@@ -465,6 +465,9 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     {
         var clock = Stopwatch.StartNew();
         bool maybeDone = false;
+        // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the batch (ADR 0150), whatever the attempts after
+        // it are answered: the produce ends with that code, so its sequence stays taken.
+        string? written = null;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -489,7 +492,7 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                                 && (b.Code.Equals(ErrorCode.Unauthorized)
                                     || b.Code.Equals(ErrorCode.QueueFull)
                                     || b.Code.Equals(ErrorCode.QuotaExceeded)));
-                        if (maybeDone && refusal)
+                        if ((maybeDone || written is not null) && refusal)
                         {
                             throw new OutcomeUnknownException("an earlier attempt may have been carried out; then " + e.Message);
                         }
@@ -498,6 +501,10 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                         why = a.Message;
                         break;
                     case Attempt.Kind.Refused:
+                        if (a.Code is { } c && c.Equals(ErrorCode.NotEnoughReplicasAfterAppend))
+                        {
+                            written = a.Message;
+                        }
                         refused = a.Code;
                         why = a.Message;
                         break;
@@ -511,7 +518,7 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
             ClientException? failedLogin = Interlocked.Exchange(ref _fatal, null);
             if (failedLogin is not null)
             {
-                throw maybeDone
+                throw maybeDone || written is not null
                     ? new OutcomeUnknownException("an earlier attempt may have been carried out; then " + failedLogin.Message)
                     : failedLogin;
             }
@@ -520,6 +527,10 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                 if (maybeDone)
                 {
                     throw new OutcomeUnknownException($"still unknown after {_cfg.RetryFor}: {why}");
+                }
+                if (written is not null)
+                {
+                    throw new BrokerErrorException(ErrorCode.NotEnoughReplicasAfterAppend, written + "; then " + why);
                 }
                 throw refused is { } code
                     ? new BrokerErrorException(code, why)
@@ -664,6 +675,17 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                 {
                     EndSession(stamp.ProducerId);
                 }
+                // Written, if on fewer voters than asked for (ADR 0150): the sequence is taken.
+                if (e is BrokerErrorException w && w.Code.Equals(ErrorCode.NotEnoughReplicasAfterAppend))
+                {
+                    lock (_sessionLock)
+                    {
+                        if (_session is not null && _session.ProducerId == stamp.ProducerId)
+                        {
+                            _session.Next[incarnation] = unchecked(stamp.Sequence + (int)records);
+                        }
+                    }
+                }
                 throw;
             }
             finally
@@ -784,15 +806,23 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
             // Not written either: the partition takes a new producer once it has forgotten an idle one (ADR 0110).
             throw Attempt.Retry(p.ErrorMsg ?? code.ToString());
         }
-        if (code.Equals(ErrorCode.StorageFull))
+        if (code.Equals(ErrorCode.StorageFull) || code.Equals(ErrorCode.NotEnoughReplicas))
         {
-            // Not written: the partition takes new data once its voters have room again (ADR 0122).
+            // Not written: the partition takes new data once its voters have room again (ADR 0122), and once
+            // enough of them are in sync for its stream's min.insync.replicas (ADR 0150).
             throw Attempt.Refused(code, p.ErrorMsg ?? code.ToString());
         }
         if (code.Equals(ErrorCode.RequestTimedOut))
         {
             Forget(stream, partition);
             throw Unknown(idempotent, p.ErrorMsg ?? code.ToString());
+        }
+        if (code.Equals(ErrorCode.NotEnoughReplicasAfterAppend) && idempotent)
+        {
+            // Written and committed, on fewer voters than min.insync.replicas asks for (ADR 0150). The same batch sent
+            // again is the duplicate, answered once enough voters hold it; out of time, the produce ends with this
+            // code, the batch written. A batch without a producer would be written twice: the caller decides.
+            throw Attempt.Refused(code, p.ErrorMsg ?? code.ToString());
         }
         if (code.Equals(ErrorCode.UnknownResource))
         {

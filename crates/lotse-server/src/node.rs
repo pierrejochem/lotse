@@ -135,6 +135,16 @@ pub struct NodeConfig {
     /// before it makes the next one wait (ADR 0148); 0 is no limit.
     /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
     pub connections_per_ip_per_s: u32,
+    /// The longest batch, header included, the cluster takes once it runs
+    /// at cluster version 0.5, and the most a stream's `max.message.bytes`
+    /// may allow (plus 4 bytes, Kafka's header being shorter; ADR 0150).
+    /// [`crate::version::MAX_BATCH_BYTES_RANGE`];
+    /// [`DEFAULT_MAX_BATCH_BYTES`] by default. Before 0.5 the limit is
+    /// 1 MiB whatever this says.
+    pub max_batch_bytes: usize,
+    /// Kafka listeners (ADR 0150), on the host of `client_listen`; `None`
+    /// serves no Kafka clients.
+    pub kafka: Option<crate::kafka::KafkaConfig>,
     /// The audit log (ADR 0149): its group and retention.
     pub audit: AuditConfig,
     /// This node's release and the cluster versions it runs with (ADR
@@ -204,6 +214,11 @@ pub const DEFAULT_QUOTA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// default (ADR 0148): enough for any ordinary client, not for a reconnect
 /// storm.
 pub const DEFAULT_CONNECTIONS_PER_IP_PER_S: u32 = 100;
+
+/// The cluster's batch limit unless its file says otherwise (ADR 0150):
+/// Kafka's default `max.message.bytes` (1,048,588) plus the 4 bytes Lotse's
+/// header is longer.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = lotse_record::DEFAULT_MAX_BATCH_LEN;
 
 /// How long the audit log keeps its records by default: a year.
 pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 365 * 24 * 3_600_000;
@@ -774,6 +789,10 @@ pub struct GroupStatus {
     pub sweeping: bool,
 }
 
+/// What a leader report says (ADR 0151): the groups its sender leads, each
+/// with its term.
+type Led = Vec<(GroupId, u64)>;
+
 /// A decoded frame: its sender and the messages per group.
 type Incoming = (NodeId, Vec<(GroupId, Message)>);
 
@@ -823,6 +842,18 @@ enum Command {
     Verified {
         key: crate::client::VerifyKey,
         error: lotse_proto::ErrorCode,
+    },
+    /// The transaction coordinator handed out a producer id for a Kafka
+    /// client's `InitProducerId`, or refused.
+    ProducerIdGot {
+        key: u64,
+        result: Result<(u64, u16), lotse_proto::ErrorCode>,
+    },
+    /// The metadata leader answered a forwarded admin write, or did not in
+    /// time (ADR 0152).
+    AdminForwarded {
+        key: u64,
+        forwarded: crate::client::Forwarded,
     },
     /// The partitions of a conditional delete were asked (ADR 0063).
     EmptyChecked {
@@ -901,6 +932,12 @@ struct Shared {
     /// Set by [`NodeHandle::leave`]: how long the node may take to hand
     /// the groups it leads to other voters before it stops (ADR 0114).
     leaving: Mutex<Option<Duration>>,
+    /// Other nodes' latest reports of the groups they lead, not yet taken
+    /// by the main loop (ADR 0151): a newer report replaces an older one,
+    /// so this holds at most one per member.
+    leader_reports: Mutex<BTreeMap<NodeId, Led>>,
+    /// How many such reports this node took, for tests.
+    leader_reports_heard: std::sync::atomic::AtomicU64,
     work: Signal,
     stop: Signal,
 }
@@ -983,6 +1020,12 @@ impl NodeHandle {
         self.shared.deleted.lock().expect("deleted lock").tombstones.len()
     }
 
+    /// How many reports of the groups another node leads this node has
+    /// taken (ADR 0151): none while the cluster version is below 0.5.
+    pub fn leader_reports_heard(&self) -> u64 {
+        self.shared.leader_reports_heard.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Asks the node to stop; its task finishes once everything is closed.
     pub fn stop(&self) {
         self.shared.stop.set();
@@ -1014,9 +1057,42 @@ impl NodeHandle {
 
 struct Peer {
     queue: Mutex<VecDeque<Bytes>>,
+    /// The newest leader report not sent yet (ADR 0151): apart from the
+    /// queue, so a report never pushes a Raft frame out, and replaced by a
+    /// newer one, so at most one waits.
+    report: Mutex<Option<Bytes>>,
     ready: Signal,
     /// Set when the node leaves the cluster: the link closes for good.
     closed: Signal,
+}
+
+impl Peer {
+    /// Queues a Raft frame for the link; when the queue is full, the oldest
+    /// goes (Raft resends).
+    fn push(&self, frame: Bytes) {
+        let mut q = self.queue.lock().expect("peer queue lock");
+        if q.len() >= PEER_QUEUE {
+            q.pop_front();
+        }
+        q.push_back(frame);
+        drop(q);
+        self.ready.set();
+    }
+
+    /// Sets the leader report for the link, in place of one not sent yet.
+    fn set_report(&self, frame: Bytes) {
+        *self.report.lock().expect("peer report lock") = Some(frame);
+        self.ready.set();
+    }
+
+    /// The next frame to send: a waiting report first (one small frame,
+    /// newest information), then the Raft frames in order.
+    fn next_frame(&self) -> Option<Bytes> {
+        if let Some(report) = self.report.lock().expect("peer report lock").take() {
+            return Some(report);
+        }
+        self.queue.lock().expect("peer queue lock").pop_front()
+    }
 }
 
 /// The links to the other nodes, following the cluster's node list.
@@ -1050,6 +1126,7 @@ impl Links {
             }
             let peer = Arc::new(Peer {
                 queue: Mutex::new(VecDeque::new()),
+                report: Mutex::new(None),
                 ready: Signal::default(),
                 closed: Signal::default(),
             });
@@ -1114,14 +1191,30 @@ impl<R: Runtime> Node<R> {
             )));
         }
         let listener = rt.listen(&cfg.listen, Link::Node).await?;
-        let client_listener = match &cfg.client_listen {
-            Some(addr) => Some(rt.listen(addr, Link::Client).await?),
-            None => None,
-        };
+        let mut client_listeners = Vec::new();
+        if let Some(addr) = &cfg.client_listen {
+            client_listeners.push((rt.listen(addr, Link::Client).await?, Served::Native));
+        }
+        if let Some(kafka) = &cfg.kafka {
+            let invalid = |why: String| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+            kafka.check(rt.verifies_peers()).map_err(invalid)?;
+            // Kafka listeners bind where the node serves its clients, each on its own port.
+            let host = cfg
+                .client_listen
+                .as_deref()
+                .and_then(|a| a.rsplit_once(':'))
+                .map(|(h, _)| h.to_owned())
+                .ok_or_else(|| invalid("Kafka listeners need the node's client address".into()))?;
+            for (port, listeners) in kafka.ports() {
+                let l = rt.listen(&format!("{host}:{port}"), Link::Client).await?;
+                let port = crate::kafka::Port { listeners, tls: rt.verifies_peers() };
+                client_listeners.push((l, Served::Kafka(Arc::new(port))));
+            }
+        }
         let shared = Arc::new(Shared::default());
         let handle = NodeHandle { shared: shared.clone() };
         let factory: Factory<S> = Arc::new(state_machine);
-        let task = rt.clone().spawn(run(rt, cfg, voters, groups, factory, listener, client_listener, shared));
+        let task = rt.clone().spawn(run(rt, cfg, voters, groups, factory, listener, client_listeners, shared));
         Ok(Node { handle, task })
     }
 
@@ -1154,7 +1247,7 @@ async fn run<R: Runtime, S: StateMachine>(
     mut groups: BTreeMap<GroupId, Replica<R, S>>,
     factory: Factory<S>,
     listener: R::Listener,
-    client_listener: Option<R::Listener>,
+    client_listeners: Vec<(R::Listener, Served)>,
     shared: Arc<Shared>,
 ) -> Result<(), Error> {
     let auth = Auth::new(rt.clone(), cfg.auth.clone());
@@ -1164,9 +1257,11 @@ async fn run<R: Runtime, S: StateMachine>(
     let mut links = Links { peers: BTreeMap::new() };
     links.follow(&rt, cfg.id, &cfg.peers, &shared, &jobs, cfg.tick);
     tasks.push(rt.spawn(accept(rt.clone(), listener, shared.clone(), cfg.metadata)));
-    if let Some(l) = client_listener {
-        let rate = cfg.connections_per_ip_per_s;
-        tasks.push(rt.spawn(accept_clients(rt.clone(), l, shared.clone(), auth.clone(), rate)));
+    // One count of new connections per address for all client ports.
+    let rate = Arc::new(Mutex::new(crate::throttle::AddressRate::new(cfg.connections_per_ip_per_s)));
+    for (l, served) in client_listeners {
+        let (shared, auth, rate) = (shared.clone(), auth.clone(), rate.clone());
+        tasks.push(rt.spawn(accept_clients(rt.clone(), l, served, shared, auth, rate)));
     }
     let around = Around { links: &mut links, shared: &shared, jobs: &jobs, auth: &auth };
     let result = main_loop(&rt, &cfg, &first, &mut groups, &factory, around).await;
@@ -1445,6 +1540,41 @@ async fn verify_txn<R: Runtime>(
     shared.work.set();
 }
 
+/// Gets a producer id from the transaction coordinator for a Kafka client's
+/// `InitProducerId`, and hands it to the main loop. A failure to ask
+/// counts as retriable: nothing was handed out that anyone holds.
+async fn init_producer_id<R: Runtime>(
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::ProducerIdJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let Some(result) = race(client.init_producer_id(), &stop).await else { return };
+    let result = result.map_err(|e| match e {
+        lotse_client::ClientError::Broker { code, .. } => code,
+        _ => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
+    });
+    shared.commands.lock().expect("commands lock").push_back(Command::ProducerIdGot { key: job.key, result });
+    shared.work.set();
+}
+
+/// Sends an admin write a client gave this node to the metadata leader, as
+/// the principal it names, and hands the leader's answer to the main loop
+/// (ADR 0152); `None` if it did not come within the forward timeout.
+async fn forward_admin<R: Runtime>(
+    rt: R,
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::AdminForwardJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let call = before(client.forward(Some(job.leader as u32), job.request), rt.sleep(crate::client::FORWARD_TIMEOUT));
+    let Some(result) = race(call, &stop).await else { return };
+    let forwarded = crate::client::Forwarded::of(result, job.api_key);
+    shared.commands.lock().expect("commands lock").push_back(Command::AdminForwarded { key: job.key, forwarded });
+    shared.work.set();
+}
+
 /// Asks each partition of a conditional delete whether it is empty, and
 /// hands the answer to the main loop (ADR 0063). The first partition that
 /// is not ends the asking; a failure to ask refuses the delete, which the
@@ -1614,6 +1744,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
     let mut commit_samples: BTreeMap<GroupId, (u64, CommitSamples)> = BTreeMap::new();
     let mut current: BTreeMap<GroupId, BTreeSet<NodeId>> = BTreeMap::new();
     let mut leave_asked: BTreeMap<GroupId, (lotse_rt::Instant, usize)> = BTreeMap::new();
+    // The groups this node last reported it leads, and when it reports
+    // again if they stay the same (ADR 0151).
+    let mut reported: Option<Led> = None;
+    let (mut next_report, mut last_report) = (started, None);
     while !shared.stop.is_set() {
         if known.refresh(rt, cfg, groups, factory, auth, &configured_voters).await? {
             shared.status.lock().expect("status lock").retain(|g, _| groups.contains_key(g));
@@ -1728,6 +1862,13 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             shared.stop.set();
         }
         report_version(rt, cfg, &known, &marker_client, shared, jobs, &reporting_version, &mut version_reported);
+        // The batch limit in force (ADR 0150): the file's from cluster
+        // version 0.5, 1 MiB before, which a node of the release before
+        // can follow. The version is never lowered, so neither is it.
+        let batch_limit = crate::version::batch_limit(cfg.max_batch_bytes, known.state.cluster_version);
+        for group in groups.values_mut() {
+            group.set_batch_limit(batch_limit);
+        }
         if known.state.turn.is_some_and(|t| t.node == cfg.id && t.instance != instance) {
             let ready = groups.iter().all(|(g, r)| {
                 let raft = r.raft_ref();
@@ -1772,6 +1913,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 configured_voters: &configured_voters,
                 client_cas: &cfg.auth.client_cas,
                 renewal: &cfg.auth.renewal,
+                max_batch_bytes: cfg.max_batch_bytes,
             },
             client_addrs: &known.client_addrs,
             zones: &known.zones,
@@ -1779,6 +1921,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             node: NodeView {
                 id: cfg.id,
                 verifies_peers: rt.verifies_peers(),
+                auth_required: cfg.auth.required,
                 started,
                 net: &shared.net,
                 host,
@@ -1804,6 +1947,12 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 None => false,
             }),
         };
+        // Other nodes' reports of the groups they lead (ADR 0151), before
+        // the round's requests: Kafka's Metadata names those leaders.
+        let reports = std::mem::take(&mut *shared.leader_reports.lock().expect("reports lock"));
+        for (from, led) in reports {
+            clients.leaders.report(from, &led, rt.now());
+        }
         let commands: Vec<Command> = shared.commands.lock().expect("commands lock").drain(..).collect();
         for command in commands {
             let (group, batch, reply) = match command {
@@ -1822,6 +1971,14 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 }
                 Command::Verified { key, error } => {
                     clients.verified(key, error, &view, groups);
+                    continue;
+                }
+                Command::ProducerIdGot { key, result } => {
+                    clients.producer_id_got(key, result);
+                    continue;
+                }
+                Command::AdminForwarded { key, forwarded } => {
+                    clients.admin_forwarded(key, forwarded);
                     continue;
                 }
                 Command::EmptyChecked { key, answer } => {
@@ -1926,6 +2083,12 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         for job in clients.take_verify_jobs() {
             jobs.spawn(rt, verify_txn(marker_client.clone(), job, shared.clone()));
         }
+        for job in clients.take_producer_id_jobs() {
+            jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_admin_forward_jobs() {
+            jobs.spawn(rt, forward_admin(rt.clone(), marker_client.clone(), job, shared.clone()));
+        }
         for job in clients.take_empty_jobs() {
             jobs.spawn(rt, check_empty(marker_client.clone(), job, shared.clone()));
         }
@@ -2024,14 +2187,28 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for (to, messages) in outbound {
             let Some((_, peer)) = links.peers.get(&to) else { continue };
-            let frame = wire::encode(cfg.id, &messages);
-            let mut q = peer.queue.lock().expect("peer queue lock");
-            if q.len() >= PEER_QUEUE {
-                q.pop_front();
+            peer.push(wire::encode(cfg.id, &messages));
+        }
+        // The groups this node leads, to every node it links to, on a change
+        // and every interval (ADR 0151). A node of a release before 0.5
+        // cannot read the frame, so it goes only once the cluster runs at
+        // 0.5 or later, when every node can.
+        if known.state.writes(crate::version::KAFKA_SINCE) {
+            let led = led_groups(groups);
+            let now = rt.now();
+            let changed = reported.as_ref() != Some(&led);
+            if report_due(changed, now, last_report, next_report, cfg.heartbeat_interval) {
+                let frame = wire::encode_leaders(cfg.id, &led);
+                // Members only: a node known only through the metadata
+                // leader's node list (ADR 0050) is caught up through the
+                // metadata group alone and takes no report from this one.
+                for (_, (_, peer)) in links.peers.iter().filter(|(id, _)| !links_learned.contains_key(id)) {
+                    peer.set_report(frame.clone());
+                }
+                reported = Some(led);
+                last_report = Some(now);
+                next_report = now + crate::leaders::LEADER_REPORT_INTERVAL;
             }
-            q.push_back(frame);
-            drop(q);
-            peer.ready.set();
         }
         let mut status = shared.status.lock().expect("status lock");
         for (&g, group) in groups.iter() {
@@ -2229,14 +2406,23 @@ async fn accept<R: Runtime>(rt: R, listener: R::Listener, shared: Arc<Shared>, m
     }
 }
 
+/// The protocol a client port speaks.
+#[derive(Clone)]
+enum Served {
+    /// Lotse's own.
+    Native,
+    /// Kafka's, for the listeners on the port (ADR 0150).
+    Kafka(Arc<crate::kafka::Port>),
+}
+
 async fn accept_clients<R: Runtime>(
     rt: R,
     listener: R::Listener,
+    served: Served,
     shared: Arc<Shared>,
     auth: Arc<Auth<R>>,
-    per_ip_per_s: u32,
+    rate: Arc<Mutex<crate::throttle::AddressRate>>,
 ) {
-    let rate = Arc::new(Mutex::new(crate::throttle::AddressRate::new(per_ip_per_s)));
     let to_main = shared.clone();
     let commands: Arc<dyn Fn(ClientRequest) + std::marker::Send + Sync> = Arc::new(move |req| {
         to_main.commands.lock().expect("commands lock").push_back(Command::Client(req));
@@ -2252,6 +2438,7 @@ async fn accept_clients<R: Runtime>(
         let auth = auth.clone();
         let net = shared.net.clone();
         let rate = rate.clone();
+        let protocol = served.clone();
         // Dropping the handle detaches the task; `live` tracks it.
         drop(rt.spawn(async move {
             net.connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2287,7 +2474,16 @@ async fn accept_clients<R: Runtime>(
                 rate.lock().expect("rate lock").done_waiting(&peer);
             }
             if served {
-                crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await;
+                match protocol {
+                    Served::Native => crate::client::serve(rt2, conn, peer, commands, net.clone(), stop, auth).await,
+                    // A connection whose server name no listener has closes after the handshake.
+                    Served::Kafka(port) => match port.choose(conn.server_name().as_deref()) {
+                        Some(l) => crate::kafka::serve(rt2, conn, peer, l, commands, net.clone(), stop, auth).await,
+                        None => {
+                            tracing::debug!(%peer, server_name = ?conn.server_name(), "no Kafka listener for the server name");
+                        }
+                    },
+                }
             } else if !stop.is_set() {
                 auth.refusals.address();
             }
@@ -2309,6 +2505,27 @@ async fn accept_clients<R: Runtime>(
     }
 }
 
+/// Whether a node sends its leader report now (ADR 0151): every interval,
+/// and on a change of what it leads, but then at most once a heartbeat
+/// interval, so a mass failover or a flapping quorum costs at most one
+/// report per peer per heartbeat, not one per round.
+fn report_due(
+    changed: bool,
+    now: lotse_rt::Instant,
+    last: Option<lotse_rt::Instant>,
+    next: lotse_rt::Instant,
+    heartbeat: Duration,
+) -> bool {
+    now >= next || (changed && last.is_none_or(|l| now.saturating_duration_since(l) >= heartbeat))
+}
+
+/// The groups a node names in its leader report (ADR 0151): those it leads
+/// with a quorum that answered within an election timeout (ADR 0095), each
+/// with its term.
+fn led_groups<R: Runtime, S: StateMachine>(groups: &BTreeMap<GroupId, Replica<R, S>>) -> Vec<(GroupId, u64)> {
+    groups.iter().filter(|(_, r)| r.raft_ref().leads_with_quorum()).map(|(g, r)| (*g, r.raft_ref().term())).collect()
+}
+
 /// Reads one peer's frames into the inbox. `sender` is the node the
 /// connection proved to be, if the network verifies peers.
 async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>, metadata: Option<GroupId>) {
@@ -2316,7 +2533,23 @@ async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>
         NetStats::add(&shared.net.peer_in, frame.len());
         // A frame that does not decode means a broken or foreign peer: drop
         // the connection, the peer reconnects.
-        let Ok(decoded) = wire::decode(frame) else { return };
+        let decoded = match wire::decode_frame(frame) {
+            Ok(wire::Frame::Raft(from, messages)) => (from, messages),
+            Ok(wire::Frame::LeaderReport(from, led)) => {
+                let listed = sender.is_none_or(|id| shared.members.lock().expect("members lock").contains(&id));
+                match take_report(sender, listed, from) {
+                    Report::Take => {
+                        shared.leader_reports.lock().expect("reports lock").insert(from, led);
+                        shared.leader_reports_heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        shared.work.set();
+                    }
+                    Report::Skip => {}
+                    Report::Drop => return,
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
         let decoded = match sender {
             None => decoded,
             Some(id) => {
@@ -2330,6 +2563,30 @@ async fn read_from<C: Conn>(conn: C, shared: Arc<Shared>, sender: Option<NodeId>
         };
         shared.inbox.lock().expect("inbox lock").push_back(decoded);
         shared.work.set();
+    }
+}
+
+/// What becomes of a leader report (ADR 0151).
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    /// Taken.
+    Take,
+    /// Not taken, the link kept: its sender is a node this node learned of
+    /// but does not list yet (ADR 0050), whose link carries the metadata
+    /// group this node catches up through.
+    Skip,
+    /// Not taken, the link dropped: its sender speaks for another node.
+    Drop,
+}
+
+/// What becomes of a leader report saying it comes from `from`, on a link
+/// from `sender` (the node it proved to be, if the network verifies peers),
+/// which this node lists or not.
+fn take_report(sender: Option<NodeId>, listed: bool, from: NodeId) -> Report {
+    match sender {
+        Some(id) if id != from => Report::Drop,
+        Some(_) if !listed => Report::Skip,
+        _ => Report::Take,
     }
 }
 
@@ -2389,7 +2646,7 @@ async fn send_to<R: Runtime>(rt: R, to: NodeId, addr: String, peer: Arc<Peer>, s
         backoff = tick;
         let sending = async {
             loop {
-                let next = peer.queue.lock().expect("peer queue lock").pop_front();
+                let next = peer.next_frame();
                 let Some(frame) = next else {
                     if race(peer.ready.wait(), &stop).await.is_none() {
                         return;
@@ -2501,6 +2758,7 @@ impl Known {
         auth.set_tokens(&state.tokens);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
+        auth.set_tenants(known.access.tenants.keys().cloned());
         known.limits = crate::throttle::Limits::of(&state);
         auth.set_limits(&known.limits);
         known.applied = self.applied;

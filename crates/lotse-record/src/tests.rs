@@ -127,8 +127,102 @@ fn compressed_batches_are_smaller_and_read_the_same() {
 }
 
 #[test]
+fn gzip_and_snappy_round_trip() {
+    let records: Vec<Rec> =
+        (0..200).map(|i| (i, None, Some(b"the same value, again and again".to_vec()), vec![])).collect();
+    let plain = build(BatchOptions::default(), &records);
+    let (plain_batch, _) = Batch::parse(&plain).unwrap();
+    for codec in [Compression::Gzip, Compression::Snappy] {
+        let mut opts = BatchOptions::default();
+        opts.attributes.compression = codec;
+        let bytes = build(opts, &records);
+        assert!(bytes.len() * 4 < plain.len(), "{codec:?}: {} of {} bytes", bytes.len(), plain.len());
+        let (batch, _) = Batch::parse(&bytes).unwrap();
+        assert_eq!(batch.attributes().compression, codec);
+        assert_eq!(batch.records().unwrap(), plain_batch.records().unwrap(), "{codec:?}");
+        // The attribute bits survive a trip through their packed form.
+        assert_eq!(Attributes::from_bits(batch.attributes().to_bits()).unwrap().compression, codec);
+    }
+}
+
+/// The payload of `tests/data/xerial.snappy`; see `tests/data/README.md`.
+fn xerial_payload() -> Vec<u8> {
+    (0..12).flat_map(|i| format!("record {i:04}, the same words again. ").into_bytes()).collect()
+}
+
+#[test]
+fn xerial_framed_snappy_decodes() {
+    // The Java client's framing, as python-snappy writes it: three chunks of at most 150 bytes.
+    let framed = include_bytes!("../tests/data/xerial.snappy");
+    assert_eq!(&framed[..8], b"\x82SNAPPY\0");
+    let payload = xerial_payload();
+    let (batch, _) = Batch::parse(&with_block(Compression::Snappy, 1, framed)).unwrap();
+    assert_eq!(Compression::Snappy.decompress(framed).unwrap(), payload);
+    drop(batch);
+
+    // Hand-built: two chunks, each a big-endian length and a raw snappy block.
+    let mut hand = b"\x82SNAPPY\0\0\0\0\x01\0\0\0\x01".to_vec();
+    for part in [&payload[..100], &payload[100..]] {
+        let raw = snap::raw::Encoder::new().compress_vec(part).unwrap();
+        hand.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        hand.extend_from_slice(&raw);
+    }
+    assert_eq!(Compression::Snappy.decompress(&hand).unwrap(), payload);
+
+    // librdkafka's form: one raw block.
+    let raw = snap::raw::Encoder::new().compress_vec(&payload).unwrap();
+    assert_eq!(Compression::Snappy.decompress(&raw).unwrap(), payload);
+
+    // A frame cut short, or a chunk longer than the frame, is refused, not read past.
+    for cut in [hand.len() - 1, 20, 17, 14] {
+        assert!(matches!(Compression::Snappy.decompress(&hand[..cut]), Err(Error::Codec(Compression::Snappy, _))));
+    }
+}
+
+#[test]
+fn a_gzip_bomb_is_refused() {
+    let zeros = vec![0u8; MAX_RECORDS_LEN + 1024 * 1024];
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut enc, &zeros).unwrap();
+    let gzip = enc.finish().unwrap();
+    assert!(gzip.len() < DEFAULT_MAX_BATCH_LEN);
+    let (batch, _) = Batch::parse(&with_block(Compression::Gzip, 1, &gzip)).unwrap();
+    assert_eq!(batch.records().unwrap_err(), Error::DecompressedTooLarge);
+}
+
+#[test]
+fn a_snappy_bomb_is_refused() {
+    let zeros = vec![0u8; MAX_RECORDS_LEN + 1024 * 1024];
+    let raw = snap::raw::Encoder::new().compress_vec(&zeros).unwrap();
+    // One raw block, then the same as the Java client frames it: two chunks that add up past the limit.
+    let mut framed = b"\x82SNAPPY\0\0\0\0\x01\0\0\0\x01".to_vec();
+    let half = snap::raw::Encoder::new().compress_vec(&zeros[..MAX_RECORDS_LEN / 2 + 1]).unwrap();
+    for _ in 0..2 {
+        framed.extend_from_slice(&(half.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&half);
+    }
+    for block in [raw, framed] {
+        assert!(block.len() < DEFAULT_MAX_BATCH_LEN);
+        let (batch, _) = Batch::parse(&with_block(Compression::Snappy, 1, &block)).unwrap();
+        assert_eq!(batch.records().unwrap_err(), Error::DecompressedTooLarge);
+    }
+}
+
+#[test]
+fn new_codecs_need_cluster_version_0_5() {
+    // Lotse 0.5 is the first release that writes them (`lotse_server::version::KAFKA_SINCE`).
+    let v0_5 = 5;
+    for codec in [Compression::Gzip, Compression::Snappy] {
+        assert_eq!(codec.needs_cluster_version(), v0_5, "{codec:?}");
+    }
+    for codec in [Compression::None, Compression::Zstd, Compression::Lz4] {
+        assert_eq!(codec.needs_cluster_version(), 0, "{codec:?}");
+    }
+}
+
+#[test]
 fn a_compressed_block_that_does_not_decode_is_refused() {
-    for codec in [Compression::Zstd, Compression::Lz4] {
+    for codec in [Compression::Zstd, Compression::Lz4, Compression::Gzip, Compression::Snappy] {
         let bytes = with_block(codec, 1, b"not compressed at all");
         let (batch, _) = Batch::parse(&bytes).expect("the header and CRC are fine");
         assert!(matches!(batch.records(), Err(Error::Codec(c, _)) if c == codec), "{codec:?}");
@@ -144,7 +238,7 @@ fn a_compressed_block_may_not_decode_beyond_the_limit() {
     std::io::Write::write_all(&mut enc, &zeros).unwrap();
     let lz4 = enc.finish().unwrap();
     for (codec, block) in [(Compression::Zstd, zstd), (Compression::Lz4, lz4)] {
-        assert!(block.len() < MAX_BATCH_LEN, "{codec:?} fits a batch");
+        assert!(block.len() < DEFAULT_MAX_BATCH_LEN, "{codec:?} fits a batch");
         let (batch, _) = Batch::parse(&with_block(codec, 1, &block)).unwrap();
         assert_eq!(batch.records().unwrap_err(), Error::DecompressedTooLarge, "{codec:?}");
     }
@@ -490,4 +584,45 @@ fn checkout_batches_round_trip() {
     assert_eq!(checkout(&empty).unwrap(), (1, vec![]));
     let (other, _) = Batch::parse(&queue_state_batch(&[(1, 1)]).unwrap()).unwrap();
     assert!(checkout(&other).is_err(), "only a checkout batch reads as one");
+}
+
+/// A one-record batch exactly `len` bytes long, header included, finished within `limit`.
+fn batch_of_len(len: usize, limit: usize) -> Bytes {
+    let mut value = len - HEADER_LEN - 16;
+    loop {
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        b.push(0, None, Some(&vec![7u8; value]), &[]);
+        let bytes = b.finish_within(limit).unwrap();
+        match bytes.len().cmp(&len) {
+            std::cmp::Ordering::Equal => return bytes,
+            std::cmp::Ordering::Less => value += len - bytes.len(),
+            std::cmp::Ordering::Greater => value -= bytes.len() - len,
+        }
+    }
+}
+
+#[test]
+fn a_batch_up_to_the_given_limit_parses() {
+    // Kafka's default max.message.bytes plus the 4 bytes Lotse's header is longer.
+    assert_eq!(DEFAULT_MAX_BATCH_LEN, 1_048_588 + 4);
+    assert_eq!(LEGACY_MAX_BATCH_LEN, 1024 * 1024);
+    assert_eq!(BATCH_LEN_CEILING, 16 * 1024 * 1024);
+    let limit = 4 * 1024 * 1024;
+    let at = batch_of_len(limit, limit);
+    let (b, rest) = Batch::parse_within(&at, limit).unwrap();
+    assert_eq!((b.len(), rest.len()), (limit, 0));
+    assert_eq!(Batch::parse_within(&at, limit - 1).unwrap_err(), Error::TooLarge(limit));
+    // Readers take anything up to the ceiling: a limit lowered in the cluster file never makes stored data unreadable.
+    assert!(Batch::parse(&at).is_ok());
+    let over = batch_of_len(BATCH_LEN_CEILING, BATCH_LEN_CEILING);
+    assert!(Batch::parse(&over).is_ok());
+    let mut longer = BytesMut::from(&over[..]);
+    longer.extend_from_slice(&[0]);
+    longer[8..12].copy_from_slice(&((BATCH_LEN_CEILING + 1 - LEN_PREFIX) as u32).to_le_bytes());
+    assert_eq!(Batch::parse(&longer.freeze()).unwrap_err(), Error::TooLarge(BATCH_LEN_CEILING + 1));
+    // A builder keeps to the default unless given a limit.
+    let mut b = BatchBuilder::new(BatchOptions::default());
+    b.push(0, None, Some(&vec![0u8; DEFAULT_MAX_BATCH_LEN]), &[]);
+    assert!(matches!(b.finish(), Err(Error::TooLarge(_))));
+    assert_eq!(batch_of_len(DEFAULT_MAX_BATCH_LEN, DEFAULT_MAX_BATCH_LEN).len(), DEFAULT_MAX_BATCH_LEN);
 }

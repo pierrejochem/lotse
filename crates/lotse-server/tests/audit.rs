@@ -68,6 +68,8 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        kafka: None,
         audit: lotse_server::AuditConfig { group: Some(AUDIT), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
@@ -329,8 +331,10 @@ fn nothing_is_audited_before_0_4() {
                 other => panic!("an audit log before 0.4: {other:?}"),
             }
             stop(nodes).await;
-            // The same disks with 0.4 nodes, and the version raised.
-            let nodes = cluster(&rt).await;
+            // The same disks with 0.4 nodes (the next release, whose window still holds
+            // 0.3), and the version raised.
+            let next = Versions { release: "0.4.0".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let nodes = cluster_at(&rt, next).await;
             let raise = AlterUpgradeRequest { cluster_version: Some(of(0, 4)), ..Default::default() };
             // Once every node reported its release (ADR 0127).
             let mut raised = false;

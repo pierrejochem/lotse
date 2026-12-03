@@ -326,6 +326,13 @@ pub trait Conn: Send + Sync + 'static {
     fn peer_cert(&self) -> Option<CertInfo> {
         None
     }
+
+    /// The server name (TLS SNI) the other end asked for when it connected
+    /// here; `None` if it sent none, as over plain TCP or when it dialled
+    /// an IP address. Kafka listeners sharing a port are told apart by it.
+    fn server_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Fetches documents over HTTP(S): an identity provider's discovery document

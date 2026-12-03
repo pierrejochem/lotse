@@ -580,6 +580,9 @@ export class LotseClient {
   private async retrying<T>(attempt: () => Promise<T>, signal?: AbortSignal, mayHaveChanged = false): Promise<T> {
     const start = nowMs();
     let maybeDone = false;
+    // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the batch (ADR 0150), whatever the attempts after it
+    // are answered: the produce ends with that code, so its sequence stays taken.
+    let written: string | null = null;
     const guard = abortGuard(signal);
     try {
       for (;;) {
@@ -598,7 +601,7 @@ export class LotseClient {
           return await Promise.race([running, guard.promise]);
         } catch (e) {
           if (e === ABORTED) {
-            throw maybeDone || mayHaveChanged
+            throw maybeDone || written !== null || mayHaveChanged
               ? new UnknownOutcomeError("the call was given up while its outcome was unknown")
               : new GaveUpError(nowMs() - start, "aborted");
           }
@@ -618,7 +621,7 @@ export class LotseClient {
                   (err.code === ErrorCode.UNAUTHORIZED ||
                     err.code === ErrorCode.QUEUE_FULL ||
                     err.code === ErrorCode.QUOTA_EXCEEDED));
-              if (maybeDone && refusal) {
+              if ((maybeDone || written !== null) && refusal) {
                 throw new UnknownOutcomeError(`an earlier attempt may have been carried out; then ${err.message}`);
               }
               throw err;
@@ -631,6 +634,9 @@ export class LotseClient {
               why = e.message;
               break;
             case "REFUSED":
+              if (e.code === ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND) {
+                written = e.message;
+              }
               refused = e.code;
               why = e.message;
               break;
@@ -640,7 +646,7 @@ export class LotseClient {
         const failedLogin = this.fatal;
         this.fatal = null;
         if (failedLogin !== null) {
-          throw maybeDone
+          throw maybeDone || written !== null
             ? new UnknownOutcomeError(`an earlier attempt may have been carried out; then ${failedLogin.message}`)
             : failedLogin;
         }
@@ -648,10 +654,13 @@ export class LotseClient {
           if (maybeDone) {
             throw new UnknownOutcomeError(`still unknown after ${this.cfg.retryForMs} ms: ${why}`);
           }
+          if (written !== null) {
+            throw new BrokerResponseError(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, `${written}; then ${why}`);
+          }
           throw refused !== null ? new BrokerResponseError(refused, why) : new GaveUpError(this.cfg.retryForMs, why);
         }
         if (!(await this.pause(signal))) {
-          throw maybeDone
+          throw maybeDone || written !== null
             ? new UnknownOutcomeError(`given up while the outcome was unknown: ${why}`)
             : new GaveUpError(nowMs() - start, "aborted");
         }
@@ -785,6 +794,11 @@ export class LotseClient {
         if (startOver && this.session !== null && this.session.producerId === stamp.producerId) {
           this.session = null;
         }
+        // Written, if on fewer voters than asked for (ADR 0150): the sequence is taken.
+        const written = e instanceof BrokerResponseError && e.code === ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND;
+        if (written && this.session !== null && this.session.producerId === stamp.producerId) {
+          this.session.next.set(incarnation, (stamp.sequence + records) | 0);
+        }
         throw e;
       }
       if (this.session !== null && this.session.producerId === stamp.producerId) {
@@ -871,13 +885,20 @@ export class LotseClient {
       // Not written either: the partition takes a new producer once it has forgotten an idle one (ADR 0110).
       throw Attempt.retry(first.errorMsg ?? describeError(code));
     }
-    if (code === ErrorCode.STORAGE_FULL) {
-      // Not written: the partition takes new data once its voters have room again (ADR 0122).
+    if (code === ErrorCode.STORAGE_FULL || code === ErrorCode.NOT_ENOUGH_REPLICAS) {
+      // Not written: the partition takes new data once its voters have room again (ADR 0122), and once enough of
+      // them are in sync for its stream's min.insync.replicas (ADR 0150).
       throw Attempt.refused(code, first.errorMsg ?? describeError(code));
     }
     if (code === ErrorCode.REQUEST_TIMED_OUT) {
       this.forget(stream, partition);
       throw unknown(idempotent, first.errorMsg ?? describeError(code));
+    }
+    if (code === ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND && idempotent) {
+      // Written and committed, on fewer voters than min.insync.replicas asks for (ADR 0150). The same batch sent again
+      // is the duplicate, answered once enough voters hold it; out of time, the produce ends with this code, the batch
+      // written. A batch without a producer would be written twice: the caller decides.
+      throw Attempt.refused(code, first.errorMsg ?? describeError(code));
     }
     if (code === ErrorCode.UNKNOWN_RESOURCE) {
       // Deleted: the name may come back as a new resource.

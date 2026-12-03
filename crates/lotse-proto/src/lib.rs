@@ -205,6 +205,11 @@ impl ApiKey {
     /// Audit events from a position, filtered, for cluster admins and
     /// auditors and, of their tenant, its admins (ADR 0149).
     pub const DESCRIBE_AUDIT: ApiKey = ApiKey(74);
+    /// Internal, from a node to the metadata leader: an admin write a client
+    /// sent the node, run as the principal it names (ADR 0152). Never
+    /// advertised to clients: it is in [`ApiKey::INTERNAL`], not in
+    /// [`ApiKey::SUPPORTED`].
+    pub const FORWARD: ApiKey = ApiKey(76);
     /// Publishes messages through exchanges; the node routes (ADR 0079).
     pub const PUBLISH: ApiKey = ApiKey(9);
     /// Subscribes to a queue.
@@ -308,6 +313,12 @@ impl ApiKey {
     ];
 }
 
+impl ApiKey {
+    /// Keys only nodes send each other, which a node decodes but never
+    /// lists in its `ApiVersions` answer.
+    pub const INTERNAL: [ApiVersionRange; 1] = [ApiVersionRange { api_key: ApiKey::FORWARD, min: 0, max: 0 }];
+}
+
 /// The versions a node speaks for one API key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApiVersionRange {
@@ -335,7 +346,8 @@ impl ErrorCode {
     pub const UNKNOWN_RESOURCE: ErrorCode = ErrorCode(3);
     /// Offset before the log start or after the leader's log end.
     pub const OFFSET_OUT_OF_RANGE: ErrorCode = ErrorCode(4);
-    /// No quorum reachable.
+    /// Fewer voters in sync than the stream's `min.insync.replicas`
+    /// (ADR 0150), or no quorum reachable: nothing was written. Retriable.
     pub const NOT_ENOUGH_REPLICAS: ErrorCode = ErrorCode(5);
     /// No quorum confirmation within `timeout_ms`; the batch may or may not
     /// have been written.
@@ -420,10 +432,19 @@ impl ErrorCode {
     /// allows (ADR 0148): the sign-in is refused and the connection closes.
     /// Retriable once one of its connections has closed.
     pub const CONNECTION_LIMIT: ErrorCode = ErrorCode(36);
+    /// The batch is longer than its resource takes: its `max.message.bytes`,
+    /// or the cluster's batch limit (ADR 0150). Nothing was written; the
+    /// same batch will not be taken.
+    pub const MESSAGE_TOO_LARGE: ErrorCode = ErrorCode(37);
+    /// The batch was written and committed, but fewer voters hold it than
+    /// its stream's `min.insync.replicas` asks for, within the produce's
+    /// timeout (ADR 0150). Retriable: the same batch sent again is a
+    /// duplicate, answered with its offset once enough voters hold it.
+    pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: ErrorCode = ErrorCode(38);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 37] = [
+        const NAMES: [&str; 39] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -461,6 +482,8 @@ impl ErrorCode {
             "QUEUE_FULL",
             "TURN_UNAVAILABLE",
             "CONNECTION_LIMIT",
+            "MESSAGE_TOO_LARGE",
+            "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }
@@ -480,6 +503,7 @@ impl ErrorCode {
                 | ErrorCode::PRODUCER_LIMIT
                 | ErrorCode::STORAGE_FULL
                 | ErrorCode::CONNECTION_LIMIT
+                | ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND
         )
     }
 }
@@ -668,6 +692,8 @@ pub enum Request {
     DescribeAudit(DescribeAuditRequest),
     /// [`ApiKey::PUBLISH`].
     Publish(PublishRequest),
+    /// [`ApiKey::FORWARD`].
+    Forward(ForwardRequest),
 }
 
 impl Request {
@@ -749,6 +775,7 @@ impl Request {
             Request::AppendAudit(_) => ApiKey::APPEND_AUDIT,
             Request::DescribeAudit(_) => ApiKey::DESCRIBE_AUDIT,
             Request::Publish(_) => ApiKey::PUBLISH,
+            Request::Forward(_) => ApiKey::FORWARD,
         }
     }
 }
@@ -814,6 +841,8 @@ pub enum Response {
     DescribeLimits(DescribeLimitsResponse),
     /// [`ApiKey::DESCRIBE_AUDIT`].
     DescribeAudit(DescribeAuditResponse),
+    /// Answer to [`Request::Forward`].
+    Forward(ForwardResponse),
     /// Answer to [`Request::RenewCertificate`].
     RenewCertificate(RenewCertificateResponse),
     /// Answer to [`Request::DescribeCertificateRequests`].
@@ -998,6 +1027,7 @@ pub fn encode_request_tagged(correlation_id: u32, tags: &FrameTags, request: &Re
         Request::AppendAudit(r) => r.put(&mut w),
         Request::DescribeAudit(r) => r.put(&mut w),
         Request::Publish(r) => r.put(&mut w),
+        Request::Forward(r) => r.put(&mut w),
     }
     w.finish()
 }
@@ -1016,8 +1046,10 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
     // The tags' content is read after the support check, so a header this node does not speak
     // still gives `Unsupported` and it can answer.
     let raw_tags = r.tags()?;
-    let supported =
-        ApiKey::SUPPORTED.iter().any(|v| v.api_key == header.api_key && (v.min..=v.max).contains(&header.api_version));
+    let supported = ApiKey::SUPPORTED
+        .iter()
+        .chain(&ApiKey::INTERNAL)
+        .any(|v| v.api_key == header.api_key && (v.min..=v.max).contains(&header.api_version));
     if !supported {
         return Err(DecodeError::Unsupported(header));
     }
@@ -1103,7 +1135,8 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
         ApiKey::APPEND_AUDIT => Request::AppendAudit(AppendAuditRequest::get(&mut r)?),
         ApiKey::DESCRIBE_AUDIT => Request::DescribeAudit(DescribeAuditRequest::get(&mut r)?),
         ApiKey::PUBLISH => Request::Publish(PublishRequest::get(&mut r)?),
-        _ => unreachable!("checked against SUPPORTED"),
+        ApiKey::FORWARD => Request::Forward(ForwardRequest::get(&mut r)?),
+        _ => unreachable!("checked against SUPPORTED and INTERNAL"),
     };
     r.finish()?;
     Ok((header, tags, request))
@@ -1149,6 +1182,7 @@ pub fn encode_response_tagged(correlation_id: u32, tags: &FrameTags, response: &
         Response::DescribeQuotas(r) => r.put(&mut w),
         Response::DescribeLimits(r) => r.put(&mut w),
         Response::DescribeAudit(r) => r.put(&mut w),
+        Response::Forward(r) => r.put(&mut w),
         Response::RenewCertificate(r) => r.put(&mut w),
         Response::DescribeCertificateRequests(r) => r.put(&mut w),
         Response::DescribeTenants(r) => r.put(&mut w),
@@ -1312,6 +1346,7 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         ApiKey::FETCH => Response::Fetch(FetchResponse::get(&mut r)?),
         ApiKey::LIST_OFFSETS => Response::ListOffsets(ListOffsetsResponse::get(&mut r)?),
         ApiKey::PUBLISH => Response::Publish(PublishResponse::get(&mut r)?),
+        ApiKey::FORWARD => Response::Forward(ForwardResponse::get(&mut r)?),
         _ => return Err(DecodeError::Malformed("unknown API key")),
     };
     r.finish()?;

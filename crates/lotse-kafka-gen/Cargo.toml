@@ -1,0 +1,14 @@
+[package]
+name = "lotse-kafka-gen"
+description = "Generates lotse-kafka's message codecs from Kafka's JSON message definitions in crates/lotse-kafka/schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

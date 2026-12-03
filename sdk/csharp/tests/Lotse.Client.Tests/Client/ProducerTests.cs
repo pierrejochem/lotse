@@ -227,6 +227,66 @@ public sealed class ProducerTests : IDisposable
     }
 
     [Fact]
+    public async Task TooFewVotersInSyncIsAskedAgainAndForTooLongEndsWithTheRefusal()
+    {
+        // ADR 0150: nothing was written, and the partition takes new data once enough voters are in sync.
+        Serve(n => n <= 2 || n >= 4 ? Fx.Produced(StreamId, 0, ErrorCode.NotEnoughReplicas, 0) : Ok());
+        LotseClient lotse = Client(true);
+        await lotse.ProduceAsync("s", 0, Fx.Msgs(2));
+        List<Request.Produce> sent = _node.Requests<Request.Produce>();
+        Assert.Equal(3, sent.Count);
+        Assert.Equal(Fx.BytesOf(sent[0]), Fx.BytesOf(sent[2])); // the same bytes again
+        var e = await Assert.ThrowsAsync<BrokerErrorException>(() => lotse.ProduceAsync("s", 0, Fx.Msgs(1)));
+        Assert.Equal(ErrorCode.NotEnoughReplicas, e.Code); // the refusal, not a timeout
+    }
+
+    [Fact]
+    public async Task ABatchOnTooFewCopiesIsSentAgainUntilAnsweredAndItsSequenceStaysTaken()
+    {
+        // ADR 0150: written and committed; the same batch again is the duplicate, answered once enough voters hold it.
+        Serve(n => n == 3 ? Ok() : Fx.Produced(StreamId, 0, ErrorCode.NotEnoughReplicasAfterAppend, 0));
+        LotseClient lotse = Client(true);
+        await lotse.ProduceAsync("s", 0, Fx.Msgs(2));
+        List<Request.Produce> sent = _node.Requests<Request.Produce>();
+        Assert.Equal(3, sent.Count);
+        Assert.Equal(Fx.BytesOf(sent[0]), Fx.BytesOf(sent[2])); // the same bytes again
+        var e = await Assert.ThrowsAsync<BrokerErrorException>(() => lotse.ProduceAsync("s", 0, Fx.Msgs(1)));
+        Assert.Equal(ErrorCode.NotEnoughReplicasAfterAppend, e.Code); // the code, not a timeout
+        // Written: the next batch takes the sequence after it, with the same producer id.
+        int before = _node.Requests<Request.Produce>().Count;
+        await Assert.ThrowsAsync<BrokerErrorException>(() => lotse.ProduceAsync("s", 0, Fx.Msgs(1)));
+        List<Request.Produce> after = _node.Requests<Request.Produce>();
+        Assert.Equal(3, Fx.BatchOf(after[before]).BaseSequence); // the sequence after the written batch
+        Assert.Equal(1, _node.Count<Request.InitProducer>()); // the producer id stayed
+    }
+
+    [Fact]
+    public async Task ABatchOnTooFewCopiesKeepsItsSequenceWhenTheAttemptsAfterItAreRefused()
+    {
+        // ADR 0150: the first attempt wrote the batch; the leader then goes until time runs out. The produce ends with
+        // the code of the attempt that wrote it, and the next batch takes the sequence after it.
+        Serve(n => n == 1
+            ? Fx.Produced(StreamId, 0, ErrorCode.NotEnoughReplicasAfterAppend, 0)
+            : n < 100 ? Fx.Produced(StreamId, 0, ErrorCode.NotLeader, 0) : Ok());
+        LotseClient lotse = Client(true);
+        var e = await Assert.ThrowsAsync<BrokerErrorException>(() => lotse.ProduceAsync("s", 0, Fx.Msgs(2)));
+        Assert.Equal(ErrorCode.NotEnoughReplicasAfterAppend, e.Code); // the code of the attempt that wrote it
+        int before = _node.Requests<Request.Produce>().Count;
+        Assert.True(before > 2); // attempts after it were refused
+        try
+        {
+            await lotse.ProduceAsync("s", 0, Fx.Msgs(1));
+        }
+        catch (ClientException)
+        {
+            // Refused until the script takes new data; only the sequence it was sent with counts here.
+        }
+        List<Request.Produce> after = _node.Requests<Request.Produce>();
+        Assert.Equal(2, Fx.BatchOf(after[before]).BaseSequence); // the sequence after the written batch
+        Assert.Equal(1, _node.Count<Request.InitProducer>()); // the producer id stayed
+    }
+
+    [Fact]
     public async Task TheClientWaitsForThrottleMsBeforeTheNextProduce()
     {
         // ADR 0148: slowed, never refused; the wait counts.

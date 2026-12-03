@@ -83,6 +83,8 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        kafka: None,
         audit: lotse_server::AuditConfig::default(),
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
@@ -999,5 +1001,198 @@ fn a_publish_needs_the_role_on_the_exchange_and_every_queue_it_routes_to() {
                 let _ = node.join().await;
             }
         })
+    });
+}
+
+// Forwarded admin writes (ADR 0152): a node passes an admin write a client sent it to the metadata leader, naming
+// the client's principal. Only nodes may, and the leader runs the write as that principal, never with node rights.
+
+const AUDIT: u64 = 4;
+
+/// Three nodes as in [`cluster`], with an audit log in group 4.
+async fn audited_cluster(rt: &SimRuntime) -> Vec<Node<SimRuntime>> {
+    rt.net().verify_peers(true);
+    let idp = TestIssuer::new(ISSUER, "k1", 5);
+    rt.http().serve(&lotse_auth::oauth::discovery_url(ISSUER), idp.discovery(JWKS));
+    rt.http().serve(JWKS, idp.jwks());
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+        let cfg = NodeConfig {
+            groups: vec![1, 2, 3, AUDIT],
+            audit: lotse_server::AuditConfig { group: Some(AUDIT), ..lotse_server::AuditConfig::default() },
+            ..config(id)
+        };
+        nodes.push(Node::start(host, cfg, |_| Nothing).await.unwrap());
+    }
+    nodes
+}
+
+/// One request on a raw connection to `addr`, from a host named `host` proving `identity`.
+async fn raw_call_at(
+    rt: &SimRuntime,
+    host: &str,
+    addr: &str,
+    identity: Option<PeerIdentity>,
+    req: &Request,
+) -> Response {
+    let conn = rt.node(host).with_identity(identity).connect(addr, Link::Client).await.unwrap();
+    conn.send(lotse_proto::encode_request(1, req)).await.unwrap();
+    let frame = conn.recv().await.unwrap().expect("an answer");
+    lotse_proto::decode_response(frame, req.api_key()).unwrap().1
+}
+
+fn forward_for(user: &str, inner: &Request) -> Request {
+    Request::Forward(lotse_proto::ForwardRequest {
+        principal: user.into(),
+        mechanism: lotse_proto::session_mechanism::SCRAM_SHA_512,
+        idp_groups: Vec::new(),
+        peer: format!("10.9.9.9:{}", 40000 + user.len()),
+        request: lotse_proto::encode_request(77, inner),
+        kafka_topic: None,
+    })
+}
+
+fn create_in_shop(name: &str) -> Request {
+    Request::CreateStream(lotse_proto::CreateStreamRequest {
+        name: name.into(),
+        tenant: "shop".into(),
+        partitions: 1,
+        replication: 3,
+        configs: Vec::new(),
+    })
+}
+
+/// Node 2 forwards `inner` for `user` to whichever node leads the metadata group; the leader's answer to `inner`.
+async fn forwarded_by_node(rt: &SimRuntime, user: &str, inner: &Request) -> Response {
+    for _ in 0..100 {
+        for n in 1..=3 {
+            let addr = format!("n{n}:9000");
+            match raw_call_at(rt, "fwd", &addr, Some(PeerIdentity::Node(2)), &forward_for(user, inner)).await {
+                Response::Forward(f) => return lotse_proto::decode_response(f.response, inner.api_key()).unwrap().1,
+                Response::Refused { code: ErrorCode::NOT_LEADER, .. } => continue,
+                other => panic!("the forward is taken: {other:?}"),
+            }
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("a metadata leader takes the forward");
+}
+
+/// Every record of the audit log, once `wanted` holds for it.
+async fn audit_until(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    wanted: impl Fn(&[lotse_proto::AuditRecord]) -> bool,
+) -> Vec<lotse_proto::AuditRecord> {
+    let mut log = Vec::new();
+    for _ in 0..300 {
+        log.clear();
+        let mut at = None;
+        loop {
+            let req = lotse_proto::DescribeAuditRequest {
+                from: at,
+                limit: 0,
+                tenant: None,
+                principal: None,
+                kind: None,
+                since_ms: None,
+                until_ms: None,
+            };
+            let Ok(page) = root.describe_audit(req).await else { break };
+            if page.records.is_empty() {
+                break;
+            }
+            log.extend(page.records);
+            at = Some(page.next);
+        }
+        if wanted(&log) {
+            return log;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the audit log never held what was looked for: {log:?}");
+}
+
+#[test]
+fn a_client_cannot_send_forward() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = audited_cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            root.create_tenant("shop").await.unwrap();
+            settle(&rt).await;
+            // A cluster admin's certificate: still no node, so it may not act as anyone else.
+            let fwd = forward_for("root", &create_in_shop("sneaky"));
+            for n in 1..=3 {
+                let addr = format!("n{n}:9000");
+                let got = raw_call_at(&rt, "rogue", &addr, Some(PeerIdentity::Principal("root".into())), &fwd).await;
+                assert!(matches!(got, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "node {n}: {got:?}");
+                // A client certificate whose name looks like a node's URI names a user all the same.
+                let lookalike = Some(PeerIdentity::Principal("lotse://node/2".into()));
+                let got = raw_call_at(&rt, "lookalike", &addr, lookalike, &fwd).await;
+                assert!(matches!(got, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "node {n}: {got:?}");
+            }
+            let log = audit_until(&rt, &root, |log| {
+                log.iter().any(|r| r.kind == "denied" && r.action == "Forward" && r.principal == "user:root")
+            })
+            .await;
+            assert!(!log.iter().any(|r| r.kind == "change" && r.resource == "sneaky"), "nothing was created: {log:?}");
+            assert!(root.metadata(&["sneaky"]).await.unwrap().resources[0].error == ErrorCode::UNKNOWN_RESOURCE);
+            for n in nodes {
+                n.handle().stop();
+                n.join().await.unwrap();
+            }
+        });
+    });
+}
+
+#[test]
+fn forward_runs_as_the_named_principal() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = audited_cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            root.create_tenant("shop").await.unwrap();
+            let user = |n| binding(subject_kind::USER, n, 0, "shop", "");
+            let add = vec![
+                RoleBindingData { role: role::TENANT_ADMIN, ..user("ta") },
+                RoleBindingData { role: role::VIEWER, ..user("v") },
+            ];
+            root.alter_role_bindings(add, Vec::new()).await.unwrap();
+            settle(&rt).await;
+
+            // For the viewer: refused as the viewer would be, though a node sent it.
+            let refused = forwarded_by_node(&rt, "v", &create_in_shop("by-viewer")).await;
+            assert!(matches!(refused, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "{refused:?}");
+            // For the tenant admin, who may create in shop: created.
+            match forwarded_by_node(&rt, "ta", &create_in_shop("by-admin")).await {
+                Response::Create(c) => assert_eq!(c.error, ErrorCode::NONE, "{c:?}"),
+                other => panic!("created: {other:?}"),
+            }
+            let seen = as_user(&rt, "ta", "shop").metadata(&["by-admin"]).await.unwrap();
+            assert_eq!(seen.resources[0].tenant, "shop");
+
+            let log = audit_until(&rt, &root, |log| {
+                log.iter().any(|r| r.kind == "change" && r.resource == "by-admin")
+                    && log.iter().any(|r| r.kind == "denied" && r.principal == "user:v")
+            })
+            .await;
+            // The change names the principal, never the node that forwarded it; change records carry no client
+            // address, forwarded or not.
+            let change = log.iter().find(|r| r.kind == "change" && r.resource == "by-admin").unwrap();
+            assert_eq!(change.principal, "user:ta", "{change:?}");
+            assert_eq!(change.mechanism.as_deref(), Some("scram"), "{change:?}");
+            // The denial names the viewer and the client's address, as if the client had sent it there.
+            let denied = log.iter().find(|r| r.kind == "denied" && r.principal == "user:v").unwrap();
+            assert_eq!((denied.action.as_str(), denied.resource.as_str()), ("CreateStream", "by-viewer"));
+            assert!(denied.peer.starts_with("10.9.9.9"), "the client's address: {denied:?}");
+            assert!(!log.iter().any(|r| r.kind == "change" && r.resource == "by-viewer"), "nothing for the viewer");
+            assert!(!log.iter().any(|r| r.principal == "node:2" && r.kind == "change"), "no change as the node");
+            for n in nodes {
+                n.handle().stop();
+                n.join().await.unwrap();
+            }
+        });
     });
 }

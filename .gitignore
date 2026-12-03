@@ -16,3 +16,6 @@ sdk/node/dist/
 /graphify-out/
 /.openidea/
 /dist/
+
+# Python bytecode of tests/kafka-clients
+__pycache__/

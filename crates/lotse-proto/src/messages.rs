@@ -3878,6 +3878,80 @@ impl AppendAuditRequest {
     }
 }
 
+/// Internal, from a node to the metadata leader: an admin write the node
+/// took from a client, to be run as the principal it names, as Kafka
+/// forwards to its controller (KIP-590, ADR 0152). Answered with
+/// [`ForwardResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardRequest {
+    /// The signed-in user's name; empty for anonymous.
+    pub principal: String,
+    /// How its session signed in, [`crate::session_mechanism`].
+    pub mechanism: u8,
+    /// The groups its identity provider lists.
+    pub idp_groups: Vec<String>,
+    /// The client's address, as the forwarding node saw it.
+    pub peer: String,
+    /// The admin write: a whole native request frame, without the length
+    /// prefix.
+    pub request: Bytes,
+    /// Tag 0: the Kafka topic the write concerns, which the metadata leader
+    /// resolves to the resource the write names, in the broker's own
+    /// encoding (ADR 0150). Absent for a write that names its resource.
+    pub kafka_topic: Option<Bytes>,
+}
+
+/// [`ForwardRequest`]'s tag of the Kafka topic.
+const TAG_KAFKA_TOPIC: u64 = 0;
+
+impl ForwardRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.principal);
+        w.u8(self.mechanism);
+        w.array(&self.idp_groups, |w, g| w.string(g));
+        w.string(&self.peer);
+        w.bytes(&self.request);
+        match &self.kafka_topic {
+            Some(topic) => w.tags(&[(TAG_KAFKA_TOPIC, topic.clone())]),
+            None => w.no_tags(),
+        }
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let principal = r.string()?;
+        let mechanism = r.u8()?;
+        let idp_groups = r.array(2, |r| r.string())?;
+        let peer = r.string()?;
+        let request = r.bytes()?;
+        let mut kafka_topic = None;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_KAFKA_TOPIC {
+                kafka_topic = Some(value);
+            }
+        }
+        Ok(ForwardRequest { principal, mechanism, idp_groups, peer, request, kafka_topic })
+    }
+}
+
+/// The answer to a [`ForwardRequest`]: the metadata leader's answer to the
+/// admin write, as it would have gone to the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardResponse {
+    /// A whole native response frame, without the length prefix.
+    pub response: Bytes,
+}
+
+impl ForwardResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.bytes(&self.response);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let response = r.bytes()?;
+        r.tags()?;
+        Ok(ForwardResponse { response })
+    }
+}
+
 /// Audit events (ADR 0149): from `from` on, at most `limit` (and at most
 /// 1,000 or 1 MiB), those that match every filter given.
 #[derive(Debug, Clone, PartialEq, Eq)]

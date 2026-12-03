@@ -113,7 +113,7 @@ public sealed class BatchBuilder
             blockLen = block.Length;
         }
         long total = (long)Batch.HeaderLen + blockLen;
-        if (total > Batch.MaxBatchLen)
+        if (total > Batch.DefaultMaxBatchLen)
         {
             throw new RecordFormatException(RecordFormatErrorKind.TooLarge, $"batch of {total} bytes exceeds the limit");
         }

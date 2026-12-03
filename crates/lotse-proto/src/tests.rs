@@ -894,6 +894,32 @@ fn append_audit_round_trips() {
 }
 
 #[test]
+fn forward_round_trips_and_is_not_advertised() {
+    let inner = encode_request(4, &Request::CreatePartitions(CreatePartitionsRequest { resource_id: 7, count: 3 }));
+    let req = Request::Forward(ForwardRequest {
+        principal: "ada".into(),
+        mechanism: session_mechanism::SCRAM_SHA_512,
+        idp_groups: vec!["ops".into()],
+        peer: "10.0.0.7:5000".into(),
+        request: inner.clone(),
+        kafka_topic: None,
+    });
+    assert_eq!((req.api_key(), ApiKey::FORWARD.0), (ApiKey::FORWARD, 76));
+    let (header, back) = decode_request(encode_request(3, &req)).unwrap();
+    assert_eq!((back, header.api_key), (req.clone(), ApiKey::FORWARD));
+    // With the Kafka topic the leader resolves (tag 0), opaque to the codec.
+    let Request::Forward(plain) = req else { unreachable!() };
+    let tagged = Request::Forward(ForwardRequest { kafka_topic: Some(Bytes::from_static(b"topic")), ..plain });
+    assert_eq!(decode_request(encode_request(3, &tagged)).unwrap().1, tagged);
+    // Internal: nodes decode it, clients are never told of it.
+    assert!(!ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::FORWARD), "not advertised");
+    assert!(ApiKey::INTERNAL.iter().any(|r| r.api_key == ApiKey::FORWARD));
+    let answer = Response::Forward(ForwardResponse { response: inner });
+    let bytes = encode_response(3, &answer);
+    assert_eq!(decode_response(bytes, ApiKey::FORWARD).unwrap().1, answer);
+}
+
+#[test]
 fn describe_audit_round_trips() {
     let req = Request::DescribeAudit(DescribeAuditRequest {
         from: Some(10),

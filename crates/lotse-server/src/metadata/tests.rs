@@ -1412,3 +1412,89 @@ fn the_audit_lag_leaves_out_the_record_of_the_copy() {
     assert_eq!(back.audit_lag(3), 1, "the copy's own record is known after a snapshot too");
     assert_eq!(MetadataState::decode(&s.encode()).unwrap().audit_lag(2), 0);
 }
+
+/// A topic `s` created at index 2 with its own segment age and Kafka configs in the one record, the cluster at
+/// `version`.
+fn kafka_configured(version: u32) -> (MetadataState, u64) {
+    let mut s = MetadataState::default();
+    s.apply(1, &payload(&Change::SetClusterVersion { version })).unwrap();
+    let create = Change::CreateTopic {
+        name: "s".into(),
+        tenant: crate::DEFAULT_TENANT.into(),
+        partitions: vec![vec![1]],
+        settings: StreamSettings { retention_ms: Some(60_000), ..StreamSettings::default() },
+        segment_ms: 120_000,
+        kafka_configs: BTreeMap::from([("compression.type".to_string(), "zstd".to_string())]),
+    };
+    assert_eq!(decode_change(&payload(&create)).unwrap(), create, "reads back as written");
+    s.apply(2, &payload(&create)).unwrap();
+    (s, crate::metadata::resource_id(2))
+}
+
+#[test]
+fn kafka_configs_are_stored_from_0_5_only() {
+    // 0.5: one record creates the stream with everything it was created with.
+    let (mut s, id) = kafka_configured(crate::version::KAFKA_SINCE);
+    assert_eq!(s.streams[&id].settings.retention_ms, Some(60_000));
+    assert_eq!(s.segment_ms[&id], 120_000);
+    let kept = BTreeMap::from([("compression.type".to_string(), "zstd".to_string())]);
+    assert_eq!(s.kafka_configs, BTreeMap::from([(id, kept)]));
+    assert_eq!(MetadataState::decode(&s.encode()).unwrap(), s, "in the snapshot and back");
+
+    // One record changes settings, segment age and stored configs together.
+    let alter = Change::AlterTopic {
+        resource_id: id,
+        change: StreamChange { retention_ms: Some(None), cleanup: Some(Some(Cleanup::Compact)), ..Default::default() },
+        segment_ms: Some(0),
+        kafka_configs: BTreeMap::from([
+            ("compression.type".to_string(), None),
+            ("preallocate".to_string(), Some("true".to_string())),
+        ]),
+    };
+    assert_eq!(decode_change(&payload(&alter)).unwrap(), alter);
+    s.apply(3, &payload(&alter)).unwrap();
+    assert_eq!(s.streams[&id].settings.retention_ms, None);
+    assert_eq!(s.streams[&id].settings.cleanup, Some(Cleanup::Compact));
+    assert!(s.segment_ms.is_empty(), "Some(0) returns it to the node's");
+    assert_eq!(s.kafka_configs[&id], BTreeMap::from([("preallocate".to_string(), "true".to_string())]));
+    let clear = Change::AlterTopic {
+        resource_id: id,
+        change: StreamChange::default(),
+        segment_ms: None,
+        kafka_configs: BTreeMap::from([("preallocate".to_string(), None)]),
+    };
+    s.apply(4, &payload(&clear)).unwrap();
+    assert!(s.kafka_configs.is_empty(), "a stream without any leaves no entry");
+    // They go with their stream, and never come for one that is gone.
+    let (mut s, id) = kafka_configured(crate::version::KAFKA_SINCE);
+    s.apply(3, &payload(&Change::Delete { resource_id: id })).unwrap();
+    assert!(s.kafka_configs.is_empty() && s.segment_ms.is_empty(), "deleted with the stream");
+    let again = Change::AlterTopic {
+        resource_id: id,
+        change: StreamChange::default(),
+        segment_ms: Some(90_000),
+        kafka_configs: BTreeMap::from([("preallocate".to_string(), Some("true".to_string()))]),
+    };
+    s.apply(4, &payload(&again)).unwrap();
+    assert!(s.kafka_configs.is_empty() && s.segment_ms.is_empty(), "nor set for a stream that is gone");
+    // A create whose name is taken creates nothing and stores nothing.
+    let mut taken = kafka_configured(crate::version::KAFKA_SINCE).0;
+    let twice = Change::CreateTopic {
+        name: "s".into(),
+        tenant: crate::DEFAULT_TENANT.into(),
+        partitions: vec![vec![1]],
+        settings: StreamSettings::default(),
+        segment_ms: 300_000,
+        kafka_configs: BTreeMap::from([("preallocate".to_string(), "true".to_string())]),
+    };
+    taken.apply(5, &payload(&twice)).unwrap();
+    assert!(!taken.streams.contains_key(&crate::metadata::resource_id(5)));
+    assert!(!taken.kafka_configs.contains_key(&crate::metadata::resource_id(5)));
+    assert!(!taken.segment_ms.contains_key(&crate::metadata::resource_id(5)));
+
+    // 0.4 in force: a node of the previous release could not read the section, so a snapshot leaves it out (the
+    // records themselves are refused before they are proposed, in `client/admin.rs`).
+    let (s, _) = kafka_configured(crate::version::AUDIT_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.kafka_configs.is_empty(), "section 24 is not written before 0.5");
+}

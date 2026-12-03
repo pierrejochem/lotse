@@ -40,8 +40,16 @@ public final class Batch {
     public static final int LEN_PREFIX = 12;
     /** The current format version. */
     public static final int MAGIC = 1;
-    /** The largest batch accepted, header included. */
-    public static final int MAX_BATCH_LEN = 1024 * 1024;
+    /**
+     * The largest batch read, header included: 16 MiB, the largest batch limit a cluster may set (ADR 0150), so that
+     * a consumer reads whatever a stream's {@code max.message.bytes} let in.
+     */
+    public static final int MAX_BATCH_LEN = 16 * 1024 * 1024;
+    /**
+     * The largest batch built, header included: the cluster's default limit, Kafka's default
+     * {@code max.message.bytes} (1,048,588) plus the 4 bytes Lotse's header is longer (ADR 0150).
+     */
+    public static final int DEFAULT_MAX_BATCH_LEN = 1_048_592;
     /** The most a compressed record block may decompress to. */
     public static final int MAX_RECORDS_LEN = 16 * 1024 * 1024;
 

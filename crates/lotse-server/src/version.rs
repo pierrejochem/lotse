@@ -60,6 +60,37 @@ pub const THROTTLING_SINCE: u32 = cluster_version::of(0, 3);
 /// while the cluster version in force is at least this (ADR 0149).
 pub const AUDIT_SINCE: u32 = cluster_version::of(0, 4);
 
+/// The cluster version that introduced Kafka support: the formats that
+/// carry Kafka's names and mappings (ADR 0150) are written only while the
+/// cluster version in force is at least this (ADR 0127).
+pub const KAFKA_SINCE: u32 = cluster_version::of(0, 5);
+
+/// What a frame keeps besides one entry or batch at the cluster's limit:
+/// a node link's frame and message headers, a fetch answer's response,
+/// resource and partition fields (ADR 0150).
+pub const FRAME_HEADROOM: usize = 64 * 1024;
+
+/// The longest batch, header included, the cluster file may set
+/// (`[cluster] max_batch_bytes`, ADR 0150): from 1 MiB to a frame less
+/// [`FRAME_HEADROOM`], 16,711,680 bytes, so that an entry of the limit fits
+/// one node-link frame and one fetch answer. Readers still take batches up
+/// to [`lotse_record::BATCH_LEN_CEILING`].
+pub const MAX_BATCH_BYTES_RANGE: std::ops::RangeInclusive<usize> =
+    lotse_record::LEGACY_MAX_BATCH_LEN..=lotse_rt::MAX_FRAME - FRAME_HEADROOM;
+
+/// The longest batch, header included, a group takes in a cluster whose
+/// file sets `configured` and whose cluster version in force is
+/// `cluster_version` (ADR 0150): `configured` from 0.5, and 1 MiB before,
+/// whatever the file says, since a node of a release before 0.5 refuses a
+/// longer entry and would stop following its group.
+pub fn batch_limit(configured: usize, cluster_version: Option<u32>) -> usize {
+    if cluster_version.is_some_and(|v| v >= KAFKA_SINCE) {
+        configured.clamp(*MAX_BATCH_BYTES_RANGE.start(), *MAX_BATCH_BYTES_RANGE.end())
+    } else {
+        lotse_record::LEGACY_MAX_BATCH_LEN
+    }
+}
+
 // The window of ADR 0127: one minor release back, never more. A release
 // whose window is wrong does not build.
 const _: () = assert!(

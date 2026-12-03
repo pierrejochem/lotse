@@ -522,3 +522,30 @@ fn roll_of_an_empty_active_segment_does_nothing() {
         assert_eq!(log.next_offset(), 2);
     });
 }
+
+#[test]
+fn a_batch_of_the_largest_cluster_limit_is_kept_read_and_recovered() {
+    Sim::new(40).run(|rt| async move {
+        let big = |base: u64| {
+            let mut b = BatchBuilder::new(BatchOptions::default());
+            b.push(0, None, Some(&vec![9u8; lotse_record::BATCH_LEN_CEILING - 200]), &[]);
+            let mut owned = BytesMut::from(&b.finish_within(lotse_record::BATCH_LEN_CEILING).unwrap()[..]);
+            lotse_record::stamp(&mut owned, base, 1).unwrap();
+            owned.freeze()
+        };
+        let mut log = Log::open(rt.clone(), "p0", SMALL).await.unwrap();
+        let (first, second) = (big(0), batch(1, &[b"after"]));
+        assert!(first.len() > lotse_record::DEFAULT_MAX_BATCH_LEN);
+        log.append(first.clone()).await.unwrap();
+        log.append(second.clone()).await.unwrap();
+        log.sync().await.unwrap();
+        // A read asked for less still returns the whole first batch.
+        assert_eq!(log.read(0, 1).await.unwrap(), first);
+        drop(log);
+        rt.crash();
+        let log = Log::open(rt, "p0", SMALL).await.unwrap();
+        assert_eq!(log.next_offset(), 2, "both batches recovered");
+        assert_eq!(log.read(0, 1).await.unwrap(), first);
+        assert_eq!(log.read(1, 1).await.unwrap(), second);
+    });
+}

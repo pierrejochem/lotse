@@ -1,0 +1,24 @@
+[package]
+name = "lotse-kafka"
+description = "Kafka's wire format: primitives and the request and response types generated from Kafka 4.4.0's message definitions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+crc32c.workspace = true
+lotse-record.workspace = true
+thiserror.workspace = true
+# The Kafka client of `testing`: the runtime seam and SCRAM's client side.
+lotse-rt = { workspace = true, optional = true }
+lotse-auth = { workspace = true, optional = true }
+
+[features]
+# A small Kafka client on `lotse-rt` for tests and simulations.
+testing = ["dep:lotse-rt", "dep:lotse-auth"]
+
+[lints]
+workspace = true

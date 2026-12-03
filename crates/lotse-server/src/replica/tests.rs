@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use lotse_record::{BatchBuilder, BatchOptions};
-use lotse_rt::Rng as _;
+use lotse_rt::{Clock as _, Rng as _};
 use lotse_sim::{Sim, SimRuntime};
 
 use super::*;
@@ -335,7 +335,7 @@ fn the_audit_state_survives_a_restart_and_a_snapshot() {
                 meta_index: None,
                 node_seq: Some(seq),
             };
-            r.propose_internal(chain(&mut leader, vec![e]).pop().unwrap()).unwrap();
+            r.propose_internal(chain(&mut leader, vec![e], r.batch_limit()).pop().unwrap()).unwrap();
             r.process().await.unwrap();
             r.process().await.unwrap();
         }
@@ -1374,5 +1374,317 @@ fn no_roll_without_a_segment_age() {
         r.retain(0).await.unwrap();
         r.retain(u64::MAX / 2).await.unwrap();
         assert_eq!(r.log().segment_count(), 1);
+    });
+}
+
+/// Replica 1 of three, given entries of terms 1, 1, 3, 3, 4 by leader 2 and
+/// told they are committed: a no-op of term 1 (offset 0), two records of
+/// term 1 (1 and 2), a no-op of term 3 (3), a record of term 3 (4), a no-op
+/// of term 4 (5).
+async fn terms_1_1_3_3_4(rt: &SimRuntime) -> Replica<SimRuntime, Recorder> {
+    let mut r =
+        Replica::open(rt.clone(), "terms", Config::new(1, vec![1, 2, 3]), Recorder::default(), SMALL).await.unwrap();
+    let noop =
+        |index: u64, term: u64| Entry { first: index, last: index, term, kind: EntryKind::Noop, data: Bytes::new() };
+    let data = |first: u64, records: usize, term: u64| Entry {
+        first,
+        last: first + records as u64 - 1,
+        term,
+        kind: EntryKind::Normal,
+        data: batch(records, "x"),
+    };
+    let entries = vec![noop(1, 1), data(2, 2, 1), noop(4, 3), data(5, 1, 3), noop(6, 4)];
+    r.step(2, Message::Append { term: 4, prev_index: 0, prev_term: 0, entries, commit: 6, seq: 1 });
+    r.process().await.unwrap();
+    r.process().await.unwrap();
+    assert_eq!((r.raft_ref().last_index(), r.applied()), (6, 6));
+    r
+}
+
+#[test]
+fn end_offset_for_term_names_the_term_s_last_offset() {
+    Sim::new(70).run(|rt| async move {
+        let r = terms_1_1_3_3_4(&rt).await;
+        // Kafka's OffsetForLeaderEpoch: the largest term at most the one
+        // asked for, and the offset after its last entry.
+        assert_eq!(r.end_offset_for_term(1).await.unwrap(), Some((1, 3)));
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((1, 3)), "term 2 has no entries: term 1's end");
+        assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 5)));
+        assert_eq!(r.end_offset_for_term(4).await.unwrap(), Some((4, 6)), "the last term ends at the log's end");
+        assert_eq!(r.end_offset_for_term(5).await.unwrap(), Some((4, 6)));
+        assert_eq!(r.end_offset_for_term(0).await.unwrap(), None, "no term 0");
+    });
+}
+
+/// The core forgets terms below its snapshot; the log keeps the batches and
+/// their terms until retention takes them, and a consumer may still be
+/// reading there.
+#[test]
+fn end_offset_for_term_reads_the_log_below_the_snapshot() {
+    Sim::new(71).run(|rt| async move {
+        let mut r = terms_1_1_3_3_4(&rt).await;
+        assert_eq!(r.compact().await.unwrap(), 6);
+        assert_eq!(r.raft_ref().log().snapshot_term(), 4);
+        assert_eq!(r.log().start_offset(), 0, "the log still holds every batch");
+        assert_eq!(r.end_offset_for_term(1).await.unwrap(), Some((1, 3)));
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((1, 3)));
+        assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 5)));
+        assert_eq!(r.end_offset_for_term(4).await.unwrap(), Some((4, 6)));
+        assert_eq!(r.end_offset_for_term(9).await.unwrap(), Some((4, 6)));
+    });
+}
+
+/// Below every term the log holds, the answer is the term asked for and the
+/// log's start, as Kafka's leader answers an epoch older than its cache: a
+/// consumer whose position is the log start goes on from there instead of
+/// starting over.
+#[test]
+fn a_term_below_every_term_held_ends_where_the_log_starts() {
+    Sim::new(72).run(|rt| async move {
+        let mut r =
+            Replica::open(rt.clone(), "late", Config::new(1, vec![1, 2, 3]), Recorder::default(), SMALL).await.unwrap();
+        let entries = vec![
+            Entry { first: 1, last: 1, term: 3, kind: EntryKind::Noop, data: Bytes::new() },
+            Entry { first: 2, last: 2, term: 3, kind: EntryKind::Normal, data: batch(1, "x") },
+        ];
+        r.step(2, Message::Append { term: 3, prev_index: 0, prev_term: 0, entries, commit: 2, seq: 1 });
+        r.process().await.unwrap();
+        r.process().await.unwrap();
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((2, 0)));
+        assert_eq!(r.end_offset_for_term(3).await.unwrap(), Some((3, 2)));
+        r.compact().await.unwrap();
+        assert_eq!(r.end_offset_for_term(2).await.unwrap(), Some((2, 0)), "and below the snapshot too");
+    });
+}
+
+/// A one-record batch exactly `len` bytes long, header included.
+fn batch_of_len(len: usize) -> Bytes {
+    let mut value = len - lotse_record::HEADER_LEN - 16;
+    loop {
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        b.push(0, None, Some(&vec![b'x'; value]), &[]);
+        let bytes = b.finish_within(lotse_record::BATCH_LEN_CEILING).unwrap();
+        match bytes.len().cmp(&len) {
+            std::cmp::Ordering::Equal => return bytes,
+            std::cmp::Ordering::Less => value += len - bytes.len(),
+            std::cmp::Ordering::Greater => value -= bytes.len() - len,
+        }
+    }
+}
+
+#[test]
+fn an_entry_of_the_cluster_limit_replicates_and_snapshots() {
+    Sim::new(41).run(|rt| async move {
+        let limit = 4 << 20;
+        let retention = Retention::Stream { ms: None, bytes: Some(800), compact: None };
+        let mut rs = Vec::new();
+        for id in 1..=3u64 {
+            let options = ReplicaOptions { retention, ..ReplicaOptions::default() };
+            let cfg = Config::new(id, vec![1, 2, 3]);
+            rs.push(
+                Replica::open_with(rt.node(&format!("n{id}")), "g", cfg, Recorder::default(), SMALL, options)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Node 3 is away while the others write and trim.
+        let up = [true, true, false];
+        rounds(&mut rs, &up, 80).await;
+        let l = (0..2).find(|&i| rs[i].raft_ref().role() == lotse_raft::Role::Leader).expect("1 or 2 leads");
+        // Until told otherwise a replica keeps to 1 MiB, the limit before 0.5.
+        let at_limit = batch_of_len(limit);
+        let legacy = batch_of_len(lotse_record::LEGACY_MAX_BATCH_LEN + 1);
+        assert!(matches!(rs[l].propose(legacy), Err(ProposeError::TooLarge { .. })));
+        assert!(rs[l].propose(batch_of_len(lotse_record::LEGACY_MAX_BATCH_LEN)).is_ok());
+        rs[l].set_batch_limit(limit);
+        assert!(matches!(rs[l].propose(batch_of_len(limit + 1)), Err(ProposeError::TooLarge { .. })));
+        rs[l].propose(at_limit).unwrap();
+        rounds(&mut rs, &up, 10).await;
+        let f = 1 - l;
+        assert_eq!(rs[f].state_machine().0.len(), 2, "the follower applied both large entries");
+        assert!(rs[f].state_machine().0[1].len() > limit - 100, "with its whole value");
+        assert_eq!(rs[f].state_machine().0, rs[l].state_machine().0);
+        for i in 0..20 {
+            rs[l].propose(batch(1, &format!("value-{i:02}"))).unwrap();
+            rounds(&mut rs, &up, 3).await;
+        }
+        let start = rs[l].retain(0).await.unwrap().expect("old segments go");
+        assert!(rs[l].log().start_offset() > 2, "the large entries are below the cut");
+
+        // Node 3 comes back with nothing: a snapshot of more than 4 MiB of
+        // state, in chunks, then the rest.
+        rounds(&mut rs, &[true, true, true], 200).await;
+        let back = &rs[2];
+        assert_eq!(back.raft_ref().log().snapshot_index(), start);
+        assert_eq!(back.log().next_offset(), rs[l].log().next_offset());
+        assert_eq!(applied(back), applied(&rs[l]), "the same state, the large values included");
+    });
+}
+
+#[test]
+fn a_retry_of_a_batch_taken_is_a_duplicate_under_a_lower_limit() {
+    Sim::new(42).run(|rt| async move {
+        let mut r = open(&rt).await;
+        elect(&mut r).await;
+        r.set_batch_limit(4 << 20);
+        let mut b = BatchBuilder::new(BatchOptions { producer_id: 9, base_sequence: 0, ..Default::default() });
+        b.push(0, None, Some(&vec![b'x'; 2 << 20]), &[]);
+        let big = b.finish_within(4 << 20).unwrap();
+        let first = commit(&mut r, big.clone()).await;
+        // The cluster file now says less, and the node restarted: the retry
+        // is still the batch taken, not one refused.
+        r.set_batch_limit(lotse_record::LEGACY_MAX_BATCH_LEN);
+        let again = r.propose(big).unwrap();
+        assert!(again.duplicate, "{again:?}");
+        assert_eq!((again.first, again.last), (first.first, first.last));
+    });
+}
+
+/// The node's ADR 0116 view of `r`'s group at `now`, as the node loop takes
+/// it every round (`node::current_voters`): the other voters heard within an
+/// election timeout that caught up within `max_lag`.
+fn current_of(
+    r: &Replica<SimRuntime, Recorder>,
+    samples: &mut crate::node::CommitSamples,
+    now: lotse_rt::Instant,
+    max_lag: std::time::Duration,
+) -> BTreeSet<NodeId> {
+    let raft = r.raft_ref();
+    let progress: Vec<_> = raft
+        .membership()
+        .voters
+        .iter()
+        .filter(|v| **v != raft.id())
+        .filter_map(|v| raft.voter_progress(*v).map(|p| (*v, p)))
+        .collect();
+    crate::node::current_voters(samples, raft.commit(), progress, now, max_lag)
+}
+
+/// [`rounds`], but node `starved + 1` gets no appends that carry entries:
+/// it answers heartbeats, so its leader hears it, and falls behind.
+async fn rounds_starving(rs: &mut [Replica<SimRuntime, Recorder>], starved: usize, n: usize) {
+    for _ in 0..n {
+        let mut mail = Vec::new();
+        for (i, r) in rs.iter_mut().enumerate() {
+            r.raft().tick();
+            for s in r.process().await.unwrap().messages {
+                mail.push((i as u64 + 1, s.to, s.msg));
+            }
+        }
+        for (from, to, msg) in mail {
+            let carries = matches!(&msg, Message::Append { entries, .. } if !entries.is_empty());
+            if !(carries && to as usize - 1 == starved) {
+                rs[to as usize - 1].raft().step(from, msg);
+            }
+        }
+    }
+}
+
+#[test]
+fn in_sync_counts_voters_heard_and_caught_up() {
+    Sim::new(43).run(|rt| async move {
+        // Three voters and a learner (node 4), which never counts.
+        let mut rs = Vec::new();
+        for id in 1..=4u64 {
+            let cfg = Config::new(id, if id == 4 { Vec::new() } else { vec![1, 2, 3] });
+            let host = rt.node(&format!("n{id}"));
+            let options = ReplicaOptions::default();
+            rs.push(Replica::open_with(host, "g", cfg, Recorder::default(), SMALL, options).await.unwrap());
+        }
+        let all = [true; 4];
+        rounds(&mut rs, &all, 80).await;
+        let l = (0..3).find(|&i| rs[i].raft_ref().role() == lotse_raft::Role::Leader).expect("a voter leads");
+        rs[l].raft().propose_membership([1, 2, 3].into(), [4].into()).unwrap();
+        rounds(&mut rs, &all, 20).await;
+        assert!(rs[l].raft_ref().responsive().unwrap().contains(&4), "the learner answers");
+        // Time as the node loop sees it: a millisecond a round, a lag limit of ten.
+        let max_lag = std::time::Duration::from_millis(10);
+        let mut samples = crate::node::CommitSamples::default();
+        let mut clock = rt.now();
+        let mut current = |r: &Replica<SimRuntime, Recorder>| {
+            clock = clock + std::time::Duration::from_millis(1);
+            current_of(r, &mut samples, clock, max_lag)
+        };
+        let c = current(&rs[l]);
+        assert_eq!(rs[l].in_sync(Some(&c)), 3, "every voter, the leader included, the learner not");
+        let voters: BTreeSet<NodeId> = [1, 2, 3].into();
+        assert_eq!(rs[l].in_sync_voters(Some(&c)), Some(voters.clone()));
+        assert_eq!(rs[l].in_sync(None), 1, "the leader alone without a view of the others");
+        for (i, r) in rs.iter().enumerate().filter(|(i, _)| *i != l) {
+            assert_eq!((r.in_sync(Some(&c)), r.in_sync_voters(Some(&c))), (0, None), "node {} is no leader", i + 1);
+        }
+
+        // A follower goes away: it counts until an election timeout (ten
+        // ticks) has passed since its last answer, then no more.
+        let f = (0..3).find(|&i| i != l).unwrap();
+        let f_id = f as u64 + 1;
+        let mut up = all;
+        up[f] = false;
+        rounds(&mut rs, &up, 5).await;
+        assert_eq!(rs[l].in_sync(Some(&current(&rs[l]))), 3, "not yet an election timeout");
+        rounds(&mut rs, &up, 10).await;
+        assert_eq!(rs[l].raft_ref().role(), lotse_raft::Role::Leader, "two of three still lead");
+        let c = current(&rs[l]);
+        assert_eq!(rs[l].in_sync(Some(&c)), 2);
+        assert!(!rs[l].in_sync_voters(Some(&c)).unwrap().contains(&f_id));
+        rounds(&mut rs, &all, 5).await;
+        assert_eq!(rs[l].in_sync(Some(&current(&rs[l]))), 3, "back, it counts once it answers");
+
+        // Heard but behind: it answers heartbeats while the others commit
+        // on without it, for longer than the lag limit.
+        for i in 0..20 {
+            rs[l].propose(batch(1, &format!("v{i}"))).unwrap();
+            rounds_starving(&mut rs, f, 1).await;
+            current(&rs[l]);
+        }
+        // The last one reaches the other follower.
+        rounds_starving(&mut rs, f, 3).await;
+        assert!(rs[l].raft_ref().responsive().unwrap().contains(&f_id), "heard");
+        assert!(rs[l].raft_ref().voter_progress(f_id).unwrap().matched < rs[l].raft_ref().commit(), "behind");
+        let c = current(&rs[l]);
+        assert_eq!(rs[l].in_sync(Some(&c)), 2, "heard but behind is not in sync");
+        assert!(!rs[l].in_sync_voters(Some(&c)).unwrap().contains(&f_id));
+        // The copies of the last batch: the leader and the other follower.
+        let last = rs[l].raft_ref().last_index();
+        assert_eq!(rs[l].copies(last), Some(2));
+        assert_eq!(rs[f].copies(last), None, "only a leader counts");
+        // Caught up (once its leader sends again the append it lost), it is
+        // in sync again and holds the batch.
+        rounds(&mut rs, &all, 40).await;
+        assert_eq!(rs[l].in_sync(Some(&current(&rs[l]))), 3);
+        assert_eq!(rs[l].copies(last), Some(3));
+
+        // A joint change that removes the leader: the copies that count are
+        // the incoming voters', so it no longer counts itself.
+        let incoming: BTreeSet<NodeId> = [1, 2, 3, 4].into_iter().filter(|v| *v != l as u64 + 1).collect();
+        rs[l].raft().propose_membership(incoming.clone(), BTreeSet::new()).unwrap();
+        let c = current(&rs[l]);
+        assert!(!rs[l].raft_ref().membership().outgoing.is_empty(), "joint");
+        let in_sync = rs[l].in_sync_voters(Some(&incoming)).unwrap();
+        assert!(!in_sync.contains(&(l as u64 + 1)), "a leader only in the outgoing set: {in_sync:?}");
+        assert!(in_sync.is_subset(&incoming));
+        assert_eq!(rs[l].in_sync(Some(&c)), rs[l].in_sync_voters(Some(&c)).unwrap().len());
+
+        // The gate: fewer in sync than asked for refuses, as many passes.
+        assert!(enough_in_sync(3, 3).is_ok());
+        assert!(matches!(enough_in_sync(2, 3), Err(ProposeError::NotEnoughReplicas { in_sync: 2, min: 3 })));
+    });
+}
+
+#[test]
+fn a_retry_of_a_batch_taken_is_a_duplicate_without_enough_in_sync() {
+    Sim::new(44).run(|rt| async move {
+        let mut r = open(&rt).await;
+        elect(&mut r).await;
+        let b = idempotent(0, "a");
+        let first = commit(&mut r, b.clone()).await;
+        // One voter, and a stream that asks for two: new data is refused,
+        // the retry of what was taken is still the batch taken.
+        let need = |_: &Batch| enough_in_sync(1, 2);
+        let again = r.propose_admitted(b, need).unwrap();
+        assert!(again.duplicate, "{again:?}");
+        assert_eq!((again.first, again.last), (first.first, first.last));
+        let refused = r.propose_admitted(idempotent(1, "b"), need);
+        assert!(matches!(refused, Err(ProposeError::NotEnoughReplicas { in_sync: 1, min: 2 })), "{refused:?}");
     });
 }

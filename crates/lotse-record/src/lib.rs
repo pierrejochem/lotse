@@ -39,8 +39,19 @@ pub const HEADER_LEN: usize = 65;
 pub const LEN_PREFIX: usize = 12;
 /// Current format version.
 pub const MAGIC: u8 = 1;
-/// Largest batch accepted, header included.
-pub const MAX_BATCH_LEN: usize = 1024 * 1024;
+/// The longest batch a cluster takes unless its file says otherwise, header
+/// included: Kafka's default `max.message.bytes` (1,048,588) plus the 4
+/// bytes Lotse's header is longer than Kafka's (ADR 0150). Also what a
+/// [`BatchBuilder`] makes at most unless given a limit.
+pub const DEFAULT_MAX_BATCH_LEN: usize = 1_048_592;
+/// 1 MiB: the batch limit of releases before cluster version 0.5, which a
+/// cluster keeps until it runs at 0.5, and the smallest limit it may set.
+pub const LEGACY_MAX_BATCH_LEN: usize = 1024 * 1024;
+/// The largest batch limit a cluster may set, and what [`Batch::parse`]
+/// takes: a reader accepts anything up to it, so that a limit lowered in
+/// the cluster file never makes a batch already stored look damaged. Who
+/// takes new batches checks the limit in force ([`Batch::parse_within`]).
+pub const BATCH_LEN_CEILING: usize = 16 * 1024 * 1024;
 /// Largest record block of a compressed batch once decompressed: a batch
 /// that would decompress to more is refused, so a small batch cannot make
 /// a reader allocate without bound (ADR 0058).
@@ -70,7 +81,7 @@ pub enum Error {
         /// CRC computed over the content.
         computed: u32,
     },
-    /// A batch is larger than [`MAX_BATCH_LEN`].
+    /// A batch is longer than the limit it was checked against.
     #[error("batch of {0} bytes exceeds the limit")]
     TooLarge(usize),
     /// Header fields contradict each other or the records.
@@ -94,9 +105,38 @@ pub enum Compression {
     /// The record block is one lz4 frame (the LZ4 frame format, not the
     /// bare block format).
     Lz4,
+    /// The record block is one gzip stream, as Kafka's Java client and
+    /// librdkafka write it. Stored as it comes from a Kafka client; written
+    /// only from cluster version 0.5 ([`Compression::needs_cluster_version`]).
+    Gzip,
+    /// The record block is snappy: raw (as [`BatchBuilder`] writes it and
+    /// librdkafka does) or in the xerial framing of the Java client, which
+    /// [`Compression::decompress`] tells apart by its magic. Written only
+    /// from cluster version 0.5.
+    Snappy,
 }
 
+/// The cluster version (`major << 16 | minor`) that introduced gzip and
+/// snappy batches. `lotse-record` may not depend on `lotse-server`, so the
+/// number is kept here and a test there checks it equals `KAFKA_SINCE`.
+const KAFKA_CODECS_SINCE: u32 = 5;
+
+/// The magic of snappy's xerial framing: `0x82 "SNAPPY" 0`.
+const XERIAL_MAGIC: [u8; 8] = *b"\x82SNAPPY\0";
+/// Magic, then two big-endian i32 versions.
+const XERIAL_HEADER_LEN: usize = 16;
+
 impl Compression {
+    /// The cluster version a batch with this codec may be written under;
+    /// 0 for the codecs every version knows. Applied by the server before it
+    /// takes a batch (ADR 0127).
+    pub const fn needs_cluster_version(self) -> u32 {
+        match self {
+            Compression::None | Compression::Zstd | Compression::Lz4 => 0,
+            Compression::Gzip | Compression::Snappy => KAFKA_CODECS_SINCE,
+        }
+    }
+
     /// Compresses a record block.
     fn compress(self, block: &[u8]) -> Result<Vec<u8>, Error> {
         use std::io::Write as _;
@@ -107,6 +147,17 @@ impl Compression {
                 let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::with_capacity(block.len() / 2 + 64));
                 enc.write_all(block).map_err(|e| Error::Codec(self, e.to_string()))?;
                 enc.finish().map_err(|e| Error::Codec(self, e.to_string()))
+            }
+            Compression::Gzip => {
+                let mut enc = flate2::write::GzEncoder::new(
+                    Vec::with_capacity(block.len() / 2 + 64),
+                    flate2::Compression::default(),
+                );
+                enc.write_all(block).map_err(|e| Error::Codec(self, e.to_string()))?;
+                enc.finish().map_err(|e| Error::Codec(self, e.to_string()))
+            }
+            Compression::Snappy => {
+                snap::raw::Encoder::new().compress_vec(block).map_err(|e| Error::Codec(self, e.to_string()))
             }
         }
     }
@@ -123,6 +174,8 @@ impl Compression {
                 zstd::stream::read::Decoder::new(block).and_then(|d| d.take(limit).read_to_end(&mut out))
             }
             Compression::Lz4 => lz4_flex::frame::FrameDecoder::new(block).take(limit).read_to_end(&mut out),
+            Compression::Gzip => flate2::read::GzDecoder::new(block).take(limit).read_to_end(&mut out),
+            Compression::Snappy => return snappy_decompress(block),
         };
         read.map_err(|e| Error::Codec(self, e.to_string()))?;
         if out.len() > MAX_RECORDS_LEN {
@@ -130,6 +183,40 @@ impl Compression {
         }
         Ok(Bytes::from(out))
     }
+}
+
+/// Decodes snappy in either form, refusing a block whose decoded size, as it
+/// states it, passes [`MAX_RECORDS_LEN`] before anything is allocated for it.
+fn snappy_decompress(block: &[u8]) -> Result<Bytes, Error> {
+    let fail = |m: String| Error::Codec(Compression::Snappy, m);
+    let mut decoder = snap::raw::Decoder::new();
+    let mut chunk = |raw: &[u8], out: &mut Vec<u8>| -> Result<(), Error> {
+        let len = snap::raw::decompress_len(raw).map_err(|e| fail(e.to_string()))?;
+        if out.len() + len > MAX_RECORDS_LEN {
+            return Err(Error::DecompressedTooLarge);
+        }
+        let at = out.len();
+        out.resize(at + len, 0);
+        let n = decoder.decompress(raw, &mut out[at..]).map_err(|e| fail(e.to_string()))?;
+        out.truncate(at + n);
+        Ok(())
+    };
+    let mut out = Vec::new();
+    if !block.starts_with(&XERIAL_MAGIC) {
+        chunk(block, &mut out)?;
+        return Ok(Bytes::from(out));
+    }
+    // A raw block cannot start with the magic's 0x82 0x53 ...: its length varint would be longer than
+    // snappy allows, so the magic is unambiguous.
+    let mut rest = block.get(XERIAL_HEADER_LEN..).ok_or_else(|| fail("xerial header cut short".into()))?;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>().ok_or_else(|| fail("xerial chunk length cut short".into()))?;
+        let len = u32::from_be_bytes(*len) as usize;
+        let (raw, tail) = tail.split_at_checked(len).ok_or_else(|| fail("xerial chunk cut short".into()))?;
+        chunk(raw, &mut out)?;
+        rest = tail;
+    }
+    Ok(Bytes::from(out))
 }
 
 /// What a batch carries. Queue state lives in the same log as the data.
@@ -181,6 +268,8 @@ impl Attributes {
             Compression::None => 0,
             Compression::Zstd => 1,
             Compression::Lz4 => 2,
+            Compression::Gzip => 3,
+            Compression::Snappy => 4,
         };
         let k = match self.kind {
             BatchKind::Data => 0,
@@ -200,6 +289,8 @@ impl Attributes {
             0 => Compression::None,
             1 => Compression::Zstd,
             2 => Compression::Lz4,
+            3 => Compression::Gzip,
+            4 => Compression::Snappy,
             _ => return Err(Error::Malformed("unknown compression")),
         };
         let kind = match (bits >> 5) & 0b111 {
@@ -339,8 +430,14 @@ impl BatchBuilder {
     }
 
     /// Finishes the batch with `base_offset` and `term` set to zero; the
-    /// leader stamps them with [`stamp`] when appending.
+    /// leader stamps them with [`stamp`] when appending. At most
+    /// [`DEFAULT_MAX_BATCH_LEN`] bytes.
     pub fn finish(self) -> Result<Bytes, Error> {
+        self.finish_within(DEFAULT_MAX_BATCH_LEN)
+    }
+
+    /// [`BatchBuilder::finish`], at most `limit` bytes long.
+    pub fn finish_within(self, limit: usize) -> Result<Bytes, Error> {
         if self.count == 0 {
             return Err(Error::Malformed("empty batch"));
         }
@@ -350,7 +447,7 @@ impl BatchBuilder {
         }
         let body = if codec == Compression::None { self.body } else { codec.compress(&self.body)? };
         let total = HEADER_LEN + body.len();
-        if total > MAX_BATCH_LEN {
+        if total > limit {
             return Err(Error::TooLarge(total));
         }
         let mut buf = BytesMut::zeroed(HEADER_LEN);
@@ -490,10 +587,16 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// Splits the first batch off `buf`, checking framing, version and CRC.
+    /// Splits the first batch off `buf`, checking framing, version and CRC;
+    /// at most [`BATCH_LEN_CEILING`] bytes long.
     pub fn parse(buf: &Bytes) -> Result<(Batch, Bytes), Error> {
+        Self::parse_within(buf, BATCH_LEN_CEILING)
+    }
+
+    /// [`Batch::parse`] of a batch at most `limit` bytes long.
+    pub fn parse_within(buf: &Bytes, limit: usize) -> Result<(Batch, Bytes), Error> {
         let len = peek_len(buf).ok_or(Error::Truncated)?;
-        if len > MAX_BATCH_LEN {
+        if len > limit {
             return Err(Error::TooLarge(len));
         }
         if len < HEADER_LEN {

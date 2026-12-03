@@ -14,7 +14,7 @@ public final class RecordFormatException extends RuntimeException {
         UNSUPPORTED_MAGIC,
         /** The CRC does not match the content. */
         CHECKSUM,
-        /** A batch is larger than {@link Batch#MAX_BATCH_LEN}, or its records than {@link Batch#MAX_RECORDS_LEN}. */
+        /** A batch is larger than its limit, or its records than {@link Batch#MAX_RECORDS_LEN}. */
         TOO_LARGE,
         /** Header fields contradict each other or the records. */
         MALFORMED,

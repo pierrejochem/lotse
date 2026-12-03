@@ -132,3 +132,38 @@ fn a_tenant_s_binding_change_shows_only_that_tenant_s_bindings() {
     assert!(d.before.contains("viewer"), "{}", d.before);
     assert!(!d.before.contains("lab") && !d.before.contains("cluster-admin"), "{}", d.before);
 }
+
+#[test]
+fn stored_kafka_configs_show_before_and_after() {
+    let mut state = at(crate::version::KAFKA_SINCE);
+    let create = Change::CreateTopic {
+        name: "orders".into(),
+        tenant: "shop".into(),
+        partitions: vec![vec![1]],
+        settings: Default::default(),
+        segment_ms: 0,
+        kafka_configs: std::collections::BTreeMap::from([("compression.type".to_string(), "gzip".to_string())]),
+    };
+    let made = describe(&state, &create);
+    assert_eq!(
+        (made.tenant.as_str(), made.action.as_str(), made.resource.as_str()),
+        ("shop", "create_topic", "orders")
+    );
+    assert!(made.after.contains("\"compression.type\":\"gzip\""), "{}", made.after);
+    state.apply(5, &record_payload(&create)).unwrap();
+    let id = state.id_of("orders").unwrap();
+    let alter = Change::AlterTopic {
+        resource_id: id,
+        change: Default::default(),
+        segment_ms: Some(120_000),
+        kafka_configs: std::collections::BTreeMap::from([("compression.type".to_string(), Some("zstd".to_string()))]),
+    };
+    let changed = describe(&state, &alter);
+    assert_eq!(
+        (changed.tenant.as_str(), changed.action.as_str(), changed.resource.as_str()),
+        ("shop", "alter_topic", "orders")
+    );
+    assert!(changed.before.contains("\"compression.type\":\"gzip\""), "{}", changed.before);
+    assert!(changed.after.contains("\"compression.type\":\"zstd\""), "{}", changed.after);
+    assert!(changed.after.contains("120000"), "{}", changed.after);
+}

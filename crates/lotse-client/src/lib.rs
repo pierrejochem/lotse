@@ -651,6 +651,10 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     {
         let start = self.rt.now();
         let mut maybe_done = false;
+        // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the
+        // batch (ADR 0150), whatever the attempts after it are answered:
+        // the produce ends with that code, so its sequence stays taken.
+        let mut written: Option<String> = None;
         loop {
             let mut refused = None;
             let why = match attempt().await {
@@ -668,7 +672,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                         code: ErrorCode::UNAUTHORIZED | ErrorCode::QUEUE_FULL | ErrorCode::QUOTA_EXCEEDED,
                         ..
                     }),
-                )) if maybe_done => {
+                )) if maybe_done || written.is_some() => {
                     return Err(ClientError::Unknown(format!(
                         "an earlier attempt may have been carried out; then {e}"
                     )));
@@ -680,6 +684,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                     why
                 }
                 Err(Attempt::Refused(code, why)) => {
+                    if code == ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND {
+                        written = Some(why.clone());
+                    }
                     refused = Some(code);
                     why
                 }
@@ -687,17 +694,23 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             // A connection that could not authenticate: the same credentials
             // will not do better on the next try.
             if let Some(fatal) = self.fatal.lock().expect("fatal lock").take() {
-                return Err(if maybe_done {
+                return Err(if maybe_done || written.is_some() {
                     ClientError::Unknown(format!("an earlier attempt may have been carried out; then {fatal}"))
                 } else {
                     fatal
                 });
             }
             if self.rt.now() - start >= self.cfg.retry_for {
-                return Err(match (maybe_done, refused) {
-                    (true, _) => ClientError::Unknown(format!("still unknown after {:?}: {why}", self.cfg.retry_for)),
-                    (false, Some(code)) => ClientError::Broker { code, message: Some(why) },
-                    (false, None) => ClientError::GaveUp(self.cfg.retry_for, why),
+                return Err(match (maybe_done, written, refused) {
+                    (true, _, _) => {
+                        ClientError::Unknown(format!("still unknown after {:?}: {why}", self.cfg.retry_for))
+                    }
+                    (false, Some(first), _) => ClientError::Broker {
+                        code: ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND,
+                        message: Some(format!("{first}; then {why}")),
+                    },
+                    (false, None, Some(code)) => ClientError::Broker { code, message: Some(why) },
+                    (false, None, None) => ClientError::GaveUp(self.cfg.retry_for, why),
                 });
             }
             self.rt.sleep(self.cfg.backoff).await;
@@ -745,7 +758,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         undecided.armed = false;
         let mut session = self.session.lock().expect("session lock");
         match &res {
-            Ok(_) => {
+            // Written, if on fewer voters than asked for (ADR 0150): the
+            // sequence is taken.
+            Ok(_) | Err(ClientError::Broker { code: ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND, .. }) => {
                 if let Some(s) = session.as_mut().filter(|s| s.producer_id == producer_id) {
                     s.next.insert(key, seq.wrapping_add(records as i32));
                 }
@@ -996,17 +1011,26 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                 Err(Attempt::Retry(format!("{}", p.error)))
             }
             // Not written either: the partition takes a new producer once it
-            // has forgotten an idle one (ADR 0110), and new data once its
-            // voters have room again (ADR 0122).
+            // has forgotten an idle one (ADR 0110), new data once its voters
+            // have room again (ADR 0122), and once enough of them are in sync
+            // for its stream's min.insync.replicas (ADR 0150).
             ErrorCode::PRODUCER_LIMIT => {
                 Err(Attempt::Retry(p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
             }
-            ErrorCode::STORAGE_FULL => {
+            ErrorCode::STORAGE_FULL | ErrorCode::NOT_ENOUGH_REPLICAS => {
                 Err(Attempt::Refused(p.error, p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
             }
             ErrorCode::REQUEST_TIMED_OUT => {
                 self.forget(stream, partition);
                 Err(unknown(p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
+            }
+            // Written and committed, on fewer voters than min.insync.replicas
+            // asks for (ADR 0150). An idempotent batch sent again is the
+            // duplicate, answered once enough voters hold it; out of time, the
+            // produce fails with the code, the batch written. A batch without
+            // a producer would be written twice: the caller decides.
+            ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND if idempotent => {
+                Err(Attempt::Refused(p.error, p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
             }
             code => {
                 // Deleted: the name may come back as a new resource.
@@ -1085,6 +1109,14 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             }
             code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
         }
+    }
+
+    /// Internal, used by a node serving a Kafka client's `InitProducerId`:
+    /// a new producer id and its epoch from the transaction coordinator, as
+    /// an idempotent producer gets one, for a producer without a
+    /// transactional id.
+    pub async fn init_producer_id(&self) -> Result<(u64, u16), ClientError> {
+        self.retrying(|| self.init_producer_once(None)).await
     }
 
     /// Internal, used by the metadata leader before a conditional delete

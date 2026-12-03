@@ -5,6 +5,10 @@ export const ErrorCode = {
   FENCED_LEADER_TERM: 2,
   UNKNOWN_RESOURCE: 3,
   OFFSET_OUT_OF_RANGE: 4,
+  /**
+   * Fewer voters in sync than the stream's `min.insync.replicas` (ADR 0150), or no quorum reachable: nothing was
+   * written. Retriable.
+   */
   NOT_ENOUGH_REPLICAS: 5,
   REQUEST_TIMED_OUT: 6,
   OUT_OF_ORDER_SEQUENCE: 7,
@@ -46,6 +50,17 @@ export const ErrorCode = {
    * connection closes. Retriable once one of its connections closes.
    */
   CONNECTION_LIMIT: 36,
+  /**
+   * The batch is longer than its resource takes: its `max.message.bytes`, or the cluster's batch limit (ADR 0150).
+   * Nothing was written; the same batch will not be taken.
+   */
+  MESSAGE_TOO_LARGE: 37,
+  /**
+   * The batch was written and committed, but fewer voters hold it than its stream's `min.insync.replicas` asks for,
+   * within the produce's timeout (ADR 0150). Retriable: the same batch sent again is a duplicate, answered with its
+   * offset once enough voters hold it.
+   */
+  NOT_ENOUGH_REPLICAS_AFTER_APPEND: 38,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */
@@ -72,6 +87,7 @@ export function isRetriable(code: ErrorCodeValue): boolean {
     case ErrorCode.PRODUCER_LIMIT:
     case ErrorCode.STORAGE_FULL:
     case ErrorCode.CONNECTION_LIMIT:
+    case ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND:
       return true;
     default:
       return false;

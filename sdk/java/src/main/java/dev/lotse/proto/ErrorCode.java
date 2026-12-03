@@ -19,7 +19,10 @@ public record ErrorCode(int code) {
     public static final ErrorCode UNKNOWN_RESOURCE = new ErrorCode(3);
     /** Offset before the log start or after the leader's log end. */
     public static final ErrorCode OFFSET_OUT_OF_RANGE = new ErrorCode(4);
-    /** No quorum reachable. */
+    /**
+     * Fewer voters in sync than the stream's {@code min.insync.replicas} (ADR 0150), or no quorum reachable: nothing
+     * was written. Retriable.
+     */
     public static final ErrorCode NOT_ENOUGH_REPLICAS = new ErrorCode(5);
     /** No quorum confirmation within the timeout; the batch may or may not have been written. */
     public static final ErrorCode REQUEST_TIMED_OUT = new ErrorCode(6);
@@ -94,6 +97,17 @@ public record ErrorCode(int code) {
      * the connection closes. Retriable once one of its connections closes.
      */
     public static final ErrorCode CONNECTION_LIMIT = new ErrorCode(36);
+    /**
+     * The batch is longer than its resource takes: its {@code max.message.bytes}, or the cluster's batch limit
+     * (ADR 0150). Nothing was written; the same batch will not be taken.
+     */
+    public static final ErrorCode MESSAGE_TOO_LARGE = new ErrorCode(37);
+    /**
+     * The batch was written and committed, but fewer voters hold it than its stream's {@code min.insync.replicas} asks
+     * for, within the produce's timeout (ADR 0150). Retriable: the same batch sent again is a duplicate, answered with
+     * its offset once enough voters hold it.
+     */
+    public static final ErrorCode NOT_ENOUGH_REPLICAS_AFTER_APPEND = new ErrorCode(38);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -104,7 +118,8 @@ public record ErrorCode(int code) {
             "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
             "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT");
+            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE",
+            "NOT_ENOUGH_REPLICAS_AFTER_APPEND");
 
     /** Creates a code. */
     public ErrorCode {
@@ -129,7 +144,7 @@ public record ErrorCode(int code) {
      */
     public boolean retriable() {
         return switch (code) {
-            case 1, 2, 5, 6, 11, 18, 19, 24, 25, 33, 36 -> true;
+            case 1, 2, 5, 6, 11, 18, 19, 24, 25, 33, 36, 38 -> true;
             default -> false;
         };
     }

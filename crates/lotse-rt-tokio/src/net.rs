@@ -209,6 +209,8 @@ pub struct TokioConn {
     cert: Option<CertInfo>,
     /// Set for TLS connections whose other end showed a certificate.
     watch: Option<Arc<Watch>>,
+    /// The server name an accepting end was asked for (SNI).
+    server_name: Option<String>,
 }
 
 impl std::fmt::Debug for TokioConn {
@@ -238,6 +240,7 @@ impl TokioConn {
             peer,
             cert,
             watch,
+            server_name: None,
         }
     }
 
@@ -303,7 +306,8 @@ async fn handshake_in(
     let first = certs.and_then(|c| c.first());
     let watch = shared.watch(first);
     let cert = first.and_then(|c| cert_info(c.as_ref()));
-    Ok(TokioConn::new(tls, peer, cert, watch))
+    let server_name = tls.get_ref().1.server_name().map(str::to_owned);
+    Ok(TokioConn { server_name, ..TokioConn::new(tls, peer, cert, watch) })
 }
 
 async fn accept_loop(
@@ -451,6 +455,10 @@ impl Conn for TokioConn {
 
     fn peer_cert(&self) -> Option<CertInfo> {
         self.cert.clone()
+    }
+
+    fn server_name(&self) -> Option<String> {
+        self.server_name.clone()
     }
 }
 

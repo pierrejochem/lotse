@@ -37,7 +37,7 @@
 //! does the coordinator group.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ use lotse_rt::{Conn, Instant, Runtime};
 use crate::access::Access;
 use crate::auth::{Auth, Principal};
 use crate::replica::{Error, MarkerOutcome, ProposeError, Proposed, Replica, StateMachine};
-use crate::signal::{Signal, before, race};
+use crate::signal::{Signal, race};
 use crate::wire::GroupId;
 
 mod actions;
@@ -66,11 +66,17 @@ mod admin;
 mod audit;
 use audit::describe_audit;
 pub(crate) mod certs;
+mod conn;
+pub(crate) use conn::{Commands, Connection};
 mod coord;
 mod empty;
+mod forward;
+pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT, Forwarded};
 mod groups;
-mod hold;
+pub(crate) mod hold;
 mod ids;
+mod kafka;
+pub(crate) use kafka::ProducerIdJob;
 mod length;
 mod limits;
 mod nodes;
@@ -80,7 +86,7 @@ pub(crate) use nodes::{managed_groups, moving};
 mod queues;
 mod quotas;
 mod retire;
-mod session;
+pub(crate) mod session;
 mod sessions;
 mod stats;
 mod tokens;
@@ -94,7 +100,6 @@ pub(crate) use empty::{EmptyAnswer, EmptyJob};
 pub(crate) use publish::{PublishJob, PublishWrite};
 pub use queues::QueueConfig;
 pub(crate) use retire::ForwardJob;
-use session::Session;
 pub(crate) use stats::{NetStats, NodeView};
 pub(crate) use verify::{Key as VerifyKey, VerifyJob};
 
@@ -116,6 +121,9 @@ pub(crate) struct Outbox {
     ready: Signal,
     /// The connection is gone (its subscriptions end).
     closed: AtomicBool,
+    /// The connection is to end once what is queued is written: a Kafka
+    /// close ([`kafka::Reply::Close`]).
+    ending: Signal,
     /// The client's address, for metrics.
     peer: String,
     /// When this connection's pauses for its byte rates end (ADR 0148).
@@ -127,6 +135,13 @@ pub(crate) struct Outbox {
     /// indexes its answer carries: what the node's replicas of the
     /// metadata and coordinator groups have applied ([`Answering`]).
     answering: Mutex<Option<(u32, Vec<GroupIndex>)>>,
+    /// On a connection through a Kafka listener: its answers in the order of
+    /// their requests, and how each native answer becomes Kafka's
+    /// ([`Outbox::kafka`]).
+    kafka: Option<Mutex<kafka::KafkaOut>>,
+    /// For a request run on another's behalf, a forwarded admin write: where
+    /// its one answer goes instead of a connection (ADR 0152).
+    relay: Option<forward::Relay>,
 }
 
 impl Outbox {
@@ -160,6 +175,12 @@ impl Outbox {
     /// group, the index the node had applied when it answered (zone reads
     /// design, section 2). Empty writes no tag.
     pub(crate) fn push_applied(&self, correlation_id: u32, response: &Response, applied: &[GroupIndex]) {
+        if let Some(relay) = &self.relay {
+            return relay.answer(correlation_id, response, applied);
+        }
+        if self.kafka.is_some() {
+            return self.kafka_answer(correlation_id, response);
+        }
         let tags = lotse_proto::FrameTags { read_at_least: Vec::new(), applied: applied.to_vec() };
         self.push_frame(lotse_proto::encode_response_tagged(correlation_id, &tags, response));
     }
@@ -173,7 +194,7 @@ impl Outbox {
         Answering(self)
     }
 
-    fn push_frame(&self, frame: Bytes) {
+    pub(crate) fn push_frame(&self, frame: Bytes) {
         self.queue.lock().expect("outbox lock").push_back(frame);
         self.ready.set();
     }
@@ -202,6 +223,52 @@ pub(crate) struct ClientRequest {
     /// The request header's `read_at_least`: for each group, the highest
     /// index the client saw applied. Only zone reads look at it.
     read_at_least: Vec<lotse_proto::GroupIndex>,
+    /// The protocol the request came in.
+    dialect: Dialect,
+}
+
+/// The protocol a request came in.
+pub(crate) enum Dialect {
+    /// Lotse's own: `header` and `request` say what is asked.
+    Native,
+    /// Kafka's: the call says what is asked, and the answer is Kafka's.
+    /// Boxed: Kafka's requests are large beside a native one.
+    Kafka(Box<crate::kafka::KafkaCall>),
+    /// A native request the node made from a Kafka request, handled as a
+    /// native one. `acks_all` is false for a produce with `acks` 0 or 1,
+    /// which a stream's `min.insync.replicas` neither refuses nor holds, as
+    /// in Kafka (ADR 0150); a native produce counts as `acks=all`.
+    Translated {
+        /// The Kafka produce asked for `acks=all`.
+        acks_all: bool,
+    },
+}
+
+impl ClientRequest {
+    /// A Kafka request from a connection signed in as `principal`. The
+    /// native `header` carries only the correlation id; the main loop
+    /// reads the call alone and never the native `request`.
+    pub(crate) fn kafka(
+        outbox: Arc<Outbox>,
+        call: crate::kafka::KafkaCall,
+        principal: Principal,
+        mechanism: u8,
+    ) -> ClientRequest {
+        ClientRequest {
+            outbox,
+            header: RequestHeader {
+                api_key: ApiKey::API_VERSIONS,
+                api_version: 0,
+                correlation_id: call.header.correlation_id as u32,
+                flags: 0,
+            },
+            request: Request::ApiVersions,
+            principal,
+            mechanism,
+            read_at_least: Vec::new(),
+            dialect: Dialect::Kafka(Box::new(call)),
+        }
+    }
 }
 
 /// Reads requests from one connection and writes its responses. Requests
@@ -211,140 +278,67 @@ pub(crate) async fn serve<R: Runtime>(
     rt: R,
     conn: R::Conn,
     peer: String,
-    commands: Arc<dyn Fn(ClientRequest) + std::marker::Send + Sync>,
+    commands: Commands,
     net: Arc<NetStats>,
     stop: Signal,
     auth: Arc<Auth<R>>,
 ) {
-    let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
-    let mut session = Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms);
-    // The inventory learns of the certificate now, and again every so often
-    // while the connection lives (ADR 0091).
-    session.note_cert(now_ms);
-    let mut noted = rt.now();
-    let conn = Arc::new(conn);
-    let outbox = Arc::new(Outbox { peer, presented: session.presented(), ..Outbox::default() });
-    let closed = Signal::default();
-    let writer = rt.spawn(write_to(conn.clone(), outbox.clone(), net.clone(), stop.clone(), closed.clone()));
-    let mut held: hold::Hold<ClientRequest> = hold::Hold::default();
-    loop {
-        // A revoked session ends the connection, also while it waits
-        // (ADR 0070); the client then authenticates afresh.
-        let changed = session.revocations_changed();
-        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
-        if session.revoked(now_ms) {
-            session.record_revoked(now_ms);
-            break;
-        }
-        // A session signed in with an access token ends with the token,
-        // and the connection with it, also while it waits (ADR 0133). It
-        // wakes at least every `TOKEN_RECHECK` to compare the token's
-        // expiry with the wall clock, which may have stepped forward
-        // past it while monotonic time did not.
-        let closes_at = session.closes_at();
-        if closes_at.is_some_and(|t| rt.now() >= t) {
-            break;
-        }
-        // Held data requests whose pause ended are served first, in order
-        // (ADR 0148); a connection that holds too many is not read until
-        // its next pause ends.
-        for req in held.due(outbox.pauses(), rt.now()) {
-            commands(req);
-        }
-        let wake = held.wake(outbox.pauses());
-        let ends = async {
-            let token = closes_at.map(|t| t.saturating_duration_since(rt.now()).min(TOKEN_RECHECK));
-            let pause = wake.map(|t| t.saturating_duration_since(rt.now()));
-            match token.into_iter().chain(pause).min() {
-                Some(d) => rt.sleep(d).await,
-                None => std::future::pending().await,
-            }
-        };
-        if held.full() {
-            if race(ends, &[&stop, &changed]).await.is_none() && stop.is_set() {
-                break;
-            }
-            continue;
-        }
-        let frame = match race(before(conn.recv(), ends), &[&stop, &changed]).await {
-            Some(Some(Ok(Some(frame)))) => frame,
-            // The token expired, or it is time to compare its expiry with
-            // the wall clock: the checks above end the connection if so.
-            Some(None) => continue,
-            None if !stop.is_set() => continue,
-            _ => break,
-        };
-        // The wall clock may have stepped past the token's expiry while the
-        // connection waited, less than a `TOKEN_RECHECK` ago: such a frame
-        // is not served.
-        let now_ms = u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX);
-        if session.revoked(now_ms) {
-            session.record_revoked(now_ms);
-            break;
-        }
-        if session.closes_at().is_some_and(|t| rt.now() >= t) {
-            break;
-        }
-        NetStats::add(&net.client_in, frame.len());
-        if rt.now() - noted >= NOTE_CERT_EVERY {
-            noted = rt.now();
-            session.note_cert(u64::try_from(rt.unix_time().as_millis()).unwrap_or(u64::MAX));
-        }
+    let mut c = Connection::open(rt, conn, peer, commands, net, stop, auth, None);
+    while let Some(frame) = c.next().await {
         match lotse_proto::decode_request_tagged(frame) {
             Ok((header, _, Request::SaslHandshake(req))) => {
-                outbox.push(header.correlation_id, &Response::SaslHandshake(session.handshake(&req)));
+                let answer = c.session.handshake(&req);
+                c.outbox.push(header.correlation_id, &Response::SaslHandshake(answer));
             }
             Ok((header, _, Request::SaslAuthenticate(req))) => {
-                let Some(step) = race(session.authenticate(&rt, &req), &[&stop]).await else { break };
-                outbox.push(header.correlation_id, &Response::SaslAuthenticate(step.response));
+                let Some(step) = c.authenticate(&req).await else { break };
+                c.outbox.push(header.correlation_id, &Response::SaslAuthenticate(step.response));
                 if step.close {
                     break;
                 }
             }
             // A certificate over its principal's connection limit: refused
             // at its first request, and the connection closes (ADR 0148).
-            Ok((header, _, request)) if session.over_limit() && !matches!(request, Request::ApiVersions) => {
-                outbox.push(header.correlation_id, &Response::Error(ErrorCode::CONNECTION_LIMIT));
+            Ok((header, _, request)) if c.session.over_limit() && !matches!(request, Request::ApiVersions) => {
+                c.outbox.push(header.correlation_id, &Response::Error(ErrorCode::CONNECTION_LIMIT));
                 break;
             }
-            Ok((header, tags, request)) => match session.principal(rt.now()) {
-                Some(p) => {
+            Ok((header, tags, request)) => match c.principal() {
+                Some((principal, mechanism)) => {
                     let dir = hold::direction(&request);
                     let req = ClientRequest {
-                        outbox: outbox.clone(),
+                        outbox: c.outbox.clone(),
                         header,
                         request,
-                        principal: p.clone(),
-                        mechanism: session.mechanism(),
+                        principal,
+                        mechanism,
                         read_at_least: tags.read_at_least,
+                        dialect: Dialect::Native,
                     };
-                    if let Some(req) = held.offer(dir, req, outbox.pauses(), rt.now()) {
-                        commands(req);
-                    }
+                    c.dispatch(dir, req);
                 }
                 // Which versions a node speaks is no secret: a client asks
                 // before it knows how to authenticate.
-                None if matches!(request, Request::ApiVersions) => commands(ClientRequest {
-                    outbox: outbox.clone(),
+                None if matches!(request, Request::ApiVersions) => c.send(ClientRequest {
+                    outbox: c.outbox.clone(),
                     header,
                     request,
                     principal: Principal::Anonymous,
                     mechanism: lotse_proto::session_mechanism::NONE,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 }),
-                None => outbox.push(header.correlation_id, &Response::Error(ErrorCode::UNAUTHORIZED)),
+                None => c.outbox.push(header.correlation_id, &Response::Error(ErrorCode::UNAUTHORIZED)),
             },
             // The client may retry with a version this node speaks.
             Err(lotse_proto::DecodeError::Unsupported(h)) => {
-                outbox.push(h.correlation_id, &Response::Error(ErrorCode::UNSUPPORTED_VERSION))
+                c.outbox.push(h.correlation_id, &Response::Error(ErrorCode::UNSUPPORTED_VERSION))
             }
             // A frame that does not decode leaves nothing to answer: close.
             Err(_) => break,
         }
     }
-    closed.set();
-    outbox.closed.store(true, Ordering::Release);
-    writer.await;
+    c.close().await;
 }
 
 async fn write_to<C: Conn>(conn: Arc<C>, outbox: Arc<Outbox>, net: Arc<NetStats>, stop: Signal, closed: Signal) {
@@ -354,14 +348,20 @@ async fn write_to<C: Conn>(conn: Arc<C>, outbox: Arc<Outbox>, net: Arc<NetStats>
             Some(frame) => {
                 NetStats::add(&net.client_out, frame.len());
                 if race(conn.send(frame), &[&stop]).await.is_none_or(|r| r.is_err()) {
+                    // An answer that cannot be written leaves the client
+                    // waiting for it: the connection ends, so the client
+                    // connects again at once instead of at its timeout.
+                    outbox.ending.set();
                     return;
                 }
             }
             // Once the reader is done, what is queued still goes out (the
             // answer to a failed login, say), then the writer ends.
-            None if closed.is_set() || stop.is_set() => return,
+            // A Kafka close ends the connection once what came before it
+            // is written.
+            None if closed.is_set() || stop.is_set() || outbox.ending.is_set() => return,
             None => {
-                race(outbox.ready.wait(), &[&stop, &closed]).await;
+                race(outbox.ready.wait(), &[&stop, &closed, &outbox.ending]).await;
                 outbox.ready.take();
             }
         }
@@ -378,6 +378,10 @@ struct Waiting {
     /// The batch's size and records, counted once it is acknowledged.
     bytes: u64,
     records: u64,
+    /// How many voters must hold the batch before it is answered: its
+    /// stream's `min.insync.replicas` (ADR 0150). Up to a majority, commit
+    /// alone gives that many.
+    copies: usize,
 }
 
 struct PendingProduce {
@@ -632,6 +636,7 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::AlterUser(r) => (r.user.clone(), String::new()),
         Request::DeleteResource(r) => by_id(r.resource_id),
         Request::AlterConfigs(r) => by_id(r.resource_id),
+        Request::CreatePartitions(r) => by_id(r.resource_id),
         Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         _ => (String::new(), String::new()),
@@ -724,6 +729,8 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::CheckEmpty(_)
         | Request::PurgeQueue(_)
         | Request::Requeue(_) => [None, None],
+        // The answer it carries names what was applied where it ran.
+        Request::Forward(_) => [None, None],
     };
     let mut out: Vec<GroupId> = groups.into_iter().flatten().collect();
     out.dedup();
@@ -836,6 +843,18 @@ pub(crate) struct Clients {
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    /// Each group's leader as the leaders report it (ADR 0151), for the
+    /// groups Kafka's `Metadata` names and this node does not host; fed by
+    /// the node.
+    pub(crate) leaders: crate::leaders::Leaders,
+    /// Admin writes forwarded to the metadata leader and not yet answered
+    /// (ADR 0152).
+    forwards: forward::Forwards,
+    /// Kafka clients' requests for producer ids, which the node gets from
+    /// the coordinator.
+    producer_ids: kafka::ProducerIds,
+    /// Kafka's fetch sessions on this node (KIP-227).
+    fetch_sessions: kafka::SharedSessions,
 }
 
 impl Clients {
@@ -876,7 +895,10 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
-        let served = self.handle_one(req, view, groups).await;
+        let served = match req.dialect {
+            Dialect::Kafka(_) => self.kafka(req, view, groups).await,
+            Dialect::Native | Dialect::Translated { .. } => self.handle_one(req, view, groups).await,
+        };
         // What the node proposes later, outside a request, is its own
         // (ADR 0149): a deferred change carries who asked with it.
         self.acting = crate::audit::node_actor(view.node.id);
@@ -889,7 +911,10 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
-        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least } = req;
+        // A Kafka request arrives here translated ([`Clients::kafka`]).
+        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
+        // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150).
+        let acks_all = !matches!(dialect, Dialect::Translated { acks_all: false });
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
         // other request ignores the tag.
@@ -915,17 +940,7 @@ impl Clients {
         };
         if !behind && let Err(why) = view.access.check(&principal, &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
-            // Recorded in the audit log (ADR 0149).
-            let mut e = crate::audit::node_event(
-                crate::audit::Kind::Denied,
-                crate::audit::actor(&principal, mechanism, view.access),
-                view.unix_ms,
-                &outbox.peer,
-            );
-            e.action = request_name(&request);
-            (e.resource, e.tenant) = request_resource(&request, view.access);
-            e.outcome = Some(ErrorCode::UNAUTHORIZED);
-            self.audit_sink.record(e);
+            self.record_denied(&principal, mechanism, view, &outbox.peer, &request);
             return Ok(());
         }
         self.acting = crate::audit::actor(&principal, mechanism, view.access);
@@ -947,7 +962,7 @@ impl Clients {
                 }),
             ),
             Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
-            Request::Produce(p) => self.produce(outbox, id, p, &principal, view, groups),
+            Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all), view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
@@ -1022,6 +1037,7 @@ impl Clients {
             Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
+            Request::Forward(req) => self.serve_forward(outbox, id, req, (&principal, mechanism), view, groups).await?,
             // Answered by the connection's own task, never forwarded.
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
@@ -1040,16 +1056,39 @@ impl Clients {
         Ok(())
     }
 
+    /// Records in the audit log (ADR 0149) that the roles of `principal`
+    /// did not allow `request`, from the client at `peer`.
+    fn record_denied(
+        &mut self,
+        principal: &Principal,
+        mechanism: u8,
+        view: &ClusterView<'_>,
+        peer: &str,
+        request: &Request,
+    ) {
+        let mut e = crate::audit::node_event(
+            crate::audit::Kind::Denied,
+            crate::audit::actor(principal, mechanism, view.access),
+            view.unix_ms,
+            peer,
+        );
+        e.action = request_name(request);
+        (e.resource, e.tenant) = request_resource(request, view.access);
+        e.outcome = Some(ErrorCode::UNAUTHORIZED);
+        self.audit_sink.record(e);
+    }
+
     fn produce<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: ProduceRequest,
-        principal: &Principal,
+        (principal, acks_all): (&Principal, bool),
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let mut response = ProduceResponse { throttle_ms: 0, resources: Vec::new() };
+        let cluster_version = cluster_version(view, groups);
         // The batches this leader takes, per tenant, for the byte rates
         // (ADR 0148).
         let mut charges: Vec<(String, u64)> = Vec::new();
@@ -1057,6 +1096,9 @@ impl Clients {
         let mut held = Vec::new();
         for (ri, res) in req.resources.into_iter().enumerate() {
             let mut partitions = Vec::new();
+            let max_len = batch_limit(view, groups, res.resource_id);
+            // Only `acks=all` asks for min.insync.replicas (ADR 0150).
+            let min_insync = if acks_all { min_insync(view, groups, res.resource_id) } else { 1 };
             for (pi, p) in res.partitions.into_iter().enumerate() {
                 let mut out = ProducePartitionResponse {
                     partition: p.partition,
@@ -1103,7 +1145,8 @@ impl Clients {
                                 let qc = view.queues.iter().find(|q| q.group == g);
                                 let gate = qc.and_then(|qc| self.gate(qc, replica));
                                 let at = (ri, pi);
-                                let admission = Admission::of(view, g, replica, gate.as_ref());
+                                let limits = (cluster_version, max_len, min_insync);
+                                let admission = Admission::of(view, g, replica, gate.as_ref(), limits);
                                 let (w, end) = propose_one(replica, g, batch, bytes, &mut out, at, admission);
                                 waiting.extend(w);
                                 self.took_batch(g, end, &p.batch);
@@ -1309,6 +1352,39 @@ fn outcome(raft: &RaftGroup, last: u64, term: u64) -> Option<ErrorCode> {
     })
 }
 
+/// The cluster version in force as this node applied the metadata group
+/// (ADR 0127); `None` before every node reported, or on a node without it.
+pub(crate) fn cluster_version<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+) -> Option<u32> {
+    view.admin.metadata.and_then(|g| groups.get(&g)).and_then(|r| r.metadata().cluster_version)
+}
+
+/// The longest batch, header included, a leader takes for `resource_id`
+/// now, as this node's metadata state has it (ADR 0150):
+/// [`crate::kafka_configs::batch_limit`].
+pub(crate) fn batch_limit<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+    resource_id: u64,
+) -> usize {
+    let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    crate::kafka_configs::batch_limit(state, view.admin.max_batch_bytes, resource_id)
+}
+
+/// The voters a leader needs in sync for new data to `resource_id`, as
+/// this node's metadata state has it (ADR 0150):
+/// [`crate::kafka_configs::min_insync`].
+pub(crate) fn min_insync<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+    resource_id: u64,
+) -> usize {
+    let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    crate::kafka_configs::min_insync(state, resource_id)
+}
+
 /// Whether a produced batch is marked transactional (an unparsable batch is
 /// refused later anyway).
 fn transactional(batch: &Bytes) -> bool {
@@ -1345,7 +1421,25 @@ fn settle<R: Runtime, S: StateMachine>(
             // Committed here, so final: the entry at `last` is ours exactly
             // if it carries the term we proposed in.
             match raft.log().term_at(w.last) {
-                Some(t) if t == w.term => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
+                // Committed, so on a majority of the voters; a
+                // `min.insync.replicas` above that waits until as many hold it
+                // (ADR 0150), else NOT_ENOUGH_REPLICAS_AFTER_APPEND at the
+                // deadline, or at once from a node no longer leading, which
+                // cannot count. Written either way.
+                Some(t) if t == w.term => {
+                    match copies_wait(w.copies, majority(raft), || replica.copies(w.last), timed_out) {
+                        CopiesWait::Answer => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
+                        CopiesWait::Wait => return true,
+                        CopiesWait::TooFew => {
+                            out.error = ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND;
+                            out.error_msg = Some(format!(
+                                "written and committed, but fewer than the {} voters min.insync.replicas asks for hold \
+                             it; sending it again is answered once they do",
+                                w.copies
+                            ));
+                        }
+                    }
+                }
                 Some(_) => {
                     out.error = ErrorCode::NOT_LEADER;
                     out.error_msg = Some("leadership changed before the batch was committed".into());
@@ -1379,6 +1473,42 @@ fn settle<R: Runtime, S: StateMachine>(
     Some(p)
 }
 
+/// What a committed produce under `min.insync.replicas` still waits for
+/// (ADR 0150).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiesWait {
+    /// Enough voters hold it: answer with its offset.
+    Answer,
+    /// Fewer hold it, and there is time left: keep waiting.
+    Wait,
+    /// Fewer hold it and time is up, or they can no longer be counted:
+    /// NOT_ENOUGH_REPLICAS_AFTER_APPEND, the batch written.
+    TooFew,
+}
+
+/// Whether a batch committed in the term it was proposed in may be answered,
+/// when `needed` voters must hold it, a majority of the voters is
+/// `majority`, `held` counts those that hold it (`None` on a node no longer
+/// leading) and the produce has `timed_out`.
+fn copies_wait(needed: usize, majority: usize, held: impl FnOnce() -> Option<usize>, timed_out: bool) -> CopiesWait {
+    // Commit puts a batch on a majority of the voters: up to that many, it
+    // proves the copies, whoever answers, even a node deposed since.
+    if needed <= majority {
+        return CopiesWait::Answer;
+    }
+    match held() {
+        Some(n) if n >= needed => CopiesWait::Answer,
+        Some(_) if !timed_out => CopiesWait::Wait,
+        _ => CopiesWait::TooFew,
+    }
+}
+
+/// A majority of the voters of `raft`'s incoming configuration: how many
+/// hold any committed entry.
+fn majority(raft: &lotse_raft::RaftGroup) -> usize {
+    raft.membership().voters.len() / 2 + 1
+}
+
 /// What a batch new to a partition must pass before it is written.
 struct Admission<'a> {
     /// Why the group takes no new data now: a voter low on disk (ADR 0122).
@@ -1388,22 +1518,58 @@ struct Admission<'a> {
     quota: Option<String>,
     /// A queue's length limit (ADR 0118).
     gate: Option<&'a length::Gate>,
+    /// The cluster version in force, as this node applied it: a codec newer
+    /// than it is not written (ADR 0127).
+    cluster_version: Option<u32>,
+    /// The longest batch the resource takes, header included (ADR 0150):
+    /// [`batch_limit`].
+    max_len: usize,
+    /// The voters in sync now ([`Replica::in_sync`]) and how many the
+    /// resource asks for ([`min_insync`], ADR 0150); `None` at the default
+    /// of 1, which the leader alone meets, so nothing is counted.
+    in_sync: Option<(usize, usize)>,
+    /// How many voters must hold a batch before it is answered: the
+    /// resource's `min.insync.replicas`.
+    copies: usize,
 }
 
 impl<'a> Admission<'a> {
     /// What a new batch to `replica`, group `g`, must pass, with `gate` for
-    /// a queue's length limit.
+    /// a queue's length limit, in a cluster at `cluster_version`, at most
+    /// `max_len` bytes long ([`batch_limit`]), while `min_insync` voters are
+    /// in sync ([`min_insync`]).
     fn of<R: Runtime, S: StateMachine>(
         view: &ClusterView<'_>,
         g: GroupId,
         replica: &Replica<R, S>,
         gate: Option<&'a length::Gate>,
+        (cluster_version, max_len, min_insync): (Option<u32>, usize, usize),
     ) -> Self {
         let quota = view.quota_full(g);
-        Admission { full: view.storage_full(replica.raft_ref().membership()), quota, gate }
+        let full = view.storage_full(replica.raft_ref().membership());
+        let in_sync = (min_insync > 1).then(|| (replica.in_sync(view.current_voters.get(&g)), min_insync));
+        Admission { full, quota, gate, cluster_version, max_len, in_sync, copies: min_insync }
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
+        // A stream's `max.message.bytes` and the cluster's limit (ADR 0150);
+        // the replica refuses past the cluster's limit on its own too.
+        if b.len() > self.max_len {
+            return Err(ProposeError::TooLarge { len: b.len(), limit: self.max_len });
+        }
+        // gzip and snappy from cluster version 0.5 (ADR 0150): a node of the
+        // release before could not read them.
+        let need = b.attributes().compression.needs_cluster_version();
+        if need > 0 && !self.cluster_version.is_some_and(|v| v >= need) {
+            return Err(ProposeError::Invalid(lotse_record::Error::Malformed(
+                "gzip and snappy batches are taken from cluster version 0.5 on",
+            )));
+        }
+        // `min.insync.replicas` (ADR 0150): asked only here, of a batch new
+        // to the leader, so a retry of one it took is never refused.
+        if let Some((in_sync, min)) = self.in_sync {
+            crate::replica::enough_in_sync(in_sync, min)?;
+        }
         if let Some(why) = &self.full {
             return Err(ProposeError::StorageFull(why.clone()));
         }
@@ -1430,14 +1596,19 @@ fn propose_one<R: Runtime, S: StateMachine>(
 ) -> (Option<Waiting>, Option<u64>) {
     let parsed = Batch::parse(&batch).ok().map(|(b, _)| b);
     let records = parsed.as_ref().map_or(0, |b| b.record_count() as u64);
+    let copies = admission.copies;
     match replica.propose_admitted(batch, |b| admission.check(b)) {
         Ok(Proposed { first, last, term, duplicate }) => {
             out.base_offset = first - 1;
             // A duplicate of an applied batch is written; anything else (new,
             // or the original still in flight) is answered once its entry's
-            // commit decides.
+            // commit decides. Under `min.insync.replicas` above 1 a written
+            // duplicate also waits until that many voters hold it (ADR 0150),
+            // so a retry after NOT_ENOUGH_REPLICAS_AFTER_APPEND promises what
+            // the first answer would have.
+            let term = term.or_else(|| (copies > 1).then(|| replica.raft_ref().log().term_at(last)).flatten());
             let waiting =
-                term.map(|term| Waiting { resource: ri, partition: pi, group: g, last, term, bytes, records });
+                term.map(|term| Waiting { resource: ri, partition: pi, group: g, last, term, bytes, records, copies });
             // Index = offset + 1: the last entry's index is where the batch
             // ends.
             return (waiting, (!duplicate).then_some(last));
@@ -1473,6 +1644,17 @@ fn propose_one<R: Runtime, S: StateMachine>(
         Err(ProposeError::QuotaExceeded(why)) => {
             out.error = ErrorCode::QUOTA_EXCEEDED;
             out.error_msg = Some(why);
+        }
+        Err(e @ ProposeError::NotEnoughReplicas { .. }) => {
+            out.error = ErrorCode::NOT_ENOUGH_REPLICAS;
+            out.error_msg = Some(e.to_string());
+        }
+        Err(ProposeError::TooLarge { len, limit }) => {
+            out.error = ErrorCode::MESSAGE_TOO_LARGE;
+            out.error_msg = Some(format!(
+                "the batch is {len} bytes, longer than the {limit} taken here (a stream's max.message.bytes plus \
+                 4, within the cluster's batch limit); nothing was written"
+            ));
         }
         Err(e) => {
             out.error = ErrorCode::CORRUPT_BATCH;
@@ -1521,7 +1703,14 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
     let req = &p.request;
     // Bytes per group, counted only if this try answers.
     let mut served: Vec<(GroupId, usize)> = Vec::new();
-    let mut budget = req.max_bytes as usize;
+    // The answer goes out in one frame: what it carries stays within a
+    // frame less the headroom (ADR 0150), less what each partition adds
+    // around its records, as Kafka's broker keeps an answer within
+    // `fetch.max.bytes`. Asked for more, a reader gets what fits and the
+    // rest from its next fetch, instead of an answer no frame can carry.
+    let partitions: usize = req.resources.iter().map(|r| r.partitions.len()).sum();
+    let fits = FETCH_RECORDS_MAX.saturating_sub(partitions.saturating_mul(FETCH_PARTITION_OVERHEAD));
+    let mut budget = (req.max_bytes as usize).min(fits);
     let mut total = 0usize;
     let mut any_error = false;
     let mut response = FetchResponse { throttle_ms: 0, resources: Vec::new() };
@@ -1576,7 +1765,17 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                         if fp.fetch_offset < limit && budget > 0 {
                             let max = (fp.max_bytes as usize).min(budget);
                             let read = replica.log().read(fp.fetch_offset, max).await?;
-                            out.records = committed_prefix(read, limit)?;
+                            let mut records = committed_prefix(read, limit)?;
+                            // A log read returns its first batch whole, over
+                            // the size asked for, so a reader always moves on;
+                            // that is right for the first data of an answer
+                            // (a batch is at most the cluster's limit, which
+                            // fits a frame), but after it, only whole batches
+                            // within what is left go.
+                            if total > 0 {
+                                records = whole_batches_within(records, budget)?;
+                            }
+                            out.records = records;
                             served.extend(group.map(|g| (g, out.records.len())));
                             let end = fp.fetch_offset.max(next_offset_of(&out.records));
                             out.aborted_txns = replica
@@ -1600,7 +1799,9 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                 }
             }
             any_error |= out.error != ErrorCode::NONE;
-            budget = budget.saturating_sub(out.records.len());
+            budget = budget
+                .saturating_sub(out.records.len())
+                .saturating_sub(out.aborted_txns.len().saturating_mul(FETCH_ABORTED_OVERHEAD));
             total += out.records.len();
             partitions.push(out);
         }
@@ -1643,6 +1844,34 @@ fn next_offset_of(records: &Bytes) -> u64 {
         }
     }
     next
+}
+
+/// The most record bytes one fetch answer carries: a frame less the
+/// headroom kept for everything around them (ADR 0150).
+const FETCH_RECORDS_MAX: usize = lotse_rt::MAX_FRAME - crate::version::FRAME_HEADROOM;
+
+/// What a partition adds to a fetch answer besides its records, at most:
+/// its index, error, offsets, preferred replica, the records' length and
+/// tagged fields, in the native answer and in Kafka's, with room to spare.
+const FETCH_PARTITION_OVERHEAD: usize = 128;
+
+/// What an aborted transaction adds to a fetch answer, at most: its
+/// producer id and first offset, and a tagged field section.
+const FETCH_ABORTED_OVERHEAD: usize = 24;
+
+/// The whole batches at the start of `records` that fit in `max` bytes.
+fn whole_batches_within(records: Bytes, max: usize) -> Result<Bytes, Error> {
+    let mut rest = records.clone();
+    let mut len = 0;
+    while !rest.is_empty() {
+        let (batch, next) = Batch::parse(&rest)?;
+        if len + batch.len() > max {
+            break;
+        }
+        len += batch.len();
+        rest = next;
+    }
+    Ok(records.slice(..len))
 }
 
 /// The whole batches of `read` that end below `hw`: nothing uncommitted

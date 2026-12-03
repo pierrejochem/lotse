@@ -218,6 +218,21 @@ class BatchChecksTest {
     }
 
     @Test
+    void aBuilderKeepsToTheClustersDefaultLimitAndAReaderToTheLargest() {
+        // Kafka's default max.message.bytes plus the 4 bytes Lotse's header is longer (ADR 0150).
+        assertEquals(1_048_588 + 4, Batch.DEFAULT_MAX_BATCH_LEN);
+        assertEquals(16 * 1024 * 1024, Batch.MAX_BATCH_LEN);
+        BatchBuilder b = new BatchBuilder();
+        b.push(1, null, new byte[Batch.DEFAULT_MAX_BATCH_LEN - Batch.HEADER_LEN]);
+        assertEquals(Kind.TOO_LARGE, assertThrows(RecordFormatException.class, b::finish).kind());
+        BatchBuilder within = new BatchBuilder();
+        within.push(1, null, new byte[Batch.DEFAULT_MAX_BATCH_LEN - Batch.HEADER_LEN - 16]);
+        ByteString batch = within.finish();
+        assertTrue(batch.size() > 1024 * 1024, "over 1 MiB: " + batch.size());
+        assertEquals(batch.size(), Batch.parse(batch).batch().length());
+    }
+
+    @Test
     void editsRefuseBuffersThatAreNotWholeBatches() {
         byte[] b = sample();
         byte[] cut = Arrays.copyOf(b, b.length - 1);

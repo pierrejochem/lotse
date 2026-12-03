@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+flate2.workspace = true
 crc32c.workspace = true
 lz4_flex.workspace = true
+snap.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 

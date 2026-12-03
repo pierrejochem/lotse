@@ -11,8 +11,16 @@ export const HEADER_LEN = 65;
 /** Bytes before the part `batch_len` counts: base_offset (8) and batch_len (4). */
 export const LEN_PREFIX = 12;
 export const MAGIC = 1;
-/** A batch is at most this long, compressed. */
-export const MAX_BATCH_LEN = 1024 * 1024;
+/**
+ * A batch read is at most this long, compressed: the largest batch limit a cluster may set (ADR 0150), so that a
+ * consumer reads whatever a stream's `max.message.bytes` let in.
+ */
+export const MAX_BATCH_LEN = 16 * 1024 * 1024;
+/**
+ * A batch built is at most this long: the cluster's default limit, Kafka's default `max.message.bytes` (1,048,588)
+ * plus the 4 bytes Lotse's header is longer (ADR 0150).
+ */
+export const DEFAULT_MAX_BATCH_LEN = 1_048_592;
 /** A record block is at most this long once decompressed. */
 export const MAX_RECORDS_LEN = 16 * 1024 * 1024;
 /** The checksum covers the batch from this byte on. */

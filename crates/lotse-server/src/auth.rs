@@ -257,6 +257,10 @@ pub(crate) struct Auth<R> {
     tokens: Mutex<BTreeMap<u64, StoredToken>>,
     /// Token sign-ins on this node, for `/metrics`.
     pub(crate) token_sign_ins: TokenSignIns,
+    /// The tenants that exist, configured and as the metadata group last
+    /// applied them, and those a Kafka listener named while they did not,
+    /// each logged once until it exists (ADR 0150).
+    tenants: Mutex<(BTreeSet<String>, BTreeSet<String>)>,
     oidc: Option<Oidc<R>>,
 }
 
@@ -360,6 +364,7 @@ impl OpenSessions {
 impl<R: Clock + Http + Clone> Auth<R> {
     pub(crate) fn new(rt: R, cfg: AuthConfig) -> Arc<Auth<R>> {
         let oidc = cfg.oidc.clone().map(|c| Oidc { rt, cfg: c, keys: Mutex::new(Keys::default()) });
+        let tenants = Self::configured_tenants(&cfg);
         Arc::new(Auth {
             cfg,
             users: Mutex::new(BTreeMap::new()),
@@ -373,8 +378,37 @@ impl<R: Clock + Http + Clone> Auth<R> {
             tokens: Mutex::new(BTreeMap::new()),
             token_sign_ins: TokenSignIns::new(),
             audit: crate::audit::Sink::default(),
+            tenants: Mutex::new((tenants, BTreeSet::new())),
             oidc,
         })
+    }
+
+    /// The tenants that exist before the metadata group says more: the
+    /// default one and those the configuration names.
+    fn configured_tenants(cfg: &AuthConfig) -> BTreeSet<String> {
+        std::iter::once(crate::access::DEFAULT_TENANT.to_string())
+            .chain(cfg.tenants.iter().cloned())
+            .chain(cfg.resource_tenants.values().cloned())
+            .collect()
+    }
+
+    /// Publishes the tenants that exist.
+    pub(crate) fn set_tenants(&self, tenants: impl IntoIterator<Item = String>) {
+        let mut t = self.tenants.lock().expect("tenants lock");
+        t.0 = tenants.into_iter().collect();
+        let (exist, missing) = &mut *t;
+        missing.retain(|m| !exist.contains(m));
+    }
+
+    /// Whether `tenant` exists.
+    pub(crate) fn tenant_exists(&self, tenant: &str) -> bool {
+        self.tenants.lock().expect("tenants lock").0.contains(tenant)
+    }
+
+    /// Notes that a listener named `tenant`, which does not exist; true the
+    /// first time since it last existed, for a log line.
+    pub(crate) fn note_missing_tenant(&self, tenant: &str) -> bool {
+        self.tenants.lock().expect("tenants lock").1.insert(tenant.to_owned())
     }
 
     /// Publishes the connection limits the metadata group applied.

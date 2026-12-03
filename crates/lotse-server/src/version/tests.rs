@@ -43,9 +43,9 @@ fn the_token_format_waits_for_cluster_version_0_1() {
 }
 
 #[test]
-fn release_0_4_runs_beside_0_3() {
-    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 3));
-    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 4));
+fn release_0_5_runs_beside_0_4() {
+    assert_eq!(OLDEST_CLUSTER_VERSION, cluster_version::of(0, 4));
+    assert_eq!(CLUSTER_VERSION, cluster_version::of(0, 5));
 }
 
 #[test]
@@ -75,4 +75,31 @@ fn audit_formats_wait_for_0_4() {
     assert!(!state.writes(AUDIT_SINCE), "the previous release's version");
     state.cluster_version = Some(cluster_version::of(0, 4));
     assert!(state.writes(AUDIT_SINCE));
+}
+
+#[test]
+fn kafka_formats_need_cluster_version_0_5() {
+    assert_eq!(KAFKA_SINCE, cluster_version::of(0, 5));
+    const { assert!(CLUSTER_VERSION >= KAFKA_SINCE) };
+}
+
+#[test]
+fn the_record_format_names_the_same_cluster_version_for_its_new_codecs() {
+    // `lotse-record` may not depend on this crate, so it holds the number itself.
+    use lotse_record::Compression;
+    for codec in [Compression::Gzip, Compression::Snappy] {
+        assert_eq!(codec.needs_cluster_version(), KAFKA_SINCE, "{codec:?}");
+    }
+}
+
+#[test]
+fn the_batch_limit_is_the_file_s_from_0_5_and_1_mib_before() {
+    let four = 4 << 20;
+    assert_eq!(batch_limit(four, Some(cluster_version::of(0, 5))), four);
+    assert_eq!(batch_limit(four, Some(cluster_version::of(0, 4))), 1 << 20);
+    assert_eq!(batch_limit(four, None), 1 << 20, "a node that knows no cluster version yet keeps to 1 MiB");
+    assert_eq!(batch_limit(lotse_record::DEFAULT_MAX_BATCH_LEN, Some(KAFKA_SINCE)), 1_048_592);
+    assert_eq!(batch_limit(64 << 20, Some(KAFKA_SINCE)), 16_711_680, "never past a frame less its headroom");
+    assert_eq!(*MAX_BATCH_BYTES_RANGE.end(), 16_711_680);
+    assert!(*MAX_BATCH_BYTES_RANGE.end() < lotse_record::BATCH_LEN_CEILING, "readers take more than any limit");
 }

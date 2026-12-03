@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -423,6 +429,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crypto-bigint"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -669,6 +684,16 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+]
 
 [[package]]
 name = "fnv"
@@ -1094,7 +1119,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lotse-auth"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "hmac 0.13.0",
@@ -1114,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "lotse-auth",
@@ -1130,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-console"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1168,8 +1193,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lotse-kafka"
+version = "0.5.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "lotse-auth",
+ "lotse-record",
+ "lotse-rt",
+ "thiserror",
+]
+
+[[package]]
+name = "lotse-kafka-gen"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "lotse-log"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1181,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1200,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-node"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1232,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1244,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-queue"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "lotse-record",
@@ -1253,40 +1297,42 @@ dependencies = [
 
 [[package]]
 name = "lotse-raft"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "lotse-record"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "flate2",
  "lz4_flex",
  "proptest",
+ "snap",
  "thiserror",
  "zstd",
 ]
 
 [[package]]
 name = "lotse-route"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "lotse-rt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "lotse-rt-tokio"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1312,12 +1358,14 @@ dependencies = [
 
 [[package]]
 name = "lotse-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "crc32c",
  "lotse-auth",
  "lotse-client",
+ "lotse-kafka",
  "lotse-log",
  "lotse-proto",
  "lotse-queue",
@@ -1329,10 +1377,12 @@ dependencies = [
  "lotse-sim",
  "rcgen",
  "regex",
+ "rustls",
  "serde_json",
  "sha2 0.11.2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "x509-parser",
@@ -1340,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "lotse-sim"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "lotse-log",
@@ -1400,6 +1450,16 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
 
 [[package]]
 name = "mio"
@@ -2305,6 +2365,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2315,6 +2381,12 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"

@@ -4,7 +4,8 @@
 //!
 //! Node 1 of a three-node cluster runs alone, so its term stays where it is
 //! (pre-vote) unless a frame it accepts says otherwise. Outsiders with
-//! various certificates send it a heartbeat of a high term from node 2.
+//! various certificates send it a heartbeat of a high term from node 2, or
+//! a report of the groups a node leads (ADR 0151).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -64,6 +65,8 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        kafka: None,
         audit: lotse_server::AuditConfig::default(),
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
@@ -126,6 +129,35 @@ fn a_member_speaks_only_for_itself() {
 fn a_principal_cannot_open_a_node_link() {
     check_seeds(10, |seed| {
         assert!(term_after_heartbeat(seed, PeerIdentity::Principal("node-2".into()), 2) < 50);
+    });
+}
+
+/// How many leader reports (ADR 0151) node 1 took after `identity` sent it,
+/// on a node link, reports that say they come from node `from`.
+fn reports_heard(seed: u64, identity: PeerIdentity, from: NodeId) -> u64 {
+    Sim::new(seed).run(move |rt| async move {
+        let node = start_node_1(&rt).await;
+        let outsider = rt.node("x").with_identity(Some(identity));
+        rt.sleep(Duration::from_millis(200)).await;
+        for _ in 0..20 {
+            if let Ok(conn) = outsider.connect("n1:7000", Link::Node).await {
+                let _ = conn.send(wire::encode_leaders(from, &[(GROUP, 7)])).await;
+                rt.sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let heard = node.handle().leader_reports_heard();
+        node.handle().stop();
+        node.join().await.unwrap();
+        heard
+    })
+}
+
+#[test]
+fn a_member_reports_the_groups_it_leads_only_for_itself() {
+    check_seeds(10, |seed| {
+        assert!(reports_heard(seed, PeerIdentity::Node(2), 2) > 0, "node 2 may report for node 2");
+        assert_eq!(reports_heard(seed, PeerIdentity::Node(3), 2), 0, "node 3 may not report for node 2");
+        assert_eq!(reports_heard(seed, PeerIdentity::Node(9), 9), 0, "node 9 is not a member");
     });
 }
 

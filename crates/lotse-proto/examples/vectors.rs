@@ -402,7 +402,7 @@ fn main() {
             assert_eq!(decode_request(frame.clone()).expect("decodes").1, *req);
             format!("req-{i:03}-{} {}", variant(&format!("{req:?}")), hex(&frame))
         })
-        // Node-internal keys (43 to 46, 61 to 63 and 1000) are not part of the client protocol.
+        // Node-internal keys (43 to 46, 61 to 63, 76 and 1000) are not part of the client protocol.
         .zip(samples::requests())
         .filter(|(_, req)| {
             !matches!(
@@ -415,6 +415,7 @@ fn main() {
                     | ApiKey::REPORT_DISK
                     | ApiKey::TURN
                     | ApiKey::REPORT_VERSION
+                    | ApiKey::FORWARD
             )
         })
         .map(|(line, _)| line)
@@ -440,6 +441,7 @@ fn main() {
                     | ApiKey::REPORT_DISK
                     | ApiKey::TURN
                     | ApiKey::REPORT_VERSION
+                    | ApiKey::FORWARD
             )
         })
         .map(|(i, (key, resp))| {
@@ -484,6 +486,8 @@ fn main() {
                 Compression::None => 0,
                 Compression::Zstd => 1,
                 Compression::Lz4 => 2,
+                Compression::Gzip => 3,
+                Compression::Snappy => 4,
             },
             a.transactional,
             a.control,
@@ -653,7 +657,7 @@ fn main() {
     }
     out.write("crc32c.txt", "CRC32C (Castagnoli).\nlabel input_hex crc", &crc);
 
-    let codes: Vec<String> = (0..=35u16)
+    let codes: Vec<String> = (0..=38u16)
         .map(|c| {
             let e = ErrorCode(c);
             format!("{c} {} {}", e.name(), e.retriable())

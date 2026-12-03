@@ -92,6 +92,23 @@ impl TermRuns {
         }
     }
 
+    /// The largest term at most `term` that the runs know, and its last
+    /// index; `None` if every term they know is larger, or they know none.
+    /// Exact whenever it answers: everything compacted before the snapshot
+    /// is of the snapshot's term or an earlier one.
+    pub fn last_term_at_most(&self, term: u64) -> Option<(u64, u64)> {
+        let i = self.runs.partition_point(|r| r.1 <= term);
+        if i > 0 {
+            let last = self.runs.get(i).map_or(self.last, |next| next.0 - 1);
+            return Some((self.runs[i - 1].1, last));
+        }
+        if self.base.0 > 0 && self.base.1 <= term {
+            let last = self.runs.first().map_or(self.last, |r| r.0 - 1);
+            return Some((self.base.1, last));
+        }
+        None
+    }
+
     /// Drops everything up to `index` (the last index of an entry), keeping
     /// its term as the new base.
     pub fn compact(&mut self, index: u64) {
@@ -156,6 +173,23 @@ mod tests {
         assert_eq!(t.last_of_term(1), Some(4));
         assert_eq!(t.last_of_term(2), Some(9));
         assert_eq!(t.last_of_term(3), None);
+    }
+
+    #[test]
+    fn the_largest_term_at_most() {
+        let t = sample();
+        assert_eq!(t.last_term_at_most(0), None);
+        assert_eq!(t.last_term_at_most(1), Some((1, 4)));
+        assert_eq!(t.last_term_at_most(3), Some((2, 9)), "no term 3: term 2's end");
+        assert_eq!(t.last_term_at_most(4), Some((4, 10)));
+        assert_eq!(t.last_term_at_most(9), Some((4, 10)));
+        let mut c = sample();
+        c.compact(10);
+        assert_eq!(c.last_term_at_most(4), Some((4, 10)), "the snapshot's term ends at the log's end");
+        assert_eq!(c.last_term_at_most(2), None, "compacted: the runs no longer know");
+        c.append(11, 12, 6);
+        assert_eq!(c.last_term_at_most(5), Some((4, 10)));
+        assert_eq!(c.last_term_at_most(6), Some((6, 12)));
     }
 
     #[test]

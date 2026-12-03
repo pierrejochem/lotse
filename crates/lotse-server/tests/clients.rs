@@ -252,6 +252,8 @@ impl World {
                         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
                         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
                         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+                        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+                        kafka: None,
                         audit: lotse_server::AuditConfig::default(),
                         versions: Default::default(),
                         retention: lotse_server::RetentionConfig::keep(),
@@ -1208,4 +1210,63 @@ async fn restart_and_ask(rt: SimRuntime) {
 #[test]
 fn a_restarted_node_does_not_call_a_name_unknown_before_it_catches_up() {
     check_few_seeds(5, |seed| Sim::new(seed).run(restart_and_ask));
+}
+
+/// A stream that asks for every voter in sync (`min.insync.replicas`,
+/// ADR 0150) while a voter is away: a native produce is refused with
+/// `NOT_ENOUGH_REPLICAS`, nothing written, and the client retries it until
+/// the voter is back and the leader takes it; out of time, it fails with the
+/// refusal, not a timeout.
+async fn retry_until_a_voter_returns(rt: SimRuntime) {
+    let mut w = World::build(rt.clone(), Producers::DEFAULT, 3, BTreeMap::new(), Setup::PRODUCTION).await;
+    let long = || ClientConfig { retry_for: Duration::from_secs(10), ..client_config() };
+    let admin = Client::new(rt.node("admin"), long());
+    let deadline = rt.now() + Duration::from_secs(10);
+    while admin.describe_upgrade().await.ok().and_then(|d| d.cluster_version)
+        < Some(lotse_proto::cluster_version::of(0, 5))
+    {
+        assert!(rt.now() < deadline, "the cluster runs at 0.5");
+        rt.sleep(TICK * 10).await;
+    }
+    admin.create_stream_with("safe", 1, 3, &[("min.insync.replicas", "3")]).await.expect("created");
+    let writer = Client::new(rt.node("writer"), long());
+    writer.produce("safe", 0, batch("before", 1)).await.expect("written with every voter in sync");
+    let (leader, voters) = loop {
+        let m = writer.metadata(&["safe"]).await.expect("metadata");
+        let p = &m.resources[0].partitions[0];
+        if p.leader != 0 && p.voters.len() == 3 {
+            break (p.leader, p.voters.clone());
+        }
+        rt.sleep(TICK * 10).await;
+    };
+    let away = u64::from(voters.into_iter().find(|v| *v != leader).expect("a follower"));
+    w.crash(away, false).await;
+    rt.sleep(TICK * 30).await;
+    let short =
+        Client::new(rt.node("short"), ClientConfig { retry_for: Duration::from_millis(500), ..client_config() });
+    match short.produce("safe", 0, batch("short", 1)).await {
+        Err(ClientError::Broker { code, .. }) => {
+            assert_eq!(code, lotse_proto::ErrorCode::NOT_ENOUGH_REPLICAS, "the refusal, not a timeout")
+        }
+        other => panic!("refused while a voter is away: {other:?}"),
+    }
+    let back_at = rt.now() + Duration::from_secs(1);
+    let produced = rt.spawn(async move { writer.produce("safe", 0, batch("after", 1)).await.map(|o| (o, writer)) });
+    rt.sleep(back_at - rt.now()).await;
+    w.start(away).await;
+    let (offset, writer) = produced.await.expect("taken once the voter is back");
+    assert!(rt.now() >= back_at, "taken only once the voter was back");
+    let f = writer.fetch("safe", 0, 0, TICK * 20).await.expect("a fetch");
+    let values: Vec<String> = committed(&f).into_iter().map(|(_, v)| v).collect();
+    assert_eq!(values, ["before", "after"], "the refused batch was never written");
+    assert!(committed(&f).iter().any(|(o, _)| *o == offset));
+    for (node, handle) in std::mem::take(&mut w.running).into_values().flatten() {
+        handle.stop();
+        let _ = node.join().await;
+    }
+}
+
+#[test]
+fn a_native_produce_retries_not_enough_replicas_until_a_voter_returns() {
+    check_few_seeds(3, |seed| Sim::new(seed).run(retry_until_a_voter_returns));
 }

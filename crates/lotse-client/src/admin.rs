@@ -1185,6 +1185,32 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Internal, for nodes: an admin write a client sent the node, for the
+    /// metadata leader to run as the principal `req` names (ADR 0152);
+    /// `leader` the metadata leader as the node knows it. The leader's answer
+    /// frame to the inner request. Sent again only when it was refused
+    /// before anything was done; once it may have arrived, a lost answer is
+    /// [`ClientError::Unknown`], so a write is never carried out twice.
+    pub async fn forward(&self, leader: Option<u32>, req: lotse_proto::ForwardRequest) -> Result<Bytes, ClientError> {
+        if leader.is_some() {
+            *self.metadata_leader.lock().expect("leader lock") = leader;
+        }
+        let req = Request::Forward(req);
+        self.retrying(|| async {
+            match self.call_admin(&req).await {
+                Ok(Response::Forward(f)) => Ok(f.response),
+                Ok(other) => Err(Attempt::Fail(ClientError::Unknown(format!("unexpected response {other:?}")))),
+                Err(Attempt::Fail(ClientError::Broker { code: ErrorCode::NOT_LEADER, message })) => {
+                    *self.metadata_leader.lock().expect("leader lock") = None;
+                    Err(Attempt::Retry(message.unwrap_or_else(|| "not the metadata leader".into())))
+                }
+                Err(Attempt::RetryMaybeDone(why)) => Err(Attempt::Fail(ClientError::Unknown(why))),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
     /// Internal, for nodes: audit events, in the audit log's encoding, for
     /// the audit group's leader to chain and append (ADR 0149). `Ok` once
     /// they are applied; sent again after a lost answer, which the leader

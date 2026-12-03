@@ -1,6 +1,7 @@
 //! The metadata group's side of the protocol: `CreateStream`,
 //! `CreateQueue`, `DeclareExchange`, `Bind`, `Unbind`, `DeleteResource`,
-//! `DescribeConfigs` and `AlterConfigs` (state in [`crate::metadata`]).
+//! `DescribeConfigs` and `AlterConfigs` (state in [`crate::metadata`]),
+//! including the Kafka topic configs a stream stores (ADR 0150).
 //!
 //! Only the metadata group's leader takes admin requests, and only once it
 //! has applied an entry of its own term, so it checks names against
@@ -44,11 +45,13 @@ use lotse_rt::{Instant, Runtime};
 
 use super::{Clients, ClusterView, Outbox, hint, outcome, write_applied};
 use crate::auth::Principal;
+use crate::kafka_configs;
 use crate::metadata::{
     self, CertKey, Change, Cleanup, DEFAULT_DELETE_RETENTION_MS, MAX_PARTITIONS, MetadataState, QueueChange,
     QueueLimits, StreamChange, StreamSettings,
 };
 use crate::replica::{Proposed, Replica, StateMachine};
+use crate::version::KAFKA_SINCE;
 use crate::wire::GroupId;
 
 type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
@@ -82,6 +85,9 @@ pub(crate) struct AdminView<'a> {
     pub(crate) client_cas: &'a crate::auth::ClientCas,
     /// The renewal CA, for renewed certificates (ADR 0123).
     pub(crate) renewal: &'a crate::auth::RenewalSlot,
+    /// The batch limit of the node's cluster file (ADR 0150), which applies
+    /// from cluster version 0.5 ([`crate::version::batch_limit`]).
+    pub(crate) max_batch_bytes: usize,
 }
 
 static NO_VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
@@ -104,8 +110,25 @@ impl Default for AdminView<'_> {
             configured_voters: &[],
             client_cas: &NO_CAS,
             renewal: &NO_RENEWAL,
+            max_batch_bytes: crate::DEFAULT_MAX_BATCH_BYTES,
         }
     }
+}
+
+/// A stream's `max.message.bytes` when it sets none (ADR 0150): what the
+/// cluster's batch limit in force allows.
+fn max_message_bytes_default(state: Option<&metadata::MetadataState>, view: &ClusterView<'_>) -> ConfigEntry {
+    ConfigEntry {
+        key: kafka_configs::MAX_MESSAGE_BYTES.into(),
+        value: kafka_configs::default_max_message_bytes(state, view.admin.max_batch_bytes).to_string(),
+        source: config_source::DEFAULT,
+    }
+}
+
+/// A stream's `min.insync.replicas` when it sets none (ADR 0150): 1, the
+/// leader alone.
+fn min_insync_default() -> ConfigEntry {
+    ConfigEntry { key: kafka_configs::MIN_INSYNC_REPLICAS.into(), value: "1".into(), source: config_source::DEFAULT }
 }
 
 /// What to answer once an admin record is applied.
@@ -161,6 +184,22 @@ pub(super) struct AdminWrite {
     last: u64,
     term: u64,
     then: AdminThen,
+}
+
+impl Clients {
+    /// The names this node has proposed or forwarded to create in `tenant`
+    /// and not yet answered (ADR 0152): a Kafka client asking again for a
+    /// topic it is creating does not propose it again.
+    pub(super) fn creating_in(&self, tenant: &str) -> std::collections::BTreeSet<String> {
+        self.admin_writes
+            .iter()
+            .filter_map(|w| match &w.then {
+                AdminThen::Created { name, tenant: t, .. } if t == tenant => Some(name.clone()),
+                _ => None,
+            })
+            .chain(self.forwarding_creates(tenant))
+            .collect()
+    }
 }
 
 fn created(error: ErrorCode, resource_id: u64, why: Option<&str>, leader_hint: Option<LeaderHint>) -> Response {
@@ -237,18 +276,35 @@ const REPLICATION_FACTOR: &str = "replication.factor";
 const DELETE_RETENTION_MS: &str = "delete.retention.ms";
 /// How old a stream's or queue's active segment may get before it closes
 /// (ADR 0146); set on its own.
-const SEGMENT_MS: &str = "segment.ms";
+pub(super) const SEGMENT_MS: &str = "segment.ms";
 /// The shortest segment age: more segments than one a minute per partition
 /// would be files for nothing.
-const MIN_SEGMENT_MS: u64 = 60_000;
+pub(super) const MIN_SEGMENT_MS: u64 = 60_000;
+/// Why a Kafka topic config is refused below cluster version 0.5.
+pub(super) fn kafka_configs_need_0_5() -> String {
+    format!(
+        "Kafka topic configs need cluster version {}; raise it with `lotse upgrade finalize`",
+        crate::version::display(KAFKA_SINCE)
+    )
+}
+
 /// Why `segment.ms` is not taken at creation.
-const SEGMENT_MS_AT_CREATE: &str = "segment.ms is set on its own with AlterConfigs once the resource exists";
+const SEGMENT_MS_AT_CREATE: &str = "segment.ms is set on its own with AlterConfigs once the resource exists, \
+                                    or at creation from cluster version 0.5";
+
+/// A `segment.ms` value: a number of ms from [`MIN_SEGMENT_MS`].
+pub(super) fn parse_segment_ms(v: &str) -> Result<u64, String> {
+    match v.trim().parse::<u64>() {
+        Ok(n) if n >= MIN_SEGMENT_MS => Ok(n),
+        _ => Err(format!("{SEGMENT_MS} = {v}: a number of ms from {MIN_SEGMENT_MS}")),
+    }
+}
 
 /// Sets (`Some`) or resets (`None`) one of a stream's settings: for the
 /// retention limits a positive number or -1 for no limit, for
 /// `cleanup.policy` `delete`, `compact` or both, for `delete.retention.ms`
 /// a number of ms from 0, or -1 for keeping tombstones.
-fn set_stream(s: &mut StreamChange, key: &str, value: Option<&String>) -> Result<(), String> {
+pub(super) fn set_stream(s: &mut StreamChange, key: &str, value: Option<&String>) -> Result<(), String> {
     if key == CLEANUP_POLICY {
         let parsed = match value {
             None => None,
@@ -607,21 +663,61 @@ impl Clients {
             return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
         }
         let mut given = StreamChange::default();
-        if req.configs.iter().any(|(k, _)| k == SEGMENT_MS) {
-            return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(SEGMENT_MS_AT_CREATE), None));
-        }
+        // A stream's own segment age and the Kafka topic configs Lotse
+        // stores (ADR 0150) ride in the create record itself, from cluster
+        // version 0.5 (`Change::CreateTopic`).
+        let mut segment_ms = None;
+        let mut kafka = BTreeMap::new();
         for (k, v) in &req.configs {
-            if let Err(why) = set_stream(&mut given, k, Some(v)) {
+            let checked = if k == SEGMENT_MS {
+                match parse_segment_ms(v) {
+                    Ok(ms) if segment_ms.replace(ms).is_none() => Ok(()),
+                    Ok(_) => Err(format!("{k} is given twice")),
+                    Err(why) => Err(why),
+                }
+            } else if kafka_configs::stored(k) {
+                match kafka_configs::check(k, v, view.admin.max_batch_bytes) {
+                    Ok(v) if !kafka.contains_key(k) => {
+                        kafka.insert(k.clone(), v);
+                        Ok(())
+                    }
+                    Ok(_) => Err(format!("{k} is given twice")),
+                    Err(why) => Err(why),
+                }
+            } else {
+                set_stream(&mut given, k, Some(v))
+            };
+            if let Err(why) = checked {
                 return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
             }
+        }
+        // No more voters in sync than the stream has (ADR 0150).
+        if let Some(v) = kafka.get(kafka_configs::MIN_INSYNC_REPLICAS)
+            && let Err(why) = kafka_configs::check_min_insync(v, usize::from(req.replication))
+        {
+            return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
         }
         let settings = given.applied_to(StreamSettings::default());
         let Some(replica) = Self::admit(&outbox, id, view, groups, &req.name, &req.tenant, Some(req.replication))
         else {
             return;
         };
+        let topic = segment_ms.is_some() || !kafka.is_empty();
+        if topic && !replica.metadata().writes(KAFKA_SINCE) {
+            if segment_ms.is_some() {
+                return outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(SEGMENT_MS_AT_CREATE), None));
+            }
+            let why = kafka_configs_need_0_5();
+            return outbox.push(id, &created(ErrorCode::UNSUPPORTED_VERSION, 0, Some(&why), None));
+        }
         let partitions = Self::place(view, replica, req.replication, req.partitions as usize);
-        let change = Change::CreateStream { name: req.name.clone(), tenant: req.tenant.clone(), partitions, settings };
+        let (name, tenant) = (req.name.clone(), req.tenant.clone());
+        let change = if topic {
+            let segment_ms = segment_ms.unwrap_or(0);
+            Change::CreateTopic { name, tenant, partitions, settings, segment_ms, kafka_configs: kafka }
+        } else {
+            Change::CreateStream { name, tenant, partitions, settings }
+        };
         let then = AdminThen::Created { name: req.name, tenant: req.tenant, id: 0 };
         self.propose_admin(replica, view.now, &change, (outbox, id), then);
     }
@@ -861,12 +957,71 @@ impl Clients {
             return self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
         }
         let names_segment = req.set.iter().any(|(k, _)| k == SEGMENT_MS) || req.delete.iter().any(|k| k == SEGMENT_MS);
+        let names_kafka = req.set.iter().any(|(k, _)| kafka_configs::stored(k))
+            || req.delete.iter().any(|k| kafka_configs::stored(k));
+        let mixed = names_segment && req.set.len() + req.delete.len() > 1;
+        let state = replica.metadata();
+        if (names_kafka || mixed) && state.streams.contains_key(&req.resource_id) && state.writes(KAFKA_SINCE) {
+            // A stream's settings, its segment age and its stored Kafka
+            // configs change together, in one record (ADR 0150).
+            let mut change = StreamChange::default();
+            let mut segment_ms = None;
+            let mut kafka = BTreeMap::new();
+            let changes = req.set.iter().map(|(k, v)| (k, Some(v))).chain(req.delete.iter().map(|k| (k, None)));
+            for (k, v) in changes {
+                let checked = if k == SEGMENT_MS {
+                    let ms = match v {
+                        Some(v) => parse_segment_ms(v),
+                        None => Ok(0),
+                    };
+                    match ms {
+                        Ok(ms) if segment_ms.replace(ms).is_none() => Ok(()),
+                        Ok(_) => Err(format!("{k} is given twice")),
+                        Err(why) => Err(why),
+                    }
+                } else if kafka_configs::stored(k) {
+                    let value = match v {
+                        Some(v) => kafka_configs::check(k, v, view.admin.max_batch_bytes).map(Some),
+                        None => Ok(None),
+                    };
+                    match value {
+                        Ok(_) if kafka.contains_key(k) => Err(format!("{k} is given twice")),
+                        Ok(value) => {
+                            kafka.insert(k.clone(), value);
+                            Ok(())
+                        }
+                        Err(why) => Err(why),
+                    }
+                } else {
+                    set_stream(&mut change, k, v)
+                };
+                if let Err(why) = checked {
+                    return outbox.push(id, &refuse(why));
+                }
+            }
+            if let Some(Some(v)) = kafka.get(kafka_configs::MIN_INSYNC_REPLICAS)
+                && let Err(why) =
+                    kafka_configs::check_min_insync(v, kafka_configs::replication_of(state, req.resource_id))
+            {
+                return outbox.push(id, &refuse(why));
+            }
+            let change = Change::AlterTopic { resource_id: req.resource_id, change, segment_ms, kafka_configs: kafka };
+            let then = AdminThen::Altered { resource_id: req.resource_id };
+            return self.propose_admin(replica, view.now, &change, (outbox, id), then);
+        }
+        if names_kafka {
+            if !state.streams.contains_key(&req.resource_id) {
+                return outbox.push(id, &refuse("only streams have Kafka topic configs".into()));
+            }
+            let why = kafka_configs_need_0_5();
+            return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
+        }
         if names_segment {
-            // Its own record (ADR 0146), a format of cluster version 0.2.
+            // Its own record (ADR 0146), a format of cluster version 0.2;
+            // together with other settings from 0.5, above.
             if req.set.len() + req.delete.len() != 1 {
                 return outbox.push(id, &refuse(format!("{SEGMENT_MS} is changed on its own")));
             }
-            let state = replica.metadata();
             if !state.streams.contains_key(&req.resource_id) && !state.queues.contains_key(&req.resource_id) {
                 return outbox.push(id, &refuse("exchanges have no segments".into()));
             }
@@ -877,15 +1032,10 @@ impl Clients {
                 );
                 return outbox.push(id, &admin_response(ErrorCode::UNSUPPORTED_VERSION, Some(&why), None));
             }
-            let ms = match req.set.first() {
+            let ms = match req.set.first().map(|(_, v)| parse_segment_ms(v)) {
                 None => 0,
-                Some((_, v)) => match v.parse::<u64>() {
-                    Ok(n) if n >= MIN_SEGMENT_MS => n,
-                    _ => {
-                        let why = format!("{SEGMENT_MS} = {v}: a number of ms from {MIN_SEGMENT_MS}");
-                        return outbox.push(id, &refuse(why));
-                    }
-                },
+                Some(Ok(n)) => n,
+                Some(Err(why)) => return outbox.push(id, &refuse(why)),
             };
             let change = Change::SetSegmentMs { resource_id: req.resource_id, ms };
             return self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
@@ -1375,11 +1525,30 @@ impl Clients {
                     let mut all = stream_configs(st.settings, view.admin.retention);
                     all.push(replication(resource_id, st.partitions.first().map_or(0, |(_, v)| v.len())));
                     all.push(segment(resource_id));
+                    // Kafka topic configs it stores (ADR 0150).
+                    let stored = state.kafka_configs.get(&resource_id);
+                    all.extend(stored.into_iter().flatten().map(|(key, value)| ConfigEntry {
+                        key: key.clone(),
+                        value: value.clone(),
+                        source: config_source::DYNAMIC,
+                    }));
+                    // The batch limit every stream has: the cluster's unless
+                    // it sets its own.
+                    if !stored.is_some_and(|c| c.contains_key(kafka_configs::MAX_MESSAGE_BYTES)) {
+                        all.push(max_message_bytes_default(Some(state), view));
+                    }
+                    // And the voters it needs in sync: 1 unless it sets more.
+                    if !stored.is_some_and(|c| c.contains_key(kafka_configs::MIN_INSYNC_REPLICAS)) {
+                        all.push(min_insync_default());
+                    }
                     Some(all)
                 } else if state.exchanges.contains_key(&resource_id) {
                     Some(Vec::new())
                 } else if configured(resource_id) && view.streams.iter().any(|st| st.resource_id == resource_id) {
-                    Some(stream_configs(StreamSettings::default(), view.admin.retention))
+                    let mut all = stream_configs(StreamSettings::default(), view.admin.retention);
+                    all.push(max_message_bytes_default(Some(state), view));
+                    all.push(min_insync_default());
+                    Some(all)
                 } else if let Some(q) =
                     view.queues.iter().find(|q| q.resource_id == resource_id && configured(q.resource_id))
                 {

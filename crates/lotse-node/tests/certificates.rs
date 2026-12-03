@@ -294,3 +294,65 @@ async fn a_running_node_takes_up_a_revocation_and_keeps_working_material() {
     assert!(open(&b, &sb).await, "bob's connection goes on under the new bundle");
     reload.abort();
 }
+
+/// A node certificate carries the names Kafka clients connect by (ADR 0150): each listener's advertised host for
+/// that node, and the server names a certificate can hold, so a client that checks the host name, as librdkafka
+/// and the Java client do by default, accepts the node.
+#[cfg(feature = "kafka")]
+#[test]
+fn node_certificates_name_the_hosts_kafka_clients_connect_by() {
+    use rustls::client::danger::ServerCertVerifier as _;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    let root = std::env::temp_dir().join(format!("lotse-certs-kafka-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let r = root.display();
+    let text = format!(
+        "[cluster]\ndata_dir = \"{r}/data/node-{{id}}\"\n\n[tls]\nca = \"{r}/tls/ca.pem\"\n\
+         cert = \"{r}/tls/node-{{id}}.pem\"\nkey = \"{r}/tls/node-{{id}}.key\"\n\n[auth]\nadmins = [\"alice\"]\n\n\
+         [kafka]\nport = 9093\n\n\
+         [[kafka.listener]]\ntenant = \"t1\"\nserver_names = [\"kafka.t1.example\", \"*.t1.example\"]\n\
+         advertise = \"broker-{{node}}.t1.example:{{port}}\"\n\n\
+         [[kafka.listener]]\ntenant = \"t2\"\nserver_names = [\"kafka-*.t2.example\"]\n\
+         advertise = \"node{{node}}.t2.example:{{port}}\"\n\n\
+         [[kafka.listener]]\ntenant = \"t3\"\nport = 9094\n\n\
+         [[node]]\nid = 1\npeer = \"10.0.0.1:{}\"\nclient = \"10.0.0.1:{}\"\n\n\
+         [[node]]\nid = 2\npeer = \"10.0.0.2:{}\"\nclient = \"10.0.0.2:{}\"\n",
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port()
+    );
+    let config = root.join("cluster.toml");
+    std::fs::write(&config, &text).unwrap();
+    let file = ClusterFile::load(&config).unwrap();
+    certs::node_certs(&file, 30).unwrap();
+
+    let ca = lotse_node::pem_certificates(&std::fs::read(root.join("tls/ca.pem")).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca[0].clone())).unwrap();
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(std::sync::Arc::new(roots), provider)
+        .build()
+        .unwrap();
+    let accepts = |node: u64, name: &str| {
+        let chain = lotse_node::pem_certificates(&std::fs::read(root.join(format!("tls/node-{node}.pem"))).unwrap());
+        let leaf = CertificateDer::from(chain[0].clone());
+        let name = ServerName::try_from(name.to_owned()).unwrap();
+        verifier.verify_server_cert(&leaf, &[], &name, &[], UnixTime::now()).is_ok()
+    };
+    // What each node advertises, its own name only.
+    assert!(accepts(1, "broker-1.t1.example"));
+    assert!(accepts(2, "broker-2.t1.example"));
+    assert!(accepts(2, "node2.t2.example"));
+    assert!(!accepts(2, "node1.t2.example"), "a node names only itself");
+    // Server names a client may bootstrap by: a name, and a wildcard of a whole label.
+    assert!(accepts(1, "kafka.t1.example"));
+    assert!(accepts(2, "anything.t1.example"));
+    // A * within a label has no certificate form; the advertised hosts serve instead.
+    assert!(!accepts(2, "kafka-a.t2.example"));
+    // A listener with the default advertise names the node's client host, which the certificate holds anyway.
+    assert!(accepts(2, "10.0.0.2"));
+    let _ = std::fs::remove_dir_all(&root);
+}

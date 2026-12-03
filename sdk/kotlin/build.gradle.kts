@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "dev.lotse"
-version = "0.4.0"
+version = "0.5.0"
 
 repositories {
     mavenCentral()
@@ -17,7 +17,7 @@ repositories {
 
 dependencies {
     // The Java core (substituted by the included build) and coroutines: the layer's only dependencies.
-    api("dev.lotse:lotse-client:0.4.0")
+    api("dev.lotse:lotse-client:0.5.0")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")

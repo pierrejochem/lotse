@@ -22,7 +22,10 @@ public readonly record struct ErrorCode(ushort Code)
     /// <summary>Offset before the log start or after the leader's log end.</summary>
     public static readonly ErrorCode OffsetOutOfRange = new(4);
 
-    /// <summary>No quorum reachable.</summary>
+    /// <summary>
+    /// Fewer voters in sync than the stream's <c>min.insync.replicas</c> (ADR 0150), or no quorum reachable: nothing
+    /// was written. Retriable.
+    /// </summary>
     public static readonly ErrorCode NotEnoughReplicas = new(5);
 
     /// <summary>No quorum confirmation within the timeout; the batch may or may not have been written.</summary>
@@ -124,6 +127,19 @@ public readonly record struct ErrorCode(ushort Code)
     /// </summary>
     public static readonly ErrorCode ConnectionLimit = new(36);
 
+    /// <summary>
+    /// The batch is longer than its resource takes: its <c>max.message.bytes</c>, or the cluster's batch limit
+    /// (ADR 0150). Nothing was written; the same batch will not be taken.
+    /// </summary>
+    public static readonly ErrorCode MessageTooLarge = new(37);
+
+    /// <summary>
+    /// The batch was written and committed, but fewer voters hold it than its stream's <c>min.insync.replicas</c> asks
+    /// for, within the produce's timeout (ADR 0150). Retriable: the same batch sent again is a duplicate, answered with
+    /// its offset once enough voters hold it.
+    /// </summary>
+    public static readonly ErrorCode NotEnoughReplicasAfterAppend = new(38);
+
     private static readonly string[] Names =
     {
         "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -134,7 +150,7 @@ public readonly record struct ErrorCode(ushort Code)
         "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
         "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
         "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-        "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT",
+        "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE", "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
     };
 
     /// <summary>Whether this is <see cref="None"/>.</summary>
@@ -147,7 +163,7 @@ public readonly record struct ErrorCode(ushort Code)
     /// Whether the same request may succeed later, after reloading metadata. Retrying a request whose outcome is
     /// unknown (<see cref="RequestTimedOut"/>) is only safe where the request is idempotent.
     /// </summary>
-    public bool Retriable => Code is 1 or 2 or 5 or 6 or 11 or 18 or 19 or 24 or 25 or 33 or 36;
+    public bool Retriable => Code is 1 or 2 or 5 or 6 or 11 or 18 or 19 or 24 or 25 or 33 or 36 or 38;
 
     /// <inheritdoc/>
     public override string ToString() => $"{CodeName} ({Code})";

@@ -74,6 +74,8 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        kafka: None,
         audit: lotse_server::AuditConfig { group: Some(3), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
@@ -390,6 +392,17 @@ fn exchanges_bindings_settings_and_partitions_change_through_the_tools() {
             ok(&t, "alter_configs", json!({"name": "s", "set": {"retention.ms": "1000"}, "confirm": "s"})).await;
             let s = ok(&t, "describe_stream", json!({"name": "s"})).await;
             assert_eq!(s["configs"]["retention.ms"], "1000", "{s}");
+            // The stream's batch limit (ADR 0150): the cluster's by default, its own once set; no data goes.
+            assert_eq!(s["configs"]["max.message.bytes"], "1048588", "{s}");
+            ok(&t, "alter_configs", json!({"name": "s", "set": {"max.message.bytes": "2000"}})).await;
+            let s = ok(&t, "describe_stream", json!({"name": "s"})).await;
+            assert_eq!(s["configs"]["max.message.bytes"], "2000", "{s}");
+            // The voters a leader needs in sync for new data (ADR 0150): 1 by default, at most the replicas; no data
+            // goes, so no confirm.
+            assert_eq!(s["configs"]["min.insync.replicas"], "1", "{s}");
+            fails(&t, "alter_configs", json!({"name": "s", "set": {"min.insync.replicas": "9"}}), "INVALID_REQUEST")
+                .await;
+            ok(&t, "alter_configs", json!({"name": "s", "set": {"min.insync.replicas": "1"}})).await;
             settle(&rt).await;
             let offsets = ok(&t, "list_offsets", json!({"stream": "s", "time_ms": 0})).await;
             assert_eq!(offsets["partitions"].as_array().unwrap().len(), 3, "{offsets}");
@@ -587,7 +600,7 @@ fn rates_and_connection_limits_are_set_and_read_through_the_tools() {
             let deadline = rt.now() + Duration::from_secs(60);
             loop {
                 let up = root.call("describe_upgrade", json!({})).await;
-                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3" || v == "0.4") {
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.3" || v == "0.4" || v == "0.5") {
                     break;
                 }
                 assert!(rt.now() < deadline, "no cluster version 0.3: {}", up.structured);
@@ -661,7 +674,7 @@ fn describe_audit_reads_as_the_principal() {
             let deadline = rt.now() + Duration::from_secs(60);
             loop {
                 let up = root.call("describe_upgrade", json!({})).await;
-                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.4") {
+                if up.structured["cluster_version"].as_str().is_some_and(|v| v == "0.4" || v == "0.5") {
                     break;
                 }
                 assert!(rt.now() < deadline, "no cluster version 0.4: {}", up.structured);

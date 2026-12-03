@@ -75,6 +75,65 @@ pub struct ClusterFile {
     /// How clients authenticate.
     #[serde(default)]
     pub auth: Auth,
+    /// Kafka listeners (ADR 0150); only a build with the `kafka` feature
+    /// takes them.
+    #[serde(default)]
+    pub kafka: Option<KafkaSection>,
+}
+
+/// Kafka listeners, each bound to one tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaSection {
+    /// The port listeners without one of their own share, told apart by
+    /// TLS server name.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// The listeners.
+    #[serde(default, rename = "listener")]
+    pub listeners: Vec<KafkaListenerEntry>,
+}
+
+/// One Kafka listener.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaListenerEntry {
+    /// The tenant its clients act in; it may be created later.
+    pub tenant: String,
+    /// A port of its own instead of the shared one.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// The TLS server names it answers on the shared port, each with at
+    /// most one `*` in its first label.
+    #[serde(default)]
+    pub server_names: Vec<String>,
+    /// What each node advertises for itself: `{node}`, `{host}` and
+    /// `{port}` are filled in (default `{host}:{port}`).
+    #[serde(default)]
+    pub advertise: Option<String>,
+    /// Whether a missing topic a client asks for is created (default on).
+    #[serde(default = "yes")]
+    pub auto_create_topics: bool,
+}
+
+impl KafkaSection {
+    /// The node's Kafka configuration.
+    pub fn config(&self) -> lotse_server::KafkaConfig {
+        lotse_server::KafkaConfig {
+            port: self.port,
+            listeners: self
+                .listeners
+                .iter()
+                .map(|l| lotse_server::KafkaListener {
+                    tenant: l.tenant.clone(),
+                    port: l.port,
+                    server_names: l.server_names.clone(),
+                    advertise: l.advertise.clone().unwrap_or_else(|| lotse_server::DEFAULT_ADVERTISE.into()),
+                    auto_create_topics: l.auto_create_topics,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Settings every node shares.
@@ -118,6 +177,17 @@ pub struct Cluster {
     /// most half the election timeout.
     #[serde(default)]
     pub heartbeat_ms: Option<u64>,
+    /// The longest batch the cluster takes, bytes, header included, and the
+    /// most a stream's `max.message.bytes` may allow plus 4 (default
+    /// 1,048,592: Kafka's default `max.message.bytes` plus the 4 bytes
+    /// Lotse's header is longer; ADR 0150). From 1,048,576 to 16,711,680, a
+    /// frame (16 MiB) less 64 KiB: an entry of the limit must fit one
+    /// node-link frame and one fetch answer, with room for their framing.
+    /// It applies once the cluster runs at cluster version 0.5; before, the
+    /// limit is 1 MiB. Every node needs the same value: each leader
+    /// enforces its own file's.
+    #[serde(default)]
+    pub max_batch_bytes: Option<usize>,
 }
 
 impl Cluster {
@@ -491,6 +561,16 @@ impl ClusterFile {
                  followers would elect between two heartbeats"
             ));
         }
+        if let Some(n) = self.cluster.max_batch_bytes
+            && !lotse_server::version::MAX_BATCH_BYTES_RANGE.contains(&n)
+        {
+            return invalid(format!(
+                "cluster.max_batch_bytes is {n}: give {} to {} (1 MiB to a 16 MiB frame less 64 KiB, so an entry fits \
+                 one frame with its framing)",
+                lotse_server::version::MAX_BATCH_BYTES_RANGE.start(),
+                lotse_server::version::MAX_BATCH_BYTES_RANGE.end()
+            ));
+        }
         if self.cluster.follower_max_lag_ms == Some(0) {
             return invalid("cluster.follower_max_lag_ms must be at least 1".into());
         }
@@ -553,6 +633,12 @@ impl ClusterFile {
             if v.is_some_and(|v| v != -1 && v <= 0) {
                 return invalid(format!("{key} must be positive, or -1 for no limit"));
             }
+        }
+        if let Some(kafka) = &self.kafka {
+            if !cfg!(feature = "kafka") {
+                return invalid("[kafka]: this build has no Kafka support".into());
+            }
+            kafka.config().check(!self.tls.plaintext_on_loopback).map_err(ConfigError::Invalid)?;
         }
         if self.auth.required && self.auth.admins.is_empty() {
             return invalid("auth.admins is empty: nobody could create tenants or grant roles".into());
@@ -665,6 +751,8 @@ impl ClusterFile {
                 .limits
                 .connections_per_ip_per_s
                 .unwrap_or(lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S),
+            max_batch_bytes: self.cluster.max_batch_bytes.unwrap_or(lotse_server::DEFAULT_MAX_BATCH_BYTES),
+            kafka: self.kafka.as_ref().filter(|_| cfg!(feature = "kafka")).map(KafkaSection::config),
             audit: lotse_server::AuditConfig {
                 group: Some(AUDIT_GROUP),
                 retention_ms: self

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Attributes, attributesFromBits, attributesToBits, BatchKind, Compression } from "../src/record/attributes.js";
-import { Batch, HEADER_LEN, LEN_PREFIX, MAX_BATCH_LEN } from "../src/record/batch.js";
+import { Batch, DEFAULT_MAX_BATCH_LEN, HEADER_LEN, LEN_PREFIX, MAX_BATCH_LEN } from "../src/record/batch.js";
 import { BatchBuilder } from "../src/record/builder.js";
 import { codecAvailable } from "../src/record/codecs.js";
 import { putI64, putU16, putU32 } from "../src/record/bytes.js";
@@ -208,6 +208,28 @@ test("an empty builder and an oversized batch are refused", () => {
   const b = new BatchBuilder();
   b.push(1n, null, new Uint8Array(MAX_BATCH_LEN));
   assert.equal(kindOf(() => b.finish()), "TOO_LARGE");
+});
+
+test("a batch of the cluster's default limit is built and read, one byte more is not built", () => {
+  // Kafka's default max.message.bytes plus the 4 bytes Lotse's header is longer (ADR 0150): over 1 MiB.
+  assert.equal(DEFAULT_MAX_BATCH_LEN, 1_048_588 + 4);
+  assert.equal(MAX_BATCH_LEN, 16 * 1024 * 1024, "a reader takes up to the largest limit a cluster may set");
+  const ofLen = (len: number): Uint8Array => {
+    let value = len - HEADER_LEN - 16;
+    for (;;) {
+      const b = new BatchBuilder();
+      b.push(1n, null, new Uint8Array(value));
+      const bytes = b.finish();
+      if (bytes.length === len) return bytes;
+      value += len - bytes.length;
+    }
+  };
+  const at = ofLen(DEFAULT_MAX_BATCH_LEN);
+  assert.ok(at.length > 1024 * 1024);
+  assert.ok((Batch.parse(at).batch.records()[0]?.value?.length ?? 0) > DEFAULT_MAX_BATCH_LEN - 100);
+  const over = new BatchBuilder();
+  over.push(1n, null, new Uint8Array(DEFAULT_MAX_BATCH_LEN - HEADER_LEN - 8));
+  assert.equal(kindOf(() => over.finish()), "TOO_LARGE");
 });
 
 test("edits refuse buffers that are not whole batches", () => {

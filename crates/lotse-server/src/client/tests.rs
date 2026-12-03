@@ -188,6 +188,7 @@ fn a_replaced_entry_is_not_reported_as_failed_until_the_commit_decides() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         clients.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         five.run(2, &all, None, |from, to| from == 1 && to == 2).await;
@@ -272,6 +273,7 @@ fn a_retry_of_a_batch_in_flight_waits_for_the_original() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         }
@@ -391,6 +393,7 @@ fn after_a_restart_an_unapplied_open_transaction_stays_hidden() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 },
                 &view,
                 &mut groups,
@@ -513,6 +516,7 @@ fn a_follower_serves_committed_data_and_nothing_beyond() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(request, &view, &mut groups).await.unwrap();
             let frame = outbox.queue.lock().unwrap().pop_front().expect("answered at once");
@@ -586,6 +590,7 @@ fn a_commit_racing_a_timeout_abort_is_refused() {
                         principal: Principal::Anonymous,
                         mechanism: 0,
                         read_at_least: Vec::new(),
+                        dialect: Dialect::Native,
                     },
                     &view,
                     groups,
@@ -744,6 +749,7 @@ fn a_queue_refuses_acks_beyond_its_log_and_delivers_what_is_not_acked() {
                         principal: Principal::Anonymous,
                         mechanism: 0,
                         read_at_least: Vec::new(),
+                        dialect: Dialect::Native,
                     },
                     &view,
                     groups,
@@ -848,6 +854,7 @@ fn a_late_nack_does_not_take_back_what_a_newer_subscription_holds() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
             // A delivery takes one more commit: its checkout (ADR 0109).
@@ -972,6 +979,7 @@ fn a_new_queue_leader_delivers_only_after_applying_its_own_term() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         c1.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         five.run(6, &all, Some(1), |_, _| true).await;
@@ -987,6 +995,7 @@ fn a_new_queue_leader_delivers_only_after_applying_its_own_term() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         c1.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
         let near = |f: NodeId, t: NodeId| (f == 1 && (t == 2 || t == 3)) || ((f == 2 || f == 3) && t == 1);
@@ -1017,6 +1026,7 @@ fn a_new_queue_leader_delivers_only_after_applying_its_own_term() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let groups = five.nodes.get_mut(&2).unwrap();
         c2.handle(req, &view, groups).await.unwrap();
@@ -1098,6 +1108,7 @@ fn a_member_slow_to_release_is_removed_no_sooner_than_a_session() {
                             principal: Principal::Anonymous,
                             mechanism: 0,
                             read_at_least: Vec::new(),
+                            dialect: Dialect::Native,
                         },
                         &view,
                         groups,
@@ -1204,6 +1215,7 @@ fn offsets_for_a_released_partition_are_refused() {
                             principal: Principal::Anonymous,
                             mechanism: 0,
                             read_at_least: Vec::new(),
+                            dialect: Dialect::Native,
                         },
                         &view,
                         groups,
@@ -1266,6 +1278,7 @@ fn offsets_for_a_released_partition_are_refused() {
                         principal: Principal::Anonymous,
                         mechanism: 0,
                         read_at_least: Vec::new(),
+                        dialect: Dialect::Native,
                     },
                     &view,
                     &mut groups,
@@ -1344,6 +1357,7 @@ fn the_node_list_is_answered_only_as_new_as_the_asking_node_knows_it() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
             match &drain(&outbox, key).0[..] {
@@ -1409,6 +1423,7 @@ fn dead_letter_settings_are_created_described_changed_and_protect_their_queue() 
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 outboxes.push((outbox, key));
@@ -1592,6 +1607,7 @@ fn a_bind_or_alter_overtaken_by_a_delete_is_not_acknowledged() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 outboxes.push((outbox, key));
@@ -1785,7 +1801,12 @@ fn a_bind_or_alter_overtaken_by_a_delete_is_not_acknowledged() {
                 ("cleanup.policy", "compact,delete", lotse_proto::config_source::DYNAMIC),
                 ("delete.retention.ms", "0", lotse_proto::config_source::DYNAMIC),
                 ("replication.factor", "1", lotse_proto::config_source::DEFAULT),
-                ("segment.ms", "3600000", lotse_proto::config_source::DEFAULT)
+                ("segment.ms", "3600000", lotse_proto::config_source::DEFAULT),
+                // The batch limit every stream has (ADR 0150): no cluster
+                // version here, so 1 MiB less Kafka's shorter header.
+                ("max.message.bytes", "1048572", lotse_proto::config_source::DEFAULT),
+                // And the voters it needs in sync: the leader alone.
+                ("min.insync.replicas", "1", lotse_proto::config_source::DEFAULT)
             ]
         );
 
@@ -1938,6 +1959,7 @@ fn a_transactional_batch_waits_for_the_coordinator() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let last = groups[&G].raft_ref().last_index();
 
@@ -2137,6 +2159,7 @@ fn list_offsets_with(seed: u64, segment_bytes: u64) {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
             let frame = outbox.queue.lock().unwrap().pop_front().expect("answered at once");
@@ -2212,6 +2235,7 @@ fn the_coordinator_forgets_the_ids_of_a_tenant_incarnation_that_is_gone() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
             for _ in 0..3 {
@@ -2353,6 +2377,7 @@ fn a_member_with_an_instance_id_comes_back_to_its_partitions() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 for _ in 0..3 {
@@ -2469,6 +2494,7 @@ fn a_subscription_to_a_stream_the_coordinator_has_not_applied_yet_is_kept() {
                     principal: Principal::Anonymous,
                     mechanism: 0,
                     read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
                 };
                 clients.handle(req, &view, groups).await.unwrap();
                 for _ in 0..3 {
@@ -2540,6 +2566,7 @@ fn a_transactional_ack_is_verified_fenced_and_checked_against_the_log() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -2706,6 +2733,7 @@ fn a_publish_is_routed_checked_and_answered_once_written() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -2815,6 +2843,7 @@ fn a_push_for_a_subscription_that_ended_meanwhile_is_released() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -2933,6 +2962,7 @@ fn the_first_subscriber_of_a_single_active_consumer_is_active_at_once() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
             let answer = outbox.queue.lock().unwrap().drain(..).last().unwrap();
@@ -2989,6 +3019,7 @@ fn a_message_is_pushed_only_once_its_checkout_is_applied() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -3131,6 +3162,7 @@ fn a_queue_leader_checks_out_appended_plain_data_and_stops_at_what_may_not_be_de
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, groups).await.unwrap();
         };
@@ -3286,6 +3318,7 @@ fn writes_taken_in_one_round_count_against_the_length_limit() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
         }
@@ -3313,6 +3346,7 @@ fn writes_taken_in_one_round_count_against_the_length_limit() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         clients.handle(ack, &view, &mut groups).await.unwrap();
         for _ in 0..3 {
@@ -3350,6 +3384,7 @@ fn writes_taken_in_one_round_count_against_the_length_limit() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(req, &view, &mut groups).await.unwrap();
         }
@@ -3415,6 +3450,7 @@ fn a_voter_low_on_disk_refuses_only_new_data() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let produced = |outbox: &Outbox| -> Vec<ErrorCode> {
             drain(outbox, ApiKey::PRODUCE)
@@ -3540,6 +3576,7 @@ fn a_full_storage_limit_refuses_only_new_data_under_it() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         let produced = |outbox: &Outbox| -> Vec<(ErrorCode, Option<String>)> {
             drain(outbox, ApiKey::PRODUCE)
@@ -3784,6 +3821,7 @@ fn a_fetch_without_zone_gets_no_preferred_replica() {
                 principal: Principal::Anonymous,
                 mechanism: 0,
                 read_at_least: Vec::new(),
+                dialect: Dialect::Native,
             };
             clients.handle(request, &view, &mut groups).await.unwrap();
             let frame = outbox.queue.lock().unwrap().pop_front().expect("answered at once");
@@ -3829,6 +3867,7 @@ async fn five_with_a_queue(rt: &SimRuntime) -> (Five, u64) {
         principal: Principal::Anonymous,
         mechanism: 0,
         read_at_least: Vec::new(),
+        dialect: Dialect::Native,
     };
     clients.handle(req, &view, five.nodes.get_mut(&1).unwrap()).await.unwrap();
     five.run(8, &all, Some(1), |_, _| true).await;
@@ -3882,7 +3921,15 @@ async fn zone_ask(
 ) -> Response {
     let (outbox, key) = (Arc::new(Outbox::default()), request.api_key());
     let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
-    let req = ClientRequest { outbox: outbox.clone(), header, request, principal, mechanism: 0, read_at_least };
+    let req = ClientRequest {
+        outbox: outbox.clone(),
+        header,
+        request,
+        principal,
+        mechanism: 0,
+        read_at_least,
+        dialect: Dialect::Native,
+    };
     let mut clients = Clients::default();
     clients.handle(req, view, five.nodes.get_mut(&n).unwrap()).await.unwrap();
     match &drain(&outbox, key).0[..] {
@@ -4317,6 +4364,7 @@ async fn ask_tagged(
         principal: Principal::Anonymous,
         mechanism: 0,
         read_at_least: Vec::new(),
+        dialect: Dialect::Native,
     };
     clients.handle(req, view, groups).await.unwrap();
     let entry = groups[&group].raft_ref().last_index();
@@ -4476,6 +4524,7 @@ fn a_heartbeat_answer_carries_the_coordinator_index() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: Vec::new(),
+            dialect: Dialect::Native,
         };
         clients.handle(req, &view, &mut groups).await.unwrap();
         match drain_tagged(&outbox, key).as_slice() {
@@ -4535,6 +4584,7 @@ fn a_follower_zone_read_carries_its_applied_index() {
             principal: Principal::Anonymous,
             mechanism: 0,
             read_at_least: at(G, applied),
+            dialect: Dialect::Native,
         };
         Clients::default().handle(req, &view, five.nodes.get_mut(&2).unwrap()).await.unwrap();
         match drain_tagged(&outbox, key).as_slice() {
@@ -4584,4 +4634,224 @@ fn a_request_is_named_without_formatting_what_it_carries() {
     assert_eq!(super::debug_head(&Huge), "Produce");
     let req = Request::DescribeTenants(lotse_proto::DescribeTenantsRequest);
     assert_eq!(super::request_name(&req), "DescribeTenants");
+}
+
+/// A topic's create, with its settings, segment age and stored Kafka configs, is one metadata record, and so is a
+/// change of all three (ADR 0150): a create whose answer is lost or refused never leaves a stream without what it
+/// was created with. Below cluster version 0.5 the stored configs are refused and nothing is written.
+#[test]
+fn a_topic_s_create_and_alter_are_one_record_each() {
+    for version in [crate::version::AUDIT_SINCE, crate::version::KAFKA_SINCE] {
+        Sim::new(9).run(|rt| async move {
+            let cfg = Config::new(1, vec![1]);
+            let r = Replica::open(rt.clone(), "m", cfg, Nothing, LogConfig::default()).await.unwrap();
+            let mut groups: Groups = BTreeMap::from([(G, r)]);
+            for _ in 0..40 {
+                let replica = groups.get_mut(&G).unwrap();
+                replica.raft().tick();
+                replica.process().await.unwrap();
+            }
+            {
+                let replica = groups.get_mut(&G).unwrap();
+                replica
+                    .propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version }))
+                    .unwrap();
+                for _ in 0..3 {
+                    replica.process().await.unwrap();
+                }
+            }
+            let addrs = BTreeMap::new();
+            let voters = BTreeMap::new();
+            let mut clients = Clients::default();
+            // One request: its answer, and how many records it proposed.
+            let ask = async |clients: &mut Clients, groups: &mut Groups, request: Request| {
+                let view = ClusterView {
+                    streams: &[],
+                    queues: &[],
+                    exchanges: &[],
+                    deleted: &NOTHING_DELETED,
+                    group_session: Duration::from_secs(1),
+                    group_heartbeat: Duration::from_millis(100),
+                    admin: AdminView {
+                        metadata: Some(G),
+                        nodes: &[1],
+                        configured_groups: 1,
+                        voters: &voters,
+                        ..AdminView::default()
+                    },
+                    client_addrs: &addrs,
+                    zones: &NO_ZONES,
+                    coordinator: None,
+                    node: NodeView::default(),
+                    now: rt.now(),
+                    unix_ms: 0,
+                    access: &OPEN,
+                    lagging: &NOT_LAGGING,
+                    current_voters: &NO_CURRENT,
+                    metadata_behind: false,
+                };
+                let before = groups[&G].raft_ref().last_index();
+                let (outbox, key) = (Arc::new(Outbox::default()), request.api_key());
+                let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
+                let req = ClientRequest {
+                    outbox: outbox.clone(),
+                    header,
+                    request,
+                    principal: Principal::Anonymous,
+                    mechanism: 0,
+                    read_at_least: Vec::new(),
+                    dialect: Dialect::Native,
+                };
+                clients.handle(req, &view, groups).await.unwrap();
+                let proposed = groups[&G].raft_ref().last_index() - before;
+                for _ in 0..5 {
+                    groups.get_mut(&G).unwrap().process().await.unwrap();
+                    clients.after_round(&view, groups).await.unwrap();
+                }
+                let [answer] = &drain(&outbox, key).0[..] else { panic!("one answer") };
+                (answer.clone(), proposed)
+            };
+            let configs = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let create = Request::CreateStream(lotse_proto::CreateStreamRequest {
+                name: "topic".into(),
+                tenant: crate::DEFAULT_TENANT.into(),
+                partitions: 1,
+                replication: 1,
+                configs: configs(&[("retention.ms", "60000"), ("segment.ms", "120000"), ("compression.type", "zstd")]),
+            });
+            let (answer, proposed) = ask(&mut clients, &mut groups, create).await;
+            let Response::Create(created) = answer else { panic!("{answer:?}") };
+            if version < crate::version::KAFKA_SINCE {
+                assert_ne!(created.error, ErrorCode::NONE, "refused below 0.5: {created:?}");
+                assert_eq!(proposed, 0, "nothing written");
+                assert!(groups[&G].metadata().streams.is_empty());
+                return;
+            }
+            assert_eq!(created.error, ErrorCode::NONE, "{created:?}");
+            assert_eq!(proposed, 1, "the create is one record");
+            let id = created.resource_id;
+            let state = groups[&G].metadata();
+            assert_eq!(state.streams[&id].settings.retention_ms, Some(60_000));
+            assert_eq!(state.segment_ms.get(&id), Some(&120_000));
+            assert_eq!(state.kafka_configs[&id].get("compression.type").map(String::as_str), Some("zstd"));
+
+            let alter = Request::AlterConfigs(lotse_proto::AlterConfigsRequest {
+                resource_id: id,
+                set: configs(&[("retention.bytes", "4096"), ("segment.ms", "180000"), ("preallocate", "true")]),
+                delete: vec!["compression.type".into()],
+            });
+            let (answer, proposed) = ask(&mut clients, &mut groups, alter).await;
+            let Response::Admin(altered) = answer else { panic!("{answer:?}") };
+            assert_eq!(altered.error, ErrorCode::NONE, "{altered:?}");
+            assert_eq!(proposed, 1, "the change is one record");
+            let state = groups[&G].metadata();
+            assert_eq!(state.streams[&id].settings.retention_bytes, Some(4096));
+            assert_eq!(state.segment_ms.get(&id), Some(&180_000));
+            assert_eq!(state.kafka_configs[&id], BTreeMap::from([("preallocate".to_string(), "true".to_string())]));
+        });
+    }
+}
+
+/// min.insync.replicas (ADR 0150): when a committed produce is answered.
+#[test]
+fn a_committed_produce_waits_for_copies_only_above_a_majority() {
+    use CopiesWait::{Answer, TooFew, Wait};
+    let never = || -> Option<usize> { panic!("nothing to count up to a majority") };
+    // Up to a majority, commit alone proves the copies: answered, also by a
+    // node deposed since, which can no longer count them. Without this a
+    // Kafka producer without idempotence would send it again and write it twice.
+    assert_eq!(copies_wait(1, 2, never, false), Answer);
+    assert_eq!(copies_wait(2, 2, never, false), Answer, "RF 3, min 2");
+    assert_eq!(copies_wait(2, 2, || None, true), Answer, "RF 3, min 2, deposed");
+    assert_eq!(copies_wait(3, 3, || None, false), Answer, "RF 5, min 3, deposed");
+    // Above a majority: answered once that many hold it, else wait, and at
+    // the deadline or once they can no longer be counted, too few.
+    assert_eq!(copies_wait(3, 2, || Some(3), false), Answer);
+    assert_eq!(copies_wait(3, 2, || Some(2), false), Wait);
+    assert_eq!(copies_wait(3, 2, || Some(2), true), TooFew);
+    assert_eq!(copies_wait(3, 2, || None, false), TooFew, "deposed: cannot count");
+}
+
+/// A new metadata leader that has not applied an entry of its term yet may
+/// still list a node whose removal committed under the old one (ADR 0152):
+/// it refuses a `Forward` with `NOT_LEADER`, which the forwarding node
+/// takes as "nothing done", before it judges who sent it.
+#[test]
+fn a_metadata_leader_behind_refuses_a_forward() {
+    Sim::new(11).run(|rt| async move {
+        let cfg = Config::new(1, vec![1]);
+        let r = Replica::open(rt.clone(), "m", cfg, Nothing, LogConfig::default()).await.unwrap();
+        let mut groups: Groups = BTreeMap::from([(G, r)]);
+        for _ in 0..40 {
+            let replica = groups.get_mut(&G).unwrap();
+            replica.raft().tick();
+            replica.process().await.unwrap();
+        }
+        assert_eq!(groups[&G].raft_ref().role(), Role::Leader);
+        let (addrs, voters) = (BTreeMap::new(), BTreeMap::new());
+        // Node 2 is still listed in this leader's state.
+        let members =
+            BTreeMap::from([(1, ("n1:7000".into(), "n1:9000".into())), (2, ("n2:7000".into(), "n2:9000".into()))]);
+        let inner = Request::CreateStream(lotse_proto::CreateStreamRequest {
+            name: "orders".into(),
+            tenant: crate::DEFAULT_TENANT.into(),
+            partitions: 1,
+            replication: 1,
+            configs: Vec::new(),
+        });
+        let forward = Request::Forward(lotse_proto::ForwardRequest {
+            principal: "alice".into(),
+            mechanism: lotse_proto::session_mechanism::SCRAM_SHA_512,
+            idp_groups: Vec::new(),
+            peer: "10.1.1.1:5000".into(),
+            request: lotse_proto::encode_request(3, &inner),
+            kafka_topic: None,
+        });
+        for behind in [true, false] {
+            let view = ClusterView {
+                zones: &NO_ZONES,
+                streams: &[],
+                queues: &[],
+                exchanges: &[],
+                deleted: &NOTHING_DELETED,
+                group_session: Duration::from_secs(1),
+                group_heartbeat: Duration::from_millis(100),
+                admin: AdminView {
+                    metadata: Some(G),
+                    nodes: &[1, 2],
+                    configured_groups: 1,
+                    voters: &voters,
+                    members: &members,
+                    ..AdminView::default()
+                },
+                client_addrs: &addrs,
+                coordinator: None,
+                node: NodeView::default(),
+                now: rt.now(),
+                unix_ms: 0,
+                access: &OPEN,
+                lagging: &NOT_LAGGING,
+                current_voters: &NO_CURRENT,
+                metadata_behind: behind,
+            };
+            let (outbox, key) = (Arc::new(Outbox::default()), forward.api_key());
+            let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
+            let req = ClientRequest {
+                outbox: outbox.clone(),
+                header,
+                request: forward.clone(),
+                principal: Principal::Node(2),
+                mechanism: 0,
+                read_at_least: Vec::new(),
+                dialect: Dialect::Native,
+            };
+            let mut clients = Clients::default();
+            clients.handle(req, &view, &mut groups).await.unwrap();
+            let refused_not_leader = drain(&outbox, key)
+                .0
+                .iter()
+                .any(|r| matches!(r, Response::Refused { code, .. } if *code == ErrorCode::NOT_LEADER));
+            assert_eq!(refused_not_leader, behind, "behind: {behind}");
+        }
+    });
 }

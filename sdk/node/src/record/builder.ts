@@ -1,7 +1,7 @@
 import { type Attributes, attributesToBits, Compression, DATA_ATTRIBUTES } from "./attributes.js";
 import { putI64, putU16, putU32, GrowableBytes } from "./bytes.js";
 import { compress } from "./codecs.js";
-import { CRC_START, HEADER_LEN, LEN_PREFIX, MAGIC, MAX_BATCH_LEN, MAX_RECORDS_LEN } from "./batch.js";
+import { CRC_START, DEFAULT_MAX_BATCH_LEN, HEADER_LEN, LEN_PREFIX, MAGIC, MAX_RECORDS_LEN } from "./batch.js";
 import { crc32c } from "./crc32c.js";
 import { RecordFormatError } from "./errors.js";
 import type { Header } from "./types.js";
@@ -102,7 +102,7 @@ export class BatchBuilder {
       block = compress(codec, block);
     }
     const total = HEADER_LEN + block.length;
-    if (total > MAX_BATCH_LEN) {
+    if (total > DEFAULT_MAX_BATCH_LEN) {
       throw new RecordFormatError("TOO_LARGE", `batch of ${total} bytes exceeds the limit`);
     }
     const buf = new Uint8Array(total);

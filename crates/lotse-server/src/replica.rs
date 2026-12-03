@@ -33,6 +33,7 @@
 //! <dir>/log/         the partition log, also the Raft log
 //! ```
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -131,6 +132,37 @@ pub enum ProposeError {
     /// A storage limit over the resource is full (ADR 0147).
     #[error("{0}")]
     QuotaExceeded(String),
+    /// The batch is longer than the group or its resource takes (ADR 0150).
+    #[error("a batch of {len} bytes is longer than the {limit} bytes this takes")]
+    TooLarge {
+        /// The batch's length, header included.
+        len: usize,
+        /// The longest batch taken, header included.
+        limit: usize,
+    },
+    /// Fewer voters are in sync than the resource's `min.insync.replicas`
+    /// asks for (ADR 0150): [`Replica::in_sync`].
+    #[error(
+        "{in_sync} of the partition's voters are in sync, fewer than its min.insync.replicas of {min}; nothing was \
+         written: try again once a voter is back"
+    )]
+    NotEnoughReplicas {
+        /// The voters in sync, the leader included.
+        in_sync: usize,
+        /// The stream's `min.insync.replicas`.
+        min: usize,
+    },
+}
+
+/// Refuses new data while fewer voters are in sync ([`Replica::in_sync`])
+/// than `min`, a stream's `min.insync.replicas` (ADR 0150). Asked only of a
+/// batch new to the leader, through [`Replica::propose_admitted`]: a retry
+/// of a batch already taken is answered as the duplicate it is.
+pub fn enough_in_sync(in_sync: usize, min: usize) -> Result<(), ProposeError> {
+    if in_sync < min {
+        return Err(ProposeError::NotEnoughReplicas { in_sync, min });
+    }
+    Ok(())
 }
 
 /// What became of a marker the coordinator asked for.
@@ -364,6 +396,10 @@ pub struct Replica<D: Disk, S> {
     state: PartitionState,
     /// Largest number of bytes per append message (at least one entry).
     pub max_fill_bytes: usize,
+    /// The longest batch this replica proposes as leader, header included
+    /// (ADR 0150): 1 MiB until its node, once the cluster runs at 0.5, sets
+    /// the cluster's limit ([`Replica::set_batch_limit`]).
+    batch_limit: usize,
     /// The tag of the move that removed this replica's log, if one did.
     moved_at: Option<u64>,
     /// As leader: how long each producer has been idle (ADR 0110).
@@ -514,6 +550,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             compactor: compaction::Compactor::default(),
             state,
             max_fill_bytes: 1 << 20,
+            batch_limit: lotse_record::LEGACY_MAX_BATCH_LEN,
             moved_at,
             idle: IdleClock::default(),
             oldest: None,
@@ -559,6 +596,64 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.raft
     }
 
+    /// As leader: the voters in sync (ADR 0150), this node and the voters
+    /// of `current`, its node's ADR 0116 view of this group: those heard
+    /// within an election timeout that held, within `follower_max_lag`,
+    /// everything committed then (`node::current_voters`). Learners never
+    /// count. `None` on a follower, which has no such view. What Kafka calls
+    /// the in-sync replicas.
+    ///
+    /// Voters are those of the incoming configuration during a joint
+    /// change, this node too: the copies that count are those that stay
+    /// once the change is done, and a leader only in the outgoing set is on
+    /// its way out with its replica. Its refusals until it hands over are
+    /// retriable.
+    pub fn in_sync_voters(&self, current: Option<&BTreeSet<NodeId>>) -> Option<BTreeSet<NodeId>> {
+        if self.raft.role() != lotse_raft::Role::Leader {
+            return None;
+        }
+        let (me, voters) = (self.raft.id(), &self.raft.membership().voters);
+        let mut out: BTreeSet<NodeId> = current.into_iter().flatten().filter(|v| voters.contains(v)).copied().collect();
+        out.retain(|v| *v != me);
+        if voters.contains(&me) {
+            out.insert(me);
+        }
+        Some(out)
+    }
+
+    /// How many voters are in sync ([`Replica::in_sync_voters`]), counted
+    /// without building the set; 0 on a follower. A leader takes new data
+    /// for a stream only while this is at least the stream's
+    /// `min.insync.replicas` ([`enough_in_sync`]).
+    pub fn in_sync(&self, current: Option<&BTreeSet<NodeId>>) -> usize {
+        if self.raft.role() != lotse_raft::Role::Leader {
+            return 0;
+        }
+        let (me, voters) = (self.raft.id(), &self.raft.membership().voters);
+        let others = current.map_or(0, |c| c.iter().filter(|v| **v != me && voters.contains(v)).count());
+        others + usize::from(voters.contains(&me))
+    }
+
+    /// As leader: how many voters hold the log up to index `last`, this
+    /// node by what it persisted, the others by what they acknowledged;
+    /// `None` on a follower. Voters as for [`Replica::in_sync_voters`]. A
+    /// produce under `min.insync.replicas` is answered once this reaches it
+    /// (ADR 0150).
+    pub fn copies(&self, last: u64) -> Option<usize> {
+        if self.raft.role() != lotse_raft::Role::Leader {
+            return None;
+        }
+        let me = self.raft.id();
+        let holds = |v: NodeId| {
+            if v == me {
+                self.raft.persisted() >= last
+            } else {
+                self.raft.voter_progress(v).is_some_and(|p| p.matched >= last)
+            }
+        };
+        Some(self.raft.membership().voters.iter().filter(|v| holds(**v)).count())
+    }
+
     /// The tag of the move that removed this replica's log, if one did.
     pub(crate) fn moved_at(&self) -> Option<u64> {
         self.moved_at
@@ -577,6 +672,91 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// The log.
     pub fn log(&self) -> &Log<D> {
         &self.log
+    }
+
+    /// Kafka's `OffsetForLeaderEpoch` with the term as the epoch: the
+    /// largest term at most `term` that the log holds, and the offset after
+    /// its last entry (for the last term, the log's end). Below every term
+    /// the log holds, `term` itself and the log's start, as Kafka's leader
+    /// answers an epoch older than its cache, so a consumer whose position
+    /// is the log start goes on from it. `None` for term 0 or an empty log.
+    ///
+    /// The core keeps terms only from its snapshot on; below it, which a
+    /// consumer may still be reading, the log's batch headers say, read by
+    /// a binary search over offsets: terms never decrease along the log.
+    /// There the end is the offset after the last batch of the term found;
+    /// compaction leaves no gap between batches, so that is also where the
+    /// next term starts, as Kafka answers.
+    pub async fn end_offset_for_term(&self, term: u64) -> Result<Option<(u64, u64)>, Error> {
+        let runs = self.raft.log();
+        if term == 0 {
+            return Ok(None);
+        }
+        // Index i lives at offset i - 1: the offset after index i is i.
+        if let Some(found) = runs.last_term_at_most(term) {
+            return Ok(Some(found));
+        }
+        let start = self.log.start_offset();
+        // The runs know every index after the snapshot; below it, the log.
+        let limit = runs.snapshot_index().min(self.log.next_offset());
+        if runs.last_index() <= start && limit <= start {
+            return Ok(None);
+        }
+        // The first offset whose batch has a larger term than `term`.
+        let (mut lo, mut hi) = (start, limit.max(start));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let b = self.batch_at(mid).await?;
+            if b.term() > term {
+                // Within a batch every offset has its term; a gap (none is
+                // left by compaction, but a read skips one) ends at the next batch.
+                hi = b.base_offset().min(mid);
+            } else {
+                lo = b.next_offset();
+            }
+        }
+        if lo <= start {
+            return Ok(Some((term, start)));
+        }
+        Ok(Some((self.batch_at(lo - 1).await?.term(), lo)))
+    }
+
+    /// The offset after the last one a reader may see: the commit index, or
+    /// for read_committed the last stable offset below it. `Fetch` and
+    /// `ListOffsets` bound what they answer by it.
+    pub(crate) fn readable_end(&self, committed: bool) -> u64 {
+        let hw = self.raft.commit();
+        if committed { self.txns().last_stable_offset(self.applied).min(hw) } else { hw }
+    }
+
+    /// The batch that holds `offset`, which the log holds.
+    async fn batch_at(&self, offset: u64) -> Result<Batch, Error> {
+        batches(self.log.read(offset, 1).await?)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Corrupt(format!("no batch at offset {offset}")))
+    }
+
+    /// Sets the longest batch this replica proposes as leader, header
+    /// included (ADR 0150): the cluster's limit in force
+    /// ([`crate::version::batch_limit`]). Followers take what their leader
+    /// sends, up to [`lotse_record::BATCH_LEN_CEILING`].
+    pub fn set_batch_limit(&mut self, limit: usize) {
+        self.batch_limit = limit;
+    }
+
+    /// The longest batch this replica proposes as leader.
+    pub fn batch_limit(&self) -> usize {
+        self.batch_limit
+    }
+
+    /// Refuses a batch longer than [`Replica::batch_limit`]: a node of a
+    /// release before 0.5 could not follow it (ADR 0150).
+    fn fits(&self, batch: &Bytes) -> Result<(), ProposeError> {
+        if batch.len() > self.batch_limit {
+            return Err(ProposeError::TooLarge { len: batch.len(), limit: self.batch_limit });
+        }
+        Ok(())
     }
 
     /// Proposes a data batch as the leader. Returns the indices it occupies;
@@ -641,6 +821,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             Check::Fenced { current } => return Err(ProposeError::ProducerFenced { current }),
             Check::Full => return Err(ProposeError::ProducerLimit(self.state.producers.max())),
         }
+        // A duplicate is in the log already: only what is new here must fit
+        // the limit in force, which a lowered cluster file may have made
+        // shorter since the original was taken.
+        self.fits(&batch)?;
         admit(&parsed)?;
         let (first, last) =
             self.raft.propose(u64::from(parsed.record_count()), batch).map_err(ProposeError::NotLeader)?;
@@ -718,6 +902,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// Proposes one of the broker's own records (a coordinator record or a
     /// producer id allocation) as the leader.
     pub(crate) fn propose_internal(&mut self, batch: Bytes) -> Result<Proposed, ProposeError> {
+        self.fits(&batch)?;
         let parsed = Batch::parse(&batch)?.0;
         // One entry covers a batch's records: the broker's own records hold
         // one, a batch of dead letters many.

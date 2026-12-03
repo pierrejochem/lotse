@@ -19,8 +19,17 @@ public sealed class Batch : IEquatable<Batch>
     /// <summary>The only batch format version.</summary>
     public const int Magic = 1;
 
-    /// <summary>The largest batch, header included: 1 MiB.</summary>
-    public const int MaxBatchLen = 1024 * 1024;
+    /// <summary>
+    /// The largest batch read, header included: 16 MiB, the largest batch limit a cluster may set (ADR 0150), so that
+    /// a consumer reads whatever a stream's <c>max.message.bytes</c> let in.
+    /// </summary>
+    public const int MaxBatchLen = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// The largest batch built, header included: the cluster's default limit, Kafka's default
+    /// <c>max.message.bytes</c> (1,048,588) plus the 4 bytes Lotse's header is longer (ADR 0150).
+    /// </summary>
+    public const int DefaultMaxBatchLen = 1_048_592;
 
     /// <summary>The most a record block may hold once decompressed: 16 MiB.</summary>
     public const int MaxRecordsLen = 16 * 1024 * 1024;

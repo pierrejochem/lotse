@@ -1,0 +1,404 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+
+use super::*;
+use crate::kafka::{DEFAULT_ADVERTISE, KafkaListener};
+
+fn listener() -> Arc<KafkaListener> {
+    Arc::new(KafkaListener {
+        tenant: "payments".into(),
+        port: Some(9092),
+        server_names: Vec::new(),
+        advertise: DEFAULT_ADVERTISE.into(),
+        auto_create_topics: true,
+    })
+}
+
+#[test]
+fn topic_ids_are_stable_and_never_zero_or_one() {
+    let zero = [0u8; 16];
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    let mut seen = std::collections::BTreeSet::new();
+    for id in [0, 1, 2, 3, 1 << 32, crate::metadata::DYNAMIC_BASE, crate::metadata::DYNAMIC_BASE + 1, u64::MAX] {
+        let t = topic_id(id);
+        assert_eq!(t, topic_id(id), "the same id gives the same topic id");
+        assert_ne!(t, zero, "never Kafka's zero id");
+        assert_ne!(t, one, "never Kafka's metadata topic id");
+        assert_eq!(t[6] >> 4, 8, "UUID version 8");
+        assert_eq!(t[8] >> 6, 0b10, "the RFC 4122 variant");
+        assert!(seen.insert(t), "distinct for distinct ids");
+    }
+    // Pinned: a topic id is part of what clients keep, so it never changes between releases.
+    assert_eq!(topic_id(1), topic_id_reference(1));
+}
+
+/// The rule of `topic_id`, written out again.
+fn topic_id_reference(resource_id: u64) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new().chain_update(b"lotse kafka topic id").chain_update(resource_id.to_le_bytes()).finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    id
+}
+
+#[test]
+fn cluster_ids_differ_per_tenant_and_incarnation() {
+    let a = cluster_id("payments", 0);
+    assert_eq!(a, cluster_id("payments", 0), "stable");
+    assert_eq!(a.len(), 22, "22 characters, as Kafka's");
+    assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "URL-safe base64: {a}");
+    assert_ne!(a, cluster_id("billing", 0), "per tenant");
+    assert_ne!(a, cluster_id("payments", 7), "per incarnation: a tenant created again is another cluster");
+    // A tenant's name and its incarnation do not run into each other.
+    assert_ne!(cluster_id("a", 0x62), cluster_id("ab", 0));
+}
+
+#[test]
+fn kafka_names_follow_kafka_s_rule() {
+    for good in ["a.b-c_d", "orders", "A9", &"x".repeat(249)] {
+        assert!(kafka_name_ok(good), "{good}");
+    }
+    for bad in ["", ".", "..", "a/b", "a b", "ä", &"x".repeat(250)] {
+        assert!(!kafka_name_ok(bad), "{bad}");
+    }
+}
+
+#[test]
+fn kafka_answers_go_out_in_the_order_of_their_requests() {
+    let outbox = Outbox::kafka(listener());
+    assert!(outbox.kafka_reserve(7));
+    assert!(outbox.kafka_reserve(8));
+    assert!(!outbox.kafka_reserve(8), "a correlation id already waiting for its answer");
+    outbox.kafka_fulfil(8, Reply::Frame(Bytes::from_static(b"eight")));
+    assert!(outbox.queue.lock().unwrap().is_empty(), "8 waits for 7, as a Kafka client reads answers in order");
+    // A request that gets no answer (a produce with acks=0) lets the next one go.
+    assert!(outbox.kafka_reserve(9));
+    outbox.kafka_fulfil(7, Reply::Silent);
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out, vec![Bytes::from_static(b"eight")]);
+    outbox.kafka_fulfil(9, Reply::Frame(Bytes::from_static(b"nine")));
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out, vec![Bytes::from_static(b"nine")]);
+    assert!(outbox.kafka_reserve(8), "an answered id may come again");
+}
+
+#[test]
+fn a_close_goes_out_after_the_answers_before_it() {
+    let outbox = Outbox::kafka(listener());
+    for id in [1, 2, 3] {
+        assert!(outbox.kafka_reserve(id));
+    }
+    // A refused produce with acks=0: Kafka closes the connection instead of answering.
+    outbox.kafka_fulfil(2, Reply::Close);
+    assert!(outbox.queue.lock().unwrap().is_empty());
+    assert!(!outbox.ending.is_set(), "1 is still owed its answer");
+    outbox.kafka_fulfil(1, Reply::Frame(Bytes::from_static(b"one")));
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out, vec![Bytes::from_static(b"one")], "the answer before the close goes out");
+    assert!(outbox.ending.is_set(), "then the connection ends");
+    outbox.kafka_fulfil(3, Reply::Frame(Bytes::from_static(b"three")));
+    assert!(outbox.queue.lock().unwrap().is_empty(), "nothing after the close");
+    assert!(!outbox.kafka_reserve(4), "and nothing more is taken");
+}
+
+#[test]
+fn a_native_answer_becomes_kafka_s_through_what_was_expected() {
+    let outbox = Outbox::kafka(listener());
+    let header = lotse_kafka::frame::RequestHeader { api_key: 60, api_version: 0, correlation_id: -5, client_id: None };
+    let id = header.correlation_id as u32;
+    assert!(outbox.kafka_reserve(id));
+    let ctx = KafkaCtx::DescribeCluster(DescribeClusterCtx {
+        header,
+        listener: listener(),
+        controller: Some(1),
+        cluster_id: cluster_id("payments", 0),
+    });
+    outbox.expect(id, ctx);
+    let native = lotse_proto::MetadataResponse { brokers: Vec::new(), resources: Vec::new() };
+    outbox.push_applied(id, &Response::Metadata(native), &[]);
+    let out: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    assert_eq!(out.len(), 1);
+    assert_eq!(&out[0][..4], &(-5i32).to_be_bytes(), "the Kafka correlation id, as the client sent it");
+    // An answer nobody expected leaves nothing hanging and sends nothing.
+    assert!(outbox.kafka_reserve(3));
+    outbox.push_applied(3, &Response::Metadata(lotse_proto::MetadataResponse::default()), &[]);
+    assert!(outbox.queue.lock().unwrap().is_empty());
+    assert!(outbox.kafka_reserve(4));
+    outbox.kafka_fulfil(4, Reply::Frame(Bytes::from_static(b"four")));
+    assert_eq!(outbox.queue.lock().unwrap().len(), 1, "3 no longer holds 4 back");
+}
+
+#[derive(Debug, Default)]
+struct Nothing;
+
+impl StateMachine for Nothing {
+    fn apply(&mut self, _: &lotse_record::Batch) {}
+    fn snapshot(&self) -> Bytes {
+        Bytes::new()
+    }
+    fn restore(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A client retrying `Metadata` while the topic it made the node create is not applied yet: the create is
+/// proposed once. Both requests are handled in one round, before anything applies, a history a simulation
+/// meets only by chance.
+#[test]
+fn a_topic_being_created_is_not_proposed_again() {
+    use lotse_kafka::messages::metadata_request::MetadataRequestTopic;
+    use lotse_kafka::wire::Decode;
+    use lotse_rt::Clock;
+
+    lotse_sim::Sim::new(3).run(|rt| async move {
+        const G: GroupId = 1;
+        let cfg = lotse_raft::Config::new(1, vec![1]);
+        let r = Replica::open(rt.clone(), "m", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+        let mut groups: BTreeMap<GroupId, Replica<lotse_sim::SimRuntime, Nothing>> = BTreeMap::from([(G, r)]);
+        for _ in 0..40 {
+            let replica = groups.get_mut(&G).unwrap();
+            replica.raft().tick();
+            replica.process().await.unwrap();
+        }
+        let access =
+            crate::access::Access::build(&crate::AuthConfig::none(), &[], &crate::metadata::MetadataState::default());
+        let (addrs, voters, zones) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (lagging, current) = (BTreeSet::new(), BTreeMap::new());
+        let deleted = crate::metadata::Deleted::NONE;
+        let view = ClusterView {
+            streams: &[],
+            queues: &[],
+            exchanges: &[],
+            deleted: &deleted,
+            group_session: std::time::Duration::from_secs(1),
+            group_heartbeat: std::time::Duration::from_millis(100),
+            admin: super::super::AdminView {
+                metadata: Some(G),
+                nodes: &[1],
+                configured_groups: 1,
+                voters: &voters,
+                ..super::super::AdminView::default()
+            },
+            client_addrs: &addrs,
+            zones: &zones,
+            coordinator: None,
+            node: super::super::NodeView::default(),
+            now: rt.now(),
+            unix_ms: 0,
+            access: &access,
+            lagging: &lagging,
+            current_voters: &current,
+            metadata_behind: false,
+        };
+        let listener = Arc::new(KafkaListener { tenant: crate::DEFAULT_TENANT.into(), ..(*listener()).clone() });
+        let outbox = Arc::new(Outbox::kafka(listener.clone()));
+        let mut clients = Clients::default();
+        for correlation_id in [4, 5] {
+            let header = RequestHeader { api_key: 3, api_version: 12, correlation_id, client_id: None };
+            let request = KafkaRequest::Metadata(MetadataRequest {
+                topics: Some(vec![MetadataRequestTopic { name: Some("fresh".into()), ..Default::default() }]),
+                allow_auto_topic_creation: true,
+                ..Default::default()
+            });
+            assert!(outbox.kafka_reserve(correlation_id as u32));
+            let call = KafkaCall { header, request, listener: listener.clone() };
+            let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
+            clients.handle(req, &view, &mut groups).await.unwrap();
+        }
+        assert_eq!(clients.admin_writes.len(), 1, "one CreateStream proposed, not one per request");
+        let frames: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+        assert_eq!(frames.len(), 2);
+        for mut frame in frames {
+            let _ = frame.split_to(5);
+            let m = MetadataResponse::decode(&mut frame, 12).unwrap();
+            assert_eq!(m.topics[0].error_code, code::LEADER_NOT_AVAILABLE, "both are told to ask again");
+        }
+    });
+}
+
+/// Every native error code, in order, as far as the protocol names them.
+fn native_codes() -> Vec<ErrorCode> {
+    (0..=u16::MAX).map(ErrorCode).take_while(|c| c.name() != "UNKNOWN").collect()
+}
+
+#[test]
+fn every_native_error_has_a_kafka_code() {
+    let codes = native_codes();
+    assert!(codes.len() > 30, "the native codes are found: {codes:?}");
+    for c in codes {
+        let kafka = kafka_error(c, code::TOPIC_AUTHORIZATION_FAILED);
+        if NO_KAFKA_EQUIVALENT.contains(&c) {
+            assert_eq!(kafka, code::UNKNOWN_SERVER_ERROR, "{c} is listed as having no Kafka equivalent");
+        } else {
+            assert_ne!(kafka, code::UNKNOWN_SERVER_ERROR, "{c} has no Kafka code and is not listed as having none");
+        }
+    }
+    // Kafka's own numbers, from its protocol's error table.
+    let expected = [
+        (ErrorCode::NONE, 0),
+        (ErrorCode::NOT_LEADER, 6),
+        (ErrorCode::UNKNOWN_RESOURCE, 3),
+        (ErrorCode::OUT_OF_ORDER_SEQUENCE, 45),
+        (ErrorCode::QUOTA_EXCEEDED, 44),
+        (ErrorCode::STORAGE_FULL, 56),
+        (ErrorCode::REQUEST_TIMED_OUT, 7),
+        (ErrorCode::UNAUTHORIZED, 29),
+        (ErrorCode::PRODUCER_LIMIT, 89),
+        (ErrorCode::CORRUPT_BATCH, 2),
+        (ErrorCode::INVALID_TXN_STATE, 48),
+        (ErrorCode::PRODUCER_FENCED, 47),
+        (ErrorCode::NOT_ENOUGH_REPLICAS, 19),
+        (ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND, 20),
+    ];
+    for (native, kafka) in expected {
+        assert_eq!(kafka_error(native, code::TOPIC_AUTHORIZATION_FAILED), kafka, "{native}");
+    }
+    // A refusal of access names what the request is about.
+    assert_eq!(kafka_error(ErrorCode::UNAUTHORIZED, code::CLUSTER_AUTHORIZATION_FAILED), 31);
+}
+
+/// The `InitProducerId` answer the node gives when the coordinator answered `result`.
+fn producer_id_answer(result: Result<(u64, u16), ErrorCode>) -> lotse_kafka::messages::InitProducerIdResponse {
+    use lotse_kafka::wire::Decode;
+    let outbox = Arc::new(Outbox::kafka(listener()));
+    let header = lotse_kafka::frame::RequestHeader { api_key: 22, api_version: 1, correlation_id: 9, client_id: None };
+    assert!(outbox.kafka_reserve(9));
+    let mut clients = Clients::default();
+    clients.ask_producer_id(outbox.clone(), header);
+    let job = clients.take_producer_id_jobs().pop().expect("a job for the node");
+    clients.producer_id_got(job.key, result);
+    let mut frame = outbox.queue.lock().unwrap().pop_front().expect("an answer");
+    assert_eq!(&frame[..4], &9i32.to_be_bytes());
+    let _ = frame.split_to(4);
+    lotse_kafka::messages::InitProducerIdResponse::decode(&mut frame, 1).unwrap()
+}
+
+#[test]
+fn a_producer_id_or_kafka_s_code_for_why_not() {
+    let got = producer_id_answer(Ok((42, 0)));
+    assert_eq!((got.error_code, got.producer_id, got.producer_epoch), (0, 42, 0));
+    // A coordinator that could not be reached or is moving: retriable for the client.
+    for e in [ErrorCode::COORDINATOR_NOT_AVAILABLE, ErrorCode::NOT_LEADER, ErrorCode::REQUEST_TIMED_OUT] {
+        let got = producer_id_answer(Err(e));
+        assert_eq!(
+            (got.error_code, got.producer_id, got.producer_epoch),
+            (code::COORDINATOR_NOT_AVAILABLE, -1, -1),
+            "{e}"
+        );
+    }
+    // A refusal that stays one keeps its own code.
+    assert_eq!(producer_id_answer(Err(ErrorCode::INVALID_REQUEST)).error_code, code::INVALID_REQUEST);
+}
+
+/// A topic write refused before anything was written is retried by Kafka's clients; one whose answer was lost may
+/// have been carried out and is not.
+#[test]
+fn topic_writes_map_refusals_and_lost_answers() {
+    use super::topics::write_error;
+    use crate::client::forward::{lost, unavailable};
+    // A forward that was not sent, or a leader that took nothing.
+    let not_sent = unavailable("no metadata leader");
+    let Response::Refused { code: native, .. } = not_sent else { panic!("a refusal") };
+    assert_eq!(write_error(native), code::LEADER_NOT_AVAILABLE);
+    assert_eq!(write_error(ErrorCode::COORDINATOR_NOT_AVAILABLE), code::LEADER_NOT_AVAILABLE, "nothing applied yet");
+    // A forward whose answer did not come back.
+    let Response::Refused { code: native, .. } = lost("timed out") else { panic!("a refusal") };
+    assert_eq!(write_error(native), code::REQUEST_TIMED_OUT);
+    // The rest as every translation answers them.
+    assert_eq!(write_error(ErrorCode::UNAUTHORIZED), code::TOPIC_AUTHORIZATION_FAILED);
+    assert_eq!(write_error(ErrorCode::RESOURCE_EXISTS), code::TOPIC_ALREADY_EXISTS);
+    assert_eq!(write_error(ErrorCode::UNKNOWN_RESOURCE), code::UNKNOWN_TOPIC_OR_PARTITION);
+}
+
+/// A `validate_only` write is judged from this node's state alone: a name it lacks while that state may be behind
+/// (ADR 0145) is answered `LEADER_NOT_AVAILABLE`, which a client retries, never unknown.
+#[test]
+fn validate_only_on_a_node_behind_asks_again() {
+    use lotse_kafka::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
+    use lotse_kafka::messages::{IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse};
+    use lotse_kafka::wire::Decode;
+    use lotse_rt::Clock;
+
+    for behind in [true, false] {
+        lotse_sim::Sim::new(4).run(|rt| async move {
+            const G: GroupId = 1;
+            let cfg = lotse_raft::Config::new(1, vec![1]);
+            let r = Replica::open(rt.clone(), "m", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+            let mut groups: BTreeMap<GroupId, Replica<lotse_sim::SimRuntime, Nothing>> = BTreeMap::from([(G, r)]);
+            for _ in 0..40 {
+                let replica = groups.get_mut(&G).unwrap();
+                replica.raft().tick();
+                replica.process().await.unwrap();
+            }
+            let access = crate::access::Access::build(
+                &crate::AuthConfig::none(),
+                &[],
+                &crate::metadata::MetadataState::default(),
+            );
+            let (addrs, voters, zones) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+            let (lagging, current) = (BTreeSet::new(), BTreeMap::new());
+            let deleted = crate::metadata::Deleted::NONE;
+            let view = ClusterView {
+                streams: &[],
+                queues: &[],
+                exchanges: &[],
+                deleted: &deleted,
+                group_session: std::time::Duration::from_secs(1),
+                group_heartbeat: std::time::Duration::from_millis(100),
+                admin: super::super::AdminView {
+                    metadata: Some(G),
+                    nodes: &[1],
+                    configured_groups: 1,
+                    voters: &voters,
+                    ..super::super::AdminView::default()
+                },
+                client_addrs: &addrs,
+                zones: &zones,
+                coordinator: None,
+                node: super::super::NodeView::default(),
+                now: rt.now(),
+                unix_ms: 0,
+                access: &access,
+                lagging: &lagging,
+                current_voters: &current,
+                metadata_behind: behind,
+            };
+            let listener = Arc::new(KafkaListener { tenant: crate::DEFAULT_TENANT.into(), ..(*listener()).clone() });
+            let outbox = Arc::new(Outbox::kafka(listener.clone()));
+            let mut clients = Clients::default();
+            let header = RequestHeader { api_key: 44, api_version: 1, correlation_id: 4, client_id: None };
+            // A native setting: nothing here needs cluster version 0.5.
+            let configs = vec![AlterableConfig {
+                name: "retention.ms".into(),
+                config_operation: 0,
+                value: Some("60000".into()),
+                ..Default::default()
+            }];
+            let resources = vec![AlterConfigsResource {
+                resource_type: 2,
+                resource_name: "fresh".into(),
+                configs,
+                ..Default::default()
+            }];
+            let request = KafkaRequest::IncrementalAlterConfigs(IncrementalAlterConfigsRequest {
+                resources,
+                validate_only: true,
+                ..Default::default()
+            });
+            assert!(outbox.kafka_reserve(4));
+            let call = KafkaCall { header, request, listener: listener.clone() };
+            let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
+            clients.handle(req, &view, &mut groups).await.unwrap();
+            assert!(clients.take_admin_forward_jobs().is_empty() && clients.admin_writes.is_empty(), "nothing sent");
+            let mut frame = outbox.queue.lock().unwrap().pop_front().expect("an answer");
+            let _ = frame.split_to(5);
+            let r = IncrementalAlterConfigsResponse::decode(&mut frame, 1).unwrap();
+            let expected = if behind { code::LEADER_NOT_AVAILABLE } else { code::UNKNOWN_TOPIC_OR_PARTITION };
+            assert_eq!(r.responses[0].error_code, expected, "behind: {behind}");
+        });
+    }
+}

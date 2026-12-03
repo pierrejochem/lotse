@@ -349,6 +349,108 @@ fn quota_exceeded_ends_a_produce_at_once() {
     });
 }
 
+/// A batch answered NOT_ENOUGH_REPLICAS_AFTER_APPEND is written (ADR 0150),
+/// so its sequence stays taken even when the attempts after it, until time
+/// runs out, are only refused: the produce ends with that code, and the
+/// next batch takes the sequence after it. Before, a last attempt answered
+/// NOT_LEADER ended the produce as `GaveUp`, the sequence counted as free,
+/// and the next batch was refused OUT_OF_ORDER_SEQUENCE, or with as many
+/// records taken for the written one (seed 1569 of the Kafka simulation).
+#[test]
+fn a_written_batch_keeps_its_sequence_when_later_attempts_are_refused() {
+    use lotse_proto::{
+        FindCoordinatorResponse, InitProducerResponse, MetadataResponse, PartitionMetadata, ProducePartitionResponse,
+        ProduceResourceResponse, ProduceResponse, Request, Response,
+    };
+    use std::sync::{Arc, Mutex};
+    lotse_sim::Sim::new(1).run(|rt| async move {
+        let all = brokers(&[(1, "a")]);
+        // The sequences of the batches produced, and whether the cluster takes new data yet.
+        let seen: Arc<Mutex<(Vec<i32>, bool)>> = Arc::default();
+        let script = seen.clone();
+        serve(&rt, "a", move |r| match r {
+            Request::Produce(p) => {
+                let batch = &p.resources[0].partitions[0].batch;
+                let sequence = lotse_record::Batch::parse(batch).unwrap().0.base_sequence();
+                let mut s = script.lock().unwrap();
+                s.0.push(sequence);
+                // The first attempt is written on too few voters; then the leader goes.
+                let error = match (s.1, s.0.len()) {
+                    (true, _) => ErrorCode::NONE,
+                    (false, 1) => ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND,
+                    (false, _) => ErrorCode::NOT_LEADER,
+                };
+                Response::Produce(ProduceResponse {
+                    throttle_ms: 0,
+                    resources: vec![ProduceResourceResponse {
+                        resource_id: 7,
+                        partitions: vec![ProducePartitionResponse {
+                            partition: 0,
+                            error,
+                            base_offset: 0,
+                            append_ts: -1,
+                            error_msg: None,
+                            leader_hint: None,
+                        }],
+                    }],
+                })
+            }
+            Request::FindCoordinator(_) => Response::FindCoordinator(FindCoordinatorResponse {
+                error: ErrorCode::NONE,
+                node_id: 1,
+                host: "a".into(),
+                port: 9000,
+                error_msg: None,
+                voters: vec![1],
+            }),
+            Request::InitProducer(_) => Response::InitProducer(InitProducerResponse {
+                error: ErrorCode::NONE,
+                producer_id: 9,
+                producer_epoch: 0,
+                leader_hint: None,
+            }),
+            _ => Response::Metadata(MetadataResponse {
+                brokers: all.clone(),
+                resources: vec![ResourceMetadata {
+                    partitions: vec![PartitionMetadata {
+                        partition: 0,
+                        leader: 1,
+                        leader_term: 1,
+                        voters: vec![1],
+                        pinned_leader: 0,
+                        placed: false,
+                    }],
+                    ..resource("s", 7)
+                }],
+            }),
+        });
+        let client = crate::Client::new(
+            rt.node("client"),
+            crate::ClientConfig {
+                retry_for: std::time::Duration::from_millis(500),
+                ..crate::ClientConfig::new(vec!["a:9000".into()])
+            },
+        );
+        let batch = |records: usize| {
+            let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+            for _ in 0..records {
+                b.push(0, None, Some(b"v"), &[]);
+            }
+            b.finish().unwrap()
+        };
+        let err = client.produce("s", 0, batch(2)).await.expect_err("out of time");
+        assert!(
+            matches!(&err, crate::ClientError::Broker { code: ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND, .. }),
+            "the produce ends with the code of the attempt that wrote it: {err:?}"
+        );
+        assert!(seen.lock().unwrap().0.len() > 2, "attempts after the written one were refused");
+        seen.lock().unwrap().1 = true;
+        client.produce("s", 0, batch(1)).await.expect("taken");
+        let sequences = seen.lock().unwrap().0.clone();
+        assert_eq!(sequences.last(), Some(&2), "the next batch follows the two records written: {sequences:?}");
+    });
+}
+
 /// `alter_quota` and `describe_quotas` reach the metadata leader with what
 /// the caller gave.
 #[test]
