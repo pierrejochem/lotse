@@ -163,7 +163,7 @@ pub fn to_kafka(batch: &Batch, out: &mut BytesMut) -> Result<(), BatchError> {
 
     out.reserve(KAFKA_HEADER_LEN + block.len());
     out.put_i64(i64::try_from(batch.base_offset()).unwrap_or(i64::MAX));
-    // A Lotse batch is at most 1 MiB, so its Kafka length fits.
+    // A Lotse batch is at most 16 MiB (`BATCH_LEN_CEILING`), so its Kafka length fits an i32.
     out.put_i32((KAFKA_HEADER_LEN - LEN_PREFIX + block.len()) as i32);
     out.put_i32(i32::try_from(batch.term()).unwrap_or(i32::MAX));
     out.put_i8(KAFKA_MAGIC);
