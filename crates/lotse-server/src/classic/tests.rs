@@ -101,6 +101,7 @@ fn args(member_id: &str, names: &[&str]) -> JoinArgs {
         client_id: "rdkafka".into(),
         client_host: "/10.0.0.7".into(),
         require_known_member_id: false,
+        supports_skip_assignment: false,
     }
 }
 
@@ -156,7 +157,7 @@ fn new_group() -> Group {
 /// The join answer to `waiter` among `out`.
 fn join_of(out: &[Completion<u32>], waiter: u32) -> (i16, i32, Option<String>, Option<String>, String, Vec<String>) {
     let found = out.iter().find_map(|c| match c {
-        Completion::Join { waiter: w, error, generation, protocol, leader, member_id, members } if *w == waiter => {
+        Completion::Join { waiter: w, error, generation, protocol, leader, member_id, members, .. } if *w == waiter => {
             Some((
                 *error,
                 *generation,
@@ -302,14 +303,19 @@ fn the_leaders_sync_completes_every_members_sync_and_persists_the_generation() {
         // m-3 is not named: it gets an empty assignment.
     ];
     let out = g.sync(now, "m-1", None, 1, Some("consumer"), Some("range"), assignments, 11);
+    // The generation is persisted first; its record carries the assignments.
+    let [record] = &out[..] else { panic!("only a Persist: {out:?}") };
+    let Completion::Persist(record) = record else { panic!("{record:?}") };
+    assert_eq!((record.generation, record.leader.as_deref()), (1, Some("m-1")));
+    assert_eq!(record.members["m-2"].assignment, Bytes::from_static(b"p1"));
+    assert_eq!(record.members["m-3"].assignment, Bytes::new());
+    assert_eq!(g.state, ClassicState::CompletingRebalance);
+    let out = g.persisted(now, 1);
     assert_eq!(g.state, ClassicState::Stable);
     assert_eq!(sync_of(&out, 11), (0, Some("range".into()), Bytes::from_static(b"p0")));
     assert_eq!(sync_of(&out, 12), (0, Some("range".into()), Bytes::from_static(b"p1")));
     assert_eq!(sync_of(&out, 13), (0, Some("range".into()), Bytes::new()));
-    let [stable] = &persisted(&out)[..] else { panic!("one Persist: {out:?}") };
-    assert_eq!(stable, &g.stable);
-    assert_eq!((stable.generation, stable.leader.as_deref()), (1, Some("m-1")));
-    assert_eq!(stable.members["m-2"].assignment, Bytes::from_static(b"p1"));
+    assert_eq!(&g.stable, record, "the state is what was written");
     // Once stable, a sync is answered at once with the member's assignment.
     let out = g.sync(now + 1, "m-2", None, 1, None, None, vec![], 14);
     assert_eq!(sync_of(&out, 14).2, Bytes::from_static(b"p1"));
@@ -448,6 +454,12 @@ fn a_static_member_rejoining_with_a_new_member_id_keeps_its_assignment_without_a
     let restarted = JoinArgs { instance_id: Some("worker-a".into()), ..args("", RANGE_FIRST) };
     let out = g.join(5_000, restarted, 1, || "a-2".to_string());
     assert_eq!(g.state, ClassicState::Stable, "no rebalance");
+    let [stable] = &persisted(&out)[..] else { panic!("one Persist: {out:?}") };
+    assert_eq!(out.len(), 1, "the join is answered once its record is written: {out:?}");
+    assert!(stable.members.contains_key("a-2") && !stable.members.contains_key("a"));
+    assert_eq!(stable.leader.as_deref(), Some("a-2"));
+    assert_eq!(stable.generation, 7);
+    let out = g.persisted(5_050, 7);
     let (error, generation, protocol, leader, member_id, members) = join_of(&out, 1);
     assert_eq!((error, generation, protocol.as_deref(), member_id.as_str()), (0, 7, Some("range"), "a-2"));
     // As Kafka answers a JoinGroup below v9: the leader before the
@@ -455,10 +467,7 @@ fn a_static_member_rejoining_with_a_new_member_id_keeps_its_assignment_without_a
     // assignment back.
     assert_eq!(leader.as_deref(), Some("a"));
     assert!(members.is_empty());
-    let [stable] = &persisted(&out)[..] else { panic!("one Persist: {out:?}") };
-    assert!(stable.members.contains_key("a-2") && !stable.members.contains_key("a"));
-    assert_eq!(stable.leader.as_deref(), Some("a-2"));
-    assert_eq!(stable.generation, 7);
+    assert!(matches!(out[..], [Completion::Join { skip_assignment: false, .. }]));
     let out = g.sync(5_100, "a-2", Some("worker-a"), 7, None, None, vec![], 2);
     assert_eq!(sync_of(&out, 2), (0, Some("range".into()), Bytes::from_static(b"for-a")));
     // The old member id is fenced from then on.
@@ -531,4 +540,130 @@ fn a_leave_removes_the_member_and_rebalances() {
     assert_eq!(codes, [0]);
     assert_eq!(g.state, ClassicState::Empty);
     assert_eq!(persisted(&out)[0].generation, 8);
+}
+
+#[test]
+fn a_followers_sync_before_the_generation_is_persisted_waits_for_it() {
+    let mut ids = Ids(0);
+    let (mut g, _, now) = three_joined(&mut ids);
+    let assignments = vec![("m-1".to_string(), Bytes::from_static(b"p0")), ("m-2".into(), Bytes::from_static(b"p1"))];
+    let out = g.sync(now, "m-1", None, 1, None, None, assignments, 11);
+    assert_eq!(persisted(&out).len(), 1);
+    // Before the record is written a follower's sync waits, and the
+    // assignment it would get is not in effect yet.
+    assert!(g.sync(now + 1, "m-2", None, 1, None, None, vec![], 12).is_empty());
+    assert_eq!(g.state, ClassicState::CompletingRebalance);
+    assert_eq!(g.stable.members["m-2"].assignment, Bytes::new());
+    assert_eq!(g.heartbeat(now + 2, "m-3", None, 1), 0);
+    // A second sync of the same member replaces the first, which is told
+    // to rejoin rather than left unanswered.
+    let out = g.sync(now + 3, "m-2", None, 1, None, None, vec![], 22);
+    assert_eq!(sync_of(&out, 12).0, REBALANCE_IN_PROGRESS);
+    let out = g.persisted(now + 4, 1);
+    assert_eq!(sync_of(&out, 11).2, Bytes::from_static(b"p0"));
+    assert_eq!(sync_of(&out, 22), (0, Some("range".into()), Bytes::from_static(b"p1")));
+    assert_eq!(g.state, ClassicState::Stable);
+    // Applied again, the record changes nothing.
+    assert!(g.persisted(now + 5, 1).is_empty());
+}
+
+#[test]
+fn a_rebalance_before_the_generation_is_persisted_answers_waiting_syncs_rebalance_in_progress_and_persisted_does_nothing()
+ {
+    let mut ids = Ids(0);
+    let (mut g, _, now) = three_joined(&mut ids);
+    assert!(g.sync(now, "m-2", None, 1, None, None, vec![], 12).is_empty());
+    let out = g.sync(now, "m-1", None, 1, None, None, vec![("m-2".into(), Bytes::from_static(b"p1"))], 11);
+    assert_eq!(persisted(&out).len(), 1);
+    // A new member starts generation 2 before generation 1 is written.
+    let out = g.join(now + 10, args("", RANGE_FIRST), 4, ids.next());
+    assert_eq!(g.state, ClassicState::PreparingRebalance);
+    assert_eq!(sync_of(&out, 11).0, REBALANCE_IN_PROGRESS);
+    assert_eq!(sync_of(&out, 12).0, REBALANCE_IN_PROGRESS);
+    // The record of generation 1 written late gives out nothing.
+    assert!(g.persisted(now + 20, 1).is_empty());
+    assert_eq!(g.state, ClassicState::PreparingRebalance);
+    assert_eq!(g.stable.members["m-2"].assignment, Bytes::new());
+    // Generation 2 completes and its leader syncs; generation 1's record,
+    // applied only now, still gives out nothing, and 2's takes effect.
+    g.join(now + 30, args("m-1", RANGE_FIRST), 21, no_id);
+    g.join(now + 30, args("m-2", &["roundrobin", "range"]), 22, no_id);
+    let out = g.join(now + 30, args("m-3", RANGE_FIRST), 23, no_id);
+    assert_eq!(join_of(&out, 21).1, 2);
+    let out = g.sync(now + 40, "m-1", None, 2, None, None, vec![("m-4".into(), Bytes::from_static(b"p4"))], 31);
+    assert_eq!(persisted(&out)[0].generation, 2);
+    assert!(g.persisted(now + 50, 1).is_empty());
+    assert_eq!(g.state, ClassicState::CompletingRebalance);
+    let out = g.persisted(now + 60, 2);
+    assert_eq!(sync_of(&out, 31).0, 0);
+    assert_eq!(g.state, ClassicState::Stable);
+    assert_eq!(g.stable.members["m-4"].assignment, Bytes::from_static(b"p4"));
+}
+
+#[test]
+fn a_static_leader_rejoining_at_v9_gets_skip_assignment_and_the_member_list() {
+    let mut g = Group::loaded(generation_7(), 0);
+    let restarted =
+        JoinArgs { instance_id: Some("worker-a".into()), supports_skip_assignment: true, ..args("", RANGE_FIRST) };
+    let out = g.join(5_000, restarted, 1, || "a-2".to_string());
+    assert_eq!(persisted(&out).len(), 1);
+    assert_eq!(out.len(), 1, "the join waits for its record: {out:?}");
+    assert!(g.persisted(5_010, 6).is_empty(), "another generation's record");
+    let out = g.persisted(5_020, 7);
+    let (error, generation, _, leader, member_id, members) = join_of(&out, 1);
+    assert_eq!((error, generation, member_id.as_str()), (0, 7, "a-2"));
+    assert_eq!(leader.as_deref(), Some("a-2"), "the new id is named leader");
+    assert_eq!(members, ["a-2", "b"]);
+    assert!(matches!(out[..], [Completion::Join { skip_assignment: true, .. }]));
+    assert_eq!(g.state, ClassicState::Stable);
+    assert!(g.persisted(5_030, 7).is_empty(), "answered once");
+}
+
+#[test]
+fn a_waiter_that_is_replaced_or_left_behind_is_answered() {
+    let mut g = Group::loaded(generation_7(), 0);
+    assert!(g.join(10, args("", RANGE_FIRST), 1, || "m-1".into()).is_empty());
+    // The same member joins again: its first join is told to rejoin.
+    let out = g.join(20, args("m-1", RANGE_FIRST), 2, no_id);
+    assert_eq!(join_of(&out, 1).0, REBALANCE_IN_PROGRESS);
+    // It leaves while its second join waits: that one is answered too.
+    let (codes, out) = g.leave(30, vec![("m-1".into(), None)]);
+    assert_eq!(codes, [0]);
+    let (error, _, _, _, member_id, _) = join_of(&out, 2);
+    assert_eq!((error, member_id.as_str()), (UNKNOWN_MEMBER_ID, ""));
+}
+
+#[test]
+fn a_static_rejoin_while_completing_starts_a_rebalance() {
+    let mut g = Group::loaded(generation_7(), 0);
+    g.join(10, args("", RANGE_FIRST), 1, || "m-1".into());
+    g.join(20, JoinArgs { instance_id: Some("worker-a".into()), ..args("a", RANGE_FIRST) }, 2, no_id);
+    g.join(30, args("b", RANGE_FIRST), 3, no_id);
+    assert_eq!(g.state, ClassicState::CompletingRebalance);
+    assert!(g.sync(40, "b", None, 8, None, None, vec![], 13).is_empty());
+    // The leader may already have assigned to the old id: rebalance.
+    let restarted = JoinArgs { instance_id: Some("worker-a".into()), ..args("", RANGE_FIRST) };
+    let out = g.join(50, restarted, 4, || "a-2".into());
+    assert_eq!(g.state, ClassicState::PreparingRebalance);
+    assert_eq!(sync_of(&out, 13).0, REBALANCE_IN_PROGRESS);
+    assert!(persisted(&out).is_empty());
+    assert_eq!(g.heartbeat(60, "a", Some("worker-a"), 8), FENCED_INSTANCE_ID);
+}
+
+#[test]
+fn a_pending_member_id_that_expires_completes_the_join_phase() {
+    let mut g = Group::loaded(generation_7(), 0);
+    // The leader's rejoin starts a rebalance; a member id handed out
+    // meanwhile holds its completion back.
+    let a = JoinArgs { instance_id: Some("worker-a".into()), ..args("a", RANGE_FIRST) };
+    assert!(g.join(100, a, 1, no_id).is_empty());
+    let out = g.join(150, JoinArgs { require_known_member_id: true, ..args("", RANGE_FIRST) }, 2, || "m-1".into());
+    assert_eq!(join_of(&out, 2).0, MEMBER_ID_REQUIRED);
+    assert!(g.join(200, args("b", RANGE_FIRST), 3, no_id).is_empty());
+    assert_eq!(g.state, ClassicState::PreparingRebalance);
+    assert!(g.tick(45_149).is_empty());
+    // Its session ends before the rebalance timeout (60,100 ms).
+    let out = g.tick(45_150);
+    assert_eq!(g.state, ClassicState::CompletingRebalance);
+    assert_eq!(join_of(&out, 1).5, ["a", "b"]);
 }

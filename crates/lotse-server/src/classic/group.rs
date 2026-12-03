@@ -7,8 +7,16 @@
 //! request id) kept here until an answer is due, so every request is
 //! answered exactly once, through a [`Completion`]. Only [`ClassicGroup::tick`]
 //! lets time act. What must survive a coordinator failover is handed out as
-//! [`Completion::Persist`]: a generation once its leader synced, and a group
-//! that became empty.
+//! [`Completion::Persist`]: a generation once its leader synced, a static
+//! member's new id, and a group that became empty.
+//!
+//! As in Kafka, a generation's assignments and a static member's new id are
+//! given out only once their record is written: the coordinator calls
+//! [`ClassicGroup::persisted`] when it applies the record, and until then
+//! the group stays where it was (syncs wait, a new rebalance supersedes
+//! the held answers). An append that fails means the coordinator lost its
+//! leadership; the next leader rebuilds the group with
+//! [`ClassicGroup::loaded`], so nothing held needs undoing.
 //!
 //! Where Lotse differs from Kafka on purpose: a waiter that a member's next
 //! request of the same kind replaces, or that a removed member left, is
@@ -69,6 +77,9 @@ pub(crate) struct JoinArgs {
     pub(crate) client_host: String,
     /// JoinGroup v4 and later: a member without an id is first given one.
     pub(crate) require_known_member_id: bool,
+    /// JoinGroup v9 and later: a static leader's new instance may be told
+    /// it leads while keeping the current assignment (`skip_assignment`).
+    pub(crate) supports_skip_assignment: bool,
 }
 
 /// An answer that is due, or a state to persist.
@@ -85,6 +96,9 @@ pub(crate) enum Completion<W> {
         /// For the leader only: every member's id, instance id and metadata
         /// for the chosen protocol.
         members: Vec<(String, Option<String>, Bytes)>,
+        /// The leader is to keep the current assignment and not compute
+        /// one (a static leader's new instance, v9 and later).
+        skip_assignment: bool,
     },
     Sync {
         waiter: W,
@@ -92,8 +106,20 @@ pub(crate) enum Completion<W> {
         protocol: Option<String>,
         assignment: Bytes,
     },
-    /// The group to write as a `ClassicGroup` record.
+    /// The group to write as a `ClassicGroup` record; once it is applied,
+    /// the coordinator calls [`ClassicGroup::persisted`] with its generation.
     Persist(ClassicStable),
+}
+
+/// A static member's join answer, held until the record with its new
+/// member id is written.
+#[derive(Debug, Clone)]
+struct HeldJoin {
+    generation: i32,
+    member_id: String,
+    /// Named leader in an answer below v9.
+    leader_before: Option<String>,
+    skip_assignment: bool,
 }
 
 /// What only the coordinator's leader keeps about a member.
@@ -148,6 +174,11 @@ pub(crate) struct ClassicGroup<W> {
     sync_timer: Option<(u64, i32)>,
     /// A member joined during the initial delay, which extends it.
     new_member_added: bool,
+    /// The leader's assignments for a generation, every member's, held
+    /// until the generation's record is written.
+    held_assignments: Option<(i32, BTreeMap<String, Bytes>)>,
+    /// Static replacements whose join answers wait for their record.
+    held_joins: Vec<HeldJoin>,
 }
 
 /// `now` plus `ms`, at least one millisecond later, so a timer never fires
@@ -180,6 +211,8 @@ impl<W: Clone> ClassicGroup<W> {
             join_timer: None,
             sync_timer: None,
             new_member_added: false,
+            held_assignments: None,
+            held_joins: Vec::new(),
         }
     }
 
@@ -253,9 +286,11 @@ impl<W: Clone> ClassicGroup<W> {
 
     /// Handles a `SyncGroup`: the leader's carries the assignments.
     #[expect(clippy::too_many_arguments, reason = "one per field of the request")]
+    /// Takes `_now` like the other requests, though a sync renews no
+    /// session: an answer given later, through [`Self::persisted`], does.
     pub(crate) fn sync(
         &mut self,
-        now: u64,
+        _now: u64,
         member_id: &str,
         instance_id: Option<&str>,
         generation: i32,
@@ -290,14 +325,16 @@ impl<W: Clone> ClassicGroup<W> {
                 }
                 self.synced(member_id);
                 if self.is_leader(member_id) {
-                    let mut assignments: BTreeMap<_, _> = assignments.into_iter().collect();
-                    for (id, m) in &mut self.stable.members {
-                        m.assignment = assignments.remove(id).unwrap_or_default();
+                    // Every member gets an assignment, empty when the leader
+                    // named none; given out once the record is written.
+                    let mut named: BTreeMap<_, _> = assignments.into_iter().collect();
+                    let mut record = self.stable.clone();
+                    for (id, m) in &mut record.members {
+                        m.assignment = named.remove(id).unwrap_or_default();
                     }
-                    self.previous_state = self.state;
-                    self.state = ClassicState::Stable;
-                    out.push(Completion::Persist(self.stable.clone()));
-                    self.propagate(now, NONE, &mut out);
+                    let held = record.members.iter().map(|(id, m)| (id.clone(), m.assignment.clone())).collect();
+                    self.held_assignments = Some((self.stable.generation, held));
+                    out.push(Completion::Persist(record));
                 }
             }
             ClassicState::Stable => {
@@ -308,6 +345,56 @@ impl<W: Clone> ClassicGroup<W> {
             // A member validated, so the group is not empty, and a sync
             // while preparing was refused above.
             ClassicState::Empty | ClassicState::PreparingRebalance => unreachable!("refused above"),
+        }
+        out
+    }
+
+    /// The record of `generation` that a [`Completion::Persist`] asked for is
+    /// written: the leader's assignments take effect and the waiting syncs
+    /// are answered, or a static member's held join is answered, but only
+    /// while the group is still at that generation and state; otherwise
+    /// what was held has been superseded and nothing happens.
+    pub(crate) fn persisted(&mut self, now: u64, generation: i32) -> Vec<Completion<W>> {
+        let mut out = Vec::new();
+        if generation != self.stable.generation {
+            return out;
+        }
+        if self.state == ClassicState::CompletingRebalance
+            && let Some((_, held)) = self.held_assignments.take_if(|(g, _)| *g == generation)
+        {
+            for (id, m) in &mut self.stable.members {
+                m.assignment = held.get(id).cloned().unwrap_or_default();
+            }
+            self.previous_state = self.state;
+            self.state = ClassicState::Stable;
+            self.propagate(now, NONE, &mut out);
+        }
+        if self.state == ClassicState::Stable {
+            for h in std::mem::take(&mut self.held_joins) {
+                if h.generation != generation {
+                    continue;
+                }
+                let Some(waiter) = self.live.get_mut(&h.member_id).and_then(|l| l.join.take()) else { continue };
+                self.joined.retain(|j| *j != h.member_id);
+                self.renew(now, &h.member_id);
+                let is_leader = self.is_leader(&h.member_id);
+                let mut answer = self.join_answer(waiter, &h.member_id, Vec::new());
+                if let Completion::Join { leader, members, skip_assignment, .. } = &mut answer {
+                    if h.skip_assignment {
+                        // v9 and later: the new id is named, and as leader it
+                        // gets the members but keeps the current assignment.
+                        if is_leader {
+                            *members = self.member_list();
+                        }
+                        *skip_assignment = is_leader;
+                    } else {
+                        // Below v9: the leader before the replacement, so the
+                        // new instance syncs as a follower.
+                        *leader = h.leader_before;
+                    }
+                }
+                out.push(answer);
+            }
         }
         out
     }
@@ -532,6 +619,7 @@ impl<W: Clone> ClassicGroup<W> {
             leader: self.stable.leader.clone(),
             member_id: id.to_string(),
             members,
+            skip_assignment: false,
         }
     }
 
@@ -620,22 +708,22 @@ impl<W: Clone> ClassicGroup<W> {
         if self.is_leader(&old) {
             self.stable.leader = Some(id.clone());
         }
+        let supports_skip_assignment = args.supports_skip_assignment;
         self.update_member(&id, args, waiter, out);
         match self.state {
             // Unless the next generation's protocol would change, nothing
             // is reassigned: the group is persisted with the new id, and the
-            // new instance gets the generation now and its assignment with
-            // its sync. It is told the leader before the replacement, as
-            // Kafka answers a JoinGroup below v9, so it syncs as a follower.
+            // new instance, waiting in its join meanwhile, gets the
+            // generation once that is written (`persisted`) and its
+            // assignment with its sync.
             ClassicState::Stable if Some(self.select_protocol()) == self.stable.protocol => {
                 out.push(Completion::Persist(self.stable.clone()));
-                let w = self.live.get_mut(&id).and_then(|l| l.join.take()).expect("set above");
-                self.joined.retain(|j| *j != id);
-                let mut answer = self.join_answer(w, &id, Vec::new());
-                if let Completion::Join { leader, .. } = &mut answer {
-                    *leader = leader_before;
-                }
-                out.push(answer);
+                self.held_joins.push(HeldJoin {
+                    generation: self.stable.generation,
+                    member_id: id,
+                    leader_before,
+                    skip_assignment: supports_skip_assignment,
+                });
             }
             ClassicState::Stable => self.maybe_prepare_rebalance_or_complete_join(now, out),
             // The leader may already have the old id in its assignment.
@@ -693,6 +781,10 @@ impl<W: Clone> ClassicGroup<W> {
         }
         self.pending_sync.clear();
         self.sync_timer = None;
+        // What waited for a record is superseded: waiting syncs were told
+        // to rejoin above, and a held join takes part in this rebalance.
+        self.held_assignments = None;
+        self.held_joins.clear();
         let initial = self.state == ClassicState::Empty;
         self.previous_state = self.state;
         self.state = ClassicState::PreparingRebalance;
@@ -834,7 +926,16 @@ impl<W: Clone> ClassicGroup<W> {
 }
 
 fn join_error<W>(waiter: W, error: i16, member_id: String) -> Completion<W> {
-    Completion::Join { waiter, error, generation: -1, protocol: None, leader: None, member_id, members: Vec::new() }
+    Completion::Join {
+        waiter,
+        error,
+        generation: -1,
+        protocol: None,
+        leader: None,
+        member_id,
+        members: Vec::new(),
+        skip_assignment: false,
+    }
 }
 
 fn sync_error<W>(waiter: W, error: i16) -> Completion<W> {
