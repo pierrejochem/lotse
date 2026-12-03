@@ -5209,7 +5209,59 @@ fn find_coordinator_names_the_coordinator_groups_leader_at_its_advertised_addres
             }
             let now = named.expect("the new leader of group 2 is named");
             assert_ne!(now, leader, "a request after the transfer names the new coordinator");
+            // From here on the departed node is never named again: every answer names a node that is running, or
+            // says no coordinator is known (15).
+            for _ in 0..40 {
+                id += 1;
+                let (_, error, node, host, port) = find_coordinator(&conn, id, 4, 0, &["orders"]).await.remove(0);
+                if error == 0 {
+                    assert!(survivors.contains(&(node as u64)), "node {node} is named, but it left: {survivors:?}");
+                    assert_eq!((host, port), (format!("n{node}"), 9092));
+                } else {
+                    assert_eq!(error, 15);
+                }
+                rt.sleep(TICK * 5).await;
+            }
             stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn find_coordinator_carries_the_address_of_the_listener_asked() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // `payments` advertises a name per node on 9092, `billing` the node's own host on 9093; the node's
+            // client address (n1:9000) and node link (n1:7000) are neither.
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let payments = kafka_as(&rt, "c1", "n1:9092", "alice", "alice-pw").await;
+            let billing = kafka_as(&rt, "c2", "n1:9093", "alice", "alice-pw").await;
+            for (i, version) in [0, 3, 4, 6].into_iter().enumerate() {
+                let id = 4 + i as i32;
+                for key_type in [0, 1] {
+                    if version == 0 && key_type == 1 {
+                        continue;
+                    }
+                    let got = find_coordinator(&payments, id * 10 + key_type as i32, version, key_type, &["g"]).await;
+                    assert_eq!(
+                        got,
+                        vec![("g".to_string(), 0, 1, "kafka-1.payments.example".to_string(), 9092)],
+                        "payments, version {version}"
+                    );
+                    let got = find_coordinator(&billing, id * 10 + key_type as i32, version, key_type, &["g"]).await;
+                    assert_eq!(
+                        got,
+                        vec![("g".to_string(), 0, 1, "n1".to_string(), 9093)],
+                        "billing, version {version}"
+                    );
+                }
+            }
+            stop(node).await;
         })
     });
 }
