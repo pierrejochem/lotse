@@ -184,6 +184,25 @@ class ProducerTest {
     }
 
     @Test
+    void aBatchOnTooFewCopiesIsSentAgainUntilAnsweredAndItsSequenceStaysTaken() {
+        // ADR 0150: written and committed; the same batch again is the duplicate, answered once enough voters hold it.
+        serve(n -> n == 3 ? ok() : Fx.produced(STREAM_ID, 0, ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, 0, null));
+        LotseClient lotse = client(true);
+        lotse.produce("s", 0, messages(2));
+        List<Request.Produce> sent = node.requests(Request.Produce.class);
+        assertEquals(3, sent.size());
+        assertEquals(Fx.bytesOf(sent.get(0)), Fx.bytesOf(sent.get(2)), "the same bytes again");
+        ClientException.Broker e = assertThrows(ClientException.Broker.class, () -> lotse.produce("s", 0, messages(1)));
+        assertEquals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, e.code(), "the code, not a timeout");
+        // Written: the next batch takes the sequence after it, with the same producer id.
+        int before = node.requests(Request.Produce.class).size();
+        assertThrows(ClientException.Broker.class, () -> lotse.produce("s", 0, messages(1)));
+        List<Request.Produce> after = node.requests(Request.Produce.class);
+        assertEquals(3, Fx.batchOf(after.get(before)).baseSequence(), "the sequence after the written batch");
+        assertEquals(1, node.count(Request.InitProducer.class), "the producer id stayed");
+    }
+
+    @Test
     void theClientWaitsForThrottleMsBeforeTheNextProduce() {
         // ADR 0148: slowed, never refused; the wait counts.
         serve(n -> new Response.Produce(300, ((Response.Produce) ok()).resources()));

@@ -102,6 +102,12 @@ public record ErrorCode(int code) {
      * (ADR 0150). Nothing was written; the same batch will not be taken.
      */
     public static final ErrorCode MESSAGE_TOO_LARGE = new ErrorCode(37);
+    /**
+     * The batch was written and committed, but fewer voters hold it than its stream's {@code min.insync.replicas} asks
+     * for, within the produce's timeout (ADR 0150). Retriable: the same batch sent again is a duplicate, answered with
+     * its offset once enough voters hold it.
+     */
+    public static final ErrorCode NOT_ENOUGH_REPLICAS_AFTER_APPEND = new ErrorCode(38);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -112,7 +118,8 @@ public record ErrorCode(int code) {
             "UNKNOWN_SUBSCRIPTION", "ACK_TIMED_OUT", "UNSTABLE_OFFSET_COMMIT", "CONCURRENT_GROUP_CHANGE",
             "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
-            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE");
+            "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE",
+            "NOT_ENOUGH_REPLICAS_AFTER_APPEND");
 
     /** Creates a code. */
     public ErrorCode {
@@ -137,7 +144,7 @@ public record ErrorCode(int code) {
      */
     public boolean retriable() {
         return switch (code) {
-            case 1, 2, 5, 6, 11, 18, 19, 24, 25, 33, 36 -> true;
+            case 1, 2, 5, 6, 11, 18, 19, 24, 25, 33, 36, 38 -> true;
             default -> false;
         };
     }

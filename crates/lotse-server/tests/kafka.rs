@@ -29,7 +29,7 @@ use lotse_log::LogConfig;
 use lotse_proto::{RoleBindingData, role, subject_kind};
 use lotse_raft::NodeId;
 use lotse_record::Batch;
-use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity};
+use lotse_rt::{Clock, Conn, Link, Net, PeerIdentity, Spawn};
 use lotse_server::{AuthConfig, KafkaConfig, KafkaListener, Node, NodeConfig, StateMachine};
 use lotse_sim::{Sim, SimConn, SimRuntime};
 
@@ -4198,6 +4198,202 @@ fn min_insync_replicas_is_checked_against_the_replicas_and_needs_0_5() {
             // The leader enforces nothing it could not have stored: a produce goes through.
             assert_eq!(refused_with(root.produce("old", 0, native_of_len(100)).await), None);
             stop(node).await;
+        })
+    });
+}
+
+// Fix round 1: in sync means heard and caught up within follower_max_lag (ADR 0116), and a produce is answered
+// only once min.insync.replicas voters hold it.
+
+const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
+
+/// The commit index of group `g` on node `id`, and what it applied.
+fn progress_of(nodes: &BTreeMap<NodeId, Node<SimRuntime>>, id: NodeId, g: u64) -> (u64, u64) {
+    nodes[&id].handle().status(g).map_or((0, 0), |s| (s.commit, s.applied))
+}
+
+/// Waits until node `f` has applied all that leader `l` committed in group `g`.
+async fn caught_up(rt: &SimRuntime, nodes: &BTreeMap<NodeId, Node<SimRuntime>>, l: NodeId, f: NodeId, g: u64) {
+    for _ in 0..2000 {
+        if progress_of(nodes, f, g).1 >= progress_of(nodes, l, g).0 {
+            return;
+        }
+        rt.sleep(TICK).await;
+    }
+    panic!("node {f} catches up in group {g}");
+}
+
+#[test]
+fn with_min_3_a_produce_waits_for_three_copies_and_answers_20_without_them() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "copies", &voters).await;
+            root.alter_configs("copies", &[("min.insync.replicas", "3")], &[]).await.unwrap();
+            let l = leader_among(&rt, &nodes, &voters, g).await;
+            let conn = kafka_as(&rt, "c1", &format!("n{l}:9092"), "alice", "alice-pw").await;
+            let init = init_producer_id(&conn, 3, None, (-1, -1)).await;
+            assert_eq!(init.error_code, 0, "{init:?}");
+            let batch = |seq: i32, v: &[u8]| {
+                kafka_batch(&[(1000, None, Some(v), &[])], (init.producer_id, init.producer_epoch, seq), 0, false)
+            };
+            rt.sleep(TICK * 20).await;
+            let first = produce(&conn, 4, 9, &produce_to("copies", 0, Some(batch(0, b"a")), -1, 5000)).await;
+            assert_eq!(only(&first).error_code, 0, "{first:?}");
+            // A native writer that retries, knowing its route already.
+            let writer = Client::new(
+                rt.node("writer"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(20),
+                    produce_timeout: Duration::from_millis(300),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new((1..=NODES).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            writer.metadata(&["copies"]).await.unwrap();
+
+            // A follower is cut off. For up to an election timeout the leader still counts it in sync, so both
+            // produces are taken; they commit on two voters, and the third never gets them.
+            let f = voters.into_iter().find(|v| *v != l).unwrap();
+            for other in (1..=NODES).filter(|n| *n != f) {
+                rt.net().block(&format!("n{f}"), &format!("n{other}"));
+            }
+            let native = rt.spawn(async move {
+                let r = writer.produce("copies", 0, native_batch(&[(1000, None, b"n")])).await;
+                (r, writer)
+            });
+            let cut = rt.now();
+            let r = produce(&conn, 5, 9, &produce_to("copies", 0, Some(batch(1, b"b")), -1, 300)).await;
+            assert_eq!(only(&r).error_code, NOT_ENOUGH_REPLICAS_AFTER_APPEND, "{r:?}");
+            assert!(rt.now() - cut >= Duration::from_millis(300), "answered at the timeout, not at a majority");
+            // Written and committed all the same.
+            let stored = native_records(&root, "copies", 0).await;
+            let b = stored.iter().find(|r| r.value.as_deref() == Some(&b"b"[..])).expect("b is committed");
+
+            // Back: a retry is the batch taken, answered with its offset once three voters hold it.
+            rt.net().heal();
+            caught_up(&rt, &nodes, l, f, g).await;
+            let again = produce(&conn, 6, 9, &produce_to("copies", 0, Some(batch(1, b"b")), -1, 5000)).await;
+            assert_eq!(only(&again).error_code, 0, "{again:?}");
+            assert_eq!(only(&again).base_offset, b.offset as i64, "the offset of the batch written");
+            // The native client retried NOT_ENOUGH_REPLICAS_AFTER_APPEND until it was answered.
+            let (n, _writer) = native.await;
+            let n = n.expect("the native produce is answered once the copies are there");
+            let stored = native_records(&root, "copies", 0).await;
+            let values: Vec<&[u8]> = stored.iter().filter_map(|r| r.value.as_deref()).collect();
+            assert_eq!(values.iter().filter(|v| **v == b"n").count(), 1, "written once: {values:?}");
+            assert_eq!(values.iter().filter(|v| **v == b"b").count(), 1, "written once: {values:?}");
+            assert!(stored.iter().any(|r| r.offset == n && r.value.as_deref() == Some(&b"n"[..])));
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// Four nodes as [`cluster`] makes them, with `follower_max_lag` of `max_lag`, and their hosts.
+async fn cluster_lagging(
+    rt: &SimRuntime,
+    max_lag: Duration,
+) -> (BTreeMap<NodeId, Node<SimRuntime>>, BTreeMap<NodeId, SimRuntime>) {
+    rt.net().verify_peers(true);
+    let (mut nodes, mut hosts) = (BTreeMap::new(), BTreeMap::new());
+    for id in 1..=NODES {
+        let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+        let config = NodeConfig { follower_max_lag: max_lag, ..cluster_config(id, Default::default()) };
+        nodes.insert(id, Node::start(host.clone(), config, |_| Nothing).await.unwrap());
+        hosts.insert(id, host);
+    }
+    rt.sleep(TICK * 100).await;
+    (nodes, hosts)
+}
+
+#[test]
+fn a_voter_heard_but_behind_is_not_in_sync() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let max_lag = Duration::from_millis(200);
+            let (mut nodes, hosts) = cluster_lagging(&rt, max_lag).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "behind", &voters).await;
+            root.alter_configs("behind", &[("min.insync.replicas", "2")], &[]).await.unwrap();
+            let l = leader_among(&rt, &nodes, &voters, g).await;
+            let conn = kafka_as(&rt, "c1", &format!("n{l}:9092"), "alice", "alice-pw").await;
+            // A follower is away while 16 MiB are written, then comes back on a slow disk: it answers its leader
+            // at once and takes many rounds to catch up.
+            let f = voters.into_iter().find(|v| *v != l).unwrap();
+            stop_one(&mut nodes, f).await;
+            rt.sleep(TICK * 30).await;
+            for id in 0..16 {
+                let req = produce_to("behind", 0, Some(kafka_of_len(1 << 20)), -1, 5000);
+                assert_eq!(only(&produce(&conn, 10 + id, 9, &req).await).error_code, 0);
+            }
+            root.alter_configs("behind", &[("min.insync.replicas", "3")], &[]).await.unwrap();
+            rt.sleep(max_lag + TICK * 10).await;
+            hosts[&f].set_sync_delay(TICK * 2);
+            let config = NodeConfig { follower_max_lag: max_lag, ..cluster_config(f, Default::default()) };
+            nodes.insert(f, Node::start(hosts[&f].clone(), config, |_| Nothing).await.unwrap());
+            // Heard: it follows the leader and has answered for a few rounds; behind: it has not applied what the
+            // leader committed.
+            let mut heard_rounds = 0;
+            while heard_rounds < 3 {
+                let follows = nodes[&f].handle().status(g).is_some_and(|s| s.leader == Some(l));
+                heard_rounds = if follows { heard_rounds + 1 } else { 0 };
+                rt.sleep(TICK).await;
+            }
+            assert!(progress_of(&nodes, f, g).1 < progress_of(&nodes, l, g).0, "still behind");
+            let r = produce(&conn, 40, 9, &produce_to("behind", 0, Some(one(b"x")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, NOT_ENOUGH_REPLICAS, "{r:?}");
+            let heard: Vec<i32> = [2, 3, 4].into_iter().filter(|v| *v != f as i32).collect();
+            assert_eq!(kafka_isr(&conn, 41, "behind").await, (vec![2, 3, 4], heard), "the ISR leaves it out");
+            assert!(progress_of(&nodes, f, g).1 < progress_of(&nodes, l, g).0, "still behind after both answers");
+            // Caught up, it is in sync again.
+            caught_up(&rt, &nodes, l, f, g).await;
+            rt.sleep(TICK * 5).await;
+            let r = produce(&conn, 42, 9, &produce_to("behind", 0, Some(one(b"y")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            assert_eq!(kafka_isr(&conn, 43, "behind").await, (vec![2, 3, 4], vec![2, 3, 4]));
+            hosts[&f].set_sync_delay(Duration::ZERO);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn min_insync_replicas_applies_to_acks_all_only() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "acks", &voters).await;
+            root.alter_configs("acks", &[("min.insync.replicas", "3")], &[]).await.unwrap();
+            let l = leader_among(&rt, &nodes, &voters, g).await;
+            let conn = kafka_as(&rt, "c1", &format!("n{l}:9092"), "alice", "alice-pw").await;
+            let f = voters.into_iter().find(|v| *v != l).unwrap();
+            stop_one(&mut nodes, f).await;
+            rt.sleep(TICK * 30).await;
+            assert_eq!(leader_of(&nodes, &voters, g).map(|(n, _)| n), Some(l), "two of three still lead");
+            // As in Kafka, only acks=all asks for min.insync.replicas; acks=1 is answered at a Raft majority.
+            let r = produce(&conn, 4, 9, &produce_to("acks", 0, Some(one(b"one")), 1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "acks=1: {r:?}");
+            let r = produce(&conn, 5, 9, &produce_to("acks", 0, Some(one(b"all")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, NOT_ENOUGH_REPLICAS, "acks=all: {r:?}");
+            // acks=0 is not refused either, so the connection stays open.
+            send(&conn, 0, 9, 6, 9, &produce_to("acks", 0, Some(one(b"zero")), 0, 5000)).await;
+            let r = produce(&conn, 7, 9, &produce_to("acks", 0, Some(one(b"one again")), 1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "the connection is still open: {r:?}");
+            let values: Vec<Vec<u8>> = native_records(&root, "acks", 0)
+                .await
+                .into_iter()
+                .filter_map(|r| r.value.map(|v| v.to_vec()))
+                .collect();
+            assert_eq!(values, [b"one".to_vec(), b"zero".to_vec(), b"one again".to_vec()]);
+            stop_all(nodes).await;
         })
     });
 }

@@ -664,6 +664,17 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                 {
                     EndSession(stamp.ProducerId);
                 }
+                // Written, if on fewer voters than asked for (ADR 0150): the sequence is taken.
+                if (e is BrokerErrorException w && w.Code.Equals(ErrorCode.NotEnoughReplicasAfterAppend))
+                {
+                    lock (_sessionLock)
+                    {
+                        if (_session is not null && _session.ProducerId == stamp.ProducerId)
+                        {
+                            _session.Next[incarnation] = unchecked(stamp.Sequence + (int)records);
+                        }
+                    }
+                }
                 throw;
             }
             finally
@@ -794,6 +805,13 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
         {
             Forget(stream, partition);
             throw Unknown(idempotent, p.ErrorMsg ?? code.ToString());
+        }
+        if (code.Equals(ErrorCode.NotEnoughReplicasAfterAppend) && idempotent)
+        {
+            // Written and committed, on fewer voters than min.insync.replicas asks for (ADR 0150). The same batch sent
+            // again is the duplicate, answered once enough voters hold it; out of time, the produce ends with this
+            // code, the batch written. A batch without a producer would be written twice: the caller decides.
+            throw Attempt.Refused(code, p.ErrorMsg ?? code.ToString());
         }
         if (code.Equals(ErrorCode.UnknownResource))
         {

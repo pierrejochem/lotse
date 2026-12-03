@@ -295,6 +295,13 @@ fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Byt
 }
 
 impl ProduceCtx {
+    /// Whether the produce asked for `acks=all` (−1): only then does a
+    /// stream's `min.insync.replicas` refuse it or hold its answer, as in
+    /// Kafka (ADR 0150). `acks=1` is still answered at a Raft majority.
+    pub(super) fn acks_all(&self) -> bool {
+        self.acks == -1
+    }
+
     /// Kafka's answer. With `acks=0` none: nothing at all when every
     /// partition was written, and the connection closed when any was
     /// refused, as Kafka's broker does, so the client asks for metadata at
@@ -395,7 +402,10 @@ impl ProduceCtx {
                 .collect();
         }
         if acks == 0 {
-            let refused = out.responses.iter().flat_map(|t| &t.partition_responses).any(|p| p.error_code != code::NONE);
+            // A batch written on fewer copies than min.insync.replicas asks
+            // for (ADR 0150) was written: under acks=0 there is nothing to say.
+            let written = |c: i16| c == code::NONE || c == code::NOT_ENOUGH_REPLICAS_AFTER_APPEND;
+            let refused = out.responses.iter().flat_map(|t| &t.partition_responses).any(|p| !written(p.error_code));
             return if refused { Reply::Close } else { Reply::Silent };
         }
         Reply::Frame(frame::encode_response(&self.header, &KafkaResponse::Produce(out)))

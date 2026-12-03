@@ -641,6 +641,12 @@ public final class LotseClient implements AutoCloseable {
                     if (startOver && session != null && session.producerId == stamp.producerId()) {
                         session = null;
                     }
+                    // Written, if on fewer voters than asked for (ADR 0150): the sequence is taken.
+                    boolean written = e instanceof ClientException.Broker w
+                            && w.code().equals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND);
+                    if (written && session != null && session.producerId == stamp.producerId()) {
+                        session.next.put(incarnation, stamp.sequence() + (int) records);
+                    }
                 }
                 throw e;
             }
@@ -742,6 +748,12 @@ public final class LotseClient implements AutoCloseable {
         if (code.equals(ErrorCode.REQUEST_TIMED_OUT)) {
             forget(stream, partition);
             throw unknown(idempotent, p.errorMsg() != null ? p.errorMsg() : code.toString());
+        }
+        if (code.equals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND) && idempotent) {
+            // Written and committed, on fewer voters than min.insync.replicas asks for (ADR 0150). The same batch sent
+            // again is the duplicate, answered once enough voters hold it; out of time, the produce ends with this
+            // code, the batch written. A batch without a producer would be written twice: the caller decides.
+            throw Attempt.refused(code, p.errorMsg() != null ? p.errorMsg() : code.toString());
         }
         if (code.equals(ErrorCode.UNKNOWN_RESOURCE)) {
             // Deleted: the name may come back as a new resource.

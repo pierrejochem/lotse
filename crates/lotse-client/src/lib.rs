@@ -745,7 +745,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         undecided.armed = false;
         let mut session = self.session.lock().expect("session lock");
         match &res {
-            Ok(_) => {
+            // Written, if on fewer voters than asked for (ADR 0150): the
+            // sequence is taken.
+            Ok(_) | Err(ClientError::Broker { code: ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND, .. }) => {
                 if let Some(s) = session.as_mut().filter(|s| s.producer_id == producer_id) {
                     s.next.insert(key, seq.wrapping_add(records as i32));
                 }
@@ -1008,6 +1010,14 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             ErrorCode::REQUEST_TIMED_OUT => {
                 self.forget(stream, partition);
                 Err(unknown(p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
+            }
+            // Written and committed, on fewer voters than min.insync.replicas
+            // asks for (ADR 0150). An idempotent batch sent again is the
+            // duplicate, answered once enough voters hold it; out of time, the
+            // produce fails with the code, the batch written. A batch without
+            // a producer would be written twice: the caller decides.
+            ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND if idempotent => {
+                Err(Attempt::Refused(p.error, p.error_msg.clone().unwrap_or_else(|| p.error.to_string())))
             }
             code => {
                 // Deleted: the name may come back as a new resource.

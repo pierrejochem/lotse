@@ -55,6 +55,12 @@ export const ErrorCode = {
    * Nothing was written; the same batch will not be taken.
    */
   MESSAGE_TOO_LARGE: 37,
+  /**
+   * The batch was written and committed, but fewer voters hold it than its stream's `min.insync.replicas` asks for,
+   * within the produce's timeout (ADR 0150). Retriable: the same batch sent again is a duplicate, answered with its
+   * offset once enough voters hold it.
+   */
+  NOT_ENOUGH_REPLICAS_AFTER_APPEND: 38,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */
@@ -81,6 +87,7 @@ export function isRetriable(code: ErrorCodeValue): boolean {
     case ErrorCode.PRODUCER_LIMIT:
     case ErrorCode.STORAGE_FULL:
     case ErrorCode.CONNECTION_LIMIT:
+    case ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND:
       return true;
     default:
       return false;

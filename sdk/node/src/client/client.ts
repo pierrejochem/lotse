@@ -785,6 +785,11 @@ export class LotseClient {
         if (startOver && this.session !== null && this.session.producerId === stamp.producerId) {
           this.session = null;
         }
+        // Written, if on fewer voters than asked for (ADR 0150): the sequence is taken.
+        const written = e instanceof BrokerResponseError && e.code === ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND;
+        if (written && this.session !== null && this.session.producerId === stamp.producerId) {
+          this.session.next.set(incarnation, (stamp.sequence + records) | 0);
+        }
         throw e;
       }
       if (this.session !== null && this.session.producerId === stamp.producerId) {
@@ -879,6 +884,12 @@ export class LotseClient {
     if (code === ErrorCode.REQUEST_TIMED_OUT) {
       this.forget(stream, partition);
       throw unknown(idempotent, first.errorMsg ?? describeError(code));
+    }
+    if (code === ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND && idempotent) {
+      // Written and committed, on fewer voters than min.insync.replicas asks for (ADR 0150). The same batch sent again
+      // is the duplicate, answered once enough voters hold it; out of time, the produce ends with this code, the batch
+      // written. A batch without a producer would be written twice: the caller decides.
+      throw Attempt.refused(code, first.errorMsg ?? describeError(code));
     }
     if (code === ErrorCode.UNKNOWN_RESOURCE) {
       // Deleted: the name may come back as a new resource.

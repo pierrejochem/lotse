@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use lotse_record::{BatchBuilder, BatchOptions};
-use lotse_rt::Rng as _;
+use lotse_rt::{Clock as _, Rng as _};
 use lotse_sim::{Sim, SimRuntime};
 
 use super::*;
@@ -1540,8 +1540,48 @@ fn a_retry_of_a_batch_taken_is_a_duplicate_under_a_lower_limit() {
     });
 }
 
+/// The node's ADR 0116 view of `r`'s group at `now`, as the node loop takes
+/// it every round (`node::current_voters`): the other voters heard within an
+/// election timeout that caught up within `max_lag`.
+fn current_of(
+    r: &Replica<SimRuntime, Recorder>,
+    samples: &mut crate::node::CommitSamples,
+    now: lotse_rt::Instant,
+    max_lag: std::time::Duration,
+) -> BTreeSet<NodeId> {
+    let raft = r.raft_ref();
+    let progress: Vec<_> = raft
+        .membership()
+        .voters
+        .iter()
+        .filter(|v| **v != raft.id())
+        .filter_map(|v| raft.voter_progress(*v).map(|p| (*v, p)))
+        .collect();
+    crate::node::current_voters(samples, raft.commit(), progress, now, max_lag)
+}
+
+/// [`rounds`], but node `starved + 1` gets no appends that carry entries:
+/// it answers heartbeats, so its leader hears it, and falls behind.
+async fn rounds_starving(rs: &mut [Replica<SimRuntime, Recorder>], starved: usize, n: usize) {
+    for _ in 0..n {
+        let mut mail = Vec::new();
+        for (i, r) in rs.iter_mut().enumerate() {
+            r.raft().tick();
+            for s in r.process().await.unwrap().messages {
+                mail.push((i as u64 + 1, s.to, s.msg));
+            }
+        }
+        for (from, to, msg) in mail {
+            let carries = matches!(&msg, Message::Append { entries, .. } if !entries.is_empty());
+            if !(carries && to as usize - 1 == starved) {
+                rs[to as usize - 1].raft().step(from, msg);
+            }
+        }
+    }
+}
+
 #[test]
-fn in_sync_counts_voters_heard_within_an_election_timeout() {
+fn in_sync_counts_voters_heard_and_caught_up() {
     Sim::new(43).run(|rt| async move {
         // Three voters and a learner (node 4), which never counts.
         let mut rs = Vec::new();
@@ -1557,26 +1597,74 @@ fn in_sync_counts_voters_heard_within_an_election_timeout() {
         rs[l].raft().propose_membership([1, 2, 3].into(), [4].into()).unwrap();
         rounds(&mut rs, &all, 20).await;
         assert!(rs[l].raft_ref().responsive().unwrap().contains(&4), "the learner answers");
-        assert_eq!(rs[l].in_sync(), 3, "every voter, the leader included, the learner not");
+        // Time as the node loop sees it: a millisecond a round, a lag limit of ten.
+        let max_lag = std::time::Duration::from_millis(10);
+        let mut samples = crate::node::CommitSamples::default();
+        let mut clock = rt.now();
+        let mut current = |r: &Replica<SimRuntime, Recorder>| {
+            clock = clock + std::time::Duration::from_millis(1);
+            current_of(r, &mut samples, clock, max_lag)
+        };
+        let c = current(&rs[l]);
+        assert_eq!(rs[l].in_sync(Some(&c)), 3, "every voter, the leader included, the learner not");
         let voters: BTreeSet<NodeId> = [1, 2, 3].into();
-        assert_eq!(rs[l].in_sync_voters(), Some(voters.clone()));
+        assert_eq!(rs[l].in_sync_voters(Some(&c)), Some(voters.clone()));
+        assert_eq!(rs[l].in_sync(None), 1, "the leader alone without a view of the others");
         for (i, r) in rs.iter().enumerate().filter(|(i, _)| *i != l) {
-            assert_eq!((r.in_sync(), r.in_sync_voters()), (0, None), "node {} is no leader", i + 1);
+            assert_eq!((r.in_sync(Some(&c)), r.in_sync_voters(Some(&c))), (0, None), "node {} is no leader", i + 1);
         }
+
         // A follower goes away: it counts until an election timeout (ten
         // ticks) has passed since its last answer, then no more.
         let f = (0..3).find(|&i| i != l).unwrap();
+        let f_id = f as u64 + 1;
         let mut up = all;
         up[f] = false;
         rounds(&mut rs, &up, 5).await;
-        assert_eq!(rs[l].in_sync(), 3, "not yet an election timeout");
+        assert_eq!(rs[l].in_sync(Some(&current(&rs[l]))), 3, "not yet an election timeout");
         rounds(&mut rs, &up, 10).await;
         assert_eq!(rs[l].raft_ref().role(), lotse_raft::Role::Leader, "two of three still lead");
-        assert_eq!(rs[l].in_sync(), 2);
-        assert!(!rs[l].in_sync_voters().unwrap().contains(&(f as u64 + 1)));
-        // Back, it counts again once it answers.
+        let c = current(&rs[l]);
+        assert_eq!(rs[l].in_sync(Some(&c)), 2);
+        assert!(!rs[l].in_sync_voters(Some(&c)).unwrap().contains(&f_id));
         rounds(&mut rs, &all, 5).await;
-        assert_eq!(rs[l].in_sync(), 3);
+        assert_eq!(rs[l].in_sync(Some(&current(&rs[l]))), 3, "back, it counts once it answers");
+
+        // Heard but behind: it answers heartbeats while the others commit
+        // on without it, for longer than the lag limit.
+        for i in 0..20 {
+            rs[l].propose(batch(1, &format!("v{i}"))).unwrap();
+            rounds_starving(&mut rs, f, 1).await;
+            current(&rs[l]);
+        }
+        // The last one reaches the other follower.
+        rounds_starving(&mut rs, f, 3).await;
+        assert!(rs[l].raft_ref().responsive().unwrap().contains(&f_id), "heard");
+        assert!(rs[l].raft_ref().voter_progress(f_id).unwrap().matched < rs[l].raft_ref().commit(), "behind");
+        let c = current(&rs[l]);
+        assert_eq!(rs[l].in_sync(Some(&c)), 2, "heard but behind is not in sync");
+        assert!(!rs[l].in_sync_voters(Some(&c)).unwrap().contains(&f_id));
+        // The copies of the last batch: the leader and the other follower.
+        let last = rs[l].raft_ref().last_index();
+        assert_eq!(rs[l].copies(last), Some(2));
+        assert_eq!(rs[f].copies(last), None, "only a leader counts");
+        // Caught up (once its leader sends again the append it lost), it is
+        // in sync again and holds the batch.
+        rounds(&mut rs, &all, 40).await;
+        assert_eq!(rs[l].in_sync(Some(&current(&rs[l]))), 3);
+        assert_eq!(rs[l].copies(last), Some(3));
+
+        // A joint change that removes the leader: the copies that count are
+        // the incoming voters', so it no longer counts itself.
+        let incoming: BTreeSet<NodeId> = [1, 2, 3, 4].into_iter().filter(|v| *v != l as u64 + 1).collect();
+        rs[l].raft().propose_membership(incoming.clone(), BTreeSet::new()).unwrap();
+        let c = current(&rs[l]);
+        assert!(!rs[l].raft_ref().membership().outgoing.is_empty(), "joint");
+        let in_sync = rs[l].in_sync_voters(Some(&incoming)).unwrap();
+        assert!(!in_sync.contains(&(l as u64 + 1)), "a leader only in the outgoing set: {in_sync:?}");
+        assert!(in_sync.is_subset(&incoming));
+        assert_eq!(rs[l].in_sync(Some(&c)), rs[l].in_sync_voters(Some(&c)).unwrap().len());
+
         // The gate: fewer in sync than asked for refuses, as many passes.
         assert!(enough_in_sync(3, 3).is_ok());
         assert!(matches!(enough_in_sync(2, 3), Err(ProposeError::NotEnoughReplicas { in_sync: 2, min: 3 })));

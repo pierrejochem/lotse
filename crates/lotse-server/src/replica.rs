@@ -596,21 +596,62 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.raft
     }
 
-    /// As leader: the voters in sync, this node and every voter that
-    /// answered it within an election timeout, as Raft counts that time in
-    /// ticks of the node's clock (ADR 0095); learners never count. `None`
-    /// on a follower, which has no such view. What Kafka calls the in-sync
-    /// replicas (ADR 0150).
-    pub fn in_sync_voters(&self) -> Option<BTreeSet<NodeId>> {
-        let heard = self.raft.responsive()?;
-        Some(self.raft.membership().voters.intersection(&heard).copied().collect())
+    /// As leader: the voters in sync (ADR 0150), this node and the voters
+    /// of `current`, its node's ADR 0116 view of this group: those heard
+    /// within an election timeout that held, within `follower_max_lag`,
+    /// everything committed then (`node::current_voters`). Learners never
+    /// count. `None` on a follower, which has no such view. What Kafka calls
+    /// the in-sync replicas.
+    ///
+    /// Voters are those of the incoming configuration during a joint
+    /// change, this node too: the copies that count are those that stay
+    /// once the change is done, and a leader only in the outgoing set is on
+    /// its way out with its replica. Its refusals until it hands over are
+    /// retriable.
+    pub fn in_sync_voters(&self, current: Option<&BTreeSet<NodeId>>) -> Option<BTreeSet<NodeId>> {
+        if self.raft.role() != lotse_raft::Role::Leader {
+            return None;
+        }
+        let (me, voters) = (self.raft.id(), &self.raft.membership().voters);
+        let mut out: BTreeSet<NodeId> = current.into_iter().flatten().filter(|v| voters.contains(v)).copied().collect();
+        out.retain(|v| *v != me);
+        if voters.contains(&me) {
+            out.insert(me);
+        }
+        Some(out)
     }
 
-    /// How many voters are in sync ([`Replica::in_sync_voters`]); 0 on a
-    /// follower. A leader takes new data for a stream only while this is at
-    /// least the stream's `min.insync.replicas` ([`enough_in_sync`]).
-    pub fn in_sync(&self) -> usize {
-        self.in_sync_voters().map_or(0, |v| v.len())
+    /// How many voters are in sync ([`Replica::in_sync_voters`]), counted
+    /// without building the set; 0 on a follower. A leader takes new data
+    /// for a stream only while this is at least the stream's
+    /// `min.insync.replicas` ([`enough_in_sync`]).
+    pub fn in_sync(&self, current: Option<&BTreeSet<NodeId>>) -> usize {
+        if self.raft.role() != lotse_raft::Role::Leader {
+            return 0;
+        }
+        let (me, voters) = (self.raft.id(), &self.raft.membership().voters);
+        let others = current.map_or(0, |c| c.iter().filter(|v| **v != me && voters.contains(v)).count());
+        others + usize::from(voters.contains(&me))
+    }
+
+    /// As leader: how many voters hold the log up to index `last`, this
+    /// node by what it persisted, the others by what they acknowledged;
+    /// `None` on a follower. Voters as for [`Replica::in_sync_voters`]. A
+    /// produce under `min.insync.replicas` is answered once this reaches it
+    /// (ADR 0150).
+    pub fn copies(&self, last: u64) -> Option<usize> {
+        if self.raft.role() != lotse_raft::Role::Leader {
+            return None;
+        }
+        let me = self.raft.id();
+        let holds = |v: NodeId| {
+            if v == me {
+                self.raft.persisted() >= last
+            } else {
+                self.raft.voter_progress(v).is_some_and(|p| p.matched >= last)
+            }
+        };
+        Some(self.raft.membership().voters.iter().filter(|v| holds(**v)).count())
     }
 
     /// The tag of the move that removed this replica's log, if one did.

@@ -436,10 +436,15 @@ impl ErrorCode {
     /// or the cluster's batch limit (ADR 0150). Nothing was written; the
     /// same batch will not be taken.
     pub const MESSAGE_TOO_LARGE: ErrorCode = ErrorCode(37);
+    /// The batch was written and committed, but fewer voters hold it than
+    /// its stream's `min.insync.replicas` asks for, within the produce's
+    /// timeout (ADR 0150). Retriable: the same batch sent again is a
+    /// duplicate, answered with its offset once enough voters hold it.
+    pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: ErrorCode = ErrorCode(38);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 38] = [
+        const NAMES: [&str; 39] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -478,6 +483,7 @@ impl ErrorCode {
             "TURN_UNAVAILABLE",
             "CONNECTION_LIMIT",
             "MESSAGE_TOO_LARGE",
+            "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }
@@ -497,6 +503,7 @@ impl ErrorCode {
                 | ErrorCode::PRODUCER_LIMIT
                 | ErrorCode::STORAGE_FULL
                 | ErrorCode::CONNECTION_LIMIT
+                | ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND
         )
     }
 }

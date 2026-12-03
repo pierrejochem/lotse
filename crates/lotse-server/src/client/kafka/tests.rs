@@ -252,6 +252,7 @@ fn every_native_error_has_a_kafka_code() {
         (ErrorCode::INVALID_TXN_STATE, 48),
         (ErrorCode::PRODUCER_FENCED, 47),
         (ErrorCode::NOT_ENOUGH_REPLICAS, 19),
+        (ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND, 20),
     ];
     for (native, kafka) in expected {
         assert_eq!(kafka_error(native, code::TOPIC_AUTHORIZATION_FAILED), kafka, "{native}");

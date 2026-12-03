@@ -800,7 +800,9 @@ impl RaftGroup {
     }
     /// On a leader: the members, learners included and this node too,
     /// that answered it within an election timeout; `None` elsewhere. For
-    /// what a node reports (ADR 0117), never for a safety decision.
+    /// what a node reports (ADR 0117). Never for a decision Raft's own
+    /// safety rests on (commit, votes); the window is the one check-quorum
+    /// uses, which the driver's read and admission rules rely on too.
     pub fn responsive(&self) -> Option<BTreeSet<NodeId>> {
         let State::Leader { progress } = &self.state else { return None };
         let window = u64::from(self.cfg.election_ticks);
@@ -815,13 +817,19 @@ impl RaftGroup {
     /// On a leader: how far `id`, a member other than this node, has come
     /// and whether it answered within an election timeout (the window
     /// [`Raft::responsive`] uses); `None` elsewhere, for itself and for a
-    /// non-member. A leader judges a voter's currency from this (ADR 0116),
-    /// never a safety decision.
+    /// non-member. A leader judges a voter's currency from this (ADR 0116):
+    /// which voters may serve reads, which count as in sync for a stream's
+    /// `min.insync.replicas` and how many hold a batch before its produce is
+    /// answered (ADR 0150). Never for Raft's own commit or votes.
     pub fn voter_progress(&self, id: NodeId) -> Option<VoterProgress> {
         let State::Leader { progress } = &self.state else { return None };
         let p = progress.get(&id)?;
         let window = u64::from(self.cfg.election_ticks);
         Some(VoterProgress { matched: p.matched, heard_recently: p.heard_at.is_some_and(|t| self.ticks < t + window) })
+    }
+    /// The last index this node has persisted in its log.
+    pub fn persisted(&self) -> u64 {
+        self.persisted
     }
     /// Last index in the log, persisted or not.
     pub fn last_index(&self) -> u64 {

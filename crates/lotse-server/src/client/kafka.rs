@@ -52,6 +52,7 @@ mod code {
     pub(super) const COORDINATOR_NOT_AVAILABLE: i16 = 15;
     pub(super) const INVALID_TOPIC_EXCEPTION: i16 = 17;
     pub(super) const NOT_ENOUGH_REPLICAS: i16 = 19;
+    pub(super) const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
     pub(super) const INVALID_REQUIRED_ACKS: i16 = 21;
     pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
     pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
@@ -450,8 +451,11 @@ impl Clients {
         match plan.then {
             Then::Native(native_request) => {
                 let (request, ctx) = *native_request;
+                let acks_all = !matches!(&ctx, KafkaCtx::Produce(p) if !p.acks_all());
                 outbox.expect(id, ctx);
-                self.handle_one(native(outbox, id, request, &principal, mechanism), view, groups).await
+                let mut req = native(outbox, id, request, &principal, mechanism);
+                req.dialect = Dialect::Translated { acks_all };
+                self.handle_one(req, view, groups).await
             }
             Then::Read(native_request, read_at_least) => {
                 let (request, ctx) = *native_request;
@@ -551,6 +555,7 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::UNKNOWN_RESOURCE => code::UNKNOWN_TOPIC_OR_PARTITION,
         ErrorCode::OFFSET_OUT_OF_RANGE => code::OFFSET_OUT_OF_RANGE,
         ErrorCode::NOT_ENOUGH_REPLICAS => code::NOT_ENOUGH_REPLICAS,
+        ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND => code::NOT_ENOUGH_REPLICAS_AFTER_APPEND,
         ErrorCode::REQUEST_TIMED_OUT => code::REQUEST_TIMED_OUT,
         ErrorCode::OUT_OF_ORDER_SEQUENCE => code::OUT_OF_ORDER_SEQUENCE_NUMBER,
         ErrorCode::PRODUCER_FENCED => code::INVALID_PRODUCER_EPOCH,
@@ -721,8 +726,8 @@ fn elsewhere<R: lotse_rt::Runtime, S: StateMachine>(
 }
 
 /// The voters in sync of the partitions of the listener tenant's streams
-/// this node leads (ADR 0150): itself and those that answered it within an
-/// election timeout. Only the streams `names` lists, when the client asked
+/// this node leads (ADR 0150): itself and those it heard within an election
+/// timeout that caught up within `follower_max_lag` (ADR 0116). Only the streams `names` lists, when the client asked
 /// for some. A node that does not lead a partition has no such view.
 fn in_sync<R: lotse_rt::Runtime, S: StateMachine>(
     at: &Translating<'_, R, S>,
@@ -734,7 +739,9 @@ fn in_sync<R: lotse_rt::Runtime, S: StateMachine>(
     let asked = |name: &String| names.is_none_or(|n| n.contains(name));
     for s in at.view.streams.iter().filter(|s| asked(&s.name) && mine(&s.resource_id)) {
         for (i, g) in s.partitions.iter().enumerate() {
-            if let (Ok(i), Some(voters)) = (u32::try_from(i), at.groups.get(g).and_then(|r| r.in_sync_voters())) {
+            let current = at.view.current_voters.get(g);
+            if let (Ok(i), Some(voters)) = (u32::try_from(i), at.groups.get(g).and_then(|r| r.in_sync_voters(current)))
+            {
                 out.insert((s.resource_id, i), voters);
             }
         }

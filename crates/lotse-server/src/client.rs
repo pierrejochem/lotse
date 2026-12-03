@@ -234,6 +234,14 @@ pub(crate) enum Dialect {
     /// Kafka's: the call says what is asked, and the answer is Kafka's.
     /// Boxed: Kafka's requests are large beside a native one.
     Kafka(Box<crate::kafka::KafkaCall>),
+    /// A native request the node made from a Kafka request, handled as a
+    /// native one. `acks_all` is false for a produce with `acks` 0 or 1,
+    /// which a stream's `min.insync.replicas` neither refuses nor holds, as
+    /// in Kafka (ADR 0150); a native produce counts as `acks=all`.
+    Translated {
+        /// The Kafka produce asked for `acks=all`.
+        acks_all: bool,
+    },
 }
 
 impl ClientRequest {
@@ -366,6 +374,10 @@ struct Waiting {
     /// The batch's size and records, counted once it is acknowledged.
     bytes: u64,
     records: u64,
+    /// How many voters must hold the batch before it is answered: its
+    /// stream's `min.insync.replicas` (ADR 0150). Up to a majority, commit
+    /// alone gives that many.
+    copies: usize,
 }
 
 struct PendingProduce {
@@ -881,7 +893,7 @@ impl Clients {
     ) -> Result<(), Error> {
         let served = match req.dialect {
             Dialect::Kafka(_) => self.kafka(req, view, groups).await,
-            Dialect::Native => self.handle_one(req, view, groups).await,
+            Dialect::Native | Dialect::Translated { .. } => self.handle_one(req, view, groups).await,
         };
         // What the node proposes later, outside a request, is its own
         // (ADR 0149): a deferred change carries who asked with it.
@@ -896,7 +908,9 @@ impl Clients {
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
         // A Kafka request arrives here translated ([`Clients::kafka`]).
-        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect: _ } = req;
+        let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
+        // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150).
+        let acks_all = !matches!(dialect, Dialect::Translated { acks_all: false });
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
         // other request ignores the tag.
@@ -944,7 +958,7 @@ impl Clients {
                 }),
             ),
             Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
-            Request::Produce(p) => self.produce(outbox, id, p, &principal, view, groups),
+            Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all), view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
@@ -1065,7 +1079,7 @@ impl Clients {
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: ProduceRequest,
-        principal: &Principal,
+        (principal, acks_all): (&Principal, bool),
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
@@ -1079,7 +1093,8 @@ impl Clients {
         for (ri, res) in req.resources.into_iter().enumerate() {
             let mut partitions = Vec::new();
             let max_len = batch_limit(view, groups, res.resource_id);
-            let min_insync = min_insync(view, groups, res.resource_id);
+            // Only `acks=all` asks for min.insync.replicas (ADR 0150).
+            let min_insync = if acks_all { min_insync(view, groups, res.resource_id) } else { 1 };
             for (pi, p) in res.partitions.into_iter().enumerate() {
                 let mut out = ProducePartitionResponse {
                     partition: p.partition,
@@ -1402,7 +1417,23 @@ fn settle<R: Runtime, S: StateMachine>(
             // Committed here, so final: the entry at `last` is ours exactly
             // if it carries the term we proposed in.
             match raft.log().term_at(w.last) {
-                Some(t) if t == w.term => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
+                // Committed; under `min.insync.replicas` above 1 also on that
+                // many voters (ADR 0150), else NOT_ENOUGH_REPLICAS_AFTER_APPEND
+                // at the deadline, or at once from a node no longer leading,
+                // which cannot count. Written either way.
+                Some(t) if t == w.term => match (w.copies > 1).then(|| replica.copies(w.last)) {
+                    None => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
+                    Some(Some(n)) if n >= w.copies => stats.produced(w.group, w.bytes, w.records, now - p.arrived),
+                    Some(Some(_)) if !timed_out => return true,
+                    Some(_) => {
+                        out.error = ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND;
+                        out.error_msg = Some(format!(
+                            "written and committed, but fewer than the {} voters min.insync.replicas asks for hold \
+                             it; sending it again is answered once they do",
+                            w.copies
+                        ));
+                    }
+                },
                 Some(_) => {
                     out.error = ErrorCode::NOT_LEADER;
                     out.error_msg = Some("leadership changed before the batch was committed".into());
@@ -1452,8 +1483,12 @@ struct Admission<'a> {
     /// [`batch_limit`].
     max_len: usize,
     /// The voters in sync now ([`Replica::in_sync`]) and how many the
-    /// resource asks for ([`min_insync`], ADR 0150).
-    in_sync: (usize, usize),
+    /// resource asks for ([`min_insync`], ADR 0150); `None` at the default
+    /// of 1, which the leader alone meets, so nothing is counted.
+    in_sync: Option<(usize, usize)>,
+    /// How many voters must hold a batch before it is answered: the
+    /// resource's `min.insync.replicas`.
+    copies: usize,
 }
 
 impl<'a> Admission<'a> {
@@ -1470,8 +1505,8 @@ impl<'a> Admission<'a> {
     ) -> Self {
         let quota = view.quota_full(g);
         let full = view.storage_full(replica.raft_ref().membership());
-        let in_sync = (replica.in_sync(), min_insync);
-        Admission { full, quota, gate, cluster_version, max_len, in_sync }
+        let in_sync = (min_insync > 1).then(|| (replica.in_sync(view.current_voters.get(&g)), min_insync));
+        Admission { full, quota, gate, cluster_version, max_len, in_sync, copies: min_insync }
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
@@ -1490,7 +1525,9 @@ impl<'a> Admission<'a> {
         }
         // `min.insync.replicas` (ADR 0150): asked only here, of a batch new
         // to the leader, so a retry of one it took is never refused.
-        crate::replica::enough_in_sync(self.in_sync.0, self.in_sync.1)?;
+        if let Some((in_sync, min)) = self.in_sync {
+            crate::replica::enough_in_sync(in_sync, min)?;
+        }
         if let Some(why) = &self.full {
             return Err(ProposeError::StorageFull(why.clone()));
         }
@@ -1517,14 +1554,19 @@ fn propose_one<R: Runtime, S: StateMachine>(
 ) -> (Option<Waiting>, Option<u64>) {
     let parsed = Batch::parse(&batch).ok().map(|(b, _)| b);
     let records = parsed.as_ref().map_or(0, |b| b.record_count() as u64);
+    let copies = admission.copies;
     match replica.propose_admitted(batch, |b| admission.check(b)) {
         Ok(Proposed { first, last, term, duplicate }) => {
             out.base_offset = first - 1;
             // A duplicate of an applied batch is written; anything else (new,
             // or the original still in flight) is answered once its entry's
-            // commit decides.
+            // commit decides. Under `min.insync.replicas` above 1 a written
+            // duplicate also waits until that many voters hold it (ADR 0150),
+            // so a retry after NOT_ENOUGH_REPLICAS_AFTER_APPEND promises what
+            // the first answer would have.
+            let term = term.or_else(|| (copies > 1).then(|| replica.raft_ref().log().term_at(last)).flatten());
             let waiting =
-                term.map(|term| Waiting { resource: ri, partition: pi, group: g, last, term, bytes, records });
+                term.map(|term| Waiting { resource: ri, partition: pi, group: g, last, term, bytes, records, copies });
             // Index = offset + 1: the last entry's index is where the batch
             // ends.
             return (waiting, (!duplicate).then_some(last));
