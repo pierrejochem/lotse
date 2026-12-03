@@ -171,8 +171,10 @@ pub fn decode_request(frame: Bytes) -> Result<Decoded, WireError> {
     let Some(request) = decode_body(header.api_key, header.api_version, &mut buf)? else {
         return Ok(Decoded::Unsupported(header));
     };
-    // Bytes after the request are left unread, as a Kafka broker leaves them: librdkafka 2.12 sends three after
-    // some `Metadata` requests, and Kafka answers them.
+    // Bytes left over are not checked, as a Kafka broker does not check them: librdkafka 2.12 writes the topics of a
+    // `Metadata` for every topic at v9+ as a 4-byte array count it never turns into the compact varint, so a reader
+    // of the schema takes its first byte as null topics, its next bytes as the request's last fields, and three bytes
+    // remain. Kafka parses it so too and answers.
     Ok(Decoded::Request(header, request))
 }
 

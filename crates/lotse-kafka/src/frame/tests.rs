@@ -205,8 +205,12 @@ fn the_table_lists_kafka_s_stable_ranges() {
 
 #[test]
 fn bytes_after_a_request_are_left_as_kafka_leaves_them_and_a_cut_header_is_an_error() {
-    // A `Metadata` v13 for every topic exactly as librdkafka 2.12 sends it: three bytes follow the request's tagged
-    // fields, and Kafka answers it.
+    // A `Metadata` v13 for every topic exactly as librdkafka 2.12.1 sends it. After the header's tag byte, librdkafka
+    // meant `00 00 00 00` as the topics (a 4-byte array count it never turns into the compact varint), `01` as
+    // AllowAutoTopicCreation, `00` as IncludeTopicAuthorizedOperations and `00` as the tagged fields. Read by the
+    // schema, as Kafka reads it too: `00` null topics (all of them), `00` AllowAutoTopicCreation false, `00` the
+    // authorized operations, `00` no tagged fields, and `01 00 00` left over. Kafka answers it; so does Lotse. That
+    // auto-creation reads as false is harmless here: null topics means all topics, so nothing is created.
     let librdkafka = Bytes::from_static(&[
         0x00, 0x03, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x06, 0x00, 0x07, b'r', b'd', b'k', b'a', b'f', b'k', b'a', 0x00,
         0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
@@ -215,7 +219,7 @@ fn bytes_after_a_request_are_left_as_kafka_leaves_them_and_a_cut_header_is_an_er
         panic!("librdkafka's Metadata request is refused")
     };
     assert_eq!((header.api_version, header.correlation_id, header.client_id.as_deref()), (13, 6, Some("rdkafka")));
-    assert_eq!((m.topics, m.allow_auto_topic_creation), (None, false));
+    assert_eq!((m.topics, m.allow_auto_topic_creation, m.include_topic_authorized_operations), (None, false, false));
     let whole = frame(3, 8, 1, Some("client"), false, &body_of(&metadata_request(), 8));
     for cut in [0, 3, 7, 9, whole.len() - 1] {
         assert!(decode_request(whole.slice(..cut)).is_err(), "cut at {cut}");
