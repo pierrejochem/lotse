@@ -41,7 +41,19 @@ pub enum Decoded {
     UnsupportedApiVersions(RequestHeader),
     /// Any other API key or version Lotse does not list: Kafka closes the connection.
     Unsupported(RequestHeader),
+    /// A request read before sign-in that only a signed-in client may send; its body is not read. Kafka closes
+    /// the connection.
+    SignInFirst(RequestHeader),
 }
+
+/// The longest frame read before sign-in, as Kafka's `sasl.server.max.receive.size`: 512 KiB. A SASL message is
+/// far shorter, so a longer frame closes the connection, as in Kafka.
+pub const MAX_FRAME_BEFORE_SIGN_IN: usize = 512 * 1024;
+
+/// The APIs whose bodies are read before sign-in, as Kafka's broker reads only these: `ApiVersions`,
+/// `SaslHandshake` and `SaslAuthenticate`.
+pub const BEFORE_SIGN_IN: [i16; 3] =
+    [ApiVersionsRequest::API_KEY, SaslHandshakeRequest::API_KEY, SaslAuthenticateRequest::API_KEY];
 
 /// Lists the APIs Lotse answers: `Variant(Request, Response)`, with `lowest = n` where the table starts above
 /// the generated range.
@@ -142,12 +154,27 @@ apis! {
     IncrementalAlterConfigs(IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse),
 }
 
-/// Reads a request frame.
+/// Reads a request frame of a signed-in client.
 ///
 /// The header is read as far as the client id, which every header version has, so a request of an API or
-/// version Lotse does not list is still named; its body is not read. Bytes after the body are an error, as in
-/// Kafka.
+/// version Lotse does not list is still named; its body is not read. Bytes after the body are left unread, as
+/// in Kafka.
 pub fn decode_request(frame: Bytes) -> Result<Decoded, WireError> {
+    decode(frame, true)
+}
+
+/// Reads a request frame before its client signed in: as [`decode_request`], but a frame over
+/// [`MAX_FRAME_BEFORE_SIGN_IN`] is an error, only the bodies of [`BEFORE_SIGN_IN`] are read, and any other request
+/// is [`Decoded::SignInFirst`], so a client that has not signed in cannot make the broker allocate for a body it
+/// then refuses.
+pub fn decode_request_before_sign_in(frame: Bytes) -> Result<Decoded, WireError> {
+    if frame.len() > MAX_FRAME_BEFORE_SIGN_IN {
+        return Err(WireError::Invalid("a frame before sign-in is longer than 512 KiB"));
+    }
+    decode(frame, false)
+}
+
+fn decode(frame: Bytes, signed_in: bool) -> Result<Decoded, WireError> {
     let mut buf = frame;
     let header = RequestHeader {
         api_key: wire::get_i16(&mut buf)?,
@@ -163,6 +190,9 @@ pub fn decode_request(frame: Bytes) -> Result<Decoded, WireError> {
         } else {
             Decoded::Unsupported(header)
         });
+    }
+    if !signed_in && !BEFORE_SIGN_IN.contains(&header.api_key) {
+        return Ok(Decoded::SignInFirst(header));
     }
     if request_flexible(header.api_key, header.api_version) {
         // Header v2: tagged fields no request defines yet.

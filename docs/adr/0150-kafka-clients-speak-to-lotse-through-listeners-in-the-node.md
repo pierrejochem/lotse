@@ -35,6 +35,7 @@ The other ways to serve Kafka clients cost more. Storing Kafka's format next to 
 
 - Kafka ACLs are a second model, stored in the metadata group per tenant. A request passes if a role or an ACL allows it, and an ACL deny refuses even what a role allows, for every protocol. An ACL never grants managing ACLs or role bindings, and where neither allows, the request is refused: `allow.everyone.if.no.acl.found` never applies.
 - Sign-in: SASL PLAIN over TLS only, checked against the stored SCRAM-SHA-512 credential; SCRAM-SHA-256 as a second credential stored from cluster version 0.5; SCRAM-SHA-512, OAUTHBEARER and mutual TLS as native clients have them.
+- Before sign-in a connection reads only what Kafka's broker reads: frames of at most 512 KiB (Kafka's `sasl.server.max.receive.size`), and only the bodies of `ApiVersions`, `SaslHandshake` and `SaslAuthenticate`; any other request closes the connection with its body unread, and so does a longer frame. A connection signed in with a client certificate, or on a cluster that requires no sign-in, is signed in from the start. The wire decoder reserves room for an array by the bytes left in the frame, never by its count alone. So a client that has not signed in cannot make a node allocate more than it sent.
 - Kafka's client quotas map onto the byte rates of ADR 0148, delegation tokens onto access tokens (ADR 0133), `ElectLeaders` onto pinned leaders (ADR 0065) and `AlterPartitionReassignments` onto `ReassignPartition` (ADR 0115). Every refusal carries Kafka's own error code.
 
 ### One release, behind a feature

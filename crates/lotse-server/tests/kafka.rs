@@ -259,6 +259,33 @@ fn api_versions_is_answered_before_sign_in() {
 }
 
 #[test]
+fn before_sign_in_a_frame_over_512_kib_closes_the_connection() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            // ApiVersions v0 has no body, and bytes after a request are not read: a frame of any size.
+            let padded = |len: usize| {
+                let header_len = 2 + 2 + 4 + 2 + 4;
+                vec![0u8; len - header_len]
+            };
+            let conn = connect(&rt, "c1").await;
+            send_raw(&conn, 18, 0, 1, false, &padded(512 * 1024)).await;
+            let got: ApiVersionsResponse = answer(&conn, 1, 0, false).await;
+            assert_eq!(got.error_code, 0, "512 KiB is what Kafka reads before sign-in");
+            send_raw(&conn, 18, 0, 2, false, &padded(512 * 1024 + 1)).await;
+            assert!(closed(&rt, &conn).await, "a longer frame before sign-in closes the connection, as in Kafka");
+
+            // Signed in, the frame limit is the node's.
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            send_raw(&conn, 18, 0, 3, false, &padded(4 << 20)).await;
+            let got: ApiVersionsResponse = answer(&conn, 3, 0, false).await;
+            assert_eq!(got.error_code, 0);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
 fn sasl_scram_sha_512_signs_in_over_kafka() {
     lotse_sim::check_few_seeds(3, |seed| {
         Sim::new(seed).run(|rt| async move {

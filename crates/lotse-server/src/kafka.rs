@@ -270,15 +270,20 @@ async fn serve_frame<R: Runtime>(
     auth: &Auth<R>,
     bytes: Bytes,
 ) -> Option<bool> {
+    // Before sign-in only what Kafka reads is read: frames up to 512 KiB, and the bodies of ApiVersions and SASL
+    // alone, so a client that has not signed in cannot make the node allocate more than it sent.
+    let signed_in = c.principal().is_some();
+    let decoded = if signed_in { frame::decode_request(bytes) } else { frame::decode_request_before_sign_in(bytes) };
     // A frame that does not decode leaves nothing to answer.
-    let (header, request) = match frame::decode_request(bytes).ok()? {
+    let (header, request) = match decoded.ok()? {
         Decoded::Request(header, request) => (header, request),
         Decoded::UnsupportedApiVersions(header) => {
             c.outbox.kafka_reply(header.correlation_id as u32, frame::unsupported_api_versions(&header));
             return Some(true);
         }
-        // An API or version Lotse does not list: Kafka closes the connection.
-        Decoded::Unsupported(_) => return Some(false),
+        // An API or version Lotse does not list, or a request only a signed-in client may send: Kafka closes the
+        // connection.
+        Decoded::Unsupported(_) | Decoded::SignInFirst(_) => return Some(false),
     };
     match request {
         // Which versions a node speaks is no secret: a client asks before it signs in.

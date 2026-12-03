@@ -532,3 +532,13 @@ fn strings_are_cut_to_what_kafka_s_length_holds() {
     assert!(cut.len() <= wire::MAX_STRING && cut.len() >= wire::MAX_STRING - 1, "{}", cut.len());
     assert!(cut.ends_with('ä'));
 }
+
+#[test]
+fn an_array_reserves_no_more_memory_than_its_bytes() {
+    // An element of 64 bytes in memory may take 2 bytes on the wire (an empty string): a count trusted for the
+    // reservation would make a reader allocate 32 times what it was sent.
+    assert_eq!(wire::reserve::<[u8; 64]>(1_000, 2_000), 31);
+    assert_eq!(wire::reserve::<[u8; 64]>(10, 2_000), 10, "a count within the bytes is reserved whole");
+    assert_eq!(wire::reserve::<u8>(1_000, 1_000), 1_000);
+    assert_eq!(wire::reserve::<()>(1_000, 0), 1_000, "elements of no size cost nothing");
+}

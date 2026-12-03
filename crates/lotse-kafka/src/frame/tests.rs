@@ -225,3 +225,51 @@ fn bytes_after_a_request_are_left_as_kafka_leaves_them_and_a_cut_header_is_an_er
         assert!(decode_request(whole.slice(..cut)).is_err(), "cut at {cut}");
     }
 }
+
+#[test]
+fn before_sign_in_only_api_versions_and_sasl_bodies_are_read() {
+    // A Metadata body a reader would allocate for: an array count, then less than it promises.
+    let mut body = BytesMut::new();
+    body.put_i32(1_000_000);
+    body.put_slice(&[0, 0, 0, 0]);
+    let metadata = frame(3, 8, 12, Some("c"), false, &body);
+    assert!(decode_request(metadata.clone()).is_err(), "signed in, the body is read");
+    let Decoded::SignInFirst(header) = decode_request_before_sign_in(metadata).unwrap() else {
+        panic!("before sign-in, Metadata is not read");
+    };
+    assert_eq!((header.api_key, header.api_version, header.correlation_id), (3, 8, 12));
+    for key in [0, 1, 2, 19, 32, 60] {
+        let (lowest, _) = advertised(key).unwrap();
+        let other = frame(key, lowest, 1, None, false, b"");
+        assert!(matches!(decode_request_before_sign_in(other).unwrap(), Decoded::SignInFirst(_)), "key {key}");
+    }
+
+    let handshake = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+    let bytes = frame(17, 1, 2, None, false, &body_of(&handshake, 1));
+    assert!(matches!(
+        decode_request_before_sign_in(bytes).unwrap(),
+        Decoded::Request(_, KafkaRequest::SaslHandshake(_))
+    ));
+    let authenticate =
+        SaslAuthenticateRequest { auth_bytes: Bytes::from_static(b"n,,n=alice,r=x"), ..Default::default() };
+    let bytes = frame(36, 2, 3, None, true, &body_of(&authenticate, 2));
+    assert!(matches!(
+        decode_request_before_sign_in(bytes).unwrap(),
+        Decoded::Request(_, KafkaRequest::SaslAuthenticate(_))
+    ));
+    let bytes = frame(18, 3, 4, None, true, &body_of(&crate::messages::ApiVersionsRequest::default(), 3));
+    assert!(matches!(decode_request_before_sign_in(bytes).unwrap(), Decoded::Request(_, KafkaRequest::ApiVersions(_))));
+    // An ApiVersions of a version Lotse does not have is still answered with the table.
+    let bytes = frame(18, 9, 5, None, true, b"");
+    assert!(matches!(decode_request_before_sign_in(bytes).unwrap(), Decoded::UnsupportedApiVersions(_)));
+}
+
+#[test]
+fn before_sign_in_a_frame_is_at_most_512_kib() {
+    // ApiVersions v0 has no body, and bytes after a request are left unread: a frame of any length.
+    let header_len = 2 + 2 + 4 + 2;
+    let of_len = |len: usize| frame(18, 0, 1, None, false, &vec![0; len - header_len]);
+    assert!(matches!(decode_request_before_sign_in(of_len(MAX_FRAME_BEFORE_SIGN_IN)).unwrap(), Decoded::Request(..)));
+    assert!(decode_request_before_sign_in(of_len(MAX_FRAME_BEFORE_SIGN_IN + 1)).is_err());
+    assert!(matches!(decode_request(of_len(MAX_FRAME_BEFORE_SIGN_IN + 1)).unwrap(), Decoded::Request(..)));
+}

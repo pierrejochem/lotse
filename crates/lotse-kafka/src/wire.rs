@@ -520,11 +520,23 @@ impl<T: Field> Field for Option<Vec<T>> {
 }
 
 fn get_elements<T: Field>(buf: &mut Bytes, n: usize, flexible: bool, version: i16) -> Result<Vec<T>, WireError> {
-    let mut v = Vec::with_capacity(n);
+    let mut v = Vec::with_capacity(reserve::<T>(n, buf.remaining()));
     for _ in 0..n {
         v.push(T::get(buf, flexible, version)?);
     }
     Ok(v)
+}
+
+/// How many elements of an array of `n` to reserve room for up front, with `remaining` bytes left to read: no
+/// more memory than those bytes. An element may take far more memory than its bytes on the wire (an empty
+/// string of 2 bytes in a struct of 64), so trusting the count would let a client make the reader allocate many
+/// times what it sent; the vector still grows to `n` as elements are read.
+#[doc(hidden)]
+pub fn reserve<T>(n: usize, remaining: usize) -> usize {
+    match std::mem::size_of::<T>() {
+        0 => n,
+        size => n.min(remaining / size),
+    }
 }
 
 /// Implements [`Encode`] and [`Field`] for generated structs, and [`Field`] for their nullable form, which Kafka
