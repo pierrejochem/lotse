@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use lotse_auth::scram::{ScramClient, ScramCredential};
+use lotse_auth::scram::ScramCredential;
 use lotse_client::{Client, ClientConfig, Credentials};
 use lotse_kafka::messages::fetch_request::{FetchPartition, FetchTopic};
 use lotse_kafka::messages::fetch_response::PartitionData;
@@ -22,8 +22,9 @@ use lotse_kafka::messages::{
     ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, FetchRequest,
     FetchResponse, InitProducerIdRequest, InitProducerIdResponse, ListOffsetsRequest, ListOffsetsResponse,
     MetadataRequest, MetadataResponse, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, ProduceRequest,
-    ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    ProduceResponse, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
+use lotse_kafka::testing;
 use lotse_kafka::wire::{Decode, Encode};
 use lotse_log::LogConfig;
 use lotse_proto::{RoleBindingData, role, subject_kind};
@@ -161,9 +162,7 @@ async fn certified(rt: &SimRuntime, host: &str) -> SimConn {
 
 /// Sends a request as a Kafka client writes it: header v1 below `flexible_from`, header v2 (tagged) from it.
 async fn send(conn: &SimConn, api_key: i16, version: i16, correlation_id: i32, flexible_from: i16, body: &impl Encode) {
-    let mut out = BytesMut::new();
-    body.encode(&mut out, version);
-    send_raw(conn, api_key, version, correlation_id, version >= flexible_from, &out).await;
+    conn.send(testing::encode_request(api_key, version, correlation_id, version >= flexible_from, body)).await.unwrap();
 }
 
 /// Sends a request whose body is `body` as it stands, for versions and APIs Lotse does not have.
@@ -184,16 +183,9 @@ async fn send_raw(conn: &SimConn, api_key: i16, version: i16, correlation_id: i3
 /// Reads an answer to `correlation_id`; `tagged` when its header has tagged fields (a flexible version of any API
 /// but `ApiVersions`).
 async fn answer<T: Decode>(conn: &SimConn, correlation_id: i32, version: i16, tagged: bool) -> T {
-    let mut frame = conn.recv().await.unwrap().expect("an answer, not a closed connection");
-    let got = i32::from_be_bytes(frame[..4].try_into().unwrap());
-    assert_eq!(got, correlation_id, "the answer names the request");
-    let _ = frame.split_to(4);
-    if tagged {
-        assert_eq!(frame.split_to(1)[0], 0, "no tagged fields in the header");
-    }
-    let decoded = T::decode(&mut frame, version).unwrap();
-    assert!(frame.is_empty(), "nothing after the answer");
-    decoded
+    let frame = conn.recv().await.unwrap().expect("an answer, not a closed connection");
+    testing::decode_answer(frame, correlation_id, version, tagged)
+        .expect("the answer names the request and reads whole")
 }
 
 /// Whether the node closed the connection: the next read ends instead of answering.
@@ -216,25 +208,7 @@ async fn closed(rt: &SimRuntime, conn: &SimConn) -> bool {
 
 /// Signs in with SCRAM-SHA-512 over Kafka's `SaslHandshake` v1 and `SaslAuthenticate` v2; the last answer.
 async fn scram(conn: &SimConn, user: &str, password: &str) -> SaslAuthenticateResponse {
-    send(conn, 17, 1, 1, i16::MAX, &SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() })
-        .await;
-    let hs: SaslHandshakeResponse = answer(conn, 1, 1, false).await;
-    assert_eq!(hs.error_code, 0, "SCRAM-SHA-512 is offered");
-    let mut client = ScramClient::new(user, password, "fixed-client-nonce");
-    let first = SaslAuthenticateRequest { auth_bytes: client.first().into(), ..Default::default() };
-    send(conn, 36, 2, 2, 2, &first).await;
-    let server_first: SaslAuthenticateResponse = answer(conn, 2, 2, true).await;
-    if server_first.error_code != 0 {
-        return server_first;
-    }
-    assert_eq!(server_first.session_lifetime_ms, 0, "not signed in after the first round");
-    let last = client.respond(&server_first.auth_bytes).unwrap();
-    send(conn, 36, 2, 3, 2, &SaslAuthenticateRequest { auth_bytes: last.into(), ..Default::default() }).await;
-    let server_last: SaslAuthenticateResponse = answer(conn, 3, 2, true).await;
-    if server_last.error_code == 0 {
-        client.verify(&server_last.auth_bytes).expect("the node proves it knows the credential");
-    }
-    server_last
+    testing::sign_in(conn, user, password, "fixed-client-nonce").await.expect("SCRAM-SHA-512 is offered and answered")
 }
 
 fn metadata_request() -> MetadataRequest {
@@ -1390,38 +1364,17 @@ const KAFKA_GZIP: u16 = 1;
 const KAFKA_TRANSACTIONAL: u16 = 1 << 4;
 const KAFKA_CONTROL: u16 = 1 << 5;
 
-/// A Kafka v2 batch with the header written out field by field from Kafka's format: base offset, length, leader
-/// epoch, magic 2, CRC32C over everything after it, then attributes, last offset delta, base and max timestamp,
-/// producer id, epoch, base sequence, record count, all big-endian; then `block`.
-#[allow(clippy::too_many_arguments)]
+/// A Kafka v2 batch with the header written out field by field from Kafka's format (`testing::raw_batch`).
 fn kafka_batch_raw(
     attributes: u16,
     last_offset_delta: i32,
     base_ts: i64,
     max_ts: i64,
-    (producer_id, epoch, sequence): (i64, i16, i32),
+    producer: (i64, i16, i32),
     count: i32,
     block: &[u8],
 ) -> Bytes {
-    let mut covered = BytesMut::new();
-    covered.put_u16(attributes);
-    covered.put_i32(last_offset_delta);
-    covered.put_i64(base_ts);
-    covered.put_i64(max_ts);
-    covered.put_i64(producer_id);
-    covered.put_i16(epoch);
-    covered.put_i32(sequence);
-    covered.put_i32(count);
-    covered.put_slice(block);
-    let mut out = BytesMut::new();
-    out.put_i64(0);
-    // Leader epoch, magic and CRC, then what the CRC covers.
-    out.put_i32((4 + 1 + 4 + covered.len()) as i32);
-    out.put_i32(-1);
-    out.put_i8(2);
-    out.put_u32(crc32c::crc32c(&covered));
-    out.put_slice(&covered);
-    out.freeze()
+    testing::raw_batch(attributes, last_offset_delta, (base_ts, max_ts), producer, count, block)
 }
 
 /// A Kafka v2 batch of `records`, its block compressed with gzip when `gzip`. The records are encoded by
@@ -2106,6 +2059,26 @@ fn varbytes(b: &mut &[u8]) -> Option<Vec<u8>> {
     Some(out.to_vec())
 }
 
+/// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), the checksum of Kafka's v2 batches, written here from
+/// its definition so that the check owes nothing to the code that computes it for the broker.
+fn castagnoli(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn castagnoli_matches_its_check_value() {
+    // The check value of CRC-32C: the CRC of the nine digits.
+    assert_eq!(castagnoli(b"123456789"), 0xE306_9283);
+    assert_eq!(castagnoli(b""), 0);
+}
+
 /// The batches of a fetch answer's records, each checked as a Kafka consumer checks it: magic 2, the batch length,
 /// CRC32C from the attributes on. Records of uncompressed batches are decoded.
 fn kafka_batches(mut b: &[u8]) -> Vec<KBatch> {
@@ -2118,7 +2091,7 @@ fn kafka_batches(mut b: &[u8]) -> Vec<KBatch> {
         let (batch, rest) = b.split_at(len);
         b = rest;
         assert_eq!(batch[16], 2, "magic");
-        assert_eq!(be32(batch, 17) as u32, crc32c::crc32c(&batch[21..]), "Kafka's CRC");
+        assert_eq!(be32(batch, 17) as u32, castagnoli(&batch[21..]), "Kafka's CRC");
         let (base_offset, base_ts) = (be64(batch, 0), be64(batch, 27));
         let attributes = be16(batch, 21);
         let count = be32(batch, 57);
@@ -4402,4 +4375,551 @@ fn min_insync_replicas_applies_to_acks_all_only() {
             stop_all(nodes).await;
         })
     });
+}
+
+// The Kafka simulation: Kafka clients against three nodes under faults, over many seeds.
+
+mod simulation {
+    //! Three nodes with Kafka listeners host two topics of two partitions each, replicated three times: `ledger`
+    //! with `min.insync.replicas` 2, `events` with 1, 2 or 3 as the seed decides. Three idempotent Kafka producers
+    //! (`lotse_kafka::testing::Client`, `acks=all`) and one native producer write to both, two Kafka consumers read
+    //! partitions from the start again and again, all over the simulated network, while pairs of hosts (clients
+    //! included) are cut apart, nodes lose power (half the time in the middle of a write) and restart, and the
+    //! leader of a partition is the node that goes in half the crashes. Afterwards the network heals, a marker is
+    //! produced to every partition, and each consumer reads every partition up to it.
+    //!
+    //! Checked, by an oracle written here:
+    //! - every record whose produce was acknowledged is read exactly once in each consumer's last pass, at the
+    //!   offset the acknowledgement named, and a produce that retried `NOT_ENOUGH_REPLICAS_AFTER_APPEND` to
+    //!   success counts as acknowledged;
+    //! - a produce whose outcome the client does not know (an answer lost, a timeout, or
+    //!   `NOT_ENOUGH_REPLICAS_AFTER_APPEND` never retried to success) is there once or not at all, never twice;
+    //!   one the client knows was not written is not there;
+    //! - no record appears that no producer sent;
+    //! - each producer's acknowledged records are in the order it sent them within a partition;
+    //! - within each pass offsets rise, and what a consumer read during the faults is still there at that offset;
+    //! - both consumers read the same partitions;
+    //! - every fetched batch's CRC verifies with Kafka's algorithm, computed in the test (`castagnoli`).
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use lotse_client::{Client, ClientConfig, ClientError, Credentials};
+    use lotse_kafka::testing::{self, KafkaError};
+    use lotse_log::LogConfig;
+    use lotse_proto::ErrorCode;
+    use lotse_raft::NodeId;
+    use lotse_rt::{Clock, PeerIdentity, Rng, Spawn};
+    use lotse_server::{Node, NodeConfig, NodeHandle};
+    use lotse_sim::{Sim, SimRuntime, check_seeds};
+
+    use super::{
+        AUDIT, Nothing, TICK, cluster_version_is, config_with, creatable, create_topics, kafka_as, kafka_batches,
+        listener, native_batch,
+    };
+
+    const NODES: NodeId = 3;
+    /// The topics and their partitions.
+    const TOPICS: [(&str, i32); 2] = [("ledger", 2), ("events", 2)];
+    const KAFKA: [&str; 3] = ["n1:9092", "n2:9092", "n3:9092"];
+
+    type Partition = (String, i32);
+
+    fn kafka_config() -> testing::Config {
+        testing::Config {
+            request_timeout: Duration::from_millis(800),
+            retry_for: Duration::from_millis(1_500),
+            backoff: Duration::from_millis(20),
+            // Shorter than a request's timeout, so a produce held for its copies is answered before the client
+            // stops waiting.
+            produce_timeout: Duration::from_millis(500),
+            ..testing::Config::new(KAFKA.iter().map(|a| a.to_string()).collect(), "alice", "alice-pw")
+        }
+    }
+
+    fn native_config() -> ClientConfig {
+        ClientConfig {
+            request_timeout: Duration::from_millis(800),
+            retry_for: Duration::from_millis(1_500),
+            backoff: Duration::from_millis(20),
+            produce_timeout: Duration::from_millis(500),
+            credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+            ..ClientConfig::new((1..=NODES).map(|i| format!("n{i}:9000")).collect())
+        }
+    }
+
+    fn node_config(id: NodeId, log: LogConfig) -> NodeConfig {
+        let peers: BTreeMap<NodeId, String> = (1..=NODES).map(|i| (i, format!("n{i}:7000"))).collect();
+        NodeConfig {
+            id,
+            listen: peers[&id].clone(),
+            peers,
+            log,
+            client_listen: Some(format!("n{id}:9000")),
+            client_addrs: (1..=NODES).map(|i| (i, format!("n{i}:9000"))).collect(),
+            ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+        }
+    }
+
+    /// What the clients were told and what they read.
+    #[derive(Default)]
+    struct Outcomes {
+        /// Per partition: base offset → the values of the batch acknowledged there.
+        acked: BTreeMap<Partition, BTreeMap<i64, Vec<String>>>,
+        /// Values whose produce may or may not have been written.
+        maybe: BTreeSet<String>,
+        /// Values whose produce was definitely not written.
+        not_written: BTreeSet<String>,
+        /// Consumer passes during the faults: the partition and what was read, `(offset, value)`.
+        passes: Vec<(Partition, Vec<(i64, String)>)>,
+        /// What the Kafka clients saw, summed.
+        stats: testing::Stats,
+        native_maybe: u64,
+    }
+
+    impl Outcomes {
+        fn ack(&mut self, p: Partition, offset: i64, values: Vec<String>) {
+            let before = self.acked.entry(p.clone()).or_default().insert(offset, values);
+            assert!(before.is_none(), "offset {offset} acknowledged twice in {p:?}");
+        }
+
+        fn add(&mut self, s: &testing::Stats) {
+            for (code, n) in &s.produce_codes {
+                *self.stats.produce_codes.entry(*code).or_default() += n;
+            }
+            for (code, n) in &s.fetch_codes {
+                *self.stats.fetch_codes.entry(*code).or_default() += n;
+            }
+            self.stats.lost += s.lost;
+            self.stats.acked_after_append_refusal += s.acked_after_append_refusal;
+        }
+    }
+
+    /// `(producer, sequence)` of a value `<producer>-<sequence>-<index>`.
+    fn origin(value: &str) -> (&str, u64) {
+        let mut parts = value.split('-');
+        let producer = parts.next().unwrap();
+        (producer, parts.next().and_then(|s| s.parse().ok()).unwrap_or(0))
+    }
+
+    fn pick(rt: &SimRuntime) -> Partition {
+        let (topic, partitions) = TOPICS[rt.below(TOPICS.len() as u64) as usize];
+        (topic.to_string(), rt.below(partitions as u64) as i32)
+    }
+
+    struct World {
+        rt: SimRuntime,
+        hosts: BTreeMap<NodeId, SimRuntime>,
+        cfgs: BTreeMap<NodeId, NodeConfig>,
+        running: BTreeMap<NodeId, Option<(Node<SimRuntime>, NodeHandle)>>,
+        down_until: BTreeMap<NodeId, lotse_rt::Instant>,
+        crashes: u64,
+        leader_crashes: u64,
+    }
+
+    impl World {
+        async fn new(rt: SimRuntime) -> World {
+            rt.net().verify_peers(true);
+            let log = LogConfig { segment_bytes: 300 + rt.below(3_000), index_interval_bytes: 64 };
+            let mut w = World {
+                hosts: (1..=NODES)
+                    .map(|id| (id, rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))))
+                    .collect(),
+                cfgs: (1..=NODES).map(|id| (id, node_config(id, log))).collect(),
+                running: BTreeMap::new(),
+                down_until: BTreeMap::new(),
+                crashes: 0,
+                leader_crashes: 0,
+                rt,
+            };
+            for id in 1..=NODES {
+                w.start(id).await;
+            }
+            w
+        }
+
+        async fn start(&mut self, id: NodeId) {
+            let node = Node::start(self.hosts[&id].clone(), self.cfgs[&id].clone(), |_| Nothing)
+                .await
+                .unwrap_or_else(|e| panic!("node {id} cannot start from its disk: {e}"));
+            let handle = node.handle();
+            self.running.insert(id, Some((node, handle)));
+        }
+
+        async fn crash(&mut self, id: NodeId, mid_write: bool) {
+            let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
+            let host = self.hosts[&id].clone();
+            if mid_write {
+                host.disk().arm_power_loss(self.rt.below(6));
+                host.sleep(TICK * 3).await;
+            }
+            handle.stop();
+            let _ = node.join().await; // an error is the power loss itself
+            host.crash();
+            self.crashes += 1;
+            let down = TICK * (5 + self.rt.below(60) as u32);
+            self.down_until.insert(id, self.rt.now() + down);
+        }
+
+        /// A running node that leads a topic's partition, if any does.
+        fn a_leader(&self) -> Option<NodeId> {
+            let leaders: Vec<NodeId> = self
+                .running
+                .iter()
+                .filter_map(|(id, r)| r.as_ref().map(|(_, h)| (*id, h)))
+                .filter(|(_, h)| h.statuses().iter().any(|(g, s)| *g > AUDIT && s.role == lotse_raft::Role::Leader))
+                .map(|(id, _)| id)
+                .collect();
+            (!leaders.is_empty()).then(|| leaders[self.rt.below(leaders.len() as u64) as usize])
+        }
+    }
+
+    async fn kafka_producer(rt: SimRuntime, name: String, out: Arc<Mutex<Outcomes>>, stop: Arc<AtomicBool>) {
+        // k1 is patient; k2 and k3 give up soon, k3 waiting for answers for less time than a held produce takes,
+        // so produces whose outcome the client does not know are common.
+        let config = match name.as_str() {
+            "k1" => kafka_config(),
+            "k2" => testing::Config { retry_for: Duration::from_millis(700), ..kafka_config() },
+            _ => testing::Config {
+                request_timeout: Duration::from_millis(300),
+                retry_for: Duration::from_millis(400),
+                produce_timeout: Duration::from_millis(200),
+                ..kafka_config()
+            },
+        };
+        let mut client = testing::Client::connect(rt.clone(), config);
+        let mut seq = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            let p = pick(&rt);
+            let values: Vec<String> = (0..1 + rt.below(3)).map(|i| format!("{name}-{seq:06}-{i}")).collect();
+            seq += 1;
+            let bytes: Vec<Bytes> = values.iter().map(|v| Bytes::from(v.clone())).collect();
+            let res = client.produce(&p.0, p.1, &bytes).await;
+            {
+                let mut o = out.lock().unwrap();
+                match res {
+                    Ok(offset) => o.ack(p, offset, values),
+                    Err(KafkaError::GaveUp { maybe_written: true, .. }) => o.maybe.extend(values),
+                    Err(KafkaError::GaveUp { maybe_written: false, .. }) => o.not_written.extend(values),
+                    Err(e) => panic!("{name}: produce to {p:?} failed: {e}"),
+                }
+            }
+            rt.sleep(TICK * (1 + rt.below(5) as u32)).await;
+        }
+        out.lock().unwrap().add(client.stats());
+    }
+
+    async fn native_producer(rt: SimRuntime, out: Arc<Mutex<Outcomes>>, stop: Arc<AtomicBool>) {
+        let client = Client::new(rt.clone(), native_config());
+        let mut seq = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            let p = pick(&rt);
+            let values: Vec<String> = (0..1 + rt.below(3)).map(|i| format!("nat-{seq:06}-{i}")).collect();
+            seq += 1;
+            let records: Vec<super::NativeRec<'_>> = values.iter().map(|v| (1000, None, v.as_bytes())).collect();
+            let res = client.produce(&p.0, p.1 as u32, native_batch(&records)).await;
+            {
+                let mut o = out.lock().unwrap();
+                match res {
+                    Ok(offset) => o.ack(p, offset as i64, values),
+                    // Out of time, after attempts of which any may have been written.
+                    Err(
+                        ClientError::Unknown(_)
+                        | ClientError::GaveUp(..)
+                        | ClientError::Broker {
+                            code:
+                                ErrorCode::NOT_ENOUGH_REPLICAS
+                                | ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND
+                                | ErrorCode::STORAGE_FULL,
+                            ..
+                        },
+                    ) => {
+                        o.native_maybe += 1;
+                        o.maybe.extend(values);
+                    }
+                    Err(e) => panic!("native produce to {p:?} failed: {e}"),
+                }
+            }
+            rt.sleep(TICK * (1 + rt.below(5) as u32)).await;
+        }
+    }
+
+    /// One pass over partition `p` from offset 0, as a Kafka consumer reads: each fetch from where the last batch
+    /// ended, every batch checked by `kafka_batches` (Kafka's CRC among it). It ends at the high watermark once
+    /// past `until`, or, during the faults, at the first fetch that fails.
+    async fn pass(
+        rt: &SimRuntime,
+        client: &mut testing::Client<SimRuntime>,
+        p: &Partition,
+        until: Option<i64>,
+    ) -> Result<Vec<(i64, String)>, (KafkaError, Vec<(i64, String)>)> {
+        let (mut position, mut out) = (0i64, Vec::new());
+        loop {
+            let f = match client.fetch_raw(&p.0, p.1, position).await {
+                Ok(f) => f,
+                Err(e) => return Err((e, out)),
+            };
+            let past = until.is_none_or(|u| position > u);
+            if position >= f.high_watermark && past {
+                return Ok(out);
+            }
+            let batches = kafka_batches(&f.records);
+            if batches.is_empty() {
+                // At the end, or a leader that has not caught up its high watermark yet.
+                rt.sleep(TICK * 2).await;
+                if until.is_none() {
+                    return Ok(out);
+                }
+                continue;
+            }
+            for b in batches {
+                let next = b.next_offset();
+                assert!(next > position, "{p:?}: the consumer moves on: {b:?} at {position}");
+                for r in b.records.into_iter().filter(|r| r.offset >= position) {
+                    let value = String::from_utf8(r.value.unwrap_or_default()).expect("values are text");
+                    out.push((r.offset, value));
+                }
+                position = next;
+            }
+        }
+    }
+
+    async fn kafka_consumer(rt: SimRuntime, out: Arc<Mutex<Outcomes>>, stop: Arc<AtomicBool>) {
+        let mut client = testing::Client::connect(rt.clone(), kafka_config());
+        while !stop.load(Ordering::Relaxed) {
+            let p = pick(&rt);
+            let read = match pass(&rt, &mut client, &p, None).await {
+                Ok(read) | Err((_, read)) => read,
+            };
+            out.lock().unwrap().passes.push((p, read));
+            rt.sleep(TICK * (1 + rt.below(10) as u32)).await;
+        }
+        out.lock().unwrap().add(client.stats());
+    }
+
+    /// Checks one pass's offsets rise and no value comes twice.
+    fn rising(p: &Partition, read: &[(i64, String)]) {
+        let mut values = BTreeSet::new();
+        for w in read.windows(2) {
+            assert!(w[1].0 > w[0].0, "{p:?}: offsets fall within a pass: {w:?}");
+        }
+        for (o, v) in read {
+            assert!(values.insert(v), "{p:?}: {v} read twice in one pass, again at {o}");
+        }
+    }
+
+    async fn run(rt: SimRuntime) {
+        let mut w = World::new(rt.clone()).await;
+        rt.sleep(TICK * 100).await;
+        let root =
+            Client::new(rt.node("admin"), ClientConfig { retry_for: Duration::from_secs(20), ..native_config() });
+        cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+        let events_min = 1 + rt.below(3);
+        let setup = kafka_as(&rt, "setup", KAFKA[0], "alice", "alice-pw").await;
+        let created = create_topics(
+            &setup,
+            10,
+            vec![
+                creatable("ledger", 2, 3, &[("min.insync.replicas", "2")]),
+                creatable("events", 2, 3, &[("min.insync.replicas", &events_min.to_string())]),
+            ],
+            false,
+        )
+        .await;
+        for t in &created.topics {
+            assert_eq!(t.error_code, 0, "{} is created: {t:?}", t.name);
+        }
+        drop(setup);
+        // Every partition led and readable before the faults begin.
+        let mut checker = testing::Client::connect(
+            rt.node("checker"),
+            testing::Config { retry_for: Duration::from_secs(20), ..kafka_config() },
+        );
+        for (topic, partitions) in TOPICS {
+            for p in 0..partitions {
+                checker.fetch_raw(topic, p, 0).await.unwrap_or_else(|e| panic!("{topic} {p} is readable: {e}"));
+            }
+        }
+
+        let out = Arc::new(Mutex::new(Outcomes::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut tasks = Vec::new();
+        for k in 1..=3 {
+            let name = format!("k{k}");
+            tasks.push(rt.spawn(kafka_producer(rt.node(&name), name, out.clone(), stop.clone())));
+        }
+        tasks.push(rt.spawn(native_producer(rt.node("nat"), out.clone(), stop.clone())));
+        for r in ["r1", "r2"] {
+            tasks.push(rt.spawn(kafka_consumer(rt.node(r), out.clone(), stop.clone())));
+        }
+        let mut hosts: Vec<String> = (1..=NODES).map(|i| format!("n{i}")).collect();
+        hosts.extend(["k1", "k2", "k3", "nat", "r1", "r2"].map(String::from));
+        let (mut cuts, end) = (0u64, rt.now() + Duration::from_secs(6));
+        let mut partition_until = None;
+        while rt.now() < end {
+            rt.sleep(TICK * 2).await;
+            let back: Vec<NodeId> = w.down_until.iter().filter(|(_, t)| **t <= rt.now()).map(|(id, _)| *id).collect();
+            for id in back {
+                w.down_until.remove(&id);
+                w.start(id).await;
+            }
+            if partition_until.is_none() && rt.chance(1, 30) {
+                let a = &hosts[rt.below(hosts.len() as u64) as usize];
+                let b = &hosts[rt.below(hosts.len() as u64) as usize];
+                if a != b {
+                    rt.net().block(a, b);
+                    cuts += 1;
+                    partition_until = Some(rt.now() + TICK * (10 + rt.below(80) as u32));
+                }
+            }
+            if partition_until.is_some_and(|t| t <= rt.now()) {
+                rt.net().heal();
+                partition_until = None;
+            }
+            // At most one of three down at once; in half the crashes a partition's leader.
+            let down = w.running.values().filter(|r| r.is_none()).count();
+            if down == 0 && rt.chance(1, 30) {
+                let leader = if rt.chance(1, 2) { w.a_leader() } else { None };
+                if leader.is_some() {
+                    w.leader_crashes += 1;
+                }
+                let id = leader.unwrap_or_else(|| 1 + rt.below(NODES));
+                let mid_write = rt.chance(1, 2);
+                w.crash(id, mid_write).await;
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for t in tasks {
+            t.await;
+        }
+        rt.net().heal();
+        for id in std::mem::take(&mut w.down_until).into_keys() {
+            w.start(id).await;
+        }
+
+        // A marker in every partition, then each consumer reads every partition up to it.
+        let mut out = std::mem::take(&mut *out.lock().unwrap());
+        let mut markers = BTreeMap::new();
+        for (topic, partitions) in TOPICS {
+            for p in 0..partitions {
+                let key = (topic.to_string(), p);
+                for attempt in 0..20 {
+                    let marker = format!("marker{topic}{p}-{attempt:06}-0");
+                    match checker.produce(topic, p, &[Bytes::from(marker.clone())]).await {
+                        Ok(offset) => {
+                            out.ack(key.clone(), offset, vec![marker]);
+                            markers.insert(key.clone(), offset);
+                            break;
+                        }
+                        Err(e) if e.maybe_written() => {
+                            out.maybe.insert(marker);
+                        }
+                        Err(KafkaError::GaveUp { .. }) => {
+                            out.not_written.insert(marker);
+                        }
+                        Err(e) => panic!("{topic} {p}: the marker is refused after healing: {e}"),
+                    }
+                }
+                assert!(markers.contains_key(&key), "{topic} {p}: no produce settled after healing");
+            }
+        }
+        let mut logs: BTreeMap<Partition, BTreeMap<i64, String>> = BTreeMap::new();
+        for r in ["r1", "r2"] {
+            let mut reader = testing::Client::connect(
+                rt.node(r),
+                testing::Config { retry_for: Duration::from_secs(20), ..kafka_config() },
+            );
+            for (p, marker) in &markers {
+                let read = pass(&rt, &mut reader, p, Some(*marker))
+                    .await
+                    .unwrap_or_else(|(e, _)| panic!("{r}: {p:?} reads after healing: {e}"));
+                rising(p, &read);
+                let log: BTreeMap<i64, String> = read.into_iter().filter(|(o, _)| o <= marker).collect();
+                match logs.get(p) {
+                    None => {
+                        logs.insert(p.clone(), log);
+                    }
+                    Some(first) => assert_eq!(first, &log, "{p:?}: r1 and r2 read the partition differently"),
+                }
+            }
+            out.add(reader.stats());
+        }
+        out.add(checker.stats());
+
+        // The oracle.
+        assert!(
+            out.acked.values().any(|a| a.len() > 1),
+            "nothing was acknowledged but markers: the run checked nothing"
+        );
+        let mut written: BTreeMap<&str, (&Partition, i64)> = BTreeMap::new();
+        for (p, log) in &logs {
+            for (o, v) in log {
+                if let Some((q, other)) = written.insert(v, (p, *o)) {
+                    panic!("{v} is written twice: in {q:?} at {other} and in {p:?} at {o}");
+                }
+                assert!(!out.not_written.contains(v), "{p:?}: {v} at {o} was reported as not written");
+                let acked = out.acked.get(p).is_some_and(|a| {
+                    a.range(..=*o).next_back().is_some_and(|(base, vals)| vals.get((o - base) as usize) == Some(v))
+                });
+                assert!(acked || out.maybe.contains(v), "{p:?}: {v} at {o} was never sent");
+            }
+        }
+        for (p, acked) in &out.acked {
+            let log = &logs[p];
+            let mut last: BTreeMap<&str, (u64, i64)> = BTreeMap::new();
+            for (base, values) in acked {
+                for (i, v) in values.iter().enumerate() {
+                    let at = base + i as i64;
+                    assert_eq!(log.get(&at), Some(v), "{p:?}: acknowledged {v} at {at} is lost or moved");
+                }
+                let (producer, seq) = origin(&values[0]);
+                if let Some((before, before_at)) = last.insert(producer, (seq, *base)) {
+                    // `acked` is in offset order: a producer's sequence must rise along it.
+                    assert!(
+                        seq > before,
+                        "{p:?}: {producer} batch {seq} at {base} is before batch {before} at {before_at}"
+                    );
+                }
+            }
+        }
+        for (p, read) in &out.passes {
+            rising(p, read);
+            for (o, v) in read {
+                assert_eq!(logs[p].get(o), Some(v), "{p:?}: {v} was read at {o} but is not there");
+            }
+        }
+        if std::env::var_os("LOTSE_SIM_STATS").is_some() {
+            let acked: usize = out.acked.values().map(BTreeMap::len).sum();
+            eprintln!(
+                "kafka sim: events min {events_min}, crashes {} (leaders {}), cuts {cuts}, acked {acked}, maybe {}, \
+                 not written {}, native maybe {}, passes {}, produce codes {:?}, fetch codes {:?}, lost {}, \
+                 acked after 20 {}",
+                w.crashes,
+                w.leader_crashes,
+                out.maybe.len(),
+                out.not_written.len(),
+                out.native_maybe,
+                out.passes.len(),
+                out.stats.produce_codes,
+                out.stats.fetch_codes,
+                out.stats.lost,
+                out.stats.acked_after_append_refusal,
+            );
+        }
+        drop(root);
+        drop(checker);
+        for (node, handle) in std::mem::take(&mut w.running).into_values().flatten() {
+            handle.stop();
+            let _ = node.join().await;
+        }
+    }
+
+    #[test]
+    fn kafka_clients_keep_kafka_s_guarantees_under_faults() {
+        check_seeds(10, |seed| Sim::new(seed).run(run));
+    }
 }

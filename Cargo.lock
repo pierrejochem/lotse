@@ -1198,7 +1198,9 @@ version = "0.5.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "lotse-auth",
  "lotse-record",
+ "lotse-rt",
  "thiserror",
 ]
 

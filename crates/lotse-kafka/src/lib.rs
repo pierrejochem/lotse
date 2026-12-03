@@ -5,12 +5,15 @@
 //! `schema/` (run `make kafka-messages` after changing the generator). Every version a definition marks stable
 //! is covered, with its tagged fields; tagged fields this code does not know are kept and written back.
 //! [`batch`] translates between Kafka's record batch header and Lotse's, leaving the records as they are.
+//! With the feature `testing`, [`testing`] holds a small Kafka client on `lotse-rt` for tests and simulations.
 
 #![warn(missing_docs)]
 
 pub mod batch;
 pub mod frame;
 pub mod messages;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod wire;
 
 #[cfg(test)]
