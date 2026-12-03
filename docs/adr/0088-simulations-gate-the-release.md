@@ -12,7 +12,7 @@ The maintainer chose to move them entirely into the release workflow, as a prere
 
 ## Decision
 
-**The `ci` workflow** runs `check`, `console-web`, `packaging` and `sdk` on every pull request and every push to `main`. It has no simulation jobs and no nightly schedule. `main` still takes a change only through a pull request with every job of `ci` green (ADR 0082). The required checks are those four.
+**The `ci` workflow** runs `check`, `console-web`, `packaging` and `sdk` on every pull request and every push to `main`. It has no simulation jobs and no nightly schedule. `main` still takes a change only through a pull request with every job of `ci` green (ADR 0082). The required checks are those four (with `kafka-clients` a fifth since [ADR 0153](0153-the-kafka-client-suite-is-a-required-check.md)).
 
 **The `release` workflow** runs on a version tag:
 - first, the nine simulation jobs, each at 5,000 seeds: `simulation` and the eight `*-simulation` jobs;
