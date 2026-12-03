@@ -108,6 +108,11 @@ public record ErrorCode(int code) {
      * its offset once enough voters hold it.
      */
     public static final ErrorCode NOT_ENOUGH_REPLICAS_AFTER_APPEND = new ErrorCode(38);
+    /**
+     * The group is of another kind and has members: a native group joined by a Kafka consumer, or a Kafka group by a
+     * native one (ADR 0154). A group changes kind only once its members are gone.
+     */
+    public static final ErrorCode INCONSISTENT_GROUP_PROTOCOL = new ErrorCode(39);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -119,7 +124,7 @@ public record ErrorCode(int code) {
             "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
             "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE",
-            "NOT_ENOUGH_REPLICAS_AFTER_APPEND");
+            "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "INCONSISTENT_GROUP_PROTOCOL");
 
     /** Creates a code. */
     public ErrorCode {

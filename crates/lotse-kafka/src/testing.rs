@@ -4,7 +4,8 @@
 //! codecs: it signs in with SCRAM-SHA-512, reads `Metadata` to find each partition's leader and follows it when
 //! leadership moves, produces idempotently (an id from `InitProducerId`, a sequence per partition, the same batch
 //! sent again until it is answered or time runs out) and fetches from the leader. It is not a production client:
-//! one request at a time per connection, no compression, no transactions, no consumer groups.
+//! one request at a time per connection, no compression, no transactions. [`ClassicMember`] is a member of a
+//! classic consumer group.
 //!
 //! The pieces it is built from are public too, for tests that write requests byte by byte:
 //! [`encode_request`], [`decode_answer`], [`sign_in`] and [`raw_batch`].
@@ -28,6 +29,9 @@ use crate::messages::{
     SaslHandshakeResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
+
+mod classic;
+pub use classic::*;
 
 /// Kafka's error numbers this client acts on.
 pub mod code {

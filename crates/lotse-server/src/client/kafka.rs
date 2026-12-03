@@ -36,6 +36,7 @@ use crate::kafka::{KafkaCall, KafkaListener};
 use crate::leaders::Leaders;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::wire::GroupId;
+use classic::ClassicCall;
 
 /// Kafka's error numbers the translations answer with, from Kafka's protocol.
 mod code {
@@ -55,6 +56,7 @@ mod code {
     pub(super) const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
     pub(super) const INVALID_REQUIRED_ACKS: i16 = 21;
     pub(super) const INVALID_GROUP_ID: i16 = 24;
+    pub(super) const INCONSISTENT_GROUP_PROTOCOL: i16 = 23;
     pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
     pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
     pub(super) const GROUP_AUTHORIZATION_FAILED: i16 = 30;
@@ -364,6 +366,8 @@ enum Then {
     /// A native read served by this node's replica of a group once it has
     /// applied the indexes given, as a zone read is (ADR 0141).
     Read(Box<(Request, KafkaCtx)>, Vec<lotse_proto::GroupIndex>),
+    /// A classic group request for the coordinator ([`classic`]).
+    Classic(Box<classic::ClassicRequest>),
 }
 
 /// What a translation reads.
@@ -426,6 +430,10 @@ impl Clients {
             KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at.header, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::FindCoordinator(r) => groups::find_coordinator(at, r),
+            KafkaRequest::JoinGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Join(r)),
+            KafkaRequest::SyncGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Sync(r)),
+            KafkaRequest::Heartbeat(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Heartbeat(r)),
+            KafkaRequest::LeaveGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Leave(r)),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
@@ -500,6 +508,10 @@ impl Clients {
             }
             Then::Answer(reply) => {
                 outbox.kafka_fulfil(id, reply);
+                Ok(())
+            }
+            Then::Classic(request) => {
+                self.classic(outbox, *request, view, groups);
                 Ok(())
             }
         }
@@ -583,6 +595,7 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::AUTHENTICATION_FAILED => code::SASL_AUTHENTICATION_FAILED,
         ErrorCode::UNSUPPORTED_SASL_MECHANISM => code::UNSUPPORTED_SASL_MECHANISM,
         ErrorCode::FENCED_INSTANCE_ID => code::FENCED_INSTANCE_ID,
+        ErrorCode::INCONSISTENT_GROUP_PROTOCOL => code::INCONSISTENT_GROUP_PROTOCOL,
         ErrorCode::PRODUCER_LIMIT | ErrorCode::CONNECTION_LIMIT => code::THROTTLING_QUOTA_EXCEEDED,
         _ => code::UNKNOWN_SERVER_ERROR,
     }
@@ -1015,6 +1028,7 @@ impl DescribeClusterCtx {
     }
 }
 
+pub(super) mod classic;
 mod fetch;
 mod groups;
 mod offsets;

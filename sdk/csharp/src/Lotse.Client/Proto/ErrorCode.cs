@@ -140,6 +140,12 @@ public readonly record struct ErrorCode(ushort Code)
     /// </summary>
     public static readonly ErrorCode NotEnoughReplicasAfterAppend = new(38);
 
+    /// <summary>
+    /// The group is of another kind and has members: a native group joined by a Kafka consumer, or a Kafka group by a
+    /// native one (ADR 0154). A group changes kind only once its members are gone.
+    /// </summary>
+    public static readonly ErrorCode InconsistentGroupProtocol = new(39);
+
     private static readonly string[] Names =
     {
         "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -151,6 +157,7 @@ public readonly record struct ErrorCode(ushort Code)
         "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
         "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
         "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE", "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
+        "INCONSISTENT_GROUP_PROTOCOL",
     };
 
     /// <summary>Whether this is <see cref="None"/>.</summary>

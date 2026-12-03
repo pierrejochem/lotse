@@ -61,6 +61,11 @@ export const ErrorCode = {
    * offset once enough voters hold it.
    */
   NOT_ENOUGH_REPLICAS_AFTER_APPEND: 38,
+  /**
+   * The group is of another kind and has members: a native group joined by a Kafka consumer, or a Kafka group by a
+   * native one (ADR 0154). A group changes kind only once its members are gone.
+   */
+  INCONSISTENT_GROUP_PROTOCOL: 39,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */

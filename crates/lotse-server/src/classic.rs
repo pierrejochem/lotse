@@ -130,16 +130,16 @@ pub(crate) fn get_classic(b: &mut &[u8]) -> Result<(String, ClassicStable), Stri
     Ok((id, ClassicStable { protocol_type, protocol, generation, leader, members }))
 }
 
-/// The record that sets classic group `id` to `g`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the coordinator writes it from the classic group protocol (ADR 0154)")
-)]
-pub(crate) fn classic_record(id: &str, g: &ClassicStable) -> Bytes {
+/// The record that sets classic group `id` to `g`; `None` unless `writes_kafka`, while the cluster version in
+/// force is below 0.5, which introduced the record (ADR 0154).
+pub(crate) fn classic_record(id: &str, g: &ClassicStable, writes_kafka: bool) -> Option<Bytes> {
+    if !writes_kafka {
+        return None;
+    }
     let mut b = BytesMut::new();
     b.put_u8(VERSION);
     put_classic(&mut b, id, g);
-    lotse_record::internal_control_batch(lotse_record::InternalControl::ClassicGroup, &b).expect("one record")
+    Some(lotse_record::internal_control_batch(lotse_record::InternalControl::ClassicGroup, &b).expect("one record"))
 }
 
 impl GroupsState {

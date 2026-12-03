@@ -30,8 +30,6 @@
 //! connection's answers in the order of its requests and an unanswered one
 //! would hold back the rest.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "the coordinator serves classic groups with it (ADR 0154)"))]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
@@ -518,6 +516,18 @@ impl<W: Clone> ClassicGroup<W> {
             }
         }
         out
+    }
+
+    /// Every request waiting here, taken out unanswered: for a coordinator that stops leading, which answers
+    /// them all with `NOT_COORDINATOR` and drops the group.
+    pub(crate) fn into_waiters(self) -> Vec<W> {
+        self.live.into_values().flat_map(|l| l.join.into_iter().chain(l.sync)).collect()
+    }
+
+    /// Whether the group holds nothing but what its record says: empty, with no member and no member id handed
+    /// out that may still join.
+    pub(crate) fn idle(&self) -> bool {
+        self.state == ClassicState::Empty && self.live.is_empty() && self.pending.is_empty()
     }
 
     /// When [`Self::tick`] next has something to do.

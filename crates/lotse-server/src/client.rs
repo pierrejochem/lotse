@@ -641,6 +641,8 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         // Only a Kafka client's is ever denied; the listener names the tenant.
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
+        // A Kafka client's classic group request is denied as the native request of the same meaning.
+        Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
         _ => (String::new(), String::new()),
     }
 }
@@ -857,6 +859,8 @@ pub(crate) struct Clients {
     producer_ids: kafka::ProducerIds,
     /// Kafka's fetch sessions on this node (KIP-227).
     fetch_sessions: kafka::SharedSessions,
+    /// Kafka's classic groups while this node coordinates (ADR 0154).
+    classic: kafka::classic::ClassicGroups,
 }
 
 impl Clients {
@@ -1269,6 +1273,7 @@ impl Clients {
         self.markers = markers.into_iter().filter_map(|p| settle_markers(p, view.now, groups)).collect();
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
+        self.classic_round(view, groups);
         self.settle_admin(view, groups);
         self.settle_audit(view, groups);
         self.settle_queue_writes(view.now, groups);

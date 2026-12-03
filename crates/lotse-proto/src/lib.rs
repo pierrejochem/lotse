@@ -441,10 +441,15 @@ impl ErrorCode {
     /// timeout (ADR 0150). Retriable: the same batch sent again is a
     /// duplicate, answered with its offset once enough voters hold it.
     pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: ErrorCode = ErrorCode(38);
+    /// The group is of another kind and has members: a native group joined
+    /// by a Kafka consumer, or a Kafka group by a native one (ADR 0154). A
+    /// group changes kind only once its members are gone; Kafka calls this
+    /// `INCONSISTENT_GROUP_PROTOCOL`.
+    pub const INCONSISTENT_GROUP_PROTOCOL: ErrorCode = ErrorCode(39);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 39] = [
+        const NAMES: [&str; 40] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -484,6 +489,7 @@ impl ErrorCode {
             "CONNECTION_LIMIT",
             "MESSAGE_TOO_LARGE",
             "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
+            "INCONSISTENT_GROUP_PROTOCOL",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }

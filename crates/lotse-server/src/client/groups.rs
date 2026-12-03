@@ -40,7 +40,7 @@ use super::coord::{Busy, Then};
 use super::{Clients, ClusterView, Outbox};
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
-use crate::groups::{Committed, GroupMeta, MemberMeta, Tp, group_change_record, offsets_record};
+use crate::groups::{Committed, GroupKind, GroupMeta, MemberMeta, Tp, group_change_record, offsets_record};
 use crate::replica::{Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
 use crate::wire::GroupId;
@@ -116,7 +116,7 @@ fn as_tps(resources: &[TxnResource]) -> BTreeSet<Tp> {
 
 /// Whether group records may take the form of cluster version 0.5 (ADR
 /// 0154), by the metadata state this node has applied.
-fn writes_kafka<R: Runtime, S: StateMachine>(view: &ClusterView<'_>, groups: &Groups<R, S>) -> bool {
+pub(super) fn writes_kafka<R: Runtime, S: StateMachine>(view: &ClusterView<'_>, groups: &Groups<R, S>) -> bool {
     view.admin.metadata.and_then(|g| groups.get(&g)).is_some_and(|r| r.metadata().writes(KAFKA_SINCE))
 }
 
@@ -211,6 +211,13 @@ impl Clients {
         };
         let key = Busy::Group(req.group_id.clone());
         let applied = replica.coordinator().groups().groups.get(&req.group_id);
+        // A group of another kind with members keeps them (ADR 0154): classic members in the state or, during
+        // their first rebalance, only in this coordinator's memory; KIP-848 members in the group itself.
+        let classic = replica.coordinator().groups().classic.get(&req.group_id).is_some_and(|g| !g.members.is_empty())
+            || self.classic.has_members(&req.group_id);
+        if classic || applied.is_some_and(|g| g.kind == GroupKind::Kafka && !g.members.is_empty()) {
+            return outbox.push(id, &refuse(ErrorCode::INCONSISTENT_GROUP_PROTOCOL));
+        }
         if req.member_epoch > 0 && applied.is_some_and(|g| g.members.contains_key(&req.member_id)) {
             // Heard of, even if nothing can change right now.
             self.group_timers.seen.insert((req.group_id.clone(), req.member_id.clone()), view.now);

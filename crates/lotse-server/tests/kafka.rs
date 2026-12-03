@@ -966,13 +966,18 @@ const NODES: NodeId = 4;
 
 /// Node `id` of four, each with a Kafka listener for the default tenant on its own host.
 fn cluster_config(id: NodeId, versions: lotse_server::version::Versions) -> NodeConfig {
-    let peers: BTreeMap<NodeId, String> = (1..=NODES).map(|i| (i, format!("n{i}:7000"))).collect();
+    cluster_config_of(id, NODES, versions)
+}
+
+/// Node `id` of `n`, each with a Kafka listener for the default tenant on its own host.
+fn cluster_config_of(id: NodeId, n: NodeId, versions: lotse_server::version::Versions) -> NodeConfig {
+    let peers: BTreeMap<NodeId, String> = (1..=n).map(|i| (i, format!("n{i}:7000"))).collect();
     NodeConfig {
         id,
         listen: peers[&id].clone(),
         peers,
         client_listen: Some(format!("n{id}:9000")),
-        client_addrs: (1..=NODES).map(|i| (i, format!("n{i}:9000"))).collect(),
+        client_addrs: (1..=n).map(|i| (i, format!("n{i}:9000"))).collect(),
         versions,
         ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
     }
@@ -983,11 +988,20 @@ async fn cluster(
     rt: &SimRuntime,
     versions: impl Fn(NodeId) -> lotse_server::version::Versions,
 ) -> BTreeMap<NodeId, Node<SimRuntime>> {
+    cluster_of(rt, NODES, versions).await
+}
+
+/// `n` nodes proving their ids; node `id` runs with `versions(id)`.
+async fn cluster_of(
+    rt: &SimRuntime,
+    n: NodeId,
+    versions: impl Fn(NodeId) -> lotse_server::version::Versions,
+) -> BTreeMap<NodeId, Node<SimRuntime>> {
     rt.net().verify_peers(true);
     let mut nodes = BTreeMap::new();
-    for id in 1..=NODES {
+    for id in 1..=n {
         let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
-        nodes.insert(id, Node::start(host, cluster_config(id, versions(id)), |_| Nothing).await.unwrap());
+        nodes.insert(id, Node::start(host, cluster_config_of(id, n, versions(id)), |_| Nothing).await.unwrap());
     }
     rt.sleep(TICK * 100).await;
     nodes
@@ -5425,6 +5439,648 @@ fn find_coordinator_is_in_the_api_versions_table() {
             let r: ApiVersionsResponse = answer(&conn, 1, 4, false).await;
             let fc = r.api_keys.iter().find(|a| a.api_key == 10).expect("FindCoordinator is listed");
             assert_eq!((fc.min_version, fc.max_version), (0, 6));
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's classic group protocol (ADR 0154): `JoinGroup`, `SyncGroup`, `Heartbeat` and `LeaveGroup`, served by the
+// leader of the coordinator group, a generation persisted once its leader synced and given out only once written.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use lotse_kafka::messages::join_group_request::JoinGroupRequestProtocol;
+use lotse_kafka::messages::leave_group_request::MemberIdentity;
+use lotse_kafka::messages::{
+    HeartbeatRequest, HeartbeatResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse,
+    SyncGroupRequest, SyncGroupResponse,
+};
+use lotse_kafka::testing::{ClassicMember, ClassicVersions};
+
+const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+const NOT_COORDINATOR: i16 = 16;
+const ILLEGAL_GENERATION: i16 = 22;
+const INCONSISTENT_GROUP_PROTOCOL: i16 = 23;
+const UNKNOWN_MEMBER_ID: i16 = 25;
+const REBALANCE_IN_PROGRESS: i16 = 27;
+
+/// Waits until the cluster runs at cluster version 0.5 or later, which Kafka's groups need.
+async fn kafka_groups_on(rt: &SimRuntime, root: &Client<SimRuntime>) {
+    for _ in 0..600 {
+        let v = root.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+        if v.is_some_and(|v| v >= lotse_proto::cluster_version::of(0, 5)) {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the cluster takes version 0.5");
+}
+
+/// Three nodes with stream `orders` of six partitions on all of them, at cluster version 0.5, and a native admin.
+async fn classic_cluster(rt: &SimRuntime) -> (BTreeMap<NodeId, Node<SimRuntime>>, Client<SimRuntime>) {
+    let nodes = cluster_of(rt, 3, |_| Default::default()).await;
+    let root = Client::new(
+        rt.node("admin"),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+            ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+        },
+    );
+    kafka_groups_on(rt, &root).await;
+    root.create_stream("orders", 6, 3).await.unwrap();
+    // Every node knows the topic, so a generation's leader sees its six partitions wherever it asks.
+    for n in 1..=3 {
+        let conn = kafka_as(rt, "probe", &format!("n{n}:9092"), "alice", "alice-pw").await;
+        let mut id = 4;
+        loop {
+            id += 1;
+            let m = metadata(&conn, id, 12, Some(&["orders"]), false).await;
+            if m.topics.first().is_some_and(|t| t.error_code == 0 && t.partitions.len() == 6) {
+                break;
+            }
+            rt.sleep(TICK * 10).await;
+        }
+    }
+    (nodes, root)
+}
+
+/// A classic member of `group` reading `orders`, on host `host`, that knows the Kafka listeners of `n` nodes.
+fn classic_member(rt: &SimRuntime, host: &str, group: &str, n: NodeId) -> ClassicMember<SimRuntime> {
+    let mut config = testing::Config::new((1..=n).map(|i| format!("n{i}:9092")).collect(), "alice", "alice-pw");
+    config.retry_for = Duration::from_secs(5);
+    ClassicMember::new(rt.node(host), config, group, &["orders"])
+}
+
+/// What a running member reached, as [`run_classic`] records it.
+#[derive(Debug, Clone, Default)]
+struct Reached {
+    member_id: String,
+    generation: i32,
+    assignment: BTreeMap<String, Vec<i32>>,
+    /// When a heartbeat was last answered 0 since the last successful sync.
+    ok_at: Option<lotse_rt::Instant>,
+    /// How often it joined.
+    joins: u64,
+    /// Answers no Kafka consumer expects.
+    unexpected: Vec<String>,
+}
+
+type Board = Arc<Mutex<BTreeMap<String, Reached>>>;
+
+/// Runs `m` as Kafka's consumer runs the classic protocol until `stop`: join and sync, then a heartbeat every
+/// 300 ms, joining again when a heartbeat says the generation is over; what it reaches goes to `board` as `name`.
+async fn run_classic(
+    rt: SimRuntime,
+    mut m: ClassicMember<SimRuntime>,
+    name: String,
+    board: Board,
+    stop: Arc<AtomicBool>,
+) -> ClassicMember<SimRuntime> {
+    let retry = |code| matches!(code, NOT_COORDINATOR | COORDINATOR_NOT_AVAILABLE | COORDINATOR_LOAD_IN_PROGRESS);
+    let note =
+        |board: &Board, what: String| board.lock().unwrap().entry(name.clone()).or_default().unexpected.push(what);
+    let mut joined = false;
+    while !stop.load(Ordering::SeqCst) {
+        if !joined {
+            board.lock().unwrap().entry(name.clone()).or_default().joins += 1;
+            match m.join().await {
+                Ok(r) if r.error_code == 0 => {}
+                Ok(r) => {
+                    if !retry(r.error_code) && !matches!(r.error_code, UNKNOWN_MEMBER_ID | REBALANCE_IN_PROGRESS) {
+                        note(&board, format!("join: {r:?}"));
+                    }
+                    rt.sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(_) => {
+                    rt.sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            }
+            match m.sync().await {
+                Ok(r) if r.error_code == 0 => {
+                    let mut b = board.lock().unwrap();
+                    let e = b.entry(name.clone()).or_default();
+                    (e.member_id, e.generation, e.assignment) =
+                        (m.member_id.clone(), m.generation, m.assignment().clone());
+                    e.ok_at = None;
+                    joined = true;
+                }
+                Ok(r) => {
+                    if !retry(r.error_code)
+                        && !matches!(r.error_code, UNKNOWN_MEMBER_ID | REBALANCE_IN_PROGRESS | ILLEGAL_GENERATION)
+                    {
+                        note(&board, format!("sync: {r:?}"));
+                    }
+                    rt.sleep(Duration::from_millis(100)).await;
+                }
+                Err(_) => rt.sleep(Duration::from_millis(100)).await,
+            }
+            continue;
+        }
+        rt.sleep(Duration::from_millis(300)).await;
+        match m.heartbeat().await {
+            Ok(r) if r.error_code == 0 => board.lock().unwrap().get_mut(&name).unwrap().ok_at = Some(rt.now()),
+            Ok(r) if matches!(r.error_code, REBALANCE_IN_PROGRESS | ILLEGAL_GENERATION | UNKNOWN_MEMBER_ID) => {
+                joined = false
+            }
+            Ok(r) if retry(r.error_code) => {}
+            Ok(r) => note(&board, format!("heartbeat: {r:?}")),
+            Err(_) => {}
+        }
+    }
+    m
+}
+
+/// Running members by name: each one's stop flag and task.
+type Running = BTreeMap<String, (Arc<AtomicBool>, <SimRuntime as Spawn>::JoinHandle<ClassicMember<SimRuntime>>)>;
+
+/// Runs each named member in a task of its own, each with its own stop flag.
+fn run_all(
+    rt: &SimRuntime,
+    members: impl IntoIterator<Item = (impl Into<String>, ClassicMember<SimRuntime>)>,
+    board: &Board,
+) -> Running {
+    members
+        .into_iter()
+        .map(|(name, m)| {
+            let name: String = name.into();
+            let stop = Arc::new(AtomicBool::new(false));
+            let task = rt.spawn(run_classic(rt.clone(), m, name.clone(), board.clone(), stop.clone()));
+            (name, (stop, task))
+        })
+        .collect()
+}
+
+/// Stops every running member and hands them back by name.
+async fn stop_members(running: Running) -> BTreeMap<String, ClassicMember<SimRuntime>> {
+    for (stop, _) in running.values() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    let mut out = BTreeMap::new();
+    for (name, (_, task)) in running {
+        out.insert(name, task.await);
+    }
+    out
+}
+
+/// Waits until the members named sit in one generation, each with a heartbeat answered 0 after `since` and after
+/// its last sync, and nothing unexpected answered; that generation and what each reached.
+async fn settled(
+    rt: &SimRuntime,
+    board: &Board,
+    names: &[&str],
+    since: lotse_rt::Instant,
+) -> (i32, BTreeMap<String, Reached>) {
+    for _ in 0..1500 {
+        {
+            let b = board.lock().unwrap();
+            for r in b.values() {
+                assert!(r.unexpected.is_empty(), "{b:?}");
+            }
+            let all: Vec<&Reached> = names.iter().filter_map(|n| b.get(*n)).collect();
+            if all.len() == names.len()
+                && all.iter().all(|r| r.ok_at.is_some_and(|t| t > since) && r.generation == all[0].generation)
+            {
+                let reached = names.iter().map(|n| (n.to_string(), b[*n].clone())).collect();
+                return (all[0].generation, reached);
+            }
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{names:?} settle in one generation: {:?}", board.lock().unwrap());
+}
+
+/// Every partition of `orders` is assigned once among `reached`, and each member holds `each`.
+fn whole_and_disjoint(reached: &BTreeMap<String, Reached>, each: usize) {
+    let mut all: Vec<i32> =
+        reached.values().flat_map(|r| r.assignment.get("orders").cloned().unwrap_or_default()).collect();
+    all.sort();
+    assert_eq!(all, (0..6).collect::<Vec<i32>>(), "each partition once: {reached:?}");
+    for (name, r) in reached {
+        assert_eq!(r.assignment.get("orders").map_or(0, Vec::len), each, "{name}: {reached:?}");
+    }
+}
+
+/// A `JoinGroup` for `group` as `member_id` with the `range` protocol, at `version`'s fields.
+fn join_request(group: &str, member_id: &str, version: i16) -> JoinGroupRequest {
+    JoinGroupRequest {
+        group_id: group.into(),
+        session_timeout_ms: 10_000,
+        rebalance_timeout_ms: if version >= 1 { 10_000 } else { -1 },
+        member_id: member_id.into(),
+        protocol_type: "consumer".into(),
+        protocols: vec![JoinGroupRequestProtocol {
+            name: "range".into(),
+            metadata: testing::subscription(&["orders".to_string()]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+async fn join_raw(conn: &SimConn, id: i32, version: i16, req: &JoinGroupRequest) -> JoinGroupResponse {
+    send(conn, JoinGroupRequest::API_KEY, version, id, JoinGroupRequest::FLEXIBLE_FROM, req).await;
+    answer(conn, id, version, version >= JoinGroupResponse::FLEXIBLE_FROM).await
+}
+
+/// `SyncGroup`, `Heartbeat` and `LeaveGroup` of `group` as member `m` of generation 1, each at its newest version:
+/// their three error codes.
+async fn sync_heartbeat_leave(conn: &SimConn, id: i32, group: &str, m: &str) -> (i16, i16, i16) {
+    let sync = SyncGroupRequest {
+        group_id: group.into(),
+        generation_id: 1,
+        member_id: m.into(),
+        protocol_type: Some("consumer".into()),
+        protocol_name: Some("range".into()),
+        ..Default::default()
+    };
+    send(conn, SyncGroupRequest::API_KEY, 5, id, SyncGroupRequest::FLEXIBLE_FROM, &sync).await;
+    let s: SyncGroupResponse = answer(conn, id, 5, true).await;
+    let hb = HeartbeatRequest { group_id: group.into(), generation_id: 1, member_id: m.into(), ..Default::default() };
+    send(conn, HeartbeatRequest::API_KEY, 4, id + 1, HeartbeatRequest::FLEXIBLE_FROM, &hb).await;
+    let h: HeartbeatResponse = answer(conn, id + 1, 4, true).await;
+    let leave = LeaveGroupRequest {
+        group_id: group.into(),
+        members: vec![MemberIdentity { member_id: m.into(), ..Default::default() }],
+        ..Default::default()
+    };
+    send(conn, LeaveGroupRequest::API_KEY, 5, id + 2, LeaveGroupRequest::FLEXIBLE_FROM, &leave).await;
+    let l: LeaveGroupResponse = answer(conn, id + 2, 5, true).await;
+    (s.error_code, h.error_code, l.error_code)
+}
+
+#[test]
+fn three_classic_members_join_sync_and_split_a_topics_partitions() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let board = Board::default();
+            // One of them speaks the oldest versions: JoinGroup v0 has neither a rebalance timeout nor the member id
+            // round trip.
+            let mut oldest = classic_member(&rt, "c3", "readers", 3);
+            oldest.versions = ClassicVersions::OLDEST;
+            let since = rt.now();
+            let running = run_all(
+                &rt,
+                vec![
+                    ("a", classic_member(&rt, "c1", "readers", 3)),
+                    ("b", classic_member(&rt, "c2", "readers", 3)),
+                    ("c", oldest),
+                ],
+                &board,
+            );
+            let (generation, reached) = settled(&rt, &board, &["a", "b", "c"], since).await;
+            assert_eq!(generation, 1, "all three joined within the initial delay: one generation");
+            whole_and_disjoint(&reached, 2);
+            stop_members(running).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_classic_member_leaving_gives_its_partitions_to_the_others_in_the_next_generation() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let board = Board::default();
+            let mut running = run_all(
+                &rt,
+                vec![
+                    ("a", classic_member(&rt, "c1", "readers", 3)),
+                    ("b", classic_member(&rt, "c2", "readers", 3)),
+                    ("c", classic_member(&rt, "c3", "readers", 3)),
+                ],
+                &board,
+            );
+            let (generation, _) = settled(&rt, &board, &["a", "b", "c"], rt.now()).await;
+            assert_eq!(generation, 1);
+            let c = running.remove("c").unwrap();
+            let mut c = stop_members([("c".to_string(), c)].into()).await.remove("c").unwrap();
+            let left = c.leave().await.expect("the leave is answered");
+            assert_eq!(left.error_code, 0, "{left:?}");
+            assert_eq!(left.members.len(), 1, "{left:?}");
+            assert_eq!((left.members[0].member_id.as_str(), left.members[0].error_code), (c.member_id.as_str(), 0));
+            let (generation, reached) = settled(&rt, &board, &["a", "b"], rt.now()).await;
+            assert_eq!(generation, 2, "the leave ends generation 1");
+            whole_and_disjoint(&reached, 3);
+            stop_members(running).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_classic_join_on_a_node_that_is_not_the_coordinator_answers_not_coordinator() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let leader = leader_among(&rt, &nodes, &[1, 2, 3], COORDINATOR_GROUP).await;
+            let other = (1..=3).find(|n| *n != leader).unwrap();
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            for (i, version) in [0, 4, 9].into_iter().enumerate() {
+                let r = join_raw(&conn, 10 + i as i32, version, &join_request("readers", "", version)).await;
+                assert_eq!((r.error_code, r.generation_id), (NOT_COORDINATOR, -1), "version {version}: {r:?}");
+            }
+            let codes = sync_heartbeat_leave(&conn, 20, "readers", "m").await;
+            assert_eq!(codes, (NOT_COORDINATOR, NOT_COORDINATOR, NOT_COORDINATOR));
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_classic_generation_survives_a_coordinator_failover() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (mut nodes, _root) = classic_cluster(&rt).await;
+            let board = Board::default();
+            let names = ["a", "b", "c"];
+            let running = run_all(
+                &rt,
+                names.iter().enumerate().map(|(i, n)| (*n, classic_member(&rt, &format!("c{i}"), "readers", 3))),
+                &board,
+            );
+            let (generation, _) = settled(&rt, &board, &names, rt.now()).await;
+            assert_eq!(generation, 1);
+            let mut members = stop_members(running).await;
+            let ids: BTreeMap<String, String> = members.iter().map(|(n, m)| (n.clone(), m.member_id.clone())).collect();
+
+            // A rebalance whose leader syncs while the coordinator's leader is cut off from the other nodes: the
+            // generation's record cannot be written, so no answer may give the generation out.
+            let l = leader_among(&rt, &nodes, &[1, 2, 3], COORDINATOR_GROUP).await;
+            let leader_name = members.iter().find(|(_, m)| m.leads()).map(|(n, _)| n.clone()).expect("a leader");
+            let mut leader = members.remove(&leader_name).unwrap();
+            let rejoin = rt.spawn(async move {
+                let r = leader.join().await;
+                (leader, r)
+            });
+            rt.sleep(Duration::from_millis(300)).await;
+            let followers: Vec<_> = std::mem::take(&mut members)
+                .into_iter()
+                .map(|(name, mut m)| {
+                    rt.spawn(async move {
+                        let j = m.join().await;
+                        let s = m.sync().await;
+                        (name, m, j, s)
+                    })
+                })
+                .collect();
+            let (mut leader, j) = rejoin.await;
+            let j = j.expect("the join is answered");
+            assert_eq!((j.error_code, j.generation_id), (0, 2), "{j:?}");
+            rt.sleep(Duration::from_millis(300)).await;
+            for other in (1..=3).filter(|n| *n != l) {
+                rt.net().block(&format!("n{l}"), &format!("n{other}"));
+            }
+            let s = leader.sync().await.expect("the sync is answered");
+            assert_eq!(s.error_code, NOT_COORDINATOR, "generation 2 was never written: {s:?}");
+            members.insert(leader_name.clone(), leader);
+            for f in followers {
+                let (name, m, j, s) = f.await;
+                assert_eq!(j.expect("answered").error_code, 0, "{name}");
+                let s = s.expect("the sync is answered");
+                assert_eq!(s.error_code, NOT_COORDINATOR, "{name}: generation 2 was never written: {s:?}");
+                members.insert(name, m);
+            }
+            for _ in 0..600 {
+                if leader_of(&nodes, &[1, 2, 3], COORDINATOR_GROUP).is_some_and(|(n, _)| n != l) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            rt.net().heal();
+
+            // The members rejoin on the new coordinator with their member ids and complete a generation.
+            let running = run_all(&rt, members, &board);
+            let (generation, reached) = settled(&rt, &board, &names, rt.now()).await;
+            whole_and_disjoint(&reached, 2);
+            for (name, r) in &reached {
+                assert_eq!(r.member_id, ids[name], "{name} kept its member id");
+            }
+
+            // That generation is written: its leader leaving hands group 2 to another node, where the members'
+            // heartbeats of the same generation are answered 0, and none of them has to join again.
+            let l = leader_among(&rt, &nodes, &[1, 2, 3], COORDINATOR_GROUP).await;
+            let joins: BTreeMap<String, u64> =
+                board.lock().unwrap().iter().map(|(n, r)| (n.clone(), r.joins)).collect();
+            nodes[&l].handle().leave(Duration::from_secs(30));
+            let gone = nodes.remove(&l).unwrap();
+            gone.join().await.unwrap();
+            let after = rt.now();
+            let survivors: Vec<NodeId> = (1..=3).filter(|n| *n != l).collect();
+            let now = leader_among(&rt, &nodes, &survivors, COORDINATOR_GROUP).await;
+            assert_ne!(now, l);
+            let (survived, _) = settled(&rt, &board, &names, after).await;
+            assert_eq!(survived, generation, "the stable generation survives the failover");
+            let joins_after: BTreeMap<String, u64> =
+                board.lock().unwrap().iter().map(|(n, r)| (n.clone(), r.joins)).collect();
+            assert_eq!(joins_after, joins, "no member joined again");
+            stop_members(running).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_rebalance_in_progress_at_a_failover_is_rejoined_on_the_new_coordinator() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let board = Board::default();
+            let names = ["a", "b", "c"];
+            let running = run_all(
+                &rt,
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.to_string(), classic_member(&rt, &format!("c{i}"), "readers", 3))),
+                &board,
+            );
+            let (generation, _) = settled(&rt, &board, &names, rt.now()).await;
+            assert_eq!(generation, 1);
+            let mut members = stop_members(running).await;
+            let ids: BTreeMap<String, String> = members.iter().map(|(n, m)| (n.clone(), m.member_id.clone())).collect();
+
+            // The leader's join starts a rebalance and waits for the others, which do not come before the
+            // coordinator's leader is cut off from the other nodes.
+            let l = leader_among(&rt, &nodes, &[1, 2, 3], COORDINATOR_GROUP).await;
+            let leader_name = members.iter().find(|(_, m)| m.leads()).map(|(n, _)| n.clone()).expect("a leader");
+            let mut leader = members.remove(&leader_name).unwrap();
+            let rejoin = rt.spawn(async move {
+                let r = leader.join().await;
+                (leader, r)
+            });
+            rt.sleep(Duration::from_millis(300)).await;
+            for other in (1..=3).filter(|n| *n != l) {
+                rt.net().block(&format!("n{l}"), &format!("n{other}"));
+            }
+            let (leader, j) = rejoin.await;
+            let j = j.expect("the waiting join is answered");
+            assert_eq!(j.error_code, NOT_COORDINATOR, "{j:?}");
+            members.insert(leader_name, leader);
+            for _ in 0..600 {
+                if leader_of(&nodes, &[1, 2, 3], COORDINATOR_GROUP).is_some_and(|(n, _)| n != l) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            rt.net().heal();
+
+            // On the new coordinator the members rejoin with their member ids and complete generation 2.
+            let running = run_all(&rt, members, &board);
+            let (generation, reached) = settled(&rt, &board, &names, rt.now()).await;
+            assert_eq!(generation, 2, "the generation after the one persisted");
+            whole_and_disjoint(&reached, 2);
+            for (name, r) in &reached {
+                assert_eq!(r.member_id, ids[name], "{name} rejoined with its member id");
+            }
+            stop_members(running).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_classic_join_while_0_4_is_in_force_is_refused_and_nothing_is_written() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for (i, version) in [0, 4, 9].into_iter().enumerate() {
+                let r = join_raw(&conn, 10 + i as i32, version, &join_request("readers", "", version)).await;
+                assert_eq!(r.error_code, UNSUPPORTED_VERSION, "version {version}: {r:?}");
+            }
+            let codes = sync_heartbeat_leave(&conn, 20, "readers", "m").await;
+            assert_eq!(codes, (UNSUPPORTED_VERSION, UNSUPPORTED_VERSION, UNSUPPORTED_VERSION));
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_classic_join_without_the_consumer_role_on_the_group_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            audit_on(&rt, &root).await;
+            kafka_groups_on(&rt, &root).await;
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw").await;
+            for (i, version) in [0, 9].into_iter().enumerate() {
+                let r = join_raw(&bob, 10 + i as i32, version, &join_request("readers", "", version)).await;
+                assert_eq!(r.error_code, GROUP_AUTHORIZATION_FAILED, "version {version}: {r:?}");
+            }
+            let codes = sync_heartbeat_leave(&bob, 20, "readers", "m").await;
+            assert_eq!(codes, (GROUP_AUTHORIZATION_FAILED, GROUP_AUTHORIZATION_FAILED, GROUP_AUTHORIZATION_FAILED));
+            let denied = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == "user:bob"
+                        && r.resource == "readers"
+                        && r.tenant == lotse_server::DEFAULT_TENANT
+                        && r.peer.starts_with("c1")
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if denied(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(denied(&log), "{log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// A native connection to `addr` signed in with alice's certificate.
+async fn native_conn(rt: &SimRuntime, host: &str, addr: &str) -> SimConn {
+    let client = rt.node(host).with_identity(Some(PeerIdentity::Principal("alice".into())));
+    client.connect(addr, Link::Client).await.expect("the node takes the connection")
+}
+
+/// A native `GroupHeartbeat` that joins `group` in the default tenant: the answer.
+async fn native_join(conn: &SimConn, id: u32, group: &str) -> lotse_proto::GroupHeartbeatResponse {
+    let req = lotse_proto::Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+        group_id: group.into(),
+        tenant: lotse_server::DEFAULT_TENANT.into(),
+        member_id: String::new(),
+        member_epoch: 0,
+        rebalance_timeout_ms: 10_000,
+        subscribed: Some(Vec::new()),
+        owned: None,
+        instance_id: None,
+        subscribed_pattern: None,
+    });
+    conn.send(lotse_proto::encode_request(id, &req)).await.unwrap();
+    let frame = conn.recv().await.unwrap().expect("an answer");
+    match lotse_proto::decode_response(frame, req.api_key()).unwrap().1 {
+        lotse_proto::Response::GroupHeartbeat(r) => r,
+        other => panic!("a heartbeat answer: {other:?}"),
+    }
+}
+
+#[test]
+fn a_classic_join_for_a_native_group_with_members_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            let native = native_conn(&rt, "nat", "n1:9000").await;
+            let joined = native_join(&native, 1, "shared").await;
+            assert_eq!(joined.error, lotse_proto::ErrorCode::NONE, "{joined:?}");
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = join_raw(&conn, 10, 9, &join_request("shared", "", 9)).await;
+            assert_eq!(r.error_code, INCONSISTENT_GROUP_PROTOCOL, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_native_heartbeat_for_a_classic_group_with_members_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            let native = native_conn(&rt, "nat", "n1:9000").await;
+            // A classic member still in its first rebalance: only the coordinator's memory holds it.
+            let mut joining = classic_member(&rt, "c1", "joining", 1);
+            let waiting = rt.spawn(async move {
+                let r = joining.join().await;
+                (joining, r)
+            });
+            rt.sleep(Duration::from_millis(500)).await;
+            let refused = native_join(&native, 1, "joining").await;
+            assert_eq!(refused.error, lotse_proto::ErrorCode::INCONSISTENT_GROUP_PROTOCOL, "{refused:?}");
+            let (mut joining, j) = waiting.await;
+            assert_eq!(j.unwrap().error_code, 0);
+            // And a stable one, written to the coordinator group.
+            assert_eq!(joining.sync().await.unwrap().error_code, 0);
+            let refused = native_join(&native, 2, "joining").await;
+            assert_eq!(refused.error, lotse_proto::ErrorCode::INCONSISTENT_GROUP_PROTOCOL, "{refused:?}");
+            assert_eq!(joining.heartbeat().await.unwrap().error_code, 0, "the classic member keeps its place");
             stop(node).await;
         })
     });

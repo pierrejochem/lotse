@@ -1,4 +1,5 @@
-//! Kafka's group requests in the main loop (ADR 0154). This file so far holds `FindCoordinator`.
+//! Kafka's group requests in the main loop (ADR 0154): `FindCoordinator` here, and the classic group protocol's
+//! requests checked here and served by the coordinator ([`super::classic`]).
 //!
 //! Lotse has one coordinator for groups and transactional ids: the leader of the coordinator group. A Kafka
 //! client asks any node, and every answer names that leader at the address the listener advertises for it, so a
@@ -13,6 +14,7 @@ use lotse_kafka::messages::find_coordinator_response::Coordinator;
 use lotse_proto::Request;
 use lotse_raft::NodeId;
 
+use super::classic::{ClassicCall, ClassicRequest, refusal};
 use super::{KafkaListener, Plan, Reply, Then, Translating, advertised_at, code, node_id};
 use crate::client::ClusterView;
 use crate::leaders::Leaders;
@@ -144,4 +146,42 @@ fn answer(header: &RequestHeader, found: Vec<(String, Found)>) -> FindCoordinato
         response.port = first.port;
     }
     response
+}
+
+/// A classic group request (`JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`) for `group_id`: refused with
+/// `GROUP_AUTHORIZATION_FAILED` without the consumer role on the group in the listener's tenant (audited, checked
+/// first, as Kafka's broker authorizes before its coordinator looks at the id), with `INVALID_GROUP_ID` for an id
+/// no group can have, and with `UNSUPPORTED_VERSION` while the cluster version in force is below 0.5, which writes
+/// no classic group; otherwise handed to the coordinator.
+pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    group_id: String,
+    call: ClassicCall,
+) -> Plan {
+    let tenant = at.listener.tenant.as_str();
+    let refuse =
+        |code| Then::Answer(Reply::Frame(lotse_kafka::frame::encode_response(&at.header, &refusal(&at.header, code))));
+    if at.view.access.check_group_id(at.principal, tenant, &group_id).is_err() {
+        let denied = Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+            group_id,
+            tenant: tenant.to_string(),
+            member_id: String::new(),
+            member_epoch: 0,
+            rebalance_timeout_ms: 0,
+            subscribed: None,
+            owned: None,
+            instance_id: None,
+            subscribed_pattern: None,
+        });
+        return Plan { side: Vec::new(), then: refuse(code::GROUP_AUTHORIZATION_FAILED), denied: vec![denied] };
+    }
+    let then = if !id_ok(&group_id) {
+        refuse(code::INVALID_GROUP_ID)
+    } else if !crate::client::groups::writes_kafka(at.view, at.groups) {
+        refuse(code::UNSUPPORTED_VERSION)
+    } else {
+        let key = crate::client::ids::key(tenant, at.view.access.incarnation(tenant), &group_id);
+        Then::Classic(Box::new(ClassicRequest { header: at.header.clone(), key, call }))
+    };
+    Plan { side: Vec::new(), then, denied: Vec::new() }
 }

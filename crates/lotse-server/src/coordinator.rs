@@ -530,7 +530,7 @@ mod tests {
     fn classic_records_apply_and_are_forgotten_with_their_key() {
         let mut s = CoordinatorState::default();
         let g = with_kafka_groups().groups.classic["classic"].clone();
-        let record = crate::classic::classic_record("classic", &g);
+        let record = crate::classic::classic_record("classic", &g, true).unwrap();
         s.applied(5, &Batch::parse(&record).unwrap().0).unwrap();
         assert_eq!(s.groups().classic["classic"], g);
         assert_eq!(s.keys(), BTreeSet::from(["classic"]));
