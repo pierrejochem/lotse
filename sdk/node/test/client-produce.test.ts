@@ -337,6 +337,31 @@ describe("produce against a scripted broker", () => {
     assert.equal(node.count("InitProducer"), 1, "the producer id stayed");
   });
 
+  test("a batch on too few copies keeps its sequence when the attempts after it are refused", async () => {
+    // ADR 0150: the first attempt wrote the batch; the leader then goes until time runs out. The produce ends with the
+    // code of the attempt that wrote it, and the next batch takes the sequence after it.
+    serve((n) =>
+      n === 1
+        ? fx.produced(fx.STREAM_ID, 0, 0, ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND)
+        : n < 100
+          ? fx.produced(fx.STREAM_ID, 0, 0, ErrorCode.NOT_LEADER)
+          : ok(),
+    );
+    const lotse = client(true);
+    await assert.rejects(lotse.produce("s", 0, messages(2)), (e: unknown) => {
+      assert.ok(e instanceof BrokerResponseError, String(e));
+      assert.equal(e.code, ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, "the code of the attempt that wrote it");
+      return true;
+    });
+    const before = node.requests("Produce").length;
+    assert.ok(before > 2, "attempts after it were refused");
+    await lotse.produce("s", 0, messages(1)).catch(() => {});
+    const after = node.requests("Produce");
+    assert.ok(after.length > before);
+    assert.equal(batchOf(after[before] as never).baseSequence, 2, "the sequence after the written batch");
+    assert.equal(node.count("InitProducer"), 1, "the producer id stayed");
+  });
+
   test("a full storage limit ends a produce at once with the broker's reason", async () => {
     // ADR 0147: QUOTA_EXCEEDED is not retried; a full tenant usually stays full until someone acts.
     serve((n) => (n === 2 ? fx.produced(fx.STREAM_ID, 0, 0, ErrorCode.QUOTA_EXCEEDED) : ok()));

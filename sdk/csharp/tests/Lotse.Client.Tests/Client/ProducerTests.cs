@@ -261,6 +261,32 @@ public sealed class ProducerTests : IDisposable
     }
 
     [Fact]
+    public async Task ABatchOnTooFewCopiesKeepsItsSequenceWhenTheAttemptsAfterItAreRefused()
+    {
+        // ADR 0150: the first attempt wrote the batch; the leader then goes until time runs out. The produce ends with
+        // the code of the attempt that wrote it, and the next batch takes the sequence after it.
+        Serve(n => n == 1
+            ? Fx.Produced(StreamId, 0, ErrorCode.NotEnoughReplicasAfterAppend, 0)
+            : n < 100 ? Fx.Produced(StreamId, 0, ErrorCode.NotLeader, 0) : Ok());
+        LotseClient lotse = Client(true);
+        var e = await Assert.ThrowsAsync<BrokerErrorException>(() => lotse.ProduceAsync("s", 0, Fx.Msgs(2)));
+        Assert.Equal(ErrorCode.NotEnoughReplicasAfterAppend, e.Code); // the code of the attempt that wrote it
+        int before = _node.Requests<Request.Produce>().Count;
+        Assert.True(before > 2); // attempts after it were refused
+        try
+        {
+            await lotse.ProduceAsync("s", 0, Fx.Msgs(1));
+        }
+        catch (ClientException)
+        {
+            // Refused until the script takes new data; only the sequence it was sent with counts here.
+        }
+        List<Request.Produce> after = _node.Requests<Request.Produce>();
+        Assert.Equal(2, Fx.BatchOf(after[before]).BaseSequence); // the sequence after the written batch
+        Assert.Equal(1, _node.Count<Request.InitProducer>()); // the producer id stayed
+    }
+
+    [Fact]
     public async Task TheClientWaitsForThrottleMsBeforeTheNextProduce()
     {
         // ADR 0148: slowed, never refused; the wait counts.

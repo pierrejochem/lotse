@@ -580,6 +580,9 @@ export class LotseClient {
   private async retrying<T>(attempt: () => Promise<T>, signal?: AbortSignal, mayHaveChanged = false): Promise<T> {
     const start = nowMs();
     let maybeDone = false;
+    // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the batch (ADR 0150), whatever the attempts after it
+    // are answered: the produce ends with that code, so its sequence stays taken.
+    let written: string | null = null;
     const guard = abortGuard(signal);
     try {
       for (;;) {
@@ -598,7 +601,7 @@ export class LotseClient {
           return await Promise.race([running, guard.promise]);
         } catch (e) {
           if (e === ABORTED) {
-            throw maybeDone || mayHaveChanged
+            throw maybeDone || written !== null || mayHaveChanged
               ? new UnknownOutcomeError("the call was given up while its outcome was unknown")
               : new GaveUpError(nowMs() - start, "aborted");
           }
@@ -618,7 +621,7 @@ export class LotseClient {
                   (err.code === ErrorCode.UNAUTHORIZED ||
                     err.code === ErrorCode.QUEUE_FULL ||
                     err.code === ErrorCode.QUOTA_EXCEEDED));
-              if (maybeDone && refusal) {
+              if ((maybeDone || written !== null) && refusal) {
                 throw new UnknownOutcomeError(`an earlier attempt may have been carried out; then ${err.message}`);
               }
               throw err;
@@ -631,6 +634,9 @@ export class LotseClient {
               why = e.message;
               break;
             case "REFUSED":
+              if (e.code === ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND) {
+                written = e.message;
+              }
               refused = e.code;
               why = e.message;
               break;
@@ -640,7 +646,7 @@ export class LotseClient {
         const failedLogin = this.fatal;
         this.fatal = null;
         if (failedLogin !== null) {
-          throw maybeDone
+          throw maybeDone || written !== null
             ? new UnknownOutcomeError(`an earlier attempt may have been carried out; then ${failedLogin.message}`)
             : failedLogin;
         }
@@ -648,10 +654,13 @@ export class LotseClient {
           if (maybeDone) {
             throw new UnknownOutcomeError(`still unknown after ${this.cfg.retryForMs} ms: ${why}`);
           }
+          if (written !== null) {
+            throw new BrokerResponseError(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, `${written}; then ${why}`);
+          }
           throw refused !== null ? new BrokerResponseError(refused, why) : new GaveUpError(this.cfg.retryForMs, why);
         }
         if (!(await this.pause(signal))) {
-          throw maybeDone
+          throw maybeDone || written !== null
             ? new UnknownOutcomeError(`given up while the outcome was unknown: ${why}`)
             : new GaveUpError(nowMs() - start, "aborted");
         }

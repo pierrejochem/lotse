@@ -452,6 +452,9 @@ public final class LotseClient implements AutoCloseable {
     <T> T retrying(Supplier<T> attempt) {
         long start = System.nanoTime();
         boolean maybeDone = false;
+        // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the batch (ADR 0150), whatever the attempts
+        // after it are answered: the produce ends with that code, so its sequence stays taken.
+        String written = null;
         while (true) {
             String why;
             ErrorCode refused = null;
@@ -470,7 +473,7 @@ public final class LotseClient implements AutoCloseable {
                                         && (b.code().equals(ErrorCode.UNAUTHORIZED)
                                                 || b.code().equals(ErrorCode.QUEUE_FULL)
                                                 || b.code().equals(ErrorCode.QUOTA_EXCEEDED)));
-                        if (maybeDone && refusal) {
+                        if ((maybeDone || written != null) && refusal) {
                             throw new ClientException.Unknown(
                                     "an earlier attempt may have been carried out; then " + e.getMessage());
                         }
@@ -482,6 +485,9 @@ public final class LotseClient implements AutoCloseable {
                         why = a.getMessage();
                     }
                     case REFUSED -> {
+                        if (a.code.equals(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND)) {
+                            written = a.getMessage();
+                        }
                         refused = a.code;
                         why = a.getMessage();
                     }
@@ -491,7 +497,7 @@ public final class LotseClient implements AutoCloseable {
             // A connection that could not authenticate: the same credentials will not do better on the next try.
             ClientException failedLogin = fatal.getAndSet(null);
             if (failedLogin != null) {
-                throw maybeDone
+                throw maybeDone || written != null
                         ? new ClientException.Unknown(
                                 "an earlier attempt may have been carried out; then " + failedLogin.getMessage())
                         : failedLogin;
@@ -500,12 +506,15 @@ public final class LotseClient implements AutoCloseable {
                 if (maybeDone) {
                     throw new ClientException.Unknown("still unknown after " + cfg.retryFor() + ": " + why);
                 }
+                if (written != null) {
+                    throw new ClientException.Broker(ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND, written + "; then " + why);
+                }
                 throw refused != null
                         ? new ClientException.Broker(refused, why)
                         : new ClientException.GaveUp(cfg.retryFor(), why);
             }
             if (!pause()) {
-                throw maybeDone
+                throw maybeDone || written != null
                         ? new ClientException.Unknown("interrupted while the outcome was unknown: " + why)
                         : new ClientException.GaveUp(elapsed(start), "interrupted");
             }

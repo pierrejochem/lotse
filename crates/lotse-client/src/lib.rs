@@ -651,6 +651,10 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     {
         let start = self.rt.now();
         let mut maybe_done = false;
+        // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the
+        // batch (ADR 0150), whatever the attempts after it are answered:
+        // the produce ends with that code, so its sequence stays taken.
+        let mut written: Option<String> = None;
         loop {
             let mut refused = None;
             let why = match attempt().await {
@@ -668,7 +672,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                         code: ErrorCode::UNAUTHORIZED | ErrorCode::QUEUE_FULL | ErrorCode::QUOTA_EXCEEDED,
                         ..
                     }),
-                )) if maybe_done => {
+                )) if maybe_done || written.is_some() => {
                     return Err(ClientError::Unknown(format!(
                         "an earlier attempt may have been carried out; then {e}"
                     )));
@@ -680,6 +684,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
                     why
                 }
                 Err(Attempt::Refused(code, why)) => {
+                    if code == ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND {
+                        written = Some(why.clone());
+                    }
                     refused = Some(code);
                     why
                 }
@@ -687,17 +694,23 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             // A connection that could not authenticate: the same credentials
             // will not do better on the next try.
             if let Some(fatal) = self.fatal.lock().expect("fatal lock").take() {
-                return Err(if maybe_done {
+                return Err(if maybe_done || written.is_some() {
                     ClientError::Unknown(format!("an earlier attempt may have been carried out; then {fatal}"))
                 } else {
                     fatal
                 });
             }
             if self.rt.now() - start >= self.cfg.retry_for {
-                return Err(match (maybe_done, refused) {
-                    (true, _) => ClientError::Unknown(format!("still unknown after {:?}: {why}", self.cfg.retry_for)),
-                    (false, Some(code)) => ClientError::Broker { code, message: Some(why) },
-                    (false, None) => ClientError::GaveUp(self.cfg.retry_for, why),
+                return Err(match (maybe_done, written, refused) {
+                    (true, _, _) => {
+                        ClientError::Unknown(format!("still unknown after {:?}: {why}", self.cfg.retry_for))
+                    }
+                    (false, Some(first), _) => ClientError::Broker {
+                        code: ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND,
+                        message: Some(format!("{first}; then {why}")),
+                    },
+                    (false, None, Some(code)) => ClientError::Broker { code, message: Some(why) },
+                    (false, None, None) => ClientError::GaveUp(self.cfg.retry_for, why),
                 });
             }
             self.rt.sleep(self.cfg.backoff).await;

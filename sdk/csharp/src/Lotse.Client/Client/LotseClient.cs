@@ -465,6 +465,9 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
     {
         var clock = Stopwatch.StartNew();
         bool maybeDone = false;
+        // An attempt answered NOT_ENOUGH_REPLICAS_AFTER_APPEND wrote the batch (ADR 0150), whatever the attempts after
+        // it are answered: the produce ends with that code, so its sequence stays taken.
+        string? written = null;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -489,7 +492,7 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                                 && (b.Code.Equals(ErrorCode.Unauthorized)
                                     || b.Code.Equals(ErrorCode.QueueFull)
                                     || b.Code.Equals(ErrorCode.QuotaExceeded)));
-                        if (maybeDone && refusal)
+                        if ((maybeDone || written is not null) && refusal)
                         {
                             throw new OutcomeUnknownException("an earlier attempt may have been carried out; then " + e.Message);
                         }
@@ -498,6 +501,10 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                         why = a.Message;
                         break;
                     case Attempt.Kind.Refused:
+                        if (a.Code is { } c && c.Equals(ErrorCode.NotEnoughReplicasAfterAppend))
+                        {
+                            written = a.Message;
+                        }
                         refused = a.Code;
                         why = a.Message;
                         break;
@@ -511,7 +518,7 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
             ClientException? failedLogin = Interlocked.Exchange(ref _fatal, null);
             if (failedLogin is not null)
             {
-                throw maybeDone
+                throw maybeDone || written is not null
                     ? new OutcomeUnknownException("an earlier attempt may have been carried out; then " + failedLogin.Message)
                     : failedLogin;
             }
@@ -520,6 +527,10 @@ public sealed partial class LotseClient : IDisposable, IAsyncDisposable
                 if (maybeDone)
                 {
                     throw new OutcomeUnknownException($"still unknown after {_cfg.RetryFor}: {why}");
+                }
+                if (written is not null)
+                {
+                    throw new BrokerErrorException(ErrorCode.NotEnoughReplicasAfterAppend, written + "; then " + why);
                 }
                 throw refused is { } code
                     ? new BrokerErrorException(code, why)
