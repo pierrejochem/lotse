@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::groups::{GroupsState, get_opt, get_str, need, put_opt, put_str};
+use crate::groups::{GroupsState, Unwritten, get_opt, get_str, need, put_opt, put_str};
 
 pub(crate) mod group;
 
@@ -130,16 +130,25 @@ pub(crate) fn get_classic(b: &mut &[u8]) -> Result<(String, ClassicStable), Stri
     Ok((id, ClassicStable { protocol_type, protocol, generation, leader, members }))
 }
 
-/// The record that sets classic group `id` to `g`; `None` unless `writes_kafka`, while the cluster version in
-/// force is below 0.5, which introduced the record (ADR 0154).
-pub(crate) fn classic_record(id: &str, g: &ClassicStable, writes_kafka: bool) -> Option<Bytes> {
+/// The record that sets classic group `id` to `g`: [`Unwritten::BeforeKafka`] unless `writes_kafka`, while the
+/// cluster version in force is below 0.5, which introduced the record (ADR 0154), and [`Unwritten::TooLarge`]
+/// when it would be longer than a batch may be: members' metadata and assignments are the clients' and as long as
+/// they make them, and a client's request must never stop the node.
+pub(crate) fn classic_record(id: &str, g: &ClassicStable, writes_kafka: bool) -> Result<Bytes, Unwritten> {
     if !writes_kafka {
-        return None;
+        return Err(Unwritten::BeforeKafka);
     }
     let mut b = BytesMut::new();
     b.put_u8(VERSION);
     put_classic(&mut b, id, g);
-    Some(lotse_record::internal_control_batch(lotse_record::InternalControl::ClassicGroup, &b).expect("one record"))
+    lotse_record::internal_control_batch(lotse_record::InternalControl::ClassicGroup, &b)
+        .map_err(|_| Unwritten::TooLarge)
+}
+
+/// Whether classic group `id` at `g` fits one record: what a join or the leader's sync is checked against before
+/// the group takes it, so that a change that could not be written is refused and the group stays as it was.
+pub(crate) fn classic_fits(id: &str, g: &ClassicStable) -> bool {
+    classic_record(id, g, true).is_ok()
 }
 
 impl GroupsState {

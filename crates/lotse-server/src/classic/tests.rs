@@ -793,3 +793,20 @@ fn a_commit_renews_the_member_s_session() {
     g.tick(100_000);
     assert!(g.stable.members.contains_key("b"), "b kept its place by committing");
 }
+
+#[test]
+fn a_classic_record_longer_than_a_batch_is_not_made() {
+    let mut g = stable();
+    let member = |len: usize| ClassicMember {
+        client_id: "c".into(),
+        session_timeout_ms: 10_000,
+        rebalance_timeout_ms: 10_000,
+        protocols: vec![("range".into(), Bytes::from(vec![7u8; len]))],
+        ..ClassicMember::default()
+    };
+    g.members = [("a".to_string(), member(400 * 1024)), ("b".to_string(), member(400 * 1024))].into();
+    assert!(classic_fits("billing", &g), "two of 400 KiB fit");
+    g.members.insert("c".into(), member(400 * 1024));
+    assert!(!classic_fits("billing", &g), "a third does not");
+    assert_eq!(classic_record("billing", &g, true), Err(crate::groups::Unwritten::TooLarge));
+}

@@ -292,8 +292,8 @@ fn a_record_of_an_earlier_term_never_reaches_a_group_loaded_later() {
 #[test]
 fn no_classic_record_is_written_below_0_5() {
     let g = ClassicStable { generation: 1, ..ClassicStable::default() };
-    assert!(classic_record("g", &g, false).is_none());
-    assert!(classic_record("g", &g, true).is_some());
+    assert_eq!(classic_record("g", &g, false), Err(crate::groups::Unwritten::BeforeKafka));
+    assert!(classic_record("g", &g, true).is_ok());
 }
 
 /// Two replicas of group `G` on their own disks.

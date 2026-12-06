@@ -7046,3 +7046,77 @@ fn a_heartbeat_naming_too_many_topics_is_refused_and_the_coordinator_goes_on() {
         })
     });
 }
+
+const UNKNOWN_SERVER_ERROR: i16 = -1;
+
+/// A `JoinGroup` v3 of `group` with no member id whose `range` metadata is `metadata_len` bytes.
+fn big_join(group: &str, metadata_len: usize) -> JoinGroupRequest {
+    let mut req = join_request(group, "", 3);
+    req.protocols[0].metadata = Bytes::from(vec![7u8; metadata_len]);
+    req
+}
+
+/// A `SyncGroup` v3 of `group` as `member` of `generation`, assigning each of `to` `len` bytes.
+async fn sync_raw(conn: &SimConn, id: i32, group: &str, member: &str, generation: i32, to: &[(&str, usize)]) -> i16 {
+    use lotse_kafka::messages::sync_group_request::SyncGroupRequestAssignment;
+    let req = SyncGroupRequest {
+        group_id: group.into(),
+        generation_id: generation,
+        member_id: member.into(),
+        assignments: to
+            .iter()
+            .map(|(m, len)| SyncGroupRequestAssignment {
+                member_id: m.to_string(),
+                assignment: Bytes::from(vec![1u8; *len]),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    send(conn, SyncGroupRequest::API_KEY, 3, id, SyncGroupRequest::FLEXIBLE_FROM, &req).await;
+    let r: SyncGroupResponse = answer(conn, id, 3, false).await;
+    r.error_code
+}
+
+#[test]
+fn a_classic_group_too_large_to_record_refuses_with_minus_1_and_goes_on() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            // Two members of 400 KiB of metadata each fit one record; a third would not.
+            let join = |host: &'static str, id: i32| {
+                let rt = rt.clone();
+                rt.clone().spawn(async move {
+                    let conn = kafka_as(&rt, host, KAFKA_ADDR, "alice", "alice-pw").await;
+                    let r = join_raw(&conn, id, 3, &big_join("big", 400 * 1024)).await;
+                    (conn, r)
+                })
+            };
+            let (a, b) = (join("c1", 10), join("c2", 11));
+            rt.sleep(Duration::from_millis(500)).await;
+            let third = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = join_raw(&third, 12, 3, &big_join("big", 400 * 1024)).await;
+            assert_eq!(r.error_code, UNKNOWN_SERVER_ERROR, "the join that would not fit: {r:?}");
+            let ((a, ja), (b, jb)) = (a.await, b.await);
+            assert_eq!((ja.error_code, jb.error_code), (0, 0), "the others' generation: {ja:?} {jb:?}");
+            assert_eq!(ja.generation_id, jb.generation_id);
+            let generation = ja.generation_id;
+            let (leader, follower, leader_conn) = if ja.leader == ja.member_id {
+                (ja.member_id.clone(), jb.member_id.clone(), a)
+            } else {
+                (jb.member_id.clone(), ja.member_id.clone(), b)
+            };
+            // Assignments that would make the record too large: the leader's sync is refused, the generation stays.
+            let big = [(leader.as_str(), 150 * 1024), (follower.as_str(), 150 * 1024)];
+            assert_eq!(sync_raw(&leader_conn, 20, "big", &leader, generation, &big).await, UNKNOWN_SERVER_ERROR);
+            let small = [(leader.as_str(), 16), (follower.as_str(), 16)];
+            assert_eq!(sync_raw(&leader_conn, 21, "big", &leader, generation, &small).await, 0, "the same generation");
+            // And a group of an ordinary size is served as ever.
+            let mut plain = classic_member(&rt, "c4", "plain", 1);
+            assert_eq!(plain.join().await.unwrap().error_code, 0);
+            assert_eq!(plain.sync().await.unwrap().error_code, 0);
+            stop(node).await;
+        })
+    });
+}

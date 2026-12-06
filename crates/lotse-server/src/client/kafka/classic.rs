@@ -39,10 +39,11 @@ use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::{Reply, code};
-use crate::classic::group::{ClassicGroup, Completion, JoinArgs};
-use crate::classic::{ClassicStable, classic_record};
+use crate::classic::group::{ClassicGroup, ClassicState, Completion, JoinArgs};
+use crate::classic::{ClassicStable, classic_fits, classic_record};
 use crate::client::coord::Busy;
 use crate::client::{Clients, ClusterView, Outbox, ids};
+use crate::groups::Unwritten;
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
 use crate::throttle::millis;
 use crate::wire::GroupId;
@@ -267,6 +268,12 @@ impl Clients {
                     require_known_member_id: version >= 4,
                     supports_skip_assignment: version >= 9,
                 };
+                // A member whose metadata would make the group's record too long for a batch is refused before the
+                // group takes it, as Kafka's `storeGroup` answers a record too large, so the others go on.
+                let current = self.classic.groups.get(&key).map(|g| &g.stable);
+                if !join_fits(&key, current, &args, &fresh) {
+                    return waiter.refuse(code::UNKNOWN_SERVER_ERROR);
+                }
                 let group = self.classic.groups.entry(key.clone()).or_insert_with(|| {
                     ClassicGroup::loaded(ClassicStable { generation: 0, ..ClassicStable::default() }, now)
                 });
@@ -275,7 +282,16 @@ impl Clients {
             ClassicCall::Sync(r) => match self.classic.groups.get_mut(&key) {
                 None => return waiter.refuse(code::UNKNOWN_MEMBER_ID),
                 Some(g) => {
-                    let assignments = r.assignments.into_iter().map(|a| (a.member_id, a.assignment)).collect();
+                    let assignments: Vec<(String, bytes::Bytes)> =
+                        r.assignments.into_iter().map(|a| (a.member_id, a.assignment)).collect();
+                    // The leader's assignments that would make the record too long are refused, and the generation
+                    // stays as it was: its members wait for a sync that fits, or for their sync timeout.
+                    let persists = g.state == ClassicState::CompletingRebalance
+                        && r.generation_id == g.stable.generation
+                        && g.stable.leader.as_deref() == Some(r.member_id.as_str());
+                    if persists && !sync_fits(&key, &g.stable, &assignments) {
+                        return waiter.refuse(code::UNKNOWN_SERVER_ERROR);
+                    }
                     let (protocol_type, protocol) = (r.protocol_type.as_deref(), r.protocol_name.as_deref());
                     let instance_id = r.group_instance_id.as_deref();
                     g.sync(
@@ -503,9 +519,19 @@ impl Clients {
             return;
         }
         let generation = record.generation;
-        let Some(bytes) = classic_record(key, &record, super::super::groups::writes_kafka(view, groups)) else {
+        let bytes = match classic_record(key, &record, super::super::groups::writes_kafka(view, groups)) {
+            Ok(bytes) => bytes,
             // Classic groups are refused before 0.5; a group loaded since cannot see the version fall.
-            return self.classic_reset(key, code::UNSUPPORTED_VERSION, true, view, groups);
+            Err(Unwritten::BeforeKafka) => {
+                return self.classic_reset(key, code::UNSUPPORTED_VERSION, true, view, groups);
+            }
+            // Joins and the leader's sync are checked before the group takes them, so this is not expected; should
+            // it come, the group goes back to its record and every waiting member is told, as for a write that
+            // fails, rather than the node stopping.
+            Err(Unwritten::TooLarge) => {
+                tracing::warn!(group = %key, "a classic group record would be longer than a batch");
+                return self.classic_reset(key, code::UNKNOWN_SERVER_ERROR, true, view, groups);
+            }
         };
         let replica = groups.get_mut(&view.coordinator.expect("ready")).expect("ready");
         match replica.propose_internal(bytes) {
@@ -578,6 +604,38 @@ impl Clients {
             b & 0xffff_ffff_ffff
         )
     }
+}
+
+/// Whether group `key`, now at `current` (none yet: a new group), still fits one record once the member `args`
+/// asks for joins: under its member id, or the id it would be given, `fresh`, in place of a static member of its
+/// instance id. Its assignment is kept as it stands; the leader's sync is checked for the next.
+fn join_fits(key: &str, current: Option<&ClassicStable>, args: &JoinArgs, fresh: &str) -> bool {
+    let mut g = current.cloned().unwrap_or_default();
+    let id = if args.member_id.is_empty() {
+        if let Some(i) = &args.instance_id {
+            g.members.retain(|_, m| m.instance_id.as_ref() != Some(i));
+        }
+        fresh.to_string()
+    } else {
+        args.member_id.clone()
+    };
+    let m = g.members.entry(id).or_default();
+    m.protocols.clone_from(&args.protocols);
+    m.instance_id.clone_from(&args.instance_id);
+    m.client_id.clone_from(&args.client_id);
+    m.client_host.clone_from(&args.client_host);
+    classic_fits(key, &g)
+}
+
+/// Whether group `key` at `stable` fits one record with the leader's `assignments`, set as the group sets them:
+/// every member's own, empty when the leader names none.
+fn sync_fits(key: &str, stable: &ClassicStable, assignments: &[(String, bytes::Bytes)]) -> bool {
+    let named: BTreeMap<&str, &bytes::Bytes> = assignments.iter().map(|(id, a)| (id.as_str(), a)).collect();
+    let mut g = stable.clone();
+    for (id, m) in &mut g.members {
+        m.assignment = named.get(id.as_str()).map(|a| (*a).clone()).unwrap_or_default();
+    }
+    classic_fits(key, &g)
 }
 
 /// A client's address as Kafka's coordinator names it: a slash and the host.
