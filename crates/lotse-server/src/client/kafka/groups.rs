@@ -48,7 +48,7 @@ use crate::client::coord::{Busy, Then as Written};
 use crate::client::groups::{KafkaCommitter, KafkaMember, kafka_fetch_check};
 use crate::client::{Clients, ClusterView, Outbox};
 use crate::coordinator::CoordinatorState;
-use crate::groups::{ASSIGNORS, Committed, Tp, offsets_record};
+use crate::groups::{ASSIGNORS, Committed, MAX_TOPIC_NAMES_BYTES, Tp, offsets_record, topic_names_bytes};
 use crate::leaders::Leaders;
 use crate::replica::{Replica, StateMachine};
 use crate::throttle::millis;
@@ -361,6 +361,14 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
         let why = format!("ServerAssignor {a} is not supported. Supported assignors: {}.", ASSIGNORS.join(", "));
         return refuse(code::UNSUPPORTED_ASSIGNOR, Some(why), denied);
     }
+    // The names the member keeps: only those Kafka can spell, which alone can ever name a stream, and no more than
+    // its record may hold.
+    let topic_names: Option<BTreeSet<String>> =
+        r.subscribed_topic_names.as_ref().map(|n| n.iter().filter(|n| kafka_name_ok(n)).cloned().collect());
+    if topic_names.as_ref().is_some_and(|n| topic_names_bytes(n) > MAX_TOPIC_NAMES_BYTES) {
+        let why = format!("SubscribedTopicNames may take at most {MAX_TOPIC_NAMES_BYTES} bytes, 2 more per name.");
+        return refuse(code::INVALID_REQUEST, Some(why), denied);
+    }
     let subscribed = match &r.subscribed_topic_names {
         None => None,
         Some(names) => {
@@ -398,7 +406,7 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
         client_host: String::new(),
         rack: r.rack_id.clone(),
         server_assignor: r.server_assignor.clone(),
-        topic_names: r.subscribed_topic_names.as_ref().map(|n| n.iter().cloned().collect()),
+        topic_names,
     };
     let ctx = KafkaCtx::ConsumerGroupHeartbeat(ConsumerHeartbeatCtx { header: at.header.clone() });
     Plan { side: Vec::new(), then: Then::Member(Box::new((native(subscribed, owned), member, ctx))), denied }

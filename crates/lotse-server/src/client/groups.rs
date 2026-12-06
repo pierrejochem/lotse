@@ -42,7 +42,7 @@ use super::{Clients, ClusterView, Outbox};
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::{
-    Committed, GroupKind, GroupMeta, GroupsState, MemberMeta, Tp, group_change_record, offsets_record,
+    Committed, GroupKind, GroupMeta, GroupsState, MemberMeta, Tp, Unwritten, group_change_record, offsets_record,
 };
 use crate::replica::{Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
@@ -121,6 +121,14 @@ fn named(view: &ClusterView<'_>, who: &Principal, tenant: &str, names: &BTreeSet
         })
         .map(|s| s.resource_id)
         .collect()
+}
+
+/// The refusal of a heartbeat whose group change has no record ([`group_change_record`]).
+fn unwritten(why: Unwritten) -> ErrorCode {
+    match why {
+        Unwritten::BeforeKafka => ErrorCode::UNSUPPORTED_VERSION,
+        Unwritten::TooLarge => ErrorCode::MESSAGE_TOO_LARGE,
+    }
 }
 
 fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
@@ -556,8 +564,9 @@ impl Clients {
                 g.retarget_by_assignor(partitions_of(view));
                 self.group_timers.forget(&req.group_id, &req.member_id);
                 let resp = GroupHeartbeatResponse { member_epoch: -1, ..refuse_resp(&req, interval) };
-                let Some(record) = group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) else {
-                    return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION));
+                let record = match group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) {
+                    Ok(record) => record,
+                    Err(why) => return outbox.push(id, &refuse(unwritten(why))),
                 };
                 return self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
             }
@@ -611,8 +620,9 @@ impl Clients {
         if !changed {
             return outbox.push(id, &Response::GroupHeartbeat(resp));
         }
-        let Some(record) = group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) else {
-            return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION));
+        let record = match group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => return outbox.push(id, &refuse(unwritten(why))),
         };
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
     }
@@ -821,8 +831,12 @@ impl Clients {
             }
             g.epoch += 1;
             g.retarget_by_assignor(partitions_of(view));
-            let Some(record) = group_change_record(&gid, Some(before), &g, writes_kafka) else {
-                continue;
+            let record = match group_change_record(&gid, Some(before), &g, writes_kafka) {
+                Ok(record) => record,
+                Err(why) => {
+                    tracing::warn!(group = %gid, ?why, "expired group members cannot be removed: their record is not made");
+                    continue;
+                }
             };
             self.propose_record(replica, view.now, record, key, None, Then::Nothing);
         }

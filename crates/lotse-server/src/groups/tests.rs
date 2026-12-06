@@ -434,13 +434,16 @@ fn a_native_group_is_written_as_version_4_while_0_4_is_in_force() {
 fn a_kafka_group_is_not_written_while_0_4_is_in_force() {
     let mut g = GroupMeta { epoch: 1, kind: GroupKind::Kafka, ..GroupMeta::default() };
     g.members.insert("a".into(), kafka_member(&[7], None));
-    assert!(group_change_record("g", None, &g, false).is_none(), "a new Kafka group");
+    assert!(group_change_record("g", None, &g, false) == Err(Unwritten::BeforeKafka), "a new Kafka group");
     let mut after = g.clone();
     after.members.get_mut("a").expect("a").epoch = 2;
-    assert!(group_change_record("g", Some(&g), &after, false).is_none(), "a change to one");
+    assert!(group_change_record("g", Some(&g), &after, false) == Err(Unwritten::BeforeKafka), "a change to one");
     let mut emptied = g.clone();
     emptied.members.clear();
-    assert!(group_change_record("g", Some(&g), &emptied, false).is_none(), "its last member leaving");
+    assert!(
+        group_change_record("g", Some(&g), &emptied, false) == Err(Unwritten::BeforeKafka),
+        "its last member leaving"
+    );
 }
 
 #[test]
@@ -510,4 +513,19 @@ fn the_assignor_most_members_name_is_used() {
     let mut native = before;
     native.retarget(seven);
     assert_eq!(targets_of(&g), targets_of(&native));
+}
+
+#[test]
+fn a_group_change_longer_than_a_batch_is_not_made() {
+    // Forty members at the bound on their subscribed names: well over a batch, as one change that moves them all.
+    let names: BTreeSet<String> = (0..120).map(|i| format!("{i:0>249}")).collect();
+    assert!(topic_names_bytes(&names) <= MAX_TOPIC_NAMES_BYTES);
+    let mut g = GroupMeta { epoch: 1, kind: GroupKind::Kafka, ..GroupMeta::default() };
+    for m in 0..40 {
+        g.members.insert(format!("m{m}"), MemberMeta { topic_names: Some(names.clone()), ..kafka_member(&[7], None) });
+    }
+    assert_eq!(group_change_record("g", None, &g, true), Err(Unwritten::TooLarge));
+    // One such member fits.
+    g.members.retain(|id, _| id == "m0");
+    assert!(group_change_record("g", None, &g, true).is_ok());
 }

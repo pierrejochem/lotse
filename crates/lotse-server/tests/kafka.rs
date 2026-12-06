@@ -7027,3 +7027,22 @@ fn a_name_subscription_picks_up_a_topic_created_later() {
         })
     });
 }
+
+#[test]
+fn a_heartbeat_naming_too_many_topics_is_refused_and_the_coordinator_goes_on() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // 5,000 names of 249 bytes, each one Kafka can spell: about 1.2 MiB, more than one record may hold.
+            let mut req = joining("readers", "greedy");
+            req.subscribed_topic_names = Some((0..5_000).map(|i| format!("{i:0>249}")).collect());
+            let r = heartbeat_raw(&conn, 10, 1, &req).await;
+            assert_eq!((r.error_code, r.member_id.as_deref()), (INVALID_REQUEST, None), "{r:?}");
+            // The coordinator still serves the group.
+            let mut a = kip848(&rt, "c2", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            stop(node).await;
+        })
+    });
+}

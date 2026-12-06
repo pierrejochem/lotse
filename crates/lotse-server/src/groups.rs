@@ -557,16 +557,22 @@ const DELETED: u8 = 2;
 /// With `writes_kafka` (cluster version 0.5 in force) the record is version
 /// 5, which also names the kind and each member's details (ADR 0154).
 /// Without it a native group is written as version 4, and a Kafka group not
-/// at all (`None`): callers refuse before that.
+/// at all ([`Unwritten::BeforeKafka`]): callers refuse before that.
+///
+/// A record longer than a batch may be is not made ([`Unwritten::TooLarge`]):
+/// a member's details are bounded ([`MAX_TOPIC_NAMES_BYTES`]), but a change
+/// writes every member it moves in full, so a large group of members with
+/// long subscriptions can still reach the limit, and a client's request must
+/// never stop the node.
 pub(crate) fn group_change_record(
     id: &str,
     before: Option<&GroupMeta>,
     after: &GroupMeta,
     writes_kafka: bool,
-) -> Option<Bytes> {
+) -> Result<Bytes, Unwritten> {
     let kafka = |g: Option<&GroupMeta>| g.is_some_and(|g| g.kind == GroupKind::Kafka);
     if !writes_kafka && (kafka(before) || kafka(Some(after))) {
-        return None;
+        return Err(Unwritten::BeforeKafka);
     }
     let empty = GroupMeta::default();
     let base = before.unwrap_or(&empty);
@@ -597,7 +603,27 @@ pub(crate) fn group_change_record(
             put_member(&mut b, mid, m);
         }
     }
-    Some(lotse_record::internal_control_batch(lotse_record::InternalControl::GroupState, &b).expect("one record"))
+    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupState, &b).map_err(|_| Unwritten::TooLarge)
+}
+
+/// Why [`group_change_record`] made no record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unwritten {
+    /// The group is Kafka's, and the cluster version in force is below 0.5, which introduced its record.
+    BeforeKafka,
+    /// The record would be longer than a batch may be.
+    TooLarge,
+}
+
+/// The most a KIP-848 member's subscribed topic names may take in its record: each name with its 2-byte length,
+/// 32 KiB in all, some 130 names of Kafka's longest (249 bytes) and many more of ordinary length. Kafka has no such
+/// bound; Lotse keeps the names in the member's record, which a batch must hold with the group's other changed
+/// members, so a heartbeat naming more is refused.
+pub(crate) const MAX_TOPIC_NAMES_BYTES: usize = 32 * 1024;
+
+/// The bytes `names` take in a member's record, as [`MAX_TOPIC_NAMES_BYTES`] counts them.
+pub(crate) fn topic_names_bytes<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
+    names.into_iter().map(|n| n.len() + 2).sum()
 }
 
 /// The record that deletes group `id`, whatever its kind, with its committed
