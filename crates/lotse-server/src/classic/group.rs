@@ -37,6 +37,7 @@ use bytes::Bytes;
 use super::{ClassicMember, ClassicStable};
 
 /// Kafka's error codes the machine answers with.
+pub(crate) const UNKNOWN_SERVER_ERROR: i16 = -1;
 pub(crate) const NONE: i16 = 0;
 pub(crate) const ILLEGAL_GENERATION: i16 = 22;
 pub(crate) const INCONSISTENT_GROUP_PROTOCOL: i16 = 23;
@@ -192,6 +193,58 @@ pub(crate) struct ClassicGroup<W> {
     last_seq: u64,
     /// Static replacements whose join answers wait for their record.
     held_joins: Vec<HeldJoin>,
+    /// The group's coordinator key, which its record names: the group refuses a change whose record would be
+    /// longer than a batch ([`ClassicGroup::keyed`]); `None` bounds nothing.
+    key: Option<String>,
+}
+
+/// Adds member `id` as its first join makes it, to `g`: what the group and its record hold of it, its assignment
+/// empty until the leader names one; the first member names the group's protocol type and leads.
+fn admit(g: &mut ClassicStable, id: &str, args: JoinArgs) {
+    if g.members.is_empty() {
+        g.protocol_type = args.protocol_type.clone();
+    }
+    if g.leader.is_none() {
+        g.leader = Some(id.to_string());
+    }
+    let member = ClassicMember {
+        instance_id: args.instance_id,
+        client_id: args.client_id,
+        client_host: args.client_host,
+        session_timeout_ms: args.session_timeout_ms,
+        rebalance_timeout_ms: args.rebalance_timeout_ms,
+        protocols: args.protocols,
+        assignment: Bytes::new(),
+    };
+    g.members.insert(id.to_string(), member);
+}
+
+/// Sets member `id`'s protocols and timeouts in `g` from its join, as a rejoin and a static replacement do; the
+/// rest of it stays.
+fn refresh(g: &mut ClassicStable, id: &str, args: &JoinArgs) {
+    let m = g.members.get_mut(id).expect("a member");
+    m.protocols.clone_from(&args.protocols);
+    m.session_timeout_ms = args.session_timeout_ms;
+    m.rebalance_timeout_ms = args.rebalance_timeout_ms;
+}
+
+/// Moves member `old`'s place in `g` to `id`, assignment, client and all, the lead with it: a static member's new
+/// instance (KIP-345).
+fn rename(g: &mut ClassicStable, old: &str, id: &str) {
+    let member = g.members.remove(old).expect("a static member");
+    g.members.insert(id.to_string(), member);
+    if g.leader.as_deref() == Some(old) {
+        g.leader = Some(id.to_string());
+    }
+}
+
+/// `g` with every member's assignment empty: what a join is measured as when a rebalance follows it.
+fn without_assignments(g: &ClassicStable) -> ClassicStable {
+    let mut g = g.clone();
+    for m in g.members.values_mut() {
+        m.assignment = Bytes::new();
+    }
+    g
 }
 
 /// `now` plus `ms`, at least one millisecond later, so a timer never fires
@@ -227,7 +280,16 @@ impl<W: Clone> ClassicGroup<W> {
             held_assignments: None,
             last_seq: 0,
             held_joins: Vec::new(),
+            key: None,
         }
+    }
+
+    /// The group under coordinator key `key`, which refuses with `UNKNOWN_SERVER_ERROR` a join or a leader's sync
+    /// whose record would be longer than a batch, as Kafka's `storeGroup` answers a record too large, leaving the
+    /// group as it was.
+    pub(crate) fn keyed(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
     }
 
     /// Handles a `JoinGroup`; `new_member_id` makes an id for a member
@@ -275,6 +337,10 @@ impl<W: Clone> ClassicGroup<W> {
         let unchanged = self.stable.members[&id].protocols == args.protocols;
         match self.state {
             ClassicState::PreparingRebalance => {
+                if !self.update_fits(&id, &args) {
+                    refuse(&mut out, waiter, UNKNOWN_SERVER_ERROR, &id);
+                    return out;
+                }
                 self.update_member(&id, args, waiter, &mut out);
                 self.maybe_prepare_rebalance_or_complete_join(now, &mut out);
             }
@@ -290,6 +356,10 @@ impl<W: Clone> ClassicGroup<W> {
                 out.push(self.join_answer(waiter, &id, Vec::new()));
             }
             ClassicState::CompletingRebalance | ClassicState::Stable => {
+                if !self.update_fits(&id, &args) {
+                    refuse(&mut out, waiter, UNKNOWN_SERVER_ERROR, &id);
+                    return out;
+                }
                 self.update_member(&id, args, waiter, &mut out);
                 self.maybe_prepare_rebalance_or_complete_join(now, &mut out);
             }
@@ -333,19 +403,19 @@ impl<W: Clone> ClassicGroup<W> {
         }
         match self.state {
             ClassicState::CompletingRebalance => {
+                let record = self.is_leader(member_id).then(|| self.with_assignments(assignments));
+                // The leader's assignments whose record would not fit one batch: refused before anything changes,
+                // so the generation stays as it was and its members wait for a sync that fits or their timeout.
+                if record.as_ref().is_some_and(|r| !self.fits(r)) {
+                    out.push(sync_error(waiter, UNKNOWN_SERVER_ERROR));
+                    return out;
+                }
                 let live = self.live.get_mut(member_id).expect("validated");
                 if let Some(old) = live.sync.replace(waiter) {
                     out.push(sync_error(old, REBALANCE_IN_PROGRESS));
                 }
                 self.synced(member_id);
-                if self.is_leader(member_id) {
-                    // Every member gets an assignment, empty when the leader
-                    // named none; given out once the record is written.
-                    let mut named: BTreeMap<_, _> = assignments.into_iter().collect();
-                    let mut record = self.stable.clone();
-                    for (id, m) in &mut record.members {
-                        m.assignment = named.remove(id).unwrap_or_default();
-                    }
+                if let Some(record) = record {
                     let held = record.members.iter().map(|(id, m)| (id.clone(), m.assignment.clone())).collect();
                     // A second sync of the leader replaces the first: its
                     // own record, a later one, releases it.
@@ -718,25 +788,18 @@ impl<W: Clone> ClassicGroup<W> {
     }
 
     fn add_member(&mut self, now: u64, id: String, args: JoinArgs, waiter: W, out: &mut Vec<Completion<W>>) {
-        if self.stable.members.is_empty() {
-            self.stable.protocol_type = args.protocol_type.clone();
+        let mut next = self.stable.clone();
+        admit(&mut next, &id, args);
+        // A rebalance follows, whose record carries the leader's new assignments: the join is measured without the
+        // ones it replaces, and the leader's sync must fit.
+        if !self.fits(&without_assignments(&next)) {
+            out.push(join_error(waiter, UNKNOWN_SERVER_ERROR, id));
+            return;
         }
         if self.state == ClassicState::PreparingRebalance && self.previous_state == ClassicState::Empty {
             self.new_member_added = true;
         }
-        if self.stable.leader.is_none() {
-            self.stable.leader = Some(id.clone());
-        }
-        let member = ClassicMember {
-            instance_id: args.instance_id,
-            client_id: args.client_id,
-            client_host: args.client_host,
-            session_timeout_ms: args.session_timeout_ms,
-            rebalance_timeout_ms: args.rebalance_timeout_ms,
-            protocols: args.protocols,
-            assignment: Bytes::new(),
-        };
-        self.stable.members.insert(id.clone(), member);
+        self.stable = next;
         self.pending.remove(&id);
         let session_deadline = Some(after(now, NEW_MEMBER_JOIN_TIMEOUT_MS));
         self.live.insert(id.clone(), Live { session_deadline, is_new: true, join: None, sync: None });
@@ -745,11 +808,32 @@ impl<W: Clone> ClassicGroup<W> {
     }
 
     fn update_member(&mut self, id: &str, args: JoinArgs, waiter: W, out: &mut Vec<Completion<W>>) {
-        let m = self.stable.members.get_mut(id).expect("a member");
-        m.protocols = args.protocols;
-        m.session_timeout_ms = args.session_timeout_ms;
-        m.rebalance_timeout_ms = args.rebalance_timeout_ms;
+        refresh(&mut self.stable, id, &args);
         self.await_join(id, waiter, out);
+    }
+
+    /// Whether a member's rejoin with `args` fits: a rebalance follows, so it is measured without the assignments
+    /// the next generation replaces.
+    fn update_fits(&self, id: &str, args: &JoinArgs) -> bool {
+        let mut next = self.stable.clone();
+        refresh(&mut next, id, args);
+        self.fits(&without_assignments(&next))
+    }
+
+    /// Whether `g` fits one record under the group's key; anything does without one.
+    fn fits(&self, g: &ClassicStable) -> bool {
+        self.key.as_deref().is_none_or(|key| super::classic_fits(key, g))
+    }
+
+    /// The group with the leader's `assignments`: every member its own, empty when the leader names none, as the
+    /// record of the generation holds them.
+    fn with_assignments(&self, assignments: Vec<(String, Bytes)>) -> ClassicStable {
+        let mut named: BTreeMap<_, _> = assignments.into_iter().collect();
+        let mut record = self.stable.clone();
+        for (id, m) in &mut record.members {
+            m.assignment = named.remove(id).unwrap_or_default();
+        }
+        record
     }
 
     /// A static member's new instance takes over the old member id's place
@@ -764,7 +848,16 @@ impl<W: Clone> ClassicGroup<W> {
         out: &mut Vec<Completion<W>>,
     ) {
         let leader_before = self.stable.leader.clone();
-        let member = self.stable.members.remove(&old).expect("a static member");
+        // The group as the replacement leaves it, with the same edits, which it takes once it fits: the old place
+        // and its assignment under the new id, the new protocols and timeouts. In `Stable` it is written as it is.
+        let mut next = self.stable.clone();
+        rename(&mut next, &old, &id);
+        refresh(&mut next, &id, &args);
+        if !self.fits(&next) {
+            out.push(join_error(waiter, UNKNOWN_SERVER_ERROR, id));
+            return;
+        }
+        self.stable = next;
         if let Some(live) = self.live.remove(&old) {
             if let Some(w) = live.join {
                 out.push(join_error(w, FENCED_INSTANCE_ID, old.clone()));
@@ -773,7 +866,6 @@ impl<W: Clone> ClassicGroup<W> {
                 out.push(sync_error(w, FENCED_INSTANCE_ID));
             }
         }
-        self.stable.members.insert(id.clone(), member);
         let session_deadline = Some(after(now, self.stable.members[&id].session_timeout_ms.into()));
         self.live.insert(id.clone(), Live { session_deadline, is_new: false, join: None, sync: None });
         if let Some(j) = self.joined.iter_mut().find(|j| **j == old) {
@@ -781,11 +873,8 @@ impl<W: Clone> ClassicGroup<W> {
         }
         // The new instance syncs for itself; the old id never will.
         self.pending_sync.remove(&old);
-        if self.is_leader(&old) {
-            self.stable.leader = Some(id.clone());
-        }
         let supports_skip_assignment = args.supports_skip_assignment;
-        self.update_member(&id, args, waiter, out);
+        self.await_join(&id, waiter, out);
         match self.state {
             // Unless the next generation's protocol would change, nothing
             // is reassigned: the group is persisted with the new id, and the

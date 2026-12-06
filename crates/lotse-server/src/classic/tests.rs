@@ -810,3 +810,48 @@ fn a_classic_record_longer_than_a_batch_is_not_made() {
     assert!(!classic_fits("billing", &g), "a third does not");
     assert_eq!(classic_record("billing", &g, true), Err(crate::groups::Unwritten::TooLarge));
 }
+
+/// Generation 7 with `a`'s assignment `len` bytes long, the group bounded as the coordinator bounds it, by its key.
+fn generation_7_assigned(len: usize) -> Group {
+    let mut stable = generation_7();
+    stable.members.get_mut("a").unwrap().assignment = Bytes::from(vec![1u8; len]);
+    Group::loaded(stable, 0).keyed("g")
+}
+
+#[test]
+fn a_static_replacement_that_would_not_fit_one_record_is_refused_and_nothing_is_asked_to_be_written() {
+    // `a`'s new instance keeps `a`'s 600 KiB assignment, as Kafka moves it, and brings 500 KiB of metadata: the
+    // record it would ask for is longer than a batch, though the new member alone would fit.
+    let mut g = generation_7_assigned(600 * 1024);
+    let before = g.stable.clone();
+    let big = vec![("range".to_string(), Bytes::from(vec![7u8; 500 * 1024]))];
+    let replacement = JoinArgs { instance_id: Some("worker-a".into()), protocols: big, ..args("", RANGE_FIRST) };
+    let out = g.join(1, replacement, 1, || "a-2".into());
+    assert!(persisted(&out).is_empty(), "no record too long for a batch is asked for: {} asked", persisted(&out).len());
+    assert_eq!(join_of(&out, 1).0, UNKNOWN_SERVER_ERROR);
+    assert_eq!(g.stable, before, "the group stays as it was");
+    assert_eq!(g.heartbeat(2, "a", Some("worker-a"), 7), NONE, "the old instance keeps its place");
+    // With metadata that fits beside the assignment it moves, the replacement is written as before.
+    let small = JoinArgs { instance_id: Some("worker-a".into()), ..args("", RANGE_FIRST) };
+    let out = g.join(3, small, 2, || "a-3".into());
+    let records = persisted(&out);
+    assert_eq!(records.len(), 1, "{} completions", out.len());
+    assert_eq!(records[0].members["a-3"].assignment.len(), 600 * 1024, "the assignment moves with the place");
+}
+
+#[test]
+fn a_join_is_measured_without_the_assignments_the_next_generation_replaces() {
+    // 900 KiB of assignments now; a new member of 300 KiB of metadata starts a rebalance whose record carries the
+    // leader's new assignments, so it is taken, and the leader's sync is what must fit.
+    let mut g = generation_7_assigned(900 * 1024);
+    let joining = JoinArgs {
+        protocols: vec![("range".to_string(), Bytes::from(vec![7u8; 300 * 1024]))],
+        ..args("", RANGE_FIRST)
+    };
+    let out = g.join(1, joining, 1, || "c".into());
+    assert!(
+        out.iter().all(|c| !matches!(c, Completion::Join { error, .. } if *error == UNKNOWN_SERVER_ERROR)),
+        "the join is taken"
+    );
+    assert!(g.stable.members.contains_key("c"));
+}

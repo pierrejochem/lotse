@@ -492,3 +492,74 @@ fn a_heartbeat_to_a_coordinator_still_loading_is_answered_none() {
         assert_eq!(j.error_code, code::COORDINATOR_LOAD_IN_PROGRESS, "{j:?}");
     });
 }
+
+/// The safety net: a record of a classic group too long for a batch, should one be asked for, is not proposed; the
+/// group goes back to its record, and each request waiting in it is answered once, with `UNKNOWN_SERVER_ERROR`.
+#[test]
+fn a_record_too_long_for_a_batch_resets_the_group_to_its_record_and_answers_every_waiter_once() {
+    Sim::new(5).run(|rt| async move {
+        let mut groups = coordinator(&rt).await;
+        let mut clients = Clients::default();
+        let listener = Arc::new(KafkaListener {
+            tenant: crate::DEFAULT_TENANT.into(),
+            port: Some(9092),
+            server_names: Vec::new(),
+            advertise: DEFAULT_ADVERTISE.into(),
+            auto_create_topics: true,
+        });
+        let outbox = Arc::new(Outbox::kafka(listener));
+        let start = rt.now();
+        let at = |ms: u64| view(start + Duration::from_millis(ms));
+        let call =
+            |clients: &mut Clients, groups: &mut Groups<SimRuntime, Nothing>, ms: u64, h: RequestHeader, call| {
+                assert!(outbox.kafka_reserve(h.correlation_id as u32));
+                let req = ClassicRequest { header: h, key: "g".into(), call };
+                clients.classic(outbox.clone(), req, &at(ms), groups);
+            };
+        let join = JoinGroupRequest {
+            group_id: "g".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 10_000,
+            protocol_type: "consumer".into(),
+            protocols: vec![JoinGroupRequestProtocol { name: "range".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        // Generation 1 of one member, written.
+        call(&mut clients, &mut groups, 0, header(11, 3, 1), ClassicCall::Join(join.clone()));
+        clients.classic_round(&at(3_001), &mut groups);
+        let [j] = &frames(&outbox)[..] else { panic!("one join answer") };
+        let j = JoinGroupResponse::decode(&mut j.clone(), 3).unwrap();
+        let sync = SyncGroupRequest {
+            group_id: "g".into(),
+            generation_id: 1,
+            member_id: j.member_id.clone(),
+            assignments: vec![SyncGroupRequestAssignment { member_id: j.member_id.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        call(&mut clients, &mut groups, 3_010, header(14, 3, 2), ClassicCall::Sync(sync));
+        for _ in 0..6 {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+            clients.classic_round(&at(3_020), &mut groups);
+        }
+        assert_eq!(frames(&outbox).len(), 1, "the sync answered once its record is written");
+        let recorded = groups[&G].coordinator().groups().classic.get("g").cloned().expect("generation 1 is recorded");
+        assert!(!clients.busy.contains(&Busy::Group("g".into())));
+
+        // A second member joins and waits in the rebalance it starts.
+        call(&mut clients, &mut groups, 3_030, header(11, 3, 3), ClassicCall::Join(join));
+        assert!(frames(&outbox).is_empty(), "the join waits");
+
+        // A record of the group too long for a batch.
+        let mut huge = recorded.clone();
+        huge.members.values_mut().for_each(|m| m.assignment = Bytes::from(vec![1u8; 1_100 * 1024]));
+        clients.classic_persist("g", huge, 99, &at(3_040), &mut groups);
+        let answers = frames(&outbox);
+        let [a] = &answers[..] else { panic!("the waiting join answered once: {} answers", answers.len()) };
+        let a = JoinGroupResponse::decode(&mut a.clone(), 3).unwrap();
+        assert_eq!(a.error_code, -1, "{a:?}");
+        assert_eq!(clients.classic.groups["g"].stable, recorded, "back to its record");
+        assert!(!clients.busy.contains(&Busy::Group("g".into())), "nothing was proposed");
+        clients.classic_round(&at(3_050), &mut groups);
+        assert!(frames(&outbox).is_empty(), "and nothing is answered twice");
+    });
+}
