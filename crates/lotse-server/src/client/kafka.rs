@@ -49,8 +49,10 @@ mod code {
     pub(super) const NOT_LEADER_OR_FOLLOWER: i16 = 6;
     pub(super) const REQUEST_TIMED_OUT: i16 = 7;
     pub(super) const MESSAGE_TOO_LARGE: i16 = 10;
+    pub(super) const OFFSET_METADATA_TOO_LARGE: i16 = 12;
     pub(super) const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
     pub(super) const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    pub(super) const NOT_COORDINATOR: i16 = 16;
     pub(super) const INVALID_TOPIC_EXCEPTION: i16 = 17;
     pub(super) const NOT_ENOUGH_REPLICAS: i16 = 19;
     pub(super) const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
@@ -58,6 +60,7 @@ mod code {
     pub(super) const INVALID_GROUP_ID: i16 = 24;
     pub(super) const INCONSISTENT_GROUP_PROTOCOL: i16 = 23;
     pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
+    pub(super) const INVALID_COMMIT_OFFSET_SIZE: i16 = 28;
     pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
     pub(super) const GROUP_AUTHORIZATION_FAILED: i16 = 30;
     pub(super) const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
@@ -322,6 +325,8 @@ pub(crate) enum KafkaCtx {
     DescribeCluster(DescribeClusterCtx),
     /// `DescribeConfigs`.
     DescribeConfigs(topics::DescribeConfigsCtx),
+    /// `OffsetCommit`.
+    OffsetCommit(groups::OffsetCommitCtx),
 }
 
 impl KafkaCtx {
@@ -331,6 +336,7 @@ impl KafkaCtx {
             KafkaCtx::Produce(c) => return c.answer(response),
             KafkaCtx::Fetch(c) => return c.answer(response),
             KafkaCtx::ListOffsets(c) => return c.answer(response),
+            KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
@@ -368,6 +374,8 @@ enum Then {
     Read(Box<(Request, KafkaCtx)>, Vec<lotse_proto::GroupIndex>),
     /// A classic group request for the coordinator ([`classic`]).
     Classic(Box<classic::ClassicRequest>),
+    /// An offset commit for the coordinator ([`groups`]).
+    Commit(Box<groups::KafkaCommit>),
 }
 
 /// What a translation reads.
@@ -434,6 +442,8 @@ impl Clients {
             KafkaRequest::SyncGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Sync(r)),
             KafkaRequest::Heartbeat(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Heartbeat(r)),
             KafkaRequest::LeaveGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Leave(r)),
+            KafkaRequest::OffsetCommit(r) => groups::offset_commit(at, r),
+            KafkaRequest::OffsetFetch(r) => groups::offset_fetch(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
@@ -512,6 +522,10 @@ impl Clients {
             }
             Then::Classic(request) => {
                 self.classic(outbox, *request, view, groups);
+                Ok(())
+            }
+            Then::Commit(commit) => {
+                self.kafka_commit(outbox, *commit, view, groups);
                 Ok(())
             }
         }

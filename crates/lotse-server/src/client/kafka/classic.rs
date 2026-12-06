@@ -200,6 +200,20 @@ impl ClassicGroups {
     pub(crate) fn has_members(&self, key: &str) -> bool {
         self.groups.get(key).is_some_and(|g| !g.stable.members.is_empty())
     }
+
+    /// Kafka's check of an `OffsetCommit` for the classic group under `key` ([`ClassicGroup::commit_check`]);
+    /// `None` when this node runs no classic group under it. Asked only once [`Clients::classic_ready`] holds, so
+    /// the groups are those of this term.
+    pub(crate) fn commit_check(
+        &mut self,
+        key: &str,
+        now: u64,
+        member_id: &str,
+        instance_id: Option<&str>,
+        generation: i32,
+    ) -> Option<Result<(), i16>> {
+        Some(self.groups.get_mut(key)?.commit_check(now, member_id, instance_id, generation))
+    }
 }
 
 impl Clients {
@@ -378,7 +392,7 @@ impl Clients {
     /// its term, the groups loaded for that term. Otherwise Kafka's code for a request: `NOT_COORDINATOR` on a
     /// node that does not lead, `COORDINATOR_LOAD_IN_PROGRESS` on a leader still applying; and whatever ran in an
     /// earlier term is answered and dropped.
-    fn classic_ready<R: Runtime, S: StateMachine>(
+    pub(super) fn classic_ready<R: Runtime, S: StateMachine>(
         &mut self,
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,

@@ -439,6 +439,42 @@ impl<W: Clone> ClassicGroup<W> {
         error
     }
 
+    /// Checks an `OffsetCommit` as Kafka's `ClassicGroup.validateOffsetCommit` does: Kafka's error code, or `Ok`
+    /// for a commit the group takes. Generation −1 with neither member id nor instance id is an admin's or a simple
+    /// consumer's, taken only while the group is empty (`UNKNOWN_MEMBER_ID` otherwise); anything else must name a
+    /// member of the group (`UNKNOWN_MEMBER_ID`, `FENCED_INSTANCE_ID`) and its current generation
+    /// (`ILLEGAL_GENERATION`), and is refused with `REBALANCE_IN_PROGRESS` while the generation awaits its
+    /// assignment. During `PreparingRebalance` the generation is still the current one and its members still hold
+    /// their partitions, so their commits are taken: Kafka's consumers commit there before they rejoin. A commit of
+    /// a member in `Stable` or `PreparingRebalance` renews its session, as Kafka's coordinator does.
+    pub(crate) fn commit_check(
+        &mut self,
+        now: u64,
+        member_id: &str,
+        instance_id: Option<&str>,
+        generation: i32,
+    ) -> Result<(), i16> {
+        if generation < 0 && self.state == ClassicState::Empty {
+            return Ok(());
+        }
+        if generation >= 0 || !member_id.is_empty() || instance_id.is_some() {
+            self.validate(member_id, instance_id)?;
+            if generation != self.stable.generation {
+                return Err(ILLEGAL_GENERATION);
+            }
+        } else if self.state != ClassicState::Empty {
+            return Err(UNKNOWN_MEMBER_ID);
+        }
+        match self.state {
+            ClassicState::CompletingRebalance => Err(REBALANCE_IN_PROGRESS),
+            ClassicState::Stable | ClassicState::PreparingRebalance => {
+                self.renew(now, member_id);
+                Ok(())
+            }
+            ClassicState::Empty => Ok(()),
+        }
+    }
+
     /// Handles a `LeaveGroup` of members by id and instance id (an empty
     /// member id with an instance id removes that static member, as an
     /// administrator may): an error code per member, and what follows.

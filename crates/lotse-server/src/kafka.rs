@@ -395,6 +395,8 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::Heartbeat(_)
         | KafkaRequest::LeaveGroup(_)
         | KafkaRequest::SyncGroup(_)
+        | KafkaRequest::OffsetCommit(_)
+        | KafkaRequest::OffsetFetch(_)
         | KafkaRequest::DescribeCluster(_)
         | KafkaRequest::CreateTopics(_)
         | KafkaRequest::DeleteTopics(_)

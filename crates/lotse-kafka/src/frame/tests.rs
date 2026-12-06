@@ -167,8 +167,8 @@ fn an_unknown_api_key_or_version_is_unsupported() {
         }
     }
     // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
-    let offset_commit = frame(8, 9, 5, None, true, b"");
-    assert!(matches!(decode_request(offset_commit).unwrap(), Decoded::Unsupported(_)));
+    let describe_groups = frame(15, 6, 5, None, true, b"");
+    assert!(matches!(decode_request(describe_groups).unwrap(), Decoded::Unsupported(_)));
     // Fetch before version 4, which Kafka 4 dropped.
     let old_fetch = frame(1, 3, 5, None, false, b"");
     assert!(matches!(decode_request(old_fetch).unwrap(), Decoded::Unsupported(_)));
@@ -192,6 +192,8 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(13), Some((0, 5)), "LeaveGroup");
     assert_eq!(range(14), Some((0, 5)), "SyncGroup");
     assert_eq!(range(2), Some((1, 11)), "ListOffsets");
+    assert_eq!(range(8), Some((2, 10)), "OffsetCommit");
+    assert_eq!(range(9), Some((1, 10)), "OffsetFetch");
     assert_eq!(range(23), Some((2, 4)), "OffsetForLeaderEpoch");
     assert_eq!(range(19), Some((2, 7)), "CreateTopics");
     assert_eq!(range(20), Some((1, 6)), "DeleteTopics");
@@ -202,7 +204,7 @@ fn the_table_lists_kafka_s_stable_ranges() {
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
-        [0, 1, 2, 3, 10, 11, 12, 13, 14, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60],
+        [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60],
         "only what is answered, in key order"
     );
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));

@@ -542,8 +542,9 @@ pub(crate) fn group_delete_record(id: &str, writes_kafka: bool) -> Option<Bytes>
     Some(lotse_record::internal_control_batch(lotse_record::InternalControl::GroupState, &b).expect("one record"))
 }
 
-/// The record that commits `offsets` for group `id`.
-pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Bytes {
+/// The record that commits `offsets` for group `id`; `None` when it would be longer than a batch may be, which a
+/// commit of many partitions with long metadata can reach.
+pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Option<Bytes> {
     let mut b = BytesMut::new();
     b.put_u8(VERSION);
     put_str(&mut b, id);
@@ -551,7 +552,7 @@ pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Bytes {
     for (tp, c) in offsets {
         put_offset(&mut b, *tp, c);
     }
-    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b).expect("one record")
+    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b).ok()
 }
 
 impl GroupsState {

@@ -643,6 +643,16 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
         // A Kafka client's classic group request is denied as the native request of the same meaning.
         Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
+        // The topic a commit or fetch names, or the group when it names none: a Kafka client's is denied with one
+        // topic for a topic it may not read, and with none for a group it may not use.
+        Request::CommitOffsets(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.group_id.clone(), r.tenant.clone()),
+        },
+        Request::OffsetFetch(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.group_id.clone(), r.tenant.clone()),
+        },
         _ => (String::new(), String::new()),
     }
 }

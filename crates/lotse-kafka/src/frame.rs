@@ -138,6 +138,8 @@ apis! {
     Produce(ProduceRequest, ProduceResponse),
     Fetch(FetchRequest, FetchResponse),
     ListOffsets(ListOffsetsRequest, ListOffsetsResponse),
+    OffsetCommit(OffsetCommitRequest, OffsetCommitResponse),
+    OffsetFetch(OffsetFetchRequest, OffsetFetchResponse),
     ApiVersions(ApiVersionsRequest, ApiVersionsResponse),
     // Kafka 4.4.0 still defines version 0, which clients have stopped sending: it is not offered.
     SaslHandshake(SaslHandshakeRequest, SaslHandshakeResponse, lowest = 1),

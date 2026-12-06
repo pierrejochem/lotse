@@ -4144,7 +4144,7 @@ fn offset_fetch_on_a_coordinator_voter_serves_its_applied_offsets() {
         five.campaign(1);
         five.run(6, &all, Some(1), |_, _| true).await;
         let committed = crate::groups::Committed { offset: 9, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&1).unwrap().get_mut(&G).unwrap().propose_internal(record).unwrap();
         five.run(8, &all, Some(1), |_, _| true).await;
         let applied = five.nodes[&3][&G].applied();
@@ -4202,7 +4202,7 @@ fn offset_fetch_on_a_follower_waits_for_the_metadata_index_before_it_judges_acce
             assert_eq!(five.get(1).role(), Role::Leader);
         }
         let committed = crate::groups::Committed { offset: 9, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&1).unwrap().get_mut(&C).unwrap().propose_internal(record).unwrap();
         five.run(8, &all, Some(1), |_, _| true).await;
         let c = five.nodes[&2][&C].applied();
@@ -4310,13 +4310,13 @@ fn a_deposed_coordinator_behind_the_client_refuses_an_offset_fetch() {
         five.campaign(1);
         five.run(6, &all, Some(1), |_, _| true).await;
         let committed = crate::groups::Committed { offset: 9, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&1).unwrap().get_mut(&G).unwrap().propose_internal(record).unwrap();
         five.run(8, &all, Some(1), |_, _| true).await;
         let newer = depose_node_1(&mut five).await;
         // The new leader commits the offset the next owner went on from.
         let committed = crate::groups::Committed { offset: 12, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&2).unwrap().get_mut(&G).unwrap().propose_internal(record).unwrap();
         five.run(8, &[2, 3, 4, 5], Some(2), |_, _| true).await;
         let newer = five.nodes[&2][&G].applied().max(newer);

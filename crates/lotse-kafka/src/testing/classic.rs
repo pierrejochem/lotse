@@ -4,7 +4,9 @@
 //! the members' subscriptions and the topics' partition counts), heartbeats and leaves. Each call is one request
 //! on one connection to the coordinator and returns the decoded answer, so a test sees every code; the member
 //! keeps what the answers tell it (member id, generation, assignment) for its next call, and forgets the
-//! coordinator when an answer says it is no longer that.
+//! coordinator when an answer says it is no longer that. It commits offsets with `OffsetCommit` as its member id and
+//! generation (a member that never joined commits as Kafka's simple consumers do, with no member id and generation
+//! −1) and reads them with `OffsetFetch`, from version 10 naming topics by id.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -18,11 +20,15 @@ use crate::messages::join_group_request::JoinGroupRequestProtocol;
 use crate::messages::join_group_response::JoinGroupResponseMember;
 use crate::messages::leave_group_request::MemberIdentity;
 use crate::messages::metadata_request::MetadataRequestTopic;
+use crate::messages::offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic};
+use crate::messages::offset_fetch_request::{
+    OffsetFetchRequestGroup, OffsetFetchRequestTopic, OffsetFetchRequestTopics,
+};
 use crate::messages::sync_group_request::SyncGroupRequestAssignment;
 use crate::messages::{
     FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse, JoinGroupRequest,
-    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, MetadataRequest, MetadataResponse, SyncGroupRequest,
-    SyncGroupResponse,
+    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse,
 };
 use crate::wire::{Decode, Encode};
 
@@ -48,6 +54,9 @@ pub mod classic_code {
     pub const MEMBER_ID_REQUIRED: i16 = 79;
 }
 
+/// Partitions by topic, as an `OffsetFetch` names them: `(topic, partition indexes)`.
+pub type Partitions<'a> = &'a [(&'a str, &'a [i32])];
+
 /// The protocol a member names: Kafka's `range` assignor.
 pub const RANGE: &str = "range";
 
@@ -62,13 +71,19 @@ pub struct ClassicVersions {
     pub heartbeat: i16,
     /// `LeaveGroup`: 0 to 5.
     pub leave: i16,
+    /// `OffsetCommit`: 2 to 10.
+    pub commit: i16,
+    /// `OffsetFetch`: 1 to 10.
+    pub fetch: i16,
 }
 
 impl ClassicVersions {
     /// The newest versions Kafka 4.4.0 defines as stable.
-    pub const NEWEST: ClassicVersions = ClassicVersions { join: 9, sync: 5, heartbeat: 4, leave: 5 };
+    pub const NEWEST: ClassicVersions =
+        ClassicVersions { join: 9, sync: 5, heartbeat: 4, leave: 5, commit: 10, fetch: 10 };
     /// The oldest.
-    pub const OLDEST: ClassicVersions = ClassicVersions { join: 0, sync: 0, heartbeat: 0, leave: 0 };
+    pub const OLDEST: ClassicVersions =
+        ClassicVersions { join: 0, sync: 0, heartbeat: 0, leave: 0, commit: 2, fetch: 1 };
 }
 
 /// A member of a classic consumer group; see the module documentation.
@@ -93,6 +108,8 @@ pub struct ClassicMember<R: Runtime> {
     members: Vec<JoinGroupResponseMember>,
     /// Its partitions by topic, from its last successful sync.
     assignment: BTreeMap<String, Vec<i32>>,
+    /// The topic ids it has learnt, by name.
+    ids: BTreeMap<String, [u8; 16]>,
     /// The coordinator's `host:port` and the connection to it, once found.
     conn: Option<(String, <R as Net>::Conn)>,
     correlation_id: i32,
@@ -128,6 +145,7 @@ impl<R: Runtime> ClassicMember<R> {
             generation: -1,
             members: Vec::new(),
             assignment: BTreeMap::new(),
+            ids: BTreeMap::new(),
             conn: None,
             correlation_id: 0,
             turn,
@@ -283,6 +301,146 @@ impl<R: Runtime> ClassicMember<R> {
             self.ask(LeaveGroupRequest::API_KEY, v, LeaveGroupRequest::FLEXIBLE_FROM, &req, wait).await?;
         self.on_error(r.error_code);
         Ok(r)
+    }
+
+    /// `OffsetCommit` of `(topic, partition, offset, metadata)` as its member id, instance id and generation, with
+    /// no leader epoch. From version 10 it names each topic by the id `Metadata` gives it.
+    pub async fn commit(
+        &mut self,
+        offsets: &[(&str, i32, i64, Option<&str>)],
+    ) -> Result<OffsetCommitResponse, KafkaError> {
+        let v = self.versions.commit;
+        let ids = if v >= 10 { self.topic_ids(offsets.iter().map(|o| o.0)).await? } else { BTreeMap::new() };
+        let mut topics: Vec<OffsetCommitRequestTopic> = Vec::new();
+        for &(topic, partition, offset, metadata) in offsets {
+            let p = OffsetCommitRequestPartition {
+                partition_index: partition,
+                committed_offset: offset,
+                committed_leader_epoch: -1,
+                committed_metadata: metadata.map(str::to_string),
+                ..Default::default()
+            };
+            match topics.last_mut() {
+                Some(t) if t.name == topic => t.partitions.push(p),
+                _ => topics.push(OffsetCommitRequestTopic {
+                    name: topic.to_string(),
+                    topic_id: ids.get(topic).copied().unwrap_or_default(),
+                    partitions: vec![p],
+                    ..Default::default()
+                }),
+            }
+        }
+        let req = OffsetCommitRequest {
+            group_id: self.group.clone(),
+            generation_id_or_member_epoch: self.generation,
+            member_id: self.member_id.clone(),
+            group_instance_id: if v >= 7 { self.instance_id.clone() } else { None },
+            retention_time_ms: -1,
+            topics,
+            ..Default::default()
+        };
+        let wait = self.config.request_timeout;
+        let r: OffsetCommitResponse =
+            self.ask(OffsetCommitRequest::API_KEY, v, OffsetCommitRequest::FLEXIBLE_FROM, &req, wait).await?;
+        if let Some(code) = r.topics.iter().flat_map(|t| t.partitions.iter()).map(|p| p.error_code).find(|c| *c != 0) {
+            self.on_error(code);
+        }
+        Ok(r)
+    }
+
+    /// `OffsetFetch` of its group for `(topic, partitions)`, or of every topic the group committed for with
+    /// `None`; the answer as [`committed_offsets`] reads it, topics by name. From version 10 it names each topic
+    /// by id.
+    pub async fn committed(&mut self, topics: Option<Partitions<'_>>) -> Result<Committed, KafkaError> {
+        let v = self.versions.fetch;
+        let ids =
+            if v >= 10 { self.topic_ids(topics.into_iter().flatten().map(|t| t.0)).await? } else { BTreeMap::new() };
+        let group = self.group.clone();
+        let r = self.fetch_offsets(&[(&group, topics)], false, &ids).await?;
+        let names: BTreeMap<[u8; 16], String> = self.ids.iter().map(|(n, id)| (*id, n.clone())).collect();
+        let mut all = committed_offsets(&r, v, &names);
+        Ok(all.pop().map(|(_, c)| c).unwrap_or_default())
+    }
+
+    /// `OffsetFetch` at its version of `(group, topics)` each (several groups from version 8 only), topics by
+    /// name or, from version 10, by the id in `ids`; the raw answer.
+    pub async fn fetch_offsets(
+        &mut self,
+        groups: &[(&str, Option<Partitions<'_>>)],
+        require_stable: bool,
+        ids: &BTreeMap<String, [u8; 16]>,
+    ) -> Result<OffsetFetchResponse, KafkaError> {
+        let v = self.versions.fetch;
+        let req = if v >= 8 {
+            OffsetFetchRequest {
+                groups: groups
+                    .iter()
+                    .map(|(group, topics)| OffsetFetchRequestGroup {
+                        group_id: group.to_string(),
+                        member_id: None,
+                        member_epoch: -1,
+                        topics: topics.map(|ts| {
+                            ts.iter()
+                                .map(|(name, partitions)| OffsetFetchRequestTopics {
+                                    name: name.to_string(),
+                                    topic_id: ids.get(*name).copied().unwrap_or_default(),
+                                    partition_indexes: partitions.to_vec(),
+                                    ..Default::default()
+                                })
+                                .collect()
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                require_stable,
+                ..Default::default()
+            }
+        } else {
+            let (group, topics) = groups.first().copied().unwrap_or(("", None));
+            OffsetFetchRequest {
+                group_id: group.to_string(),
+                topics: topics.map(|ts| {
+                    ts.iter()
+                        .map(|(name, partitions)| OffsetFetchRequestTopic {
+                            name: name.to_string(),
+                            partition_indexes: partitions.to_vec(),
+                            ..Default::default()
+                        })
+                        .collect()
+                }),
+                require_stable: require_stable && v >= 7,
+                ..Default::default()
+            }
+        };
+        let wait = self.config.request_timeout;
+        let r: OffsetFetchResponse =
+            self.ask(OffsetFetchRequest::API_KEY, v, OffsetFetchRequest::FLEXIBLE_FROM, &req, wait).await?;
+        let top = if v >= 8 { r.groups.first().map_or(0, |g| g.error_code) } else { r.error_code };
+        self.on_error(top);
+        Ok(r)
+    }
+
+    /// The topic ids of `topics`, from `Metadata` on the coordinator's connection; also kept for reading answers.
+    pub async fn topic_ids<'t>(
+        &mut self,
+        topics: impl Iterator<Item = &'t str>,
+    ) -> Result<BTreeMap<String, [u8; 16]>, KafkaError> {
+        let mut names: Vec<String> = topics.map(str::to_string).collect();
+        names.sort();
+        names.dedup();
+        let req = MetadataRequest {
+            topics: Some(
+                names.iter().map(|t| MetadataRequestTopic { name: Some(t.clone()), ..Default::default() }).collect(),
+            ),
+            allow_auto_topic_creation: false,
+            ..Default::default()
+        };
+        let wait = self.config.request_timeout;
+        let m: MetadataResponse = self.ask(MetadataRequest::API_KEY, 12, 9, &req, wait).await?;
+        let ids: BTreeMap<String, [u8; 16]> =
+            m.topics.iter().filter(|t| t.error_code == 0).filter_map(|t| Some((t.name.clone()?, t.topic_id))).collect();
+        self.ids.extend(ids.clone());
+        Ok(ids)
     }
 
     /// What an error answer tells the member about its coordinator.
@@ -509,4 +667,83 @@ pub fn range_assign(
         }
     }
     out
+}
+
+/// One partition of an `OffsetFetch` answer: its error code, committed offset, leader epoch and metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedOffset {
+    /// Kafka's error code for the partition.
+    pub error_code: i16,
+    /// The committed offset; −1 for none.
+    pub offset: i64,
+    /// The leader epoch committed with it; −1 for none.
+    pub leader_epoch: i32,
+    /// The metadata committed with it.
+    pub metadata: Option<String>,
+}
+
+/// One group of an `OffsetFetch` answer: its error code and its partitions by `(topic, partition)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Committed {
+    /// Kafka's error code for the group (version 2 and later).
+    pub error_code: i16,
+    /// The partitions, topics by name (by id where no name is known, as 32 hexadecimal digits).
+    pub partitions: BTreeMap<(String, i32), CommittedOffset>,
+}
+
+/// Each group of an `OffsetFetch` answer at `version`, by group id (empty before version 8, which names none);
+/// `names` turns topic ids into names.
+pub fn committed_offsets(
+    r: &OffsetFetchResponse,
+    version: i16,
+    names: &BTreeMap<[u8; 16], String>,
+) -> Vec<(String, Committed)> {
+    let name = |n: &str, id: &[u8; 16]| {
+        if version >= 10 {
+            names.get(id).cloned().unwrap_or_else(|| id.iter().map(|b| format!("{b:02x}")).collect())
+        } else {
+            n.to_string()
+        }
+    };
+    if version >= 8 {
+        return r
+            .groups
+            .iter()
+            .map(|g| {
+                let partitions = g
+                    .topics
+                    .iter()
+                    .flat_map(|t| {
+                        let topic = name(&t.name, &t.topic_id);
+                        t.partitions.iter().map(move |p| {
+                            let c = CommittedOffset {
+                                error_code: p.error_code,
+                                offset: p.committed_offset,
+                                leader_epoch: p.committed_leader_epoch,
+                                metadata: p.metadata.clone(),
+                            };
+                            ((topic.clone(), p.partition_index), c)
+                        })
+                    })
+                    .collect();
+                (g.group_id.clone(), Committed { error_code: g.error_code, partitions })
+            })
+            .collect();
+    }
+    let partitions = r
+        .topics
+        .iter()
+        .flat_map(|t| {
+            t.partitions.iter().map(move |p| {
+                let c = CommittedOffset {
+                    error_code: p.error_code,
+                    offset: p.committed_offset,
+                    leader_epoch: p.committed_leader_epoch,
+                    metadata: p.metadata.clone(),
+                };
+                ((t.name.clone(), p.partition_index), c)
+            })
+        })
+        .collect();
+    vec![(String::new(), Committed { error_code: r.error_code, partitions })]
 }

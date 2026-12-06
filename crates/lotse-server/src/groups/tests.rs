@@ -133,7 +133,7 @@ fn records_and_state_round_trip() {
     s.apply_group(&payload).unwrap();
     assert_eq!(s.groups["billing"], g);
     let c = Committed { offset: 42, leader_term: 3, metadata: Some("x".into()) };
-    let rec = offsets_record("billing", &[((7, 0), c.clone())]);
+    let rec = offsets_record("billing", &[((7, 0), c.clone())]).unwrap();
     let batch = lotse_record::Batch::parse(&rec).unwrap().0;
     let Ok(Some(lotse_record::Control::Internal(_, payload))) = lotse_record::control(&batch) else { panic!() };
     s.apply_offsets(&payload).unwrap();
@@ -434,4 +434,13 @@ fn a_kafka_group_is_not_written_while_0_4_is_in_force() {
     let mut emptied = g.clone();
     emptied.members.clear();
     assert!(group_change_record("g", Some(&g), &emptied, false).is_none(), "its last member leaving");
+}
+
+#[test]
+fn an_offsets_record_longer_than_a_batch_is_not_made() {
+    let c = Committed { offset: 1, leader_term: 0, metadata: Some("m".repeat(4_096)) };
+    let fits: Vec<(Tp, Committed)> = (0..200).map(|p| ((7, p), c.clone())).collect();
+    assert!(offsets_record("g", &fits).is_some());
+    let over: Vec<(Tp, Committed)> = (0..300).map(|p| ((7, p), c.clone())).collect();
+    assert!(offsets_record("g", &over).is_none(), "about 1.2 MiB");
 }

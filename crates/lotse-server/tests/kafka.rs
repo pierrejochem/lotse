@@ -6085,3 +6085,403 @@ fn a_native_heartbeat_for_a_classic_group_with_members_is_refused() {
         })
     });
 }
+
+// Kafka's OffsetCommit and OffsetFetch (ADR 0154): a commit from either dialect is one `GroupOffsets` record of the
+// coordinator group, keyed by the stream's resource id, checked by the group's kind.
+
+use lotse_kafka::messages::offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic};
+use lotse_kafka::messages::{OffsetCommitRequest, OffsetCommitResponse};
+use lotse_kafka::testing::{Committed, CommittedOffset};
+
+const OFFSET_METADATA_TOO_LARGE: i16 = 12;
+const INVALID_COMMIT_OFFSET_SIZE: i16 = 28;
+
+/// A member of `group` that never joined, reading `orders` on one node: it commits as Kafka's simple consumers and
+/// admin clients do, with no member id and generation −1.
+fn simple(rt: &SimRuntime, host: &str, group: &str) -> ClassicMember<SimRuntime> {
+    classic_member(rt, host, group, 1)
+}
+
+/// The codes of every partition of a commit's answer, in order.
+fn commit_codes(r: &OffsetCommitResponse) -> Vec<i16> {
+    r.topics.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect()
+}
+
+/// The committed offset of partition `p` of `orders` in `c`.
+fn orders_at(c: &Committed, p: i32) -> &CommittedOffset {
+    c.partitions.get(&("orders".to_string(), p)).unwrap_or_else(|| panic!("orders/{p} in {c:?}"))
+}
+
+#[test]
+fn a_classic_member_commits_and_a_restarted_member_fetches_the_offset() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let board = Board::default();
+            let running = run_all(
+                &rt,
+                vec![("a", classic_member(&rt, "c1", "readers", 3)), ("b", classic_member(&rt, "c2", "readers", 3))],
+                &board,
+            );
+            let (generation, _) = settled(&rt, &board, &["a", "b"], rt.now()).await;
+            assert_eq!(generation, 1);
+            let mut members = stop_members(running).await;
+            let a = members.get_mut("a").unwrap();
+            let mine = a.assignment()["orders"].clone();
+            let offsets: Vec<(&str, i32, i64, Option<&str>)> =
+                mine.iter().map(|&p| ("orders", p, 10 + i64::from(p), Some("from a"))).collect();
+            // Version 10 names the topic by id.
+            let r = a.commit(&offsets).await.expect("the commit is answered");
+            assert_eq!(commit_codes(&r), vec![0; mine.len()], "{r:?}");
+            assert!(r.topics.iter().all(|t| t.topic_id != [0; 16]), "by id: {r:?}");
+
+            // A member that starts afresh reads what a committed, and −1 where nothing is, at every shape of the
+            // answer: by id (10), several groups by name (8), one group by name (7) and the oldest (1).
+            let all: Vec<i32> = (0..6).collect();
+            for version in [10, 8, 7, 1] {
+                let mut fresh = classic_member(&rt, "c9", "readers", 3);
+                fresh.versions.fetch = version;
+                let c = fresh.committed(Some(&[("orders", &all)])).await.expect("the fetch is answered");
+                assert_eq!(c.error_code, 0, "v{version}: {c:?}");
+                for p in 0..6 {
+                    let got = orders_at(&c, p);
+                    if mine.contains(&p) {
+                        let metadata = Some("from a".to_string());
+                        assert_eq!((got.error_code, got.offset, &got.metadata), (0, 10 + i64::from(p), &metadata));
+                    } else {
+                        assert_eq!((got.error_code, got.offset), (0, -1), "v{version} {p}: {c:?}");
+                    }
+                    // Committed with no leader epoch; version 1 has no field for one.
+                    assert_eq!(got.leader_epoch, -1, "v{version} {p}: {c:?}");
+                }
+            }
+            // Every topic of the group, asked for with none named.
+            let mut fresh = classic_member(&rt, "c9", "readers", 3);
+            let c = fresh.committed(None).await.unwrap();
+            let listed: Vec<i32> = c.partitions.keys().map(|(_, p)| *p).collect();
+            assert_eq!(listed, mine, "{c:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_commit_from_an_old_generation_is_refused_and_the_offset_stays() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let board = Board::default();
+            let running = run_all(
+                &rt,
+                vec![("a", classic_member(&rt, "c1", "readers", 3)), ("b", classic_member(&rt, "c2", "readers", 3))],
+                &board,
+            );
+            let (generation, _) = settled(&rt, &board, &["a", "b"], rt.now()).await;
+            assert_eq!(generation, 1);
+            let mut members = stop_members(running).await;
+            let a_id = members["a"].member_id.clone();
+            let p = members["a"].assignment()["orders"][0];
+            let r = members.get_mut("a").unwrap().commit(&[("orders", p, 5, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+
+            // A third member joins: a later generation for all three, a keeping its member id.
+            let mut back: Vec<(String, ClassicMember<SimRuntime>)> = members.into_iter().collect();
+            back.push(("c".into(), classic_member(&rt, "c3", "readers", 3)));
+            let running = run_all(&rt, back, &board);
+            let (generation, reached) = settled(&rt, &board, &["a", "b", "c"], rt.now()).await;
+            assert!(generation >= 2, "{reached:?}");
+            assert_eq!(reached["a"].member_id, a_id);
+
+            // As a of generation 1: refused, at the oldest version too, and the offset stays.
+            for version in [10, 2] {
+                let mut stale = classic_member(&rt, "c9", "readers", 3);
+                (stale.member_id, stale.generation, stale.versions.commit) = (a_id.clone(), 1, version);
+                let r = stale.commit(&[("orders", p, 99, None)]).await.unwrap();
+                assert_eq!(commit_codes(&r), vec![ILLEGAL_GENERATION], "v{version}: {r:?}");
+            }
+            let mut fresh = classic_member(&rt, "c9", "readers", 3);
+            let c = fresh.committed(Some(&[("orders", &[p])])).await.unwrap();
+            assert_eq!(orders_at(&c, p).offset, 5, "{c:?}");
+            // The same member id with the current generation commits.
+            let mut current = classic_member(&rt, "c9", "readers", 3);
+            (current.member_id, current.generation) = (a_id.clone(), generation);
+            let r = current.commit(&[("orders", p, 6, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+            // A member id the group does not know.
+            let mut unknown = classic_member(&rt, "c9", "readers", 3);
+            (unknown.member_id, unknown.generation) = ("nobody".into(), generation);
+            let r = unknown.commit(&[("orders", p, 7, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![UNKNOWN_MEMBER_ID], "{r:?}");
+            let c = fresh.committed(Some(&[("orders", &[p])])).await.unwrap();
+            assert_eq!(orders_at(&c, p).offset, 6, "{c:?}");
+            stop_members(running).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_simple_consumer_commits_with_generation_minus_1_only_while_the_group_is_empty() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            let mut s = simple(&rt, "s", "readers");
+            // No group yet: taken.
+            let r = s.commit(&[("orders", 0, 3, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+
+            // While members run the group, a commit without a member id is refused and changes nothing.
+            let board = Board::default();
+            let running = run_all(&rt, vec![("a", classic_member(&rt, "c1", "readers", 1))], &board);
+            settled(&rt, &board, &["a"], rt.now()).await;
+            for version in [10, 2] {
+                s.versions.commit = version;
+                let r = s.commit(&[("orders", 0, 9, None)]).await.unwrap();
+                assert_eq!(commit_codes(&r), vec![UNKNOWN_MEMBER_ID], "v{version}: {r:?}");
+            }
+            assert_eq!(orders_at(&s.committed(Some(&[("orders", &[0])])).await.unwrap(), 0).offset, 3);
+
+            // Once the last member left, the group is empty and takes it again.
+            let mut members = stop_members(running).await;
+            let left = members.get_mut("a").unwrap().leave().await.unwrap();
+            assert_eq!(left.members.first().map(|m| m.error_code), Some(0), "{left:?}");
+            let mut taken = false;
+            for _ in 0..300 {
+                let r = s.commit(&[("orders", 0, 4, None)]).await.unwrap();
+                match commit_codes(&r)[..] {
+                    [0] => {
+                        taken = true;
+                        break;
+                    }
+                    // While the group completes its last rebalance.
+                    [UNKNOWN_MEMBER_ID] => rt.sleep(TICK * 10).await,
+                    _ => panic!("{r:?}"),
+                }
+            }
+            assert!(taken, "the empty group takes the commit");
+            assert_eq!(orders_at(&s.committed(Some(&[("orders", &[0])])).await.unwrap(), 0).offset, 4);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_native_reader_resumes_from_the_offset_a_kafka_consumer_committed() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            let mut at = BTreeMap::new();
+            for i in 0..10 {
+                let value = format!("r{i}");
+                let offset =
+                    root.produce("orders", 0, native_batch(&[(1000 + i, None, value.as_bytes())])).await.unwrap();
+                at.insert(i, offset);
+            }
+            let mut s = simple(&rt, "s", "readers");
+            let r = s.commit(&[("orders", 0, at[&7] as i64, Some("kafka"))]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+
+            // A native member of the same group in the same tenant starts where the Kafka consumer left off.
+            let cfg = lotse_client::GroupConfig { session_timeout: Duration::from_secs(10), ..Default::default() };
+            let mut consumer = root.join_group("readers", &["orders"], cfg).await.unwrap();
+            let mut read = Vec::new();
+            for _ in 0..200 {
+                read.extend(consumer.poll(Duration::from_millis(100)).await.unwrap());
+                if !read.is_empty() {
+                    break;
+                }
+            }
+            let first = read.first().expect("the native member reads");
+            assert_eq!(first.record.offset, at[&7], "{read:?}");
+            assert_eq!(first.record.value.as_deref(), Some(&b"r7"[..]));
+            consumer.close().await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn offset_fetch_for_a_topic_created_again_answers_minus_1() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("again", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut s = simple(&rt, "s", "readers");
+            let old = s.topic_ids(["again"].into_iter()).await.unwrap()["again"];
+            let r = s.commit(&[("again", 0, 7, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+            let c = s.committed(Some(&[("again", &[0])])).await.unwrap();
+            assert_eq!(c.partitions[&("again".to_string(), 0)].offset, 7, "{c:?}");
+
+            root.delete("again").await.unwrap();
+            root.create_stream("again", 1, 1).await.unwrap();
+            let mut new = old;
+            for _ in 0..300 {
+                new = s.topic_ids(["again"].into_iter()).await.unwrap().get("again").copied().unwrap_or(old);
+                if new != old {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_ne!(new, old, "the topic created again has a new id");
+            // By name, the topic of today: nothing committed. By its new id the same.
+            for version in [9, 10] {
+                s.versions.fetch = version;
+                let c = s.committed(Some(&[("again", &[0])])).await.unwrap();
+                let got = &c.partitions[&("again".to_string(), 0)];
+                assert_eq!((got.error_code, got.offset), (0, -1), "v{version}: {c:?}");
+            }
+            // The old id names no topic any more.
+            let ids: BTreeMap<String, [u8; 16]> = [("again".to_string(), old)].into();
+            let r = s.fetch_offsets(&[("readers", Some(&[("again", &[0])]))], false, &ids).await.unwrap();
+            let p = &r.groups[0].topics[0].partitions[0];
+            assert_eq!((p.error_code, p.committed_offset), (UNKNOWN_TOPIC_ID, -1), "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn commit_metadata_over_4096_bytes_is_refused() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("more", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut s = simple(&rt, "s", "readers");
+            s.versions.commit = 9;
+            let (over, at) = ("x".repeat(4097), "y".repeat(4096));
+            let r = s
+                .commit(&[
+                    ("more", 0, 1, Some(&over)),
+                    ("more", 1, 2, Some(&at)),
+                    ("nope", 0, 3, None),
+                    ("more", 2, 4, None),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                commit_codes(&r),
+                vec![OFFSET_METADATA_TOO_LARGE, 0, UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_TOPIC_OR_PARTITION]
+            );
+            let c = s.committed(Some(&[("more", &[0, 1])])).await.unwrap();
+            let (zero, one) = (&c.partitions[&("more".to_string(), 0)], &c.partitions[&("more".to_string(), 1)]);
+            assert_eq!(zero.offset, -1, "the refused partition is not written: {c:?}");
+            assert_eq!((one.offset, one.metadata.as_deref()), (2, Some(at.as_str())), "{c:?}");
+            // Each metadata within the limit, but together too long for one record: the commit is refused whole.
+            let many: Vec<(&str, i32, i64, Option<&str>)> =
+                (0..300).map(|_| ("more", 1, 9, Some(at.as_str()))).collect();
+            let r = s.commit(&many).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![INVALID_COMMIT_OFFSET_SIZE; 300]);
+            let c = s.committed(Some(&[("more", &[1])])).await.unwrap();
+            assert_eq!(c.partitions[&("more".to_string(), 1)].offset, 2, "{c:?}");
+            // By an id no topic has.
+            s.versions.commit = 10;
+            let r = s.commit(&[("nope", 0, 3, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![UNKNOWN_TOPIC_ID], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn offset_fetch_answers_several_groups() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            for (group, offset) in [("g1", 11), ("g2", 22)] {
+                let r = simple(&rt, "s", group).commit(&[("orders", 0, offset, None)]).await.unwrap();
+                assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+            }
+            let mut s = simple(&rt, "s", "g1");
+            for version in [8, 10] {
+                s.versions.fetch = version;
+                let ids = s.topic_ids(["orders"].into_iter()).await.unwrap();
+                let names: BTreeMap<[u8; 16], String> = ids.iter().map(|(n, id)| (*id, n.clone())).collect();
+                let listed: &[(&str, &[i32])] = &[("orders", &[0])];
+                let asked = [("g1", Some(listed)), ("g2", None), ("g3", Some(listed)), ("", Some(listed))];
+                let r = s.fetch_offsets(&asked, false, &ids).await.unwrap();
+                let got = testing::committed_offsets(&r, version, &names);
+                let groups: Vec<&str> = got.iter().map(|(g, _)| g.as_str()).collect();
+                assert_eq!(groups, ["g1", "g2", "g3", ""], "v{version}: {r:?}");
+                assert_eq!(orders_at(&got[0].1, 0).offset, 11, "v{version}: {got:?}");
+                assert_eq!(orders_at(&got[1].1, 0).offset, 22, "every topic of g2: {got:?}");
+                assert_eq!((got[2].1.error_code, orders_at(&got[2].1, 0).offset), (0, -1), "{got:?}");
+                assert_eq!(got[3].1.error_code, INVALID_GROUP_ID, "{got:?}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_commit_or_fetch_without_the_right_to_read_is_refused_and_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            // Carol consumes under `app-` and views the rest: groups `app-*` are hers, topic `orders` she sees but may
+            // not read.
+            let binding = RoleBindingData {
+                prefix: "app-".into(),
+                ..user_binding("carol", role::CONSUMER, lotse_server::DEFAULT_TENANT)
+            };
+            let viewer = user_binding("carol", role::VIEWER, lotse_server::DEFAULT_TENANT);
+            root.alter_role_bindings(vec![binding, viewer], Vec::new()).await.unwrap();
+            root.create_stream("app-in", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut config = testing::Config::new(vec![KAFKA_ADDR.into()], "carol", "carol-pw");
+            config.retry_for = Duration::from_secs(5);
+            let mut carol = ClassicMember::new(rt.node("c3"), config, "app-1", &["app-in"]);
+            (carol.versions.commit, carol.versions.fetch) = (9, 9);
+            let r = carol.commit(&[("app-in", 0, 1, None), ("orders", 0, 1, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0, TOPIC_AUTHORIZATION_FAILED], "{r:?}");
+            let c = carol.committed(Some(&[("app-in", &[0]), ("orders", &[0])])).await.unwrap();
+            assert_eq!(c.partitions[&("app-in".to_string(), 0)].offset, 1, "{c:?}");
+            assert_eq!(orders_at(&c, 0).error_code, TOPIC_AUTHORIZATION_FAILED, "{c:?}");
+            // A group that is not hers: refused as a whole. FindCoordinator refuses it too, so the requests go to the one
+            // node directly.
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "carol", "carol-pw").await;
+            let commit = OffsetCommitRequest {
+                group_id: "other".into(),
+                generation_id_or_member_epoch: -1,
+                topics: vec![OffsetCommitRequestTopic {
+                    name: "app-in".into(),
+                    partitions: vec![OffsetCommitRequestPartition {
+                        partition_index: 0,
+                        committed_offset: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            send(&conn, OffsetCommitRequest::API_KEY, 9, 10, OffsetCommitRequest::FLEXIBLE_FROM, &commit).await;
+            let r: OffsetCommitResponse = answer(&conn, 10, 9, true).await;
+            assert_eq!(commit_codes(&r), vec![GROUP_AUTHORIZATION_FAILED], "{r:?}");
+            let listed: &[(&str, &[i32])] = &[("app-in", &[0])];
+            let r = carol.fetch_offsets(&[("other", Some(listed))], false, &BTreeMap::new()).await.unwrap();
+            assert_eq!(r.groups[0].error_code, GROUP_AUTHORIZATION_FAILED, "{r:?}");
+
+            let denied = |log: &[lotse_proto::AuditRecord], resource: &str| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:carol" && r.resource == resource)
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if denied(&log, "orders") && denied(&log, "other") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(denied(&log, "orders") && denied(&log, "other"), "{log:?}");
+            stop(node).await;
+        })
+    });
+}

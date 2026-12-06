@@ -1,6 +1,7 @@
 //! The consumer group coordinator's side of the protocol: `GroupHeartbeat`,
 //! `CommitOffsets`, `OffsetFetch` and `AddOffsetsToTxn` (state in
-//! [`crate::groups`]).
+//! [`crate::groups`]), and the check of a Kafka `OffsetCommit` by the
+//! group's kind ([`Clients::kafka_commit_check`], ADR 0154).
 //!
 //! Like the transaction coordinator it acts only once its leader has applied
 //! an entry of its own term, and changes one group at a time: a heartbeat
@@ -40,7 +41,9 @@ use super::coord::{Busy, Then};
 use super::{Clients, ClusterView, Outbox};
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
-use crate::groups::{Committed, GroupKind, GroupMeta, MemberMeta, Tp, group_change_record, offsets_record};
+use crate::groups::{
+    Committed, GroupKind, GroupMeta, GroupsState, MemberMeta, Tp, group_change_record, offsets_record,
+};
 use crate::replica::{Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
 use crate::wire::GroupId;
@@ -183,7 +186,68 @@ fn committed(resources: &[OffsetCommitResource]) -> Vec<(Tp, Committed)> {
         .collect()
 }
 
+/// Kafka's error numbers of a Kafka offset commit's check.
+mod kafka_code {
+    pub(super) const ILLEGAL_GENERATION: i16 = 22;
+    pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
+    pub(super) const UNSUPPORTED_VERSION: i16 = 35;
+    pub(super) const GROUP_ID_NOT_FOUND: i16 = 69;
+    pub(super) const STALE_MEMBER_EPOCH: i16 = 113;
+}
+
+/// Who a Kafka `OffsetCommit` says commits.
+pub(crate) struct KafkaCommitter {
+    pub(crate) member_id: String,
+    pub(crate) instance_id: Option<String>,
+    /// A classic group's generation or a KIP-848 member's epoch; −1, with no member id, for an admin's or a simple
+    /// consumer's commit.
+    pub(crate) generation: i32,
+    /// The request's version.
+    pub(crate) version: i16,
+}
+
 impl Clients {
+    /// Kafka's check of an offset commit of `tps` for the group under `key`, by its kind (ADR 0154): Kafka's error
+    /// code, or `Ok` for a commit to write. `state` is the coordinator's applied state; call only on the
+    /// coordinator's leader once its classic groups are loaded for its term.
+    ///
+    /// - A group of the native state (it has members: native or KIP-848): the member must be one of them, name its
+    ///   current epoch and hold every partition, else `UNKNOWN_MEMBER_ID` or `STALE_MEMBER_EPOCH`; a KIP-848
+    ///   member must use version 9 or later (`UNSUPPORTED_VERSION`), as Kafka's `ConsumerGroup` asks. A commit with
+    ///   no member id finds no member, so it is refused while the group has members, as Kafka refuses it.
+    /// - A classic group: [`crate::classic::group::ClassicGroup::commit_check`].
+    /// - No group: taken with generation −1 and creating none; otherwise `GROUP_ID_NOT_FOUND` from version 9 and
+    ///   `ILLEGAL_GENERATION` before, as Kafka answers.
+    ///
+    /// The native state comes first: a classic group left empty beside one that took native members since keeps
+    /// no claim to the id.
+    pub(super) fn kafka_commit_check(
+        &mut self,
+        key: &str,
+        by: &KafkaCommitter,
+        tps: &BTreeSet<Tp>,
+        state: &GroupsState,
+        now: u64,
+    ) -> Result<(), i16> {
+        if let Some(g) = state.groups.get(key) {
+            let m = g.members.get(&by.member_id).ok_or(kafka_code::UNKNOWN_MEMBER_ID)?;
+            if g.kind == GroupKind::Kafka && by.version < 9 {
+                return Err(kafka_code::UNSUPPORTED_VERSION);
+            }
+            if by.generation != m.epoch || !tps.iter().all(|tp| m.holds(tp)) {
+                return Err(kafka_code::STALE_MEMBER_EPOCH);
+            }
+            return Ok(());
+        }
+        let (member, instance) = (by.member_id.as_str(), by.instance_id.as_deref());
+        match self.classic.commit_check(key, now, member, instance, by.generation) {
+            Some(checked) => checked,
+            None if by.generation < 0 => Ok(()),
+            None if by.version >= 9 => Err(kafka_code::GROUP_ID_NOT_FOUND),
+            None => Err(kafka_code::ILLEGAL_GENERATION),
+        }
+    }
+
     pub(super) fn group_heartbeat<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -405,7 +469,10 @@ impl Clients {
             // All or nothing: a commit that is refused in part is not written.
             return outbox.push(id, &Response::CommitOffsets(resp));
         }
-        let record = offsets_record(&req.group_id, &committed(&req.resources));
+        let Some(record) = offsets_record(&req.group_id, &committed(&req.resources)) else {
+            set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
+            return outbox.push(id, &Response::CommitOffsets(resp));
+        };
         self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), Then::Offsets(resp));
     }
 
