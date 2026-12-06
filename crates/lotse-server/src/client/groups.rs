@@ -105,6 +105,24 @@ fn matching(
         .collect())
 }
 
+/// The streams of `tenant` among `names` that `who` may read and Kafka can spell: a KIP-848 member's subscription by
+/// name, resolved with every heartbeat as a pattern is (ADR 0073), so a topic created later joins it, as Kafka's
+/// coordinator resolves the names it keeps.
+fn named(view: &ClusterView<'_>, who: &Principal, tenant: &str, names: &BTreeSet<String>) -> BTreeSet<u64> {
+    view.streams
+        .iter()
+        .filter(|s| {
+            view.access.resources.get(&s.resource_id).is_some_and(|(name, t)| {
+                t == tenant
+                    && names.contains(name)
+                    && super::kafka::kafka_name_ok(name)
+                    && view.access.may(who, Operation::Read, t, name)
+            })
+        })
+        .map(|s| s.resource_id)
+        .collect()
+}
+
 fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
     let mut by: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for (r, p) in tps {
@@ -209,6 +227,9 @@ pub(crate) struct KafkaMember {
     pub(crate) rack: Option<String>,
     /// The server-side assignor it asks for, `None` when the heartbeat names none (unchanged).
     pub(crate) server_assignor: Option<String>,
+    /// The topics it subscribes to by name as it named them, also those no stream has yet; `None` when the heartbeat
+    /// names none (unchanged).
+    pub(crate) topic_names: Option<BTreeSet<String>>,
 }
 
 impl KafkaMember {
@@ -221,6 +242,9 @@ impl KafkaMember {
         }
         if self.server_assignor.is_some() {
             m.server_assignor.clone_from(&self.server_assignor);
+        }
+        if self.topic_names.is_some() {
+            m.topic_names.clone_from(&self.topic_names);
         }
     }
 }
@@ -370,6 +394,12 @@ impl Clients {
             (None, 0) => None,
             (None, _) => g.members.get(&req.member_id).and_then(|m| m.pattern.clone()),
         };
+        // A KIP-848 member's names: those it sends, otherwise its own, kept as Kafka keeps them.
+        let names = kafka.as_ref().and_then(|k| {
+            k.topic_names.clone().or_else(|| {
+                (req.member_epoch != 0).then(|| g.members.get(&req.member_id).and_then(|m| m.topic_names.clone()))?
+            })
+        });
         let subscribed = match &pattern {
             Some(p) => match matching(&mut self.group_timers, view, who, &tenant, p) {
                 Ok(m) => Some(m),
@@ -382,7 +412,10 @@ impl Clients {
             // node learns of later must still reach the member. Retargeting
             // gives an unknown stream no partitions, and the next heartbeat
             // spreads them once the stream is known.
-            None => req.subscribed.as_ref().map(|s| s.iter().copied().collect()),
+            None => match &names {
+                Some(n) => Some(named(view, who, &tenant, n)),
+                None => req.subscribed.as_ref().map(|s| s.iter().copied().collect()),
+            },
         };
         let owned = req.owned.as_deref().map(as_tps);
         let mut changed = false;
@@ -514,7 +547,10 @@ impl Clients {
             }
             -1 => {
                 if g.members.remove(&req.member_id).is_none() {
-                    return outbox.push(id, &refuse(ErrorCode::NONE));
+                    // Kafka's coordinator refuses a leave of a member it does not know; a native one has nothing to
+                    // leave and is told so without an error.
+                    let error = if kafka.is_some() { ErrorCode::UNKNOWN_MEMBER_ID } else { ErrorCode::NONE };
+                    return outbox.push(id, &refuse(error));
                 }
                 g.epoch += 1;
                 g.retarget_by_assignor(partitions_of(view));

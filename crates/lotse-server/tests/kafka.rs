@@ -6766,6 +6766,15 @@ fn a_kip_848_member_keeps_the_member_id_it_chose() {
             behind.member_epoch = a.member_epoch - 1;
             let r = heartbeat_raw(&conn, 14, 1, &behind).await;
             assert_eq!((r.error_code, r.member_epoch), (0, a.member_epoch), "{r:?}");
+            // A member the group does not know cannot leave it, as Kafka answers.
+            let leave = ConsumerGroupHeartbeatRequest {
+                group_id: "readers".into(),
+                member_id: "nobody".into(),
+                member_epoch: -1,
+                ..Default::default()
+            };
+            let r = heartbeat_raw(&conn, 15, 1, &leave).await;
+            assert_eq!(r.error_code, UNKNOWN_MEMBER_ID, "{r:?}");
             stop(node).await;
         })
     });
@@ -6986,6 +6995,34 @@ fn a_static_kip_848_member_leaving_with_minus_2_keeps_its_place() {
             let left = again.leave(-1).await.unwrap();
             assert_eq!((left.error_code, left.member_epoch), (0, -1), "{left:?}");
             rounds_until_split(&rt, &mut [&mut b], 6).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_name_subscription_picks_up_a_topic_created_later() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            // Subscribed by name to a topic that does not exist yet, as consumers started before their producers are.
+            let mut a = kip848(&rt, "c1", "readers", &["orders", "later"]);
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            let joined = a.member_epoch;
+            root.create_stream("later", 2, 1).await.unwrap();
+            let mut got = BTreeMap::new();
+            for _ in 0..300 {
+                heartbeat_round(&mut [&mut a]).await;
+                // It never joins again, so it never names its subscription again.
+                assert!(a.member_epoch >= joined, "{a:?}");
+                got = a.assignment().await.unwrap();
+                if got.get("later").is_some_and(|p| p.len() == 2) {
+                    break;
+                }
+                rt.sleep(TICK * 2).await;
+            }
+            assert_eq!(got.get("later"), Some(&vec![0, 1]), "{got:?}");
+            assert_eq!(got.get("orders").map(Vec::len), Some(6), "{got:?}");
             stop(node).await;
         })
     });

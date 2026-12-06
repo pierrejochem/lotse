@@ -319,9 +319,10 @@ fn heartbeat_invalid(r: &ConsumerGroupHeartbeatRequest, version: i16) -> Option<
 /// role, audited; the id; `UNSUPPORTED_VERSION` below cluster version 0.5, which writes no Kafka group), the fields as
 /// Kafka checks them (`INVALID_REQUEST`, and `UNSUPPORTED_ASSIGNOR` for an assignor other than `uniform` and
 /// `range`), topics named by name refused with `TOPIC_AUTHORIZATION_FAILED` where the principal may not read one, as
-/// Kafka refuses them; then the native `GroupHeartbeat` with the topics as resource ids (a name no stream has yet is
-/// left out, owned partitions of a topic id no stream has too), the regular expression as the native pattern (ADR
-/// 0073), and the member's details beside it.
+/// Kafka refuses them; then the native `GroupHeartbeat` with the topics that exist as resource ids, for its access
+/// check (owned partitions of a topic id no stream has are left out), the regular expression as the native pattern
+/// (ADR 0073), and the member's details beside it, the names as sent among them, which the member keeps and the
+/// coordinator resolves with every heartbeat, so a topic created later joins.
 pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     r: ConsumerGroupHeartbeatRequest,
@@ -372,7 +373,8 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
                     Ok(res) => {
                         ids.insert(res.resource_id);
                     }
-                    // Kafka takes a subscription to a topic that does not exist (yet).
+                    // Kafka takes a subscription to a topic that does not exist (yet): the member keeps the name, and
+                    // the coordinator resolves it with every heartbeat.
                     Err(code::UNKNOWN_TOPIC_OR_PARTITION) => {}
                     Err(error) => return refuse(error, None, denied),
                 }
@@ -396,6 +398,7 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
         client_host: String::new(),
         rack: r.rack_id.clone(),
         server_assignor: r.server_assignor.clone(),
+        topic_names: r.subscribed_topic_names.as_ref().map(|n| n.iter().cloned().collect()),
     };
     let ctx = KafkaCtx::ConsumerGroupHeartbeat(ConsumerHeartbeatCtx { header: at.header.clone() });
     Plan { side: Vec::new(), then: Then::Member(Box::new((native(subscribed, owned), member, ctx))), denied }

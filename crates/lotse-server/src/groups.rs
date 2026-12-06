@@ -62,6 +62,10 @@ pub(crate) struct MemberMeta {
     pub(crate) rack: Option<String>,
     /// The server-side assignor the member asks for.
     pub(crate) server_assignor: Option<String>,
+    /// The topics a KIP-848 member subscribes to by name, kept as named, as Kafka keeps them, so a topic created
+    /// later joins its subscription without the member naming it again; `subscribed` holds the streams they
+    /// resolved to last. `None` for a native member and one subscribing by pattern.
+    pub(crate) topic_names: Option<BTreeSet<String>>,
 }
 
 impl MemberMeta {
@@ -488,6 +492,13 @@ fn put_kafka_member(b: &mut BytesMut, mid: &str, m: &MemberMeta) {
     put_str(b, &m.client_host);
     put_opt(b, &m.rack);
     put_opt(b, &m.server_assignor);
+    b.put_u8(u8::from(m.topic_names.is_some()));
+    if let Some(names) = &m.topic_names {
+        b.put_u32_le(names.len() as u32);
+        for n in names {
+            put_str(b, n);
+        }
+    }
 }
 
 /// Reads what [`put_kafka_member`] wrote.
@@ -497,6 +508,15 @@ fn get_kafka_member(b: &mut &[u8]) -> Result<(String, MemberMeta), String> {
     m.client_host = get_str(b)?;
     m.rack = get_opt(b)?;
     m.server_assignor = get_opt(b)?;
+    need(b, 1)?;
+    if b.get_u8() != 0 {
+        need(b, 4)?;
+        let mut names = BTreeSet::new();
+        for _ in 0..b.get_u32_le() {
+            names.insert(get_str(b)?);
+        }
+        m.topic_names = Some(names);
+    }
     Ok((mid, m))
 }
 
@@ -763,6 +783,7 @@ impl GroupsState {
                             || !m.client_host.is_empty()
                             || m.rack.is_some()
                             || m.server_assignor.is_some()
+                            || m.topic_names.is_some()
                     })
             })
     }

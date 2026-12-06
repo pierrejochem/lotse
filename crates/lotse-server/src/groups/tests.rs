@@ -325,6 +325,8 @@ fn kafka_member(subscribed: &[u64], rack: Option<&str>) -> MemberMeta {
         client_host: "/10.0.0.7".into(),
         rack: rack.map(str::to_string),
         server_assignor: Some("range".into()),
+        // Kept as named, a name no stream has yet among them (ADR 0154).
+        topic_names: Some(["orders".to_string(), "not-yet".to_string()].into()),
         ..member(subscribed)
     }
 }
@@ -335,7 +337,12 @@ fn group_record_version_5_round_trips_kind_and_member_details() {
     g.members.insert("Zk3x-member".into(), kafka_member(&[7], Some("eu-1a")));
     g.members.insert(
         "other".into(),
-        MemberMeta { instance_id: Some("w1".into()), pattern: Some("orders-.*".into()), ..kafka_member(&[7, 8], None) },
+        MemberMeta {
+            instance_id: Some("w1".into()),
+            pattern: Some("orders-.*".into()),
+            topic_names: None,
+            ..kafka_member(&[7, 8], None)
+        },
     );
     g.retarget(four);
     let mut s = GroupsState::default();
