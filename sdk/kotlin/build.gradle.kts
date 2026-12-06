@@ -1,7 +1,7 @@
 import java.util.zip.ZipFile
 
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     // The Javadoc of a Kotlin source set: javadoc reads Java only, so without it the javadoc jar would be empty.
     id("org.jetbrains.dokka-javadoc") version "2.3.0"
     `java-library`

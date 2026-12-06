@@ -25,7 +25,7 @@ java {
 
 val zstdJni = "com.github.luben:zstd-jni:1.6.0-1"
 // The maintained fork of lz4-java, with the fixes for CVE-2025-12183 and CVE-2025-66566.
-val lz4Java = "at.yawk.lz4:lz4-java:1.14.1"
+val lz4Java = "at.yawk.lz4:lz4-java:1.15.0"
 
 dependencies {
     // Nothing else: the client uses the JDK only.
