@@ -380,9 +380,13 @@ pub(super) fn offset_commit<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
         })
     };
     let refused = group_refusal(&at, &r.group_id, || native(Vec::new()), &mut denied);
-    let known = known_of(&at, &named, by_id);
     let probe = |resource_id| native(vec![OffsetCommitResource { resource_id, partitions: Vec::new() }]);
-    let found = if refused.is_some() { Vec::new() } else { resolve(&at, &named, by_id, &known, probe, &mut denied) };
+    // A group refused as a whole needs no topic looked up.
+    let known = refused.is_none().then(|| known_of(&at, &named, by_id));
+    let found = match &known {
+        Some(known) => resolve(&at, &named, by_id, known, probe, &mut denied),
+        None => Vec::new(),
+    };
     let mut offsets = Vec::new();
     let mut topics = Vec::new();
     for (i, t) in r.topics.iter().enumerate() {

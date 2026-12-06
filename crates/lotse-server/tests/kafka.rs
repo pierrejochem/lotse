@@ -6485,3 +6485,118 @@ fn a_commit_or_fetch_without_the_right_to_read_is_refused_and_audited() {
         })
     });
 }
+
+const UNSTABLE_OFFSET_COMMIT: i16 = 88;
+
+#[test]
+fn require_stable_answers_88_while_a_transaction_holds_a_commit() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            for i in 0..3 {
+                root.produce("orders", 0, native_batch(&[(1000 + i, None, b"x")])).await.unwrap();
+            }
+            // A native processor reads with its group and sends its position within a transaction.
+            let processor = Client::new(
+                rt.node("proc"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    transactional_id: Some("tx-offsets".into()),
+                    txn_timeout: Duration::from_secs(60),
+                    ..ClientConfig::new(vec!["n1:9000".into()])
+                },
+            );
+            let cfg = lotse_client::GroupConfig { auto_commit: false, ..Default::default() };
+            let mut consumer = processor.join_group("readers", &["orders"], cfg).await.unwrap();
+            let mut read = 0;
+            for _ in 0..200 {
+                read += consumer.poll(Duration::from_millis(100)).await.unwrap().len();
+                if read >= 3 {
+                    break;
+                }
+            }
+            assert_eq!(read, 3);
+            let position = consumer.positions()[&("orders".to_string(), 0)] as i64;
+
+            let mut s = simple(&rt, "s", "readers");
+            let ids = s.topic_ids(["orders"].into_iter()).await.unwrap();
+            let names: BTreeMap<[u8; 16], String> = ids.iter().map(|(n, id)| (*id, n.clone())).collect();
+            let listed: &[(&str, &[i32])] = &[("orders", &[0])];
+            let fetch = |version: i16, stable: bool| (version, stable);
+            let ask = async |s: &mut ClassicMember<SimRuntime>, (version, stable): (i16, bool)| {
+                s.versions.fetch = version;
+                let r = s.fetch_offsets(&[("readers", Some(listed))], stable, &ids).await.unwrap();
+                let got = testing::committed_offsets(&r, version, &names);
+                let p = orders_at(&got[0].1, 0).clone();
+                (p.error_code, p.offset)
+            };
+            assert_eq!(ask(&mut s, fetch(7, true)).await, (0, -1), "nothing pending, nothing committed");
+
+            let mut txn = processor.begin_transaction().await.unwrap();
+            txn.send_offsets(&consumer).await.unwrap();
+            for version in [7, 8, 10] {
+                assert_eq!(ask(&mut s, fetch(version, true)).await.0, UNSTABLE_OFFSET_COMMIT, "v{version}");
+            }
+            // Without the flag the committed offset as it stands: none yet.
+            assert_eq!(ask(&mut s, fetch(8, false)).await, (0, -1));
+
+            txn.commit().await.unwrap();
+            let mut stable = (UNSTABLE_OFFSET_COMMIT, -1);
+            for _ in 0..200 {
+                stable = ask(&mut s, fetch(8, true)).await;
+                if stable.0 != UNSTABLE_OFFSET_COMMIT {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(stable, (0, position), "the transaction's offset once it committed");
+            consumer.close().await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_committed_leader_epoch_is_read_back() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders(&rt).await;
+            kafka_groups_on(&rt, &root).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let commit = OffsetCommitRequest {
+                group_id: "readers".into(),
+                generation_id_or_member_epoch: -1,
+                topics: vec![OffsetCommitRequestTopic {
+                    name: "orders".into(),
+                    partitions: vec![OffsetCommitRequestPartition {
+                        partition_index: 0,
+                        committed_offset: 4,
+                        committed_leader_epoch: 5,
+                        committed_metadata: Some("m".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            send(&conn, OffsetCommitRequest::API_KEY, 9, 10, OffsetCommitRequest::FLEXIBLE_FROM, &commit).await;
+            let r: OffsetCommitResponse = answer(&conn, 10, 9, true).await;
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+            // The epoch from version 5 on, in every shape of the answer; before it −1.
+            let mut s = simple(&rt, "s", "readers");
+            for (version, epoch) in [(10, 5), (8, 5), (5, 5), (4, -1), (1, -1)] {
+                s.versions.fetch = version;
+                let c = s.committed(Some(&[("orders", &[0])])).await.unwrap();
+                let got = orders_at(&c, 0);
+                assert_eq!(
+                    (got.offset, got.leader_epoch, got.metadata.as_deref()),
+                    (4, epoch, Some("m")),
+                    "v{version}"
+                );
+            }
+            stop(node).await;
+        })
+    });
+}
