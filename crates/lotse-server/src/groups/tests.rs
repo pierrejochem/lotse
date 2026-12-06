@@ -444,3 +444,63 @@ fn an_offsets_record_longer_than_a_batch_is_not_made() {
     let over: Vec<(Tp, Committed)> = (0..300).map(|p| ((7, p), c.clone())).collect();
     assert!(offsets_record("g", &over).is_none(), "about 1.2 MiB");
 }
+
+fn seven(_: u64) -> u32 {
+    7
+}
+
+/// The members' targets of stream 7 as partition lists, by member id.
+fn targets_of(g: &GroupMeta) -> BTreeMap<String, Vec<u32>> {
+    g.members
+        .iter()
+        .map(|(id, m)| (id.clone(), m.target.iter().filter(|tp| tp.0 == 7).map(|tp| tp.1).collect()))
+        .collect()
+}
+
+#[test]
+fn range_gives_contiguous_ranges_by_member_id() {
+    let mut g = GroupMeta { kind: GroupKind::Kafka, ..GroupMeta::default() };
+    // Inserted out of order: the ranges follow the member ids, not the order members came in.
+    for id in ["c", "a", "b"] {
+        g.members.insert(id.into(), MemberMeta { server_assignor: Some("range".into()), ..member(&[7]) });
+    }
+    g.retarget_range(seven);
+    let expected: BTreeMap<String, Vec<u32>> =
+        [("a".into(), vec![0, 1, 2]), ("b".into(), vec![3, 4]), ("c".into(), vec![5, 6])].into();
+    assert_eq!(targets_of(&g), expected);
+    // Only the members subscribed to a stream share it.
+    g.members.insert("d".into(), MemberMeta { server_assignor: Some("range".into()), ..member(&[8]) });
+    g.retarget_range(seven);
+    assert_eq!(targets_of(&g)["a"], vec![0, 1, 2]);
+    assert_eq!(g.members["d"].target, (0..7).map(|p| (8, p)).collect::<BTreeSet<Tp>>());
+}
+
+#[test]
+fn the_assignor_most_members_name_is_used() {
+    let named = |assignor: Option<&str>| MemberMeta { server_assignor: assignor.map(str::to_string), ..member(&[7]) };
+    let mut g = GroupMeta { kind: GroupKind::Kafka, ..GroupMeta::default() };
+    assert_eq!(g.assignor(), "uniform", "uniform when nobody names one");
+    g.members.insert("a".into(), named(Some("range")));
+    g.members.insert("b".into(), named(None));
+    g.members.insert("c".into(), named(Some("range")));
+    assert_eq!(g.assignor(), "range", "named by two, against none");
+    // `c` targets everything now; uniform, which is sticky, would leave it the most.
+    g.members.get_mut("c").unwrap().target = (0..7).map(|p| (7, p)).collect();
+    g.retarget_by_assignor(seven);
+    let expected: BTreeMap<String, Vec<u32>> =
+        [("a".into(), vec![0, 1, 2]), ("b".into(), vec![3, 4]), ("c".into(), vec![5, 6])].into();
+    assert_eq!(targets_of(&g), expected, "range's contiguous ranges");
+    g.members.insert("d".into(), named(Some("uniform")));
+    g.members.insert("e".into(), named(Some("uniform")));
+    g.members.insert("f".into(), named(Some("uniform")));
+    assert_eq!(g.assignor(), "uniform", "three against two");
+    // A tie goes to uniform, Kafka's default and first assignor.
+    g.members.remove("f");
+    assert_eq!(g.assignor(), "uniform");
+    // Uniform is the native assignor: sticky, so a member keeps what its share allows.
+    let before = g.clone();
+    g.retarget_by_assignor(seven);
+    let mut native = before;
+    native.retarget(seven);
+    assert_eq!(targets_of(&g), targets_of(&native));
+}

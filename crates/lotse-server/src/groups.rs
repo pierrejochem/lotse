@@ -110,7 +110,63 @@ pub(crate) struct GroupMeta {
     pub(crate) kind: GroupKind,
 }
 
+/// Kafka's server-side assignors Lotse has, in Kafka's order (`group.consumer.assignors`): the first is the
+/// default. `uniform` is the native assignor ([`GroupMeta::retarget`]).
+pub(crate) const ASSIGNORS: [&str; 2] = ["uniform", "range"];
+
 impl GroupMeta {
+    /// The assignor the group uses: the one most of its members name, as Kafka's
+    /// `computePreferredServerAssignor` chooses, a tie going to the one first in [`ASSIGNORS`]; `uniform`, the
+    /// default, when none names one. Native members name none.
+    pub(crate) fn assignor(&self) -> &'static str {
+        let count = |a: &str| self.members.values().filter(|m| m.server_assignor.as_deref() == Some(a)).count();
+        let mut best = ASSIGNORS[0];
+        for a in ASSIGNORS {
+            if count(a) > count(best) {
+                best = a;
+            }
+        }
+        best
+    }
+
+    /// Recomputes every member's target with the group's assignor ([`GroupMeta::assignor`]).
+    pub(crate) fn retarget_by_assignor(&mut self, partitions_of: impl Fn(u64) -> u32) {
+        match self.assignor() {
+            "range" => self.retarget_range(partitions_of),
+            _ => self.retarget(partitions_of),
+        }
+    }
+
+    /// Recomputes every member's target as Kafka's server-side `range` assignor does: per stream, its partitions
+    /// in order split into contiguous ranges over the members subscribed to it, sorted by member id, the first
+    /// `partitions % members` of them one partition more. Not sticky: the cooperative steps
+    /// ([`GroupMeta::reconcile`]) still give a partition to its new member only once the old one released it.
+    pub(crate) fn retarget_range(&mut self, partitions_of: impl Fn(u64) -> u32) {
+        let streams: BTreeSet<u64> = self.members.values().flat_map(|m| m.subscribed.iter().copied()).collect();
+        let mut targets: BTreeMap<String, BTreeSet<Tp>> =
+            self.members.keys().map(|id| (id.clone(), BTreeSet::new())).collect();
+        for r in streams {
+            let n = partitions_of(r) as usize;
+            // The map's order is the member ids' order.
+            let subs: Vec<&String> =
+                self.members.iter().filter(|(_, m)| m.subscribed.contains(&r)).map(|(id, _)| id).collect();
+            if n == 0 || subs.is_empty() {
+                continue;
+            }
+            let (each, extra) = (n / subs.len(), n % subs.len());
+            let mut next = 0;
+            for (i, id) in subs.into_iter().enumerate() {
+                let take = each + usize::from(i < extra);
+                let t = targets.get_mut(id).expect("a member");
+                t.extend((next..next + take).map(|p| (r, p as u32)));
+                next += take;
+            }
+        }
+        for (id, t) in targets {
+            self.members.get_mut(&id).expect("a member").target = t;
+        }
+    }
+
     /// Recomputes every member's target: per stream, its partitions spread
     /// evenly over the members subscribed to it, each keeping as many of its
     /// current targets as its share allows (sticky).

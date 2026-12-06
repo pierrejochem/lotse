@@ -241,6 +241,9 @@ pub(crate) enum Dialect {
     Translated {
         /// The Kafka produce asked for `acks=all`.
         acks_all: bool,
+        /// A `GroupHeartbeat` made from a KIP-848 `ConsumerGroupHeartbeat`:
+        /// the member id it chose and what it tells of itself (ADR 0154).
+        member: Option<Box<groups::KafkaMember>>,
     },
 }
 
@@ -929,8 +932,12 @@ impl Clients {
     ) -> Result<(), Error> {
         // A Kafka request arrives here translated ([`Clients::kafka`]).
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
-        // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150).
-        let acks_all = !matches!(dialect, Dialect::Translated { acks_all: false });
+        // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150); a KIP-848 member's
+        // heartbeat carries what the native request has no room for (ADR 0154).
+        let (acks_all, kafka_member) = match dialect {
+            Dialect::Translated { acks_all, member } => (acks_all, member.map(|m| *m)),
+            _ => (true, None),
+        };
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
         // other request ignores the tag.
@@ -996,7 +1003,9 @@ impl Clients {
             Request::Nack(req) => self.nack(outbox, id, req, view, groups),
             Request::Unsubscribe(req) => self.unsubscribe(outbox, id, req),
             Request::DeadLetter(req) => self.dead_letter(outbox, id, req, view, groups),
-            Request::GroupHeartbeat(req) => self.group_heartbeat(outbox, id, req, &principal, view, groups),
+            Request::GroupHeartbeat(req) => {
+                self.group_heartbeat(outbox, id, req, kafka_member, &principal, view, groups)
+            }
             Request::Publish(req) => self.publish(outbox, id, req, &principal, view),
             Request::CommitOffsets(req) => self.commit_offsets(outbox, id, req, view, groups),
             Request::OffsetFetch(req) => self.offset_fetch(outbox, id, req, offsets_at_least, view, groups),

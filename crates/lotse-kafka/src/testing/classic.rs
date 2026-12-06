@@ -89,7 +89,7 @@ impl ClassicVersions {
 /// A member of a classic consumer group; see the module documentation.
 pub struct ClassicMember<R: Runtime> {
     rt: R,
-    config: Config,
+    pub(super) config: Config,
     group: String,
     topics: Vec<String>,
     /// The versions it speaks.
@@ -470,7 +470,7 @@ impl<R: Runtime> ClassicMember<R> {
 
     /// Sends one request to the coordinator (found first) and waits up to `wait` for its answer. A connection that
     /// fails or times out is dropped with the coordinator.
-    async fn ask<Q: Encode, A: Decode>(
+    pub(super) async fn ask<Q: Encode, A: Decode>(
         &mut self,
         api_key: i16,
         version: i16,

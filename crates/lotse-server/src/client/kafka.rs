@@ -94,6 +94,7 @@ mod code {
     /// A session made by topic name continued by id, or the other way.
     pub(super) const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106;
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
+    pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
 }
 
@@ -160,6 +161,18 @@ pub(super) fn stream_by_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -
                 && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
         })
         .map(|s| s.name.clone())
+}
+
+/// The resource id of the stream of `tenant` whose topic id is `id`, if Kafka can spell its name.
+pub(super) fn stream_id_by_topic_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -> Option<u64> {
+    view.streams
+        .iter()
+        .find(|s| {
+            topic_id(s.resource_id) == id
+                && kafka_name_ok(&s.name)
+                && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
+        })
+        .map(|s| s.resource_id)
 }
 
 /// Kafka's check of the leader epoch a client names (`current_leader_epoch`)
@@ -327,6 +340,8 @@ pub(crate) enum KafkaCtx {
     DescribeConfigs(topics::DescribeConfigsCtx),
     /// `OffsetCommit`.
     OffsetCommit(groups::OffsetCommitCtx),
+    /// `ConsumerGroupHeartbeat`.
+    ConsumerGroupHeartbeat(groups::ConsumerHeartbeatCtx),
 }
 
 impl KafkaCtx {
@@ -337,6 +352,7 @@ impl KafkaCtx {
             KafkaCtx::Fetch(c) => return c.answer(response),
             KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
+            KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
@@ -376,6 +392,9 @@ enum Then {
     Classic(Box<classic::ClassicRequest>),
     /// An offset commit for the coordinator ([`groups`]).
     Commit(Box<groups::KafkaCommit>),
+    /// A KIP-848 member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the member
+    /// tells of itself ([`groups`]).
+    Member(Box<(Request, super::groups::KafkaMember, KafkaCtx)>),
 }
 
 /// What a translation reads.
@@ -444,6 +463,7 @@ impl Clients {
             KafkaRequest::LeaveGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Leave(r)),
             KafkaRequest::OffsetCommit(r) => groups::offset_commit(at, r),
             KafkaRequest::OffsetFetch(r) => groups::offset_fetch(at, r),
+            KafkaRequest::ConsumerGroupHeartbeat(r) => groups::consumer_group_heartbeat(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
@@ -476,7 +496,7 @@ impl Clients {
                 let acks_all = !matches!(&ctx, KafkaCtx::Produce(p) if !p.acks_all());
                 outbox.expect(id, ctx);
                 let mut req = native(outbox, id, request, &principal, mechanism);
-                req.dialect = Dialect::Translated { acks_all };
+                req.dialect = Dialect::Translated { acks_all, member: None };
                 self.handle_one(req, view, groups).await
             }
             Then::Read(native_request, read_at_least) => {
@@ -527,6 +547,15 @@ impl Clients {
             Then::Commit(commit) => {
                 self.kafka_commit(outbox, *commit, view, groups);
                 Ok(())
+            }
+            Then::Member(heartbeat) => {
+                let (request, mut member, ctx) = *heartbeat;
+                // The host the node saw, without the port, as Kafka's coordinator keeps a member's.
+                member.client_host = outbox.peer.rsplit_once(':').map_or(outbox.peer.as_str(), |(h, _)| h).to_string();
+                outbox.expect(id, ctx);
+                let mut req = native(outbox, id, request, &principal, mechanism);
+                req.dialect = Dialect::Translated { acks_all: true, member: Some(Box::new(member)) };
+                self.handle_one(req, view, groups).await
             }
         }
     }

@@ -5,7 +5,7 @@
 //! leadership moves, produces idempotently (an id from `InitProducerId`, a sequence per partition, the same batch
 //! sent again until it is answered or time runs out) and fetches from the leader. It is not a production client:
 //! one request at a time per connection, no compression, no transactions. [`ClassicMember`] is a member of a
-//! classic consumer group.
+//! classic consumer group, [`ConsumerMember`] one of a group of Kafka's consumer protocol (KIP-848).
 //!
 //! The pieces it is built from are public too, for tests that write requests byte by byte:
 //! [`encode_request`], [`decode_answer`], [`sign_in`] and [`raw_batch`].
@@ -31,7 +31,9 @@ use crate::messages::{
 use crate::wire::{Decode, Encode, WireError};
 
 mod classic;
+mod consumer;
 pub use classic::*;
+pub use consumer::*;
 
 /// Kafka's error numbers this client acts on.
 pub mod code {

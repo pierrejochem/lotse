@@ -6600,3 +6600,393 @@ fn a_committed_leader_epoch_is_read_back() {
         })
     });
 }
+
+// Kafka's consumer protocol (KIP-848, ADR 0154): `ConsumerGroupHeartbeat` served by the native coordinator, the
+// group of kind Kafka, member ids chosen by the members, topics named by name or id and kept as resource ids.
+
+use lotse_kafka::messages::{ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse, OffsetFetchResponse};
+use lotse_kafka::testing::ConsumerMember;
+
+const FENCED_MEMBER_EPOCH: i16 = 110;
+const UNSUPPORTED_ASSIGNOR: i16 = 112;
+const STALE_MEMBER_EPOCH: i16 = 113;
+
+/// One node with stream `orders` of six partitions, at cluster version 0.5, and a native admin.
+async fn kip848_node(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>) {
+    let node = node(rt, lotse_server::DEFAULT_TENANT).await;
+    let root = native(rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+    kafka_groups_on(rt, &root).await;
+    root.create_stream("orders", 6, 1).await.unwrap();
+    rt.sleep(TICK * 20).await;
+    (node, root)
+}
+
+/// A KIP-848 member of `group` subscribing to `topics` by name, on host `host`.
+fn kip848(rt: &SimRuntime, host: &str, group: &str, topics: &[&str]) -> ConsumerMember<SimRuntime> {
+    let mut config = testing::Config::new(vec![KAFKA_ADDR.to_string()], "alice", "alice-pw");
+    config.retry_for = Duration::from_secs(5);
+    ConsumerMember::new(rt.node(host), config, group, topics)
+}
+
+/// Whether a heartbeat's code is one Kafka's consumer retries.
+fn retriable(code: i16) -> bool {
+    matches!(code, COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR)
+}
+
+/// One heartbeat of each member in turn; each answer must be a success or a code Kafka's consumer retries.
+async fn heartbeat_round(members: &mut [&mut ConsumerMember<SimRuntime>]) {
+    for m in members.iter_mut() {
+        let r = m.heartbeat().await.expect("the heartbeat is answered");
+        assert!(r.error_code == 0 || retriable(r.error_code), "{r:?}");
+    }
+}
+
+/// No partition is in two members' assignments, as the members hold them.
+fn owned_once(members: &[&mut ConsumerMember<SimRuntime>]) {
+    let mut seen: BTreeMap<([u8; 16], i32), String> = BTreeMap::new();
+    for m in members {
+        for (topic, ps) in m.assignment_by_id() {
+            for p in ps {
+                if let Some(other) = seen.insert((*topic, *p), m.member_id.clone()) {
+                    panic!("partition {p} owned by {other} and {}: {members:?}", m.member_id);
+                }
+            }
+        }
+    }
+}
+
+/// Heartbeat rounds until every member holds `each` partitions of `orders` (six in all), checking after every
+/// round that no partition is owned twice.
+async fn rounds_until_split(rt: &SimRuntime, members: &mut [&mut ConsumerMember<SimRuntime>], each: usize) {
+    for _ in 0..300 {
+        heartbeat_round(members).await;
+        owned_once(members);
+        if members.iter().all(|m| m.assignment_by_id().values().map(Vec::len).sum::<usize>() == each) {
+            return;
+        }
+        rt.sleep(TICK * 2).await;
+    }
+    panic!("the members split the partitions {each} each: {members:?}");
+}
+
+/// A raw `ConsumerGroupHeartbeat` at `version`: the answer.
+async fn heartbeat_raw(
+    conn: &SimConn,
+    id: i32,
+    version: i16,
+    req: &ConsumerGroupHeartbeatRequest,
+) -> ConsumerGroupHeartbeatResponse {
+    send(conn, ConsumerGroupHeartbeatRequest::API_KEY, version, id, 0, req).await;
+    answer(conn, id, version, true).await
+}
+
+/// A full joining heartbeat of `group` as `member_id`, subscribing to `orders`.
+fn joining(group: &str, member_id: &str) -> ConsumerGroupHeartbeatRequest {
+    ConsumerGroupHeartbeatRequest {
+        group_id: group.into(),
+        member_id: member_id.into(),
+        member_epoch: 0,
+        rebalance_timeout_ms: 10_000,
+        subscribed_topic_names: Some(vec!["orders".into()]),
+        topic_partitions: Some(Vec::new()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn consumer_group_heartbeat_is_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let entry = table.iter().find(|a| a.api_key == ConsumerGroupHeartbeatRequest::API_KEY);
+    assert_eq!(entry.map(|a| (a.min_version, a.max_version)), Some((0, 1)));
+}
+
+#[test]
+fn three_kip_848_members_split_a_topic_with_no_partition_owned_twice() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let (mut a, mut b, mut c) = (
+                kip848(&rt, "c1", "readers", &["orders"]),
+                kip848(&rt, "c2", "readers", &["orders"]),
+                kip848(&rt, "c3", "readers", &["orders"]),
+            );
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            rounds_until_split(&rt, &mut [&mut a, &mut b, &mut c], 2).await;
+            // One leaves: the other two take its partitions.
+            let left = c.leave(-1).await.unwrap();
+            assert_eq!((left.error_code, left.member_epoch), (0, -1), "{left:?}");
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kip_848_member_keeps_the_member_id_it_chose() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            a.member_id = "chosen-by-a".into();
+            let first = a.heartbeat().await.unwrap();
+            assert_eq!((first.error_code, first.member_id.as_deref()), (0, Some("chosen-by-a")), "{first:?}");
+            let mut b = kip848(&rt, "c2", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            assert_eq!(a.member_id, "chosen-by-a");
+            // The member joins again under its id, as a fenced Kafka consumer does: it is the same member, whose
+            // epoch never goes back, and the group still has two members.
+            let epoch = a.member_epoch;
+            assert!(epoch >= 3, "{a:?}");
+            a.member_epoch = 0;
+            let again = a.heartbeat().await.unwrap();
+            assert_eq!((again.error_code, again.member_id.as_deref()), (0, Some("chosen-by-a")), "{again:?}");
+            assert!(again.member_epoch >= epoch, "the epoch went back from {epoch}: {again:?}");
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            // Version 0 may leave the id to the coordinator; version 1 may not.
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = heartbeat_raw(&conn, 10, 0, &joining("others", "")).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert!(r.member_id.as_deref().is_some_and(|m| !m.is_empty()), "{r:?}");
+            let r = heartbeat_raw(&conn, 11, 1, &joining("others", "")).await;
+            assert_eq!(r.error_code, INVALID_REQUEST, "{r:?}");
+            // An epoch the member never had is fenced.
+            let mut ahead = joining("readers", &b.member_id);
+            (ahead.member_epoch, ahead.rebalance_timeout_ms, ahead.subscribed_topic_names) =
+                (b.member_epoch + 5, -1, None);
+            let r = heartbeat_raw(&conn, 12, 1, &ahead).await;
+            assert_eq!(r.error_code, FENCED_MEMBER_EPOCH, "{r:?}");
+            // Behind: two epochs back is fenced; the one before, owning nothing it may not hold, is taken, as Kafka
+            // takes a member whose answer was lost.
+            let mut behind = joining("readers", &a.member_id);
+            (behind.rebalance_timeout_ms, behind.subscribed_topic_names) = (-1, None);
+            behind.member_epoch = a.member_epoch - 2;
+            let r = heartbeat_raw(&conn, 13, 1, &behind).await;
+            assert_eq!(r.error_code, FENCED_MEMBER_EPOCH, "{r:?}");
+            behind.member_epoch = a.member_epoch - 1;
+            let r = heartbeat_raw(&conn, 14, 1, &behind).await;
+            assert_eq!((r.error_code, r.member_epoch), (0, a.member_epoch), "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_regex_subscription_picks_up_a_topic_created_later() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &[]);
+            (a.topics, a.regex) = (None, Some("ord.*".into()));
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            root.create_stream("ordinals", 2, 1).await.unwrap();
+            root.create_stream("invoices", 2, 1).await.unwrap();
+            let mut got = BTreeMap::new();
+            for _ in 0..300 {
+                heartbeat_round(&mut [&mut a]).await;
+                got = a.assignment().await.unwrap();
+                if got.get("ordinals").is_some_and(|p| p.len() == 2) {
+                    break;
+                }
+                rt.sleep(TICK * 2).await;
+            }
+            assert_eq!(got.get("ordinals"), Some(&vec![0, 1]), "{got:?}");
+            assert_eq!(got.get("orders").map(Vec::len), Some(6), "{got:?}");
+            assert!(!got.contains_key("invoices"), "{got:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_unknown_server_assignor_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut req = joining("readers", "m1");
+            req.server_assignor = Some("sticky".into());
+            let r = heartbeat_raw(&conn, 10, 1, &req).await;
+            assert_eq!((r.error_code, r.member_id.as_deref()), (UNSUPPORTED_ASSIGNOR, None), "{r:?}");
+            // Kafka's two: range splits the six partitions over the members by member id.
+            let mut a = kip848(&rt, "c2", "ranged", &["orders"]);
+            let mut b = kip848(&rt, "c3", "ranged", &["orders"]);
+            (a.member_id, b.member_id) = ("a".into(), "b".into());
+            a.server_assignor = Some("range".into());
+            b.server_assignor = Some("range".into());
+            // `b` holds everything first; uniform, which is sticky, would leave it 0 to 2.
+            rounds_until_split(&rt, &mut [&mut b], 6).await;
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            let mine: Vec<i32> = a.assignment_by_id().values().flatten().copied().collect();
+            assert_eq!(mine, vec![0, 1, 2], "the first range goes to the first member id");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kip_848_join_into_a_classic_group_with_members_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut classic = classic_member(&rt, "c1", "mixed", 1);
+            assert_eq!(classic.join().await.unwrap().error_code, 0);
+            assert_eq!(classic.sync().await.unwrap().error_code, 0);
+            let mut m = kip848(&rt, "c2", "mixed", &["orders"]);
+            let r = m.heartbeat().await.unwrap();
+            assert_eq!(r.error_code, INCONSISTENT_GROUP_PROTOCOL, "{r:?}");
+            assert_eq!(classic.heartbeat().await.unwrap().error_code, 0, "the classic member keeps its place");
+            // And the other way: a classic join into a KIP-848 group with members.
+            let mut k = kip848(&rt, "c3", "modern", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut k], 6).await;
+            let mut late = classic_member(&rt, "c4", "modern", 1);
+            assert_eq!(late.join().await.unwrap().error_code, INCONSISTENT_GROUP_PROTOCOL);
+            heartbeat_round(&mut [&mut k]).await;
+            assert_eq!(k.assignment_by_id().values().map(Vec::len).sum::<usize>(), 6, "the member keeps its place");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_native_heartbeat_for_a_kip_848_group_with_members_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut k = kip848(&rt, "c1", "modern", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut k], 6).await;
+            let native = native_conn(&rt, "nat", "n1:9000").await;
+            let refused = native_join(&native, 1, "modern").await;
+            assert_eq!(refused.error, lotse_proto::ErrorCode::INCONSISTENT_GROUP_PROTOCOL, "{refused:?}");
+            heartbeat_round(&mut [&mut k]).await;
+            assert_eq!(k.assignment_by_id().values().map(Vec::len).sum::<usize>(), 6, "the member keeps its place");
+            // And a KIP-848 join into a native group with members.
+            let joined = native_join(&native, 2, "native").await;
+            assert_eq!(joined.error, lotse_proto::ErrorCode::NONE, "{joined:?}");
+            let mut late = kip848(&rt, "c2", "native", &["orders"]);
+            assert_eq!(late.heartbeat().await.unwrap().error_code, INCONSISTENT_GROUP_PROTOCOL);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn kip_848_while_0_4_is_in_force_is_refused_and_nothing_is_written() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for (i, version) in [0, 1].into_iter().enumerate() {
+                let r = heartbeat_raw(&conn, 10 + i as i32, version, &joining("readers", "m1")).await;
+                assert_eq!(r.error_code, UNSUPPORTED_VERSION, "version {version}: {r:?}");
+            }
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kip_848_member_commits_with_its_epoch_and_a_stale_or_partial_commit_is_refused() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            let r = a.commit(10, &[("orders", 0, 5, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![0], "{r:?}");
+            // Kafka's consumer protocol commits from version 9 on.
+            let r = a.commit(8, &[("orders", 0, 6, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![UNSUPPORTED_VERSION], "{r:?}");
+            let epoch = a.member_epoch;
+            let r = a.commit_with_epoch(10, epoch - 1, &[("orders", 0, 7, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![STALE_MEMBER_EPOCH], "{r:?}");
+            let r = a.commit_with_epoch(10, epoch + 1, &[("orders", 0, 7, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![STALE_MEMBER_EPOCH], "{r:?}");
+            // A commit of partitions the member holds only in part is refused as a whole, nothing written.
+            let mut b = kip848(&rt, "c2", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            let mine = *a.assignment_by_id().values().flatten().next().unwrap();
+            let theirs = *b.assignment_by_id().values().flatten().next().unwrap();
+            let r = a.commit(10, &[("orders", mine, 8, None), ("orders", theirs, 8, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![STALE_MEMBER_EPOCH, STALE_MEMBER_EPOCH], "{r:?}");
+            let c = a.committed(Some(&[("orders", &[0, mine, theirs])])).await.unwrap();
+            assert_eq!(orders_at(&c, 0).offset, 5, "{c:?}");
+            if mine != 0 {
+                assert_eq!(orders_at(&c, mine).offset, -1, "{c:?}");
+            }
+            if theirs != 0 {
+                assert_eq!(orders_at(&c, theirs).offset, -1, "{c:?}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_offset_fetch_as_a_kip_848_member_checks_its_id_and_epoch() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            assert_eq!(commit_codes(&a.commit(10, &[("orders", 0, 5, None)]).await.unwrap()), vec![0]);
+            let (id, epoch) = (a.member_id.clone(), a.member_epoch);
+            let group_code = |r: &OffsetFetchResponse| r.groups.first().map(|g| g.error_code);
+            let offset = |r: &OffsetFetchResponse| r.groups[0].topics[0].partitions[0].committed_offset;
+            let r = a.fetch_offsets_as(Some(&id), epoch, &[("orders", &[0])]).await.unwrap();
+            assert_eq!((group_code(&r), offset(&r)), (Some(0), 5), "{r:?}");
+            let r = a.fetch_offsets_as(None, -1, &[("orders", &[0])]).await.unwrap();
+            assert_eq!((group_code(&r), offset(&r)), (Some(0), 5), "an admin's fetch: {r:?}");
+            let r = a.fetch_offsets_as(Some(&id), epoch - 1, &[("orders", &[0])]).await.unwrap();
+            assert_eq!(group_code(&r), Some(STALE_MEMBER_EPOCH), "{r:?}");
+            let r = a.fetch_offsets_as(Some("someone-else"), epoch, &[("orders", &[0])]).await.unwrap();
+            assert_eq!(group_code(&r), Some(UNKNOWN_MEMBER_ID), "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_static_kip_848_member_leaving_with_minus_2_keeps_its_place() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            a.instance_id = Some("reader-1".into());
+            let mut b = kip848(&rt, "c2", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            let held: Vec<i32> = a.assignment_by_id().values().flatten().copied().collect();
+            let left = a.leave(-2).await.unwrap();
+            assert_eq!((left.error_code, left.member_epoch), (0, -2), "{left:?}");
+            // Its partitions wait for it: the other member gets none of them.
+            for _ in 0..20 {
+                heartbeat_round(&mut [&mut b]).await;
+                assert_eq!(b.assignment_by_id().values().map(Vec::len).sum::<usize>(), 3, "{b:?}");
+                rt.sleep(TICK * 2).await;
+            }
+            // The next instance with its id takes the place over under a member id of its own, with its partitions.
+            let mut again = kip848(&rt, "c3", "readers", &["orders"]);
+            again.instance_id = Some("reader-1".into());
+            let r = again.heartbeat().await.unwrap();
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let got: Vec<i32> = again.assignment_by_id().values().flatten().copied().collect();
+            assert_eq!(got, held, "{again:?}");
+            // −1 leaves for good, a static member too: the other member takes everything.
+            let left = again.leave(-1).await.unwrap();
+            assert_eq!((left.error_code, left.member_epoch), (0, -1), "{left:?}");
+            rounds_until_split(&rt, &mut [&mut b], 6).await;
+            stop(node).await;
+        })
+    });
+}

@@ -1,5 +1,7 @@
 //! Kafka's group requests in the main loop (ADR 0154): `FindCoordinator` here, the classic group protocol's
-//! requests checked here and served by the coordinator ([`super::classic`]), and `OffsetCommit` and
+//! requests checked here and served by the coordinator ([`super::classic`]), `ConsumerGroupHeartbeat` of Kafka's
+//! consumer protocol (KIP-848) checked and translated here into the native `GroupHeartbeat`, which the native
+//! coordinator serves with the member's details ([`Clients::group_heartbeat`]), and `OffsetCommit` and
 //! `OffsetFetch`.
 //!
 //! Lotse has one coordinator for groups and transactional ids: the leader of the coordinator group. A Kafka
@@ -18,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lotse_kafka::frame::{self, KafkaResponse, RequestHeader};
+use lotse_kafka::messages::consumer_group_heartbeat_response::{Assignment, TopicPartitions};
 use lotse_kafka::messages::find_coordinator_response::Coordinator;
 use lotse_kafka::messages::offset_commit_response::{OffsetCommitResponsePartition, OffsetCommitResponseTopic};
 use lotse_kafka::messages::offset_fetch_response::{
@@ -25,25 +28,27 @@ use lotse_kafka::messages::offset_fetch_response::{
     OffsetFetchResponseTopics,
 };
 use lotse_kafka::messages::{
-    FindCoordinatorRequest, FindCoordinatorResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest,
-    OffsetFetchResponse,
+    ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse, FindCoordinatorRequest, FindCoordinatorResponse,
+    OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
 };
+use lotse_kafka::wire;
 use lotse_proto::{
-    CommitOffsetsRequest, CommitOffsetsResponse, ErrorCode, MetadataRequest, NO_OFFSET, OffsetCommitResource, Request,
-    Response, TxnPartitionResult, TxnResource, TxnResourceResult, kind,
+    CommitOffsetsRequest, CommitOffsetsResponse, ErrorCode, GroupHeartbeatRequest, MetadataRequest, NO_OFFSET,
+    OffsetCommitResource, Request, Response, TxnPartitionResult, TxnResource, TxnResourceResult, kind,
 };
 use lotse_raft::{NodeId, Role};
 use lotse_rt::Runtime;
 
 use super::classic::{ClassicCall, ClassicRequest, refusal};
 use super::{
-    KafkaListener, Plan, Reply, Then, Translating, advertised_at, code, kafka_name_ok, node_id, stream_by_id, topic_id,
+    KafkaCtx, KafkaListener, Plan, Reply, Then, Translating, advertised_at, code, kafka_error, kafka_name_ok, node_id,
+    stream_by_id, stream_id_by_topic_id, topic_id,
 };
 use crate::client::coord::{Busy, Then as Written};
-use crate::client::groups::KafkaCommitter;
+use crate::client::groups::{KafkaCommitter, KafkaMember, kafka_fetch_check};
 use crate::client::{Clients, ClusterView, Outbox};
 use crate::coordinator::CoordinatorState;
-use crate::groups::{Committed, Tp, offsets_record};
+use crate::groups::{ASSIGNORS, Committed, Tp, offsets_record};
 use crate::leaders::Leaders;
 use crate::replica::{Replica, StateMachine};
 use crate::throttle::millis;
@@ -212,6 +217,188 @@ pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
         Then::Classic(Box::new(ClassicRequest { header: at.header.clone(), key, call }))
     };
     Plan { side: Vec::new(), then, denied: Vec::new() }
+}
+
+/// What a `ConsumerGroupHeartbeat` answer needs.
+pub(crate) struct ConsumerHeartbeatCtx {
+    header: RequestHeader,
+}
+
+/// A `ConsumerGroupHeartbeat` answer with only an error, as Kafka's coordinator writes a refusal: no member id, epoch
+/// and interval 0.
+fn heartbeat_refusal(header: &RequestHeader, error_code: i16, message: Option<String>) -> Reply {
+    let response = ConsumerGroupHeartbeatResponse {
+        error_code,
+        error_message: message.map(wire::fit),
+        member_id: None,
+        ..Default::default()
+    };
+    Reply::Frame(frame::encode_response(header, &KafkaResponse::ConsumerGroupHeartbeat(response)))
+}
+
+impl ConsumerHeartbeatCtx {
+    /// Kafka's answer for the native one: the member's id, epoch, interval and assignment, topics by id; a refusal
+    /// with Kafka's code, `NOT_COORDINATOR` on a node that does not lead the coordinator group and
+    /// `COORDINATOR_NOT_AVAILABLE` where it could not write in time, as Kafka's coordinator answers.
+    pub(crate) fn answer(self, response: &Response) -> Reply {
+        let error = |native: ErrorCode| match native {
+            ErrorCode::NOT_LEADER => code::NOT_COORDINATOR,
+            ErrorCode::REQUEST_TIMED_OUT | ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_NOT_AVAILABLE,
+            other => kafka_error(other, code::GROUP_AUTHORIZATION_FAILED),
+        };
+        let h = match response {
+            Response::GroupHeartbeat(h) if h.error == ErrorCode::NONE => h,
+            Response::GroupHeartbeat(h) => return heartbeat_refusal(&self.header, error(h.error), None),
+            other => {
+                return match super::refusal(other) {
+                    Some((native, message)) => heartbeat_refusal(&self.header, error(native), message),
+                    None => heartbeat_refusal(&self.header, code::UNKNOWN_SERVER_ERROR, None),
+                };
+            }
+        };
+        let assignment = h.assignment.as_ref().map(|resources| Assignment {
+            topic_partitions: resources
+                .iter()
+                .map(|r| TopicPartitions {
+                    topic_id: topic_id(r.resource_id),
+                    partitions: r.partitions.iter().map(|&p| i32::try_from(p).unwrap_or(i32::MAX)).collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let response = ConsumerGroupHeartbeatResponse {
+            member_id: Some(h.member_id.clone()),
+            member_epoch: h.member_epoch,
+            // A member that left heartbeats no more.
+            heartbeat_interval_ms: if h.member_epoch < 0 {
+                0
+            } else {
+                i32::try_from(h.heartbeat_interval_ms).unwrap_or(i32::MAX)
+            },
+            assignment,
+            ..Default::default()
+        };
+        Reply::Frame(frame::encode_response(&self.header, &KafkaResponse::ConsumerGroupHeartbeat(response)))
+    }
+}
+
+/// Kafka's version of `ConsumerGroupHeartbeat` from which the member chooses its id
+/// (`CONSUMER_GENERATED_MEMBER_ID_REQUIRED_VERSION`).
+const MEMBER_CHOOSES_ID_FROM: i16 = 1;
+
+/// Kafka's check of a heartbeat's fields before its coordinator reads it (`GroupCoordinatorService`'s
+/// `throwIfConsumerGroupHeartbeatRequestIsInvalid`): what to tell the member, for `INVALID_REQUEST`. The group id is
+/// checked before, with the other group requests' rule.
+fn heartbeat_invalid(r: &ConsumerGroupHeartbeatRequest, version: i16) -> Option<&'static str> {
+    let epoch = r.member_epoch;
+    if (version >= MEMBER_CHOOSES_ID_FROM || epoch > 0 || epoch == -1) && r.member_id.is_empty() {
+        return Some("MemberId can't be empty.");
+    }
+    if r.instance_id.as_deref() == Some("") {
+        return Some("InstanceId can't be empty.");
+    }
+    if r.rack_id.as_deref() == Some("") {
+        return Some("RackId can't be empty.");
+    }
+    match epoch {
+        0 if r.rebalance_timeout_ms == -1 => Some("RebalanceTimeoutMs must be provided in first request."),
+        0 if !r.topic_partitions.as_ref().is_some_and(Vec::is_empty) => {
+            Some("TopicPartitions must be empty when (re-)joining.")
+        }
+        0 if r.subscribed_topic_names.is_none() && r.subscribed_topic_regex.is_none() => {
+            Some("Either SubscribedTopicNames or SubscribedTopicRegex must be non-null when (re-)joining.")
+        }
+        -2 if r.instance_id.is_none() => Some("InstanceId can't be null."),
+        e if e < -2 => Some("MemberEpoch is invalid."),
+        _ => None,
+    }
+}
+
+/// `ConsumerGroupHeartbeat`, versions 0 and 1 (KIP-848): the group checked as the other group requests (the consumer
+/// role, audited; the id; `UNSUPPORTED_VERSION` below cluster version 0.5, which writes no Kafka group), the fields as
+/// Kafka checks them (`INVALID_REQUEST`, and `UNSUPPORTED_ASSIGNOR` for an assignor other than `uniform` and
+/// `range`), topics named by name refused with `TOPIC_AUTHORIZATION_FAILED` where the principal may not read one, as
+/// Kafka refuses them; then the native `GroupHeartbeat` with the topics as resource ids (a name no stream has yet is
+/// left out, owned partitions of a topic id no stream has too), the regular expression as the native pattern (ADR
+/// 0073), and the member's details beside it.
+pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    r: ConsumerGroupHeartbeatRequest,
+) -> Plan {
+    let version = at.header.api_version;
+    let tenant = at.listener.tenant.clone();
+    let refuse = |code: i16, message: Option<String>, denied: Vec<Request>| Plan {
+        side: Vec::new(),
+        then: Then::Answer(heartbeat_refusal(&at.header, code, message)),
+        denied,
+    };
+    let native = |subscribed: Option<Vec<u64>>, owned: Option<Vec<TxnResource>>| {
+        Request::GroupHeartbeat(GroupHeartbeatRequest {
+            group_id: r.group_id.clone(),
+            tenant: tenant.clone(),
+            member_id: r.member_id.clone(),
+            member_epoch: r.member_epoch,
+            rebalance_timeout_ms: u32::try_from(r.rebalance_timeout_ms).unwrap_or(0),
+            subscribed,
+            owned,
+            instance_id: r.instance_id.clone(),
+            subscribed_pattern: r.subscribed_topic_regex.clone(),
+        })
+    };
+    let mut denied = Vec::new();
+    if let Some(error) = group_refusal(&at, &r.group_id, || native(None, None), &mut denied) {
+        return refuse(error, None, denied);
+    }
+    if !crate::client::groups::writes_kafka(at.view, at.groups) {
+        return refuse(code::UNSUPPORTED_VERSION, None, denied);
+    }
+    if let Some(why) = heartbeat_invalid(&r, version) {
+        return refuse(code::INVALID_REQUEST, Some(why.into()), denied);
+    }
+    if let Some(a) = r.server_assignor.as_deref().filter(|a| !ASSIGNORS.contains(a)) {
+        let why = format!("ServerAssignor {a} is not supported. Supported assignors: {}.", ASSIGNORS.join(", "));
+        return refuse(code::UNSUPPORTED_ASSIGNOR, Some(why), denied);
+    }
+    let subscribed = match &r.subscribed_topic_names {
+        None => None,
+        Some(names) => {
+            let named: Vec<Named> = names.iter().map(|n| Named { name: n.clone(), id: [0; 16] }).collect();
+            let known = known_of(&at, &named, false);
+            let probe = |rid| native(Some(vec![rid]), None);
+            let mut ids = BTreeSet::new();
+            for found in resolve(&at, &named, false, &known, probe, &mut denied) {
+                match found {
+                    Ok(res) => {
+                        ids.insert(res.resource_id);
+                    }
+                    // Kafka takes a subscription to a topic that does not exist (yet).
+                    Err(code::UNKNOWN_TOPIC_OR_PARTITION) => {}
+                    Err(error) => return refuse(error, None, denied),
+                }
+            }
+            Some(ids.into_iter().collect())
+        }
+    };
+    let owned = r.topic_partitions.as_ref().map(|topics| {
+        topics
+            .iter()
+            .filter_map(|t| {
+                let resource_id = stream_id_by_topic_id(at.view, &tenant, t.topic_id)?;
+                let partitions = t.partitions.iter().filter_map(|&p| u32::try_from(p).ok()).collect();
+                Some(TxnResource { resource_id, partitions })
+            })
+            .collect()
+    });
+    let member = KafkaMember {
+        member_id: r.member_id.clone(),
+        client_id: at.header.client_id.clone().unwrap_or_default(),
+        client_host: String::new(),
+        rack: r.rack_id.clone(),
+        server_assignor: r.server_assignor.clone(),
+    };
+    let ctx = KafkaCtx::ConsumerGroupHeartbeat(ConsumerHeartbeatCtx { header: at.header.clone() });
+    Plan { side: Vec::new(), then: Then::Member(Box::new((native(subscribed, owned), member, ctx))), denied }
 }
 
 /// Kafka's `offset.metadata.max.bytes`: the longest metadata a commit may carry.
@@ -480,11 +667,14 @@ fn as_fetched(index: i32, c: &Committed, error: i16) -> FetchedPartition {
 /// The topics a group asks for, `None` for every topic it committed for, and their partitions.
 type Asked = Option<Vec<(Named, Vec<i32>)>>;
 
+/// The member an `OffsetFetch` of version 9 or later names for a group: its id and epoch; `(None, -1)` before.
+type AskedBy = (Option<String>, i32);
+
 /// `OffsetFetch`, versions 1 to 10: one group before version 8, several from it, each answered on its own from the
 /// coordinator's applied state.
 pub(super) fn offset_fetch<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: OffsetFetchRequest) -> Plan {
     let version = at.header.api_version;
-    let asked: Vec<(String, Asked)> = if version >= 8 {
+    let asked: Vec<(String, Asked, AskedBy)> = if version >= 8 {
         r.groups
             .into_iter()
             .map(|g| {
@@ -493,32 +683,35 @@ pub(super) fn offset_fetch<R: Runtime, S: StateMachine>(at: Translating<'_, R, S
                         .map(|t| (Named { name: t.name, id: t.topic_id }, t.partition_indexes))
                         .collect::<Vec<_>>()
                 });
-                (g.group_id, topics)
+                let by = if version >= 9 { (g.member_id, g.member_epoch) } else { (None, -1) };
+                (g.group_id, topics, by)
             })
             .collect()
     } else {
         let topics = r.topics.map(|ts| {
             ts.into_iter().map(|t| (Named { name: t.name, id: [0; 16] }, t.partition_indexes)).collect::<Vec<_>>()
         });
-        vec![(r.group_id, topics)]
+        vec![(r.group_id, topics, (None, -1))]
     };
     let require_stable = r.require_stable && version >= 7;
     let state = coordinator_state(at.view, at.groups);
     let mut denied = Vec::new();
     let fetched: Vec<FetchedGroup> = asked
         .into_iter()
-        .map(|(group_id, topics)| fetch_group(&at, group_id, topics, state, require_stable, &mut denied))
+        .map(|(group_id, topics, by)| fetch_group(&at, group_id, topics, by, state, require_stable, &mut denied))
         .collect();
     let response = fetch_answer(version, fetched);
     let reply = Reply::Frame(frame::encode_response(&at.header, &KafkaResponse::OffsetFetch(response)));
     Plan { side: Vec::new(), then: Then::Answer(reply), denied }
 }
 
-/// One group of an `OffsetFetch`.
+/// One group of an `OffsetFetch`: refused as a whole for a member id and epoch that are not a member's and its
+/// epoch ([`kafka_fetch_check`]), as Kafka refuses them from version 9.
 fn fetch_group<R: Runtime, S: StateMachine>(
     at: &Translating<'_, R, S>,
     group_id: String,
     topics: Asked,
+    (member_id, member_epoch): AskedBy,
     state: Result<&CoordinatorState, i16>,
     require_stable: bool,
     denied: &mut Vec<Request>,
@@ -554,6 +747,9 @@ fn fetch_group<R: Runtime, S: StateMachine>(
         Err(error) => return refuse(error, &topics),
     };
     let key = crate::client::ids::key(&tenant, at.view.access.incarnation(&tenant), &group_id);
+    if let Err(error) = kafka_fetch_check(state.groups(), &key, member_id.as_deref(), member_epoch) {
+        return refuse(error, &topics);
+    }
     let read = |rid: u64, p: u32| {
         let k = (key.clone(), rid, p);
         if require_stable && state.offset_pending(&k) {
