@@ -7120,3 +7120,403 @@ fn a_classic_group_too_large_to_record_refuses_with_minus_1_and_goes_on() {
         })
     });
 }
+
+// Kafka's group admin (ADR 0154): `ListGroups`, `DescribeGroups`, `ConsumerGroupDescribe`, `DeleteGroups` and
+// `OffsetDelete`, over classic, KIP-848 and native groups alike.
+
+use lotse_kafka::messages::offset_delete_request::{OffsetDeleteRequestPartition, OffsetDeleteRequestTopic};
+use lotse_kafka::messages::{
+    ConsumerGroupDescribeRequest, ConsumerGroupDescribeResponse, DeleteGroupsRequest, DeleteGroupsResponse,
+    DescribeGroupsRequest, DescribeGroupsResponse, ListGroupsRequest, ListGroupsResponse, OffsetDeleteRequest,
+    OffsetDeleteResponse,
+};
+
+const NON_EMPTY_GROUP: i16 = 68;
+const GROUP_ID_NOT_FOUND_CODE: i16 = 69;
+const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
+
+/// `ListGroups` at `version` with these filters: each group as `(id, protocol type, state, type)`, sorted.
+async fn list_groups(
+    conn: &SimConn,
+    id: i32,
+    version: i16,
+    states: &[&str],
+    types: &[&str],
+) -> (i16, Vec<(String, String, String, String)>) {
+    let req = ListGroupsRequest {
+        states_filter: states.iter().map(|s| s.to_string()).collect(),
+        types_filter: types.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    send(conn, ListGroupsRequest::API_KEY, version, id, ListGroupsRequest::FLEXIBLE_FROM, &req).await;
+    let r: ListGroupsResponse = answer(conn, id, version, version >= ListGroupsResponse::FLEXIBLE_FROM).await;
+    let mut groups: Vec<_> =
+        r.groups.into_iter().map(|g| (g.group_id, g.protocol_type, g.group_state, g.group_type)).collect();
+    groups.sort();
+    (r.error_code, groups)
+}
+
+async fn describe_groups(conn: &SimConn, id: i32, version: i16, groups: &[&str]) -> DescribeGroupsResponse {
+    let req = DescribeGroupsRequest { groups: groups.iter().map(|g| g.to_string()).collect(), ..Default::default() };
+    send(conn, DescribeGroupsRequest::API_KEY, version, id, DescribeGroupsRequest::FLEXIBLE_FROM, &req).await;
+    answer(conn, id, version, version >= DescribeGroupsResponse::FLEXIBLE_FROM).await
+}
+
+async fn consumer_group_describe(conn: &SimConn, id: i32, groups: &[&str]) -> ConsumerGroupDescribeResponse {
+    let req = ConsumerGroupDescribeRequest {
+        group_ids: groups.iter().map(|g| g.to_string()).collect(),
+        ..Default::default()
+    };
+    send(conn, ConsumerGroupDescribeRequest::API_KEY, 1, id, 0, &req).await;
+    answer(conn, id, 1, true).await
+}
+
+/// `DeleteGroups` v3: each group's code, in order.
+async fn delete_groups_kafka(conn: &SimConn, id: i32, groups: &[&str]) -> Vec<(String, i16)> {
+    let req =
+        DeleteGroupsRequest { groups_names: groups.iter().map(|g| g.to_string()).collect(), ..Default::default() };
+    send(conn, DeleteGroupsRequest::API_KEY, 3, id, DeleteGroupsRequest::FLEXIBLE_FROM, &req).await;
+    let r: DeleteGroupsResponse = answer(conn, id, 3, true).await;
+    r.results.into_iter().map(|g| (g.group_id, g.error_code)).collect()
+}
+
+/// `OffsetDelete` v0 of `(topic, partitions)`: the answer's code and each partition's `(topic, partition, code)`.
+async fn offset_delete(
+    conn: &SimConn,
+    id: i32,
+    group: &str,
+    topics: &[(&str, &[i32])],
+) -> (i16, Vec<(String, i32, i16)>) {
+    let req = OffsetDeleteRequest {
+        group_id: group.into(),
+        topics: topics
+            .iter()
+            .map(|(name, ps)| OffsetDeleteRequestTopic {
+                name: name.to_string(),
+                partitions: ps
+                    .iter()
+                    .map(|&p| OffsetDeleteRequestPartition { partition_index: p, ..Default::default() })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    send(conn, OffsetDeleteRequest::API_KEY, 0, id, OffsetDeleteRequest::FLEXIBLE_FROM, &req).await;
+    let r: OffsetDeleteResponse = answer(conn, id, 0, false).await;
+    let parts = r
+        .topics
+        .into_iter()
+        .flat_map(|t| t.partitions.into_iter().map(move |p| (t.name.clone(), p.partition_index, p.error_code)))
+        .collect();
+    (r.error_code, parts)
+}
+
+/// A native `GroupHeartbeat` joining `group` in `tenant` with no streams: the answer's code.
+async fn native_join_in(conn: &SimConn, id: u32, group: &str, tenant: &str) -> lotse_proto::ErrorCode {
+    let req = lotse_proto::Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+        group_id: group.into(),
+        tenant: tenant.into(),
+        member_id: String::new(),
+        member_epoch: 0,
+        rebalance_timeout_ms: 10_000,
+        subscribed: Some(Vec::new()),
+        owned: None,
+        instance_id: None,
+        subscribed_pattern: None,
+    });
+    conn.send(lotse_proto::encode_request(id, &req)).await.unwrap();
+    let frame = conn.recv().await.unwrap().expect("an answer");
+    match lotse_proto::decode_response(frame, req.api_key()).unwrap().1 {
+        lotse_proto::Response::GroupHeartbeat(r) => r.error,
+        other => panic!("a heartbeat answer: {other:?}"),
+    }
+}
+
+/// A classic member of `group` on one node that joined and synced: the group's only member, stable.
+async fn stable_classic(rt: &SimRuntime, host: &str, group: &str) -> ClassicMember<SimRuntime> {
+    let mut m = classic_member(rt, host, group, 1);
+    assert_eq!(m.join().await.unwrap().error_code, 0);
+    assert_eq!(m.sync().await.unwrap().error_code, 0);
+    m
+}
+
+#[test]
+fn group_admin_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(ListGroupsRequest::API_KEY), Some((0, 5)));
+    assert_eq!(range(DescribeGroupsRequest::API_KEY), Some((0, 6)));
+    assert_eq!(range(ConsumerGroupDescribeRequest::API_KEY), Some((0, 1)));
+    assert_eq!(range(DeleteGroupsRequest::API_KEY), Some((0, 3)));
+    assert_eq!(range(OffsetDeleteRequest::API_KEY), Some((0, 0)));
+}
+
+#[test]
+fn list_groups_names_classic_kip_848_and_native_groups_of_the_tenant_only() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_tenant("other").await.unwrap();
+            root.alter_role_bindings(
+                vec![RoleBindingData {
+                    prefix: "ki".into(),
+                    ..user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)
+                }],
+                vec![],
+            )
+            .await
+            .unwrap();
+            rt.sleep(TICK * 20).await;
+            let _classic = stable_classic(&rt, "c1", "cl").await;
+            let mut kip = kip848(&rt, "c2", "kip", &["orders"]);
+            for _ in 0..20 {
+                kip.heartbeat().await.unwrap();
+                if kip.assignment_by_id().values().map(Vec::len).sum::<usize>() == 6 {
+                    break;
+                }
+                rt.sleep(TICK * 2).await;
+            }
+            let native = native_conn(&rt, "nat", "n1:9000").await;
+            assert_eq!(
+                native_join_in(&native, 1, "nat", lotse_server::DEFAULT_TENANT).await,
+                lotse_proto::ErrorCode::NONE
+            );
+            assert_eq!(native_join_in(&native, 2, "elsewhere", "other").await, lotse_proto::ErrorCode::NONE);
+            let mut simple = simple(&rt, "c3", "simple");
+            assert_eq!(commit_codes(&simple.commit(&[("orders", 0, 4, None)]).await.unwrap()), [0]);
+
+            let conn = kafka_as(&rt, "admin-k", KAFKA_ADDR, "alice", "alice-pw").await;
+            let s = |a: &str, b: &str, c: &str, d: &str| (a.to_string(), b.to_string(), c.to_string(), d.to_string());
+            let (error, all) = list_groups(&conn, 1, 5, &[], &[]).await;
+            assert_eq!(error, 0);
+            assert_eq!(
+                all,
+                [
+                    s("cl", "consumer", "Stable", "classic"),
+                    s("kip", "consumer", "Stable", "consumer"),
+                    s("nat", "consumer", "Stable", "consumer"),
+                    s("simple", "", "Empty", "classic"),
+                ],
+                "every kind of the listener's tenant, nothing of another"
+            );
+            let (_, classic) = list_groups(&conn, 2, 5, &[], &["classic"]).await;
+            assert_eq!(classic.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["cl", "simple"]);
+            let (_, consumer) = list_groups(&conn, 3, 5, &[], &["CONSUMER"]).await;
+            assert_eq!(
+                consumer.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(),
+                ["kip", "nat"],
+                "case does not matter"
+            );
+            let (_, stable) = list_groups(&conn, 4, 5, &[" stable"], &[]).await;
+            assert_eq!(stable.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["cl", "kip", "nat"]);
+            let (_, none) = list_groups(&conn, 5, 5, &[], &["share"]).await;
+            assert!(none.is_empty(), "{none:?}");
+            // Before version 4 an answer has no state, before 5 no type.
+            let (_, old) = list_groups(&conn, 6, 3, &[], &[]).await;
+            assert_eq!(old[0], s("cl", "consumer", "", ""));
+            // A principal sees the groups it may see.
+            let bob = kafka_as(&rt, "bob-k", KAFKA_ADDR, "bob", "bob-pw").await;
+            let (error, seen) = list_groups(&bob, 1, 5, &[], &[]).await;
+            assert_eq!((error, seen.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()), (0, vec!["kip"]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_groups_on_a_node_that_does_not_coordinate_is_empty() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, _root) = classic_cluster(&rt).await;
+            let mut m = classic_member(&rt, "c1", "cl", 3);
+            assert_eq!(m.join().await.unwrap().error_code, 0);
+            assert_eq!(m.sync().await.unwrap().error_code, 0);
+            let mut answered = BTreeMap::new();
+            for n in 1..=3 {
+                let conn = kafka_as(&rt, &format!("probe{n}"), &format!("n{n}:9092"), "alice", "alice-pw").await;
+                let (_, groups) = list_groups(&conn, 1, 5, &[], &[]).await;
+                answered.insert(n, groups.len());
+            }
+            let mut counts: Vec<usize> = answered.values().copied().collect();
+            counts.sort();
+            assert_eq!(counts, [0, 0, 1], "the coordinator names the group, the others none: {answered:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn describe_groups_and_consumer_group_describe_name_members_and_assignments() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let classic = stable_classic(&rt, "c1", "cl").await;
+            let mut kip = kip848(&rt, "c2", "kip", &["orders"]);
+            for _ in 0..20 {
+                kip.heartbeat().await.unwrap();
+                if kip.assignment_by_id().values().map(Vec::len).sum::<usize>() == 6 {
+                    break;
+                }
+                rt.sleep(TICK * 2).await;
+            }
+            let conn = kafka_as(&rt, "admin-k", KAFKA_ADDR, "alice", "alice-pw").await;
+
+            let r = describe_groups(&conn, 1, 5, &["cl", "kip", "none"]).await;
+            let cl = &r.groups[0];
+            assert_eq!((cl.error_code, cl.group_state.as_str(), cl.protocol_type.as_str()), (0, "Stable", "consumer"));
+            assert_eq!(cl.protocol_data, "range");
+            assert_eq!(cl.members.len(), 1);
+            let m = &cl.members[0];
+            assert_eq!(m.member_id, classic.member_id);
+            assert_eq!(m.client_host, "/c1");
+            assert_eq!(lotse_kafka::testing::read_subscription(&m.member_metadata).unwrap(), ["orders"]);
+            let assigned = lotse_kafka::testing::read_assignment(&m.member_assignment).unwrap();
+            assert_eq!(assigned["orders"], [0, 1, 2, 3, 4, 5]);
+            // A consumer group, and a group nobody has, are not classic: Dead, with no error before version 6.
+            for g in &r.groups[1..] {
+                assert_eq!((g.error_code, g.group_state.as_str()), (0, "Dead"), "{g:?}");
+            }
+            let r = describe_groups(&conn, 2, 6, &["kip", "none", ""]).await;
+            let codes: Vec<(i16, &str)> = r.groups.iter().map(|g| (g.error_code, g.group_state.as_str())).collect();
+            assert_eq!(
+                codes,
+                [(GROUP_ID_NOT_FOUND_CODE, "Dead"), (GROUP_ID_NOT_FOUND_CODE, "Dead"), (INVALID_GROUP_ID, "")]
+            );
+
+            let r = consumer_group_describe(&conn, 3, &["kip", "cl", "none"]).await;
+            let g = &r.groups[0];
+            assert_eq!((g.error_code, g.group_state.as_str(), g.assignor_name.as_str()), (0, "Stable", "uniform"));
+            assert!(g.group_epoch > 0 && g.assignment_epoch == g.group_epoch, "{g:?}");
+            let member = &g.members[0];
+            assert_eq!(member.member_id, kip.member_id);
+            assert_eq!(member.member_epoch, kip.member_epoch);
+            assert_eq!(member.subscribed_topic_names, ["orders"]);
+            assert_eq!(member.member_type, 1, "a consumer protocol member");
+            let parts = |a: &lotse_kafka::messages::consumer_group_describe_response::Assignment| {
+                a.topic_partitions.iter().map(|t| (t.topic_name.clone(), t.partitions.clone())).collect::<Vec<_>>()
+            };
+            assert_eq!(parts(&member.assignment), [("orders".to_string(), vec![0, 1, 2, 3, 4, 5])]);
+            assert_eq!(parts(&member.target_assignment), parts(&member.assignment));
+            assert_eq!(r.groups[1].error_code, GROUP_ID_NOT_FOUND_CODE, "a classic group is no consumer group");
+            assert_eq!(r.groups[2].error_code, GROUP_ID_NOT_FOUND_CODE);
+
+            // Without a role on the groups, each is refused.
+            let bob = kafka_as(&rt, "bob-k", KAFKA_ADDR, "bob", "bob-pw").await;
+            let r = describe_groups(&bob, 1, 6, &["cl"]).await;
+            assert_eq!(r.groups[0].error_code, GROUP_AUTHORIZATION_FAILED);
+            let r = consumer_group_describe(&bob, 2, &["kip"]).await;
+            assert_eq!(r.groups[0].error_code, GROUP_AUTHORIZATION_FAILED);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_consumer_takes_a_native_group_only_once_it_is_empty() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            for p in 0..6 {
+                root.produce("orders", p, native_batch(&[(0, None, b"x")])).await.unwrap();
+            }
+            let mut member =
+                root.join_group("shared", &["orders"], lotse_client::GroupConfig::default()).await.expect("joined");
+            for _ in 0..100 {
+                member.poll(TICK * 20).await.expect("polled");
+                if member.positions().len() == 6 {
+                    break;
+                }
+            }
+            member.commit().await.expect("committed");
+            let owned: Vec<(String, u32)> = member.positions().into_keys().collect();
+            assert_eq!(owned.len(), 6);
+
+            // While the native member is there, a classic join is refused and the native member keeps its partitions.
+            let mut classic = classic_member(&rt, "c1", "shared", 1);
+            assert_eq!(classic.join().await.unwrap().error_code, INCONSISTENT_GROUP_PROTOCOL);
+            for _ in 0..5 {
+                member.poll(TICK * 20).await.expect("still a member");
+            }
+            assert_eq!(member.positions().into_keys().collect::<Vec<_>>(), owned, "its partitions are unchanged");
+
+            // Once it is gone, the classic member takes the group, and its commits are the group's (it commits its
+            // positions as it leaves).
+            let positions: Vec<i64> = member.positions().values().map(|&o| o as i64).collect();
+            member.close().await;
+            assert_eq!(classic.join().await.unwrap().error_code, 0);
+            assert_eq!(classic.sync().await.unwrap().error_code, 0);
+            let committed = classic.committed(None).await.unwrap();
+            assert_eq!(committed.error_code, 0);
+            let offsets: Vec<i64> = committed.partitions.values().map(|c| c.offset).collect();
+            assert_eq!(offsets, positions, "the native commits: {committed:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn kafka_delete_groups_and_offset_delete_answer_kafkas_codes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut classic = stable_classic(&rt, "c1", "cl").await;
+            assert_eq!(commit_codes(&classic.commit(&[("orders", 0, 3, None)]).await.unwrap()), [0]);
+            let mut simple = simple(&rt, "c2", "simple");
+            assert_eq!(
+                commit_codes(&simple.commit(&[("orders", 0, 4, None), ("orders", 1, 5, None)]).await.unwrap()),
+                [0, 0]
+            );
+            let conn = kafka_as(&rt, "admin-k", KAFKA_ADDR, "alice", "alice-pw").await;
+
+            // A member reads `orders`: its offsets stay. An unknown topic, a group nobody has.
+            let (error, parts) = offset_delete(&conn, 1, "cl", &[("orders", &[0]), ("nothing", &[0])]).await;
+            assert_eq!(error, 0);
+            assert_eq!(
+                parts,
+                [
+                    ("orders".to_string(), 0, GROUP_SUBSCRIBED_TO_TOPIC),
+                    ("nothing".to_string(), 0, UNKNOWN_TOPIC_OR_PARTITION)
+                ]
+            );
+            let (error, parts) = offset_delete(&conn, 2, "none", &[("orders", &[0])]).await;
+            assert_eq!((error, parts), (GROUP_ID_NOT_FOUND_CODE, vec![]), "no topics with the group's error");
+            // A group without members gives up the offsets asked for, and keeps the others.
+            let (error, parts) = offset_delete(&conn, 3, "simple", &[("orders", &[0])]).await;
+            assert_eq!((error, parts), (0, vec![("orders".to_string(), 0, 0)]));
+            let left = simple.committed(None).await.unwrap();
+            let left: Vec<(i32, i64)> = left.partitions.iter().map(|((_, p), c)| (*p, c.offset)).collect();
+            assert_eq!(left, [(1, 5)], "only partition 1 is still committed");
+
+            let deleted = delete_groups_kafka(&conn, 4, &["simple", "cl", "none", ""]).await;
+            let codes: Vec<i16> = deleted.iter().map(|g| g.1).collect();
+            assert_eq!(codes, [0, NON_EMPTY_GROUP, GROUP_ID_NOT_FOUND_CODE, INVALID_GROUP_ID]);
+            assert_eq!(deleted[0].0, "simple", "the groups by their own names");
+            let (_, groups) = list_groups(&conn, 5, 5, &[], &[]).await;
+            assert_eq!(groups.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["cl"], "simple is gone");
+
+            // Without the consumer role on a group, it is refused alone.
+            let bob = kafka_as(&rt, "bob-k", KAFKA_ADDR, "bob", "bob-pw").await;
+            assert_eq!(delete_groups_kafka(&bob, 1, &["cl"]).await, [("cl".to_string(), GROUP_AUTHORIZATION_FAILED)]);
+            let (error, _) = offset_delete(&bob, 2, "cl", &[("orders", &[0])]).await;
+            assert_eq!(error, GROUP_AUTHORIZATION_FAILED);
+
+            // Once its member leaves, the classic group goes with its offsets.
+            assert_eq!(classic.leave().await.unwrap().error_code, 0);
+            // The record of the group left empty may still be on its way: the client asks again, as Kafka's do.
+            let mut id = 5;
+            let deleted = loop {
+                id += 1;
+                let d = delete_groups_kafka(&conn, id, &["cl"]).await;
+                if d[0].1 != COORDINATOR_LOAD_IN_PROGRESS {
+                    break d;
+                }
+                rt.sleep(TICK * 5).await;
+            };
+            assert_eq!(deleted, [("cl".to_string(), 0)]);
+            let r = describe_groups(&conn, 100, 6, &["cl"]).await;
+            assert_eq!(r.groups[0].error_code, GROUP_ID_NOT_FOUND_CODE, "{r:?}");
+            stop(node).await;
+        })
+    });
+}

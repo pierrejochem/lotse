@@ -404,7 +404,12 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::DescribeConfigs(_)
         | KafkaRequest::AlterConfigs(_)
         | KafkaRequest::IncrementalAlterConfigs(_)
-        | KafkaRequest::ConsumerGroupHeartbeat(_) => None,
+        | KafkaRequest::ConsumerGroupHeartbeat(_)
+        | KafkaRequest::ListGroups(_)
+        | KafkaRequest::DescribeGroups(_)
+        | KafkaRequest::ConsumerGroupDescribe(_)
+        | KafkaRequest::DeleteGroups(_)
+        | KafkaRequest::OffsetDelete(_) => None,
     }
 }
 

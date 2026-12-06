@@ -961,3 +961,47 @@ fn describe_audit_round_trips() {
     });
     assert_eq!(decode_response(encode_response(3, &answer), ApiKey::DESCRIBE_AUDIT).unwrap().1, answer);
 }
+
+#[test]
+fn group_admin_round_trips() {
+    let delete = Request::DeleteGroups(DeleteGroupsRequest {
+        group_ids: vec!["pipe".into(), "old".into()],
+        tenant: "shop".into(),
+    });
+    assert_eq!((delete.api_key(), ApiKey::DELETE_GROUPS.0), (ApiKey::DELETE_GROUPS, 77));
+    let (header, back) = decode_request(encode_request(3, &delete)).unwrap();
+    assert_eq!((back, header.api_key), (delete, ApiKey::DELETE_GROUPS));
+    // The default tenant is no tag, as for every request naming a group.
+    let plain = Request::DeleteGroups(DeleteGroupsRequest { group_ids: vec![], tenant: DEFAULT_TENANT.into() });
+    assert_eq!(encode_request(1, &plain).last(), Some(&0));
+    assert_eq!(decode_request(encode_request(1, &plain)).unwrap().1, plain);
+    let offsets = Request::DeleteOffsets(DeleteOffsetsRequest {
+        group_id: "pipe".into(),
+        tenant: DEFAULT_TENANT.into(),
+        resources: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
+    });
+    assert_eq!((offsets.api_key(), ApiKey::DELETE_OFFSETS.0), (ApiKey::DELETE_OFFSETS, 78));
+    assert_eq!(decode_request(encode_request(4, &offsets)).unwrap().1, offsets);
+    for key in [ApiKey::DELETE_GROUPS, ApiKey::DELETE_OFFSETS] {
+        assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == key), "{key:?} is advertised");
+    }
+    let answer = Response::DeleteGroups(DeleteGroupsResponse {
+        results: vec![
+            DeleteGroupResult { group_id: "pipe".into(), error: ErrorCode::NONE },
+            DeleteGroupResult { group_id: "old".into(), error: ErrorCode::GROUP_NOT_EMPTY },
+        ],
+    });
+    assert_eq!(decode_response(encode_response(3, &answer), ApiKey::DELETE_GROUPS).unwrap().1, answer);
+    let answer = Response::DeleteOffsets(DeleteOffsetsResponse {
+        error: ErrorCode::NONE,
+        resources: vec![TxnResourceResult {
+            resource_id: 7,
+            partitions: vec![TxnPartitionResult { partition: 0, error: ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC }],
+        }],
+    });
+    assert_eq!(decode_response(encode_response(4, &answer), ApiKey::DELETE_OFFSETS).unwrap().1, answer);
+    for (code, name) in [(40, "GROUP_NOT_EMPTY"), (41, "GROUP_NOT_FOUND"), (42, "GROUP_SUBSCRIBED_TO_TOPIC")] {
+        assert_eq!(ErrorCode(code).name(), name);
+        assert!(!ErrorCode(code).retriable(), "{name} is not retried");
+    }
+}

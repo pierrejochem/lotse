@@ -323,6 +323,16 @@ fn every_request_needs_its_role() {
                     set: vec![("ack.timeout.ms".into(), "5000".into())],
                     delete: Vec::new(),
                 }),
+                // Deleting a group, or its offsets, is the consumer's of the group (ADR 0154).
+                Request::DeleteGroups(lotse_proto::DeleteGroupsRequest {
+                    group_ids: vec!["g".into()],
+                    tenant: "shop".into(),
+                }),
+                Request::DeleteOffsets(lotse_proto::DeleteOffsetsRequest {
+                    group_id: "g".into(),
+                    tenant: "shop".into(),
+                    resources: part(),
+                }),
             ];
             for req in &requests {
                 let answer = raw_call(&rt, viewer.clone(), req).await;

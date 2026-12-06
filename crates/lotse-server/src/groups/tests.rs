@@ -529,3 +529,41 @@ fn a_group_change_longer_than_a_batch_is_not_made() {
     g.members.retain(|id, _| id == "m0");
     assert!(group_change_record("g", None, &g, true).is_ok());
 }
+
+#[test]
+fn an_offsets_delete_record_removes_only_the_partitions_it_names() {
+    let mut s = GroupsState::default();
+    let c = Committed { offset: 9, leader_term: 2, metadata: Some("m".into()) };
+    for key in [("g".to_string(), 7, 0), ("g".to_string(), 7, 1), ("g".to_string(), 8, 0), ("h".to_string(), 7, 0)] {
+        s.offsets.insert(key, c.clone());
+    }
+    assert_eq!(
+        offsets_delete_record("g", &[(7, 0), (8, 0)], false),
+        Err(Unwritten::BeforeKafka),
+        "not while 0.4 is in force"
+    );
+    let record = offsets_delete_record("g", &[(7, 0), (8, 0), (9, 3)], true).expect("written from 0.5");
+    let payload = match lotse_record::control(&lotse_record::Batch::parse(&record).unwrap().0) {
+        Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::GroupOffsets, p))) => p,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(payload[0], VERSION_OFFSETS_DELETE);
+    s.apply_offsets(&payload).unwrap();
+    assert_eq!(
+        s.offsets.keys().collect::<Vec<_>>(),
+        [&("g".to_string(), 7, 1), &("h".to_string(), 7, 0)],
+        "only the partitions named, of that group"
+    );
+    // Applying it again, or for partitions nothing was committed for, changes nothing.
+    let before = s.clone();
+    s.apply_offsets(&payload).unwrap();
+    assert_eq!(s, before);
+    // A record cut short is refused.
+    assert!(s.apply_offsets(&payload[..payload.len() - 1]).is_err());
+}
+
+#[test]
+fn an_offsets_delete_record_too_long_for_a_batch_is_not_made() {
+    let many: Vec<Tp> = (0..200_000).map(|p| (7, p)).collect();
+    assert_eq!(offsets_delete_record("g", &many, true), Err(Unwritten::TooLarge));
+}

@@ -169,8 +169,8 @@ fn an_unknown_api_key_or_version_is_unsupported() {
         }
     }
     // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
-    let describe_groups = frame(15, 6, 5, None, true, b"");
-    assert!(matches!(decode_request(describe_groups).unwrap(), Decoded::Unsupported(_)));
+    let describe_acls = frame(29, 3, 5, None, true, b"");
+    assert!(matches!(decode_request(describe_acls).unwrap(), Decoded::Unsupported(_)));
     // Fetch before version 4, which Kafka 4 dropped.
     let old_fetch = frame(1, 3, 5, None, false, b"");
     assert!(matches!(decode_request(old_fetch).unwrap(), Decoded::Unsupported(_)));
@@ -204,10 +204,15 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(37), Some((0, 3)), "CreatePartitions");
     assert_eq!(range(44), Some((0, 1)), "IncrementalAlterConfigs");
     assert_eq!(range(68), Some((0, 1)), "ConsumerGroupHeartbeat");
+    assert_eq!(range(15), Some((0, 6)), "DescribeGroups");
+    assert_eq!(range(16), Some((0, 5)), "ListGroups");
+    assert_eq!(range(42), Some((0, 3)), "DeleteGroups");
+    assert_eq!(range(47), Some((0, 0)), "OffsetDelete");
+    assert_eq!(range(69), Some((0, 1)), "ConsumerGroupDescribe");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
-        [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60, 68],
+        [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 42, 44, 47, 60, 68, 69],
         "only what is answered, in key order"
     );
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));

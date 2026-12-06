@@ -656,6 +656,12 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
             Some(x) => by_id(x.resource_id),
             None => (r.group_id.clone(), r.tenant.clone()),
         },
+        // The first group refused names the request: a Kafka client's is denied one group at a time.
+        Request::DeleteGroups(r) => (r.group_ids.first().cloned().unwrap_or_default(), r.tenant.clone()),
+        Request::DeleteOffsets(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.group_id.clone(), r.tenant.clone()),
+        },
         _ => (String::new(), String::new()),
     }
 }
@@ -720,7 +726,9 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::EndTxn(_)
         | Request::AddOffsetsToTxn(_)
         | Request::GroupHeartbeat(_)
-        | Request::CommitOffsets(_) => [coordinator, None],
+        | Request::CommitOffsets(_)
+        | Request::DeleteGroups(_)
+        | Request::DeleteOffsets(_) => [coordinator, None],
         // Its access check reads the metadata group (`Clients::offset_read`).
         Request::OffsetFetch(_) => [coordinator, metadata],
         // Answered from partitions, queues, the node itself or the
@@ -1010,6 +1018,8 @@ impl Clients {
             Request::CommitOffsets(req) => self.commit_offsets(outbox, id, req, view, groups),
             Request::OffsetFetch(req) => self.offset_fetch(outbox, id, req, offsets_at_least, view, groups),
             Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups),
+            Request::DeleteGroups(req) => self.delete_groups(outbox, id, req, view, groups),
+            Request::DeleteOffsets(req) => self.delete_offsets(outbox, id, req, view, groups),
             Request::CreateStream(req) => self.create_stream(outbox, id, req, view, groups),
             Request::CreateQueue(req) => self.create_queue(outbox, id, req, view, groups),
             Request::DeclareExchange(req) => self.declare_exchange(outbox, id, req, view, groups),

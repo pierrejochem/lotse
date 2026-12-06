@@ -41,6 +41,9 @@ use classic::ClassicCall;
 /// Kafka's error numbers the translations answer with, from Kafka's protocol.
 mod code {
     pub(super) const UNKNOWN_SERVER_ERROR: i16 = -1;
+    pub(super) const NON_EMPTY_GROUP: i16 = 68;
+    pub(super) const GROUP_ID_NOT_FOUND: i16 = 69;
+    pub(super) const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
     pub(super) const NONE: i16 = 0;
     pub(super) const OFFSET_OUT_OF_RANGE: i16 = 1;
     pub(super) const CORRUPT_MESSAGE: i16 = 2;
@@ -342,6 +345,10 @@ pub(crate) enum KafkaCtx {
     OffsetCommit(groups::OffsetCommitCtx),
     /// `ConsumerGroupHeartbeat`.
     ConsumerGroupHeartbeat(groups::ConsumerHeartbeatCtx),
+    /// `DeleteGroups`.
+    DeleteGroups(group_admin::DeleteGroupsCtx),
+    /// `OffsetDelete`.
+    OffsetDelete(group_admin::OffsetDeleteCtx),
 }
 
 impl KafkaCtx {
@@ -353,6 +360,8 @@ impl KafkaCtx {
             KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
+            KafkaCtx::OffsetDelete(c) => (c.header().clone(), KafkaResponse::OffsetDelete(c.answer(response))),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
@@ -395,6 +404,9 @@ enum Then {
     /// A KIP-848 member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the member
     /// tells of itself ([`groups`]).
     Member(Box<(Request, super::groups::KafkaMember, KafkaCtx)>),
+    /// `ListGroups`, `DescribeGroups` or `ConsumerGroupDescribe`, answered by the coordinator's leader from its
+    /// state and classic groups ([`group_admin`]).
+    GroupAdmin(Box<group_admin::GroupAdmin>),
 }
 
 /// What a translation reads.
@@ -464,6 +476,11 @@ impl Clients {
             KafkaRequest::OffsetCommit(r) => groups::offset_commit(at, r),
             KafkaRequest::OffsetFetch(r) => groups::offset_fetch(at, r),
             KafkaRequest::ConsumerGroupHeartbeat(r) => groups::consumer_group_heartbeat(at, r),
+            KafkaRequest::ListGroups(r) => group_admin::list_groups(at, r),
+            KafkaRequest::DescribeGroups(r) => group_admin::describe_groups(at, r),
+            KafkaRequest::ConsumerGroupDescribe(r) => group_admin::consumer_group_describe(at, r),
+            KafkaRequest::DeleteGroups(r) => group_admin::delete_groups(at, r),
+            KafkaRequest::OffsetDelete(r) => group_admin::offset_delete(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
@@ -546,6 +563,10 @@ impl Clients {
             }
             Then::Commit(commit) => {
                 self.kafka_commit(outbox, *commit, view, groups);
+                Ok(())
+            }
+            Then::GroupAdmin(call) => {
+                self.kafka_group_admin(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
             }
             Then::Member(heartbeat) => {
@@ -639,6 +660,9 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::UNSUPPORTED_SASL_MECHANISM => code::UNSUPPORTED_SASL_MECHANISM,
         ErrorCode::FENCED_INSTANCE_ID => code::FENCED_INSTANCE_ID,
         ErrorCode::INCONSISTENT_GROUP_PROTOCOL => code::INCONSISTENT_GROUP_PROTOCOL,
+        ErrorCode::GROUP_NOT_EMPTY => code::NON_EMPTY_GROUP,
+        ErrorCode::GROUP_NOT_FOUND => code::GROUP_ID_NOT_FOUND,
+        ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC => code::GROUP_SUBSCRIBED_TO_TOPIC,
         ErrorCode::PRODUCER_LIMIT | ErrorCode::CONNECTION_LIMIT => code::THROTTLING_QUOTA_EXCEEDED,
         _ => code::UNKNOWN_SERVER_ERROR,
     }
@@ -1073,6 +1097,7 @@ impl DescribeClusterCtx {
 
 pub(super) mod classic;
 mod fetch;
+mod group_admin;
 mod groups;
 mod offsets;
 mod produce;

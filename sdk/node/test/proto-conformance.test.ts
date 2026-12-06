@@ -224,7 +224,7 @@ test("a frame with a byte too many is refused as malformed", () => {
 
 test("error codes have the broker's names and retry classes", () => {
   const vectors = lines("error-codes.txt");
-  assert.equal(vectors.length, 41, "codes 0 to 39 and an unknown one");
+  assert.equal(vectors.length, 44, "codes 0 to 42 and an unknown one");
   for (const v of vectors) {
     const code = Number(field(v, 0));
     assert.equal(errorName(code), field(v, 1), field(v, 0));

@@ -39,7 +39,7 @@ use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::{Reply, code};
-use crate::classic::group::{ClassicGroup, Completion, JoinArgs};
+use crate::classic::group::{ClassicGroup, ClassicState, Completion, JoinArgs};
 use crate::classic::{ClassicStable, classic_record};
 use crate::client::coord::Busy;
 use crate::client::{Clients, ClusterView, Outbox, ids};
@@ -200,6 +200,30 @@ impl ClassicGroups {
     /// anything of it is written.
     pub(crate) fn has_members(&self, key: &str) -> bool {
         self.groups.get(key).is_some_and(|g| !g.stable.members.is_empty())
+    }
+
+    /// The group under `key` as its machine here holds it: its state and what it holds now, also during a
+    /// rebalance (members that joined, and members that may still rejoin).
+    pub(crate) fn current(&self, key: &str) -> Option<(ClassicState, &ClassicStable)> {
+        self.groups.get(key).map(|g| (g.state, &g.stable))
+    }
+
+    /// The keys of every group with a machine here.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.groups.keys()
+    }
+
+    /// Whether a record of the group under `key` waits to be written.
+    pub(crate) fn queued(&self, key: &str) -> bool {
+        self.queued.contains_key(key)
+    }
+
+    /// Forgets the machine of the group under `key`, which a deletion on its way removes (ADR 0154): asked only
+    /// for an empty group with no record on its way or waiting, so no request waits in it.
+    pub(crate) fn forget(&mut self, key: &str) {
+        if let Some(g) = self.groups.remove(key) {
+            debug_assert!(g.into_waiters().is_empty(), "an empty group holds no request");
+        }
     }
 
     /// Kafka's check of an `OffsetCommit` for the classic group under `key` ([`ClassicGroup::commit_check`]);
@@ -393,7 +417,7 @@ impl Clients {
     /// its term, the groups loaded for that term. Otherwise Kafka's code for a request: `NOT_COORDINATOR` on a
     /// node that does not lead, `COORDINATOR_LOAD_IN_PROGRESS` on a leader still applying; and whatever ran in an
     /// earlier term is answered and dropped.
-    pub(super) fn classic_ready<R: Runtime, S: StateMachine>(
+    pub(in crate::client) fn classic_ready<R: Runtime, S: StateMachine>(
         &mut self,
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,

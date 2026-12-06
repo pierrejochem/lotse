@@ -94,6 +94,8 @@ pub(crate) fn scope(req: &mut Request, access: &Access) -> Result<(), String> {
         Request::GroupHeartbeat(r) => one(&r.tenant, &mut r.group_id),
         Request::CommitOffsets(r) => one(&r.tenant, &mut r.group_id),
         Request::OffsetFetch(r) => one(&r.tenant, &mut r.group_id),
+        Request::DeleteOffsets(r) => one(&r.tenant, &mut r.group_id),
+        Request::DeleteGroups(r) => r.group_ids.iter_mut().try_for_each(|id| one(&r.tenant, id)),
         Request::AddOffsetsToTxn(r) => {
             one(&r.tenant, &mut r.txn_id)?;
             one(&r.tenant, &mut r.group_id)

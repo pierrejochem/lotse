@@ -66,6 +66,12 @@ export const ErrorCode = {
    * native one (ADR 0154). A group changes kind only once its members are gone.
    */
   INCONSISTENT_GROUP_PROTOCOL: 39,
+  /** The group has members (ADR 0154): a group is deleted only once they are gone. */
+  GROUP_NOT_EMPTY: 40,
+  /** No such group: it has neither members nor committed offsets (ADR 0154). */
+  GROUP_NOT_FOUND: 41,
+  /** A member of the group subscribes to the partition's stream, so its committed offset stays (ADR 0154). */
+  GROUP_SUBSCRIBED_TO_TOPIC: 42,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */

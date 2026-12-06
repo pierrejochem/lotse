@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lotse_proto::{
-    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, CommitOffsetsResponse, EndTxnRequest, EndTxnResponse,
-    ErrorCode, GroupHeartbeatResponse, InitProducerRequest, InitProducerResponse, OutcomeResponse, Response,
-    TxnPartitionResult, TxnResourceResult, VerifyTxnRequest,
+    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, CommitOffsetsResponse, DeleteGroupsResponse,
+    DeleteOffsetsResponse, EndTxnRequest, EndTxnResponse, ErrorCode, GroupHeartbeatResponse, InitProducerRequest,
+    InitProducerResponse, OutcomeResponse, Response, TxnPartitionResult, TxnResourceResult, VerifyTxnRequest,
 };
 use lotse_rt::{Instant, Runtime};
 
@@ -51,6 +51,11 @@ pub(super) enum Then {
     Heartbeat(GroupHeartbeatResponse),
     /// `CommitOffsets` or `AddOffsetsToTxn`: the answer, `NONE` once written.
     Offsets(CommitOffsetsResponse),
+    /// `DeleteGroups`: the answer once its last group's record is written, which commits after the others; the
+    /// groups refused before anything was written keep their codes.
+    DeleteGroups(DeleteGroupsResponse),
+    /// `DeleteOffsets`: the answer once the record is written; partitions refused before keep their codes.
+    DeleteOffsets(DeleteOffsetsResponse),
     /// The coordinator's own record (completion, timeout): nobody waits.
     Nothing,
 }
@@ -120,6 +125,17 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             let mut resp = resp.clone();
             resp.resources.iter_mut().flat_map(|r| r.partitions.iter_mut()).for_each(|p| p.error = error);
             Response::CommitOffsets(resp)
+        }
+        Then::DeleteGroups(resp) => {
+            let mut resp = resp.clone();
+            resp.results.iter_mut().filter(|g| g.error == ErrorCode::NONE).for_each(|g| g.error = error);
+            Response::DeleteGroups(resp)
+        }
+        Then::DeleteOffsets(resp) => {
+            let mut resp = resp.clone();
+            let partitions = resp.resources.iter_mut().flat_map(|r| r.partitions.iter_mut());
+            partitions.filter(|p| p.error == ErrorCode::NONE).for_each(|p| p.error = error);
+            Response::DeleteOffsets(resp)
         }
         Then::Nothing => return None,
     })
@@ -438,6 +454,8 @@ impl Clients {
                     }
                     Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
                     Then::Offsets(resp) => Response::CommitOffsets(resp),
+                    Then::DeleteGroups(resp) => Response::DeleteGroups(resp),
+                    Then::DeleteOffsets(resp) => Response::DeleteOffsets(resp),
                     Then::Nothing => continue,
                 }
             } else {

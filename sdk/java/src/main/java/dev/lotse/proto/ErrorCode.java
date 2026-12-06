@@ -113,6 +113,12 @@ public record ErrorCode(int code) {
      * native one (ADR 0154). A group changes kind only once its members are gone.
      */
     public static final ErrorCode INCONSISTENT_GROUP_PROTOCOL = new ErrorCode(39);
+    /** The group has members (ADR 0154): a group is deleted only once they are gone. */
+    public static final ErrorCode GROUP_NOT_EMPTY = new ErrorCode(40);
+    /** No such group: it has neither members nor committed offsets (ADR 0154). */
+    public static final ErrorCode GROUP_NOT_FOUND = new ErrorCode(41);
+    /** A member of the group subscribes to the partition's stream, so its committed offset stays (ADR 0154). */
+    public static final ErrorCode GROUP_SUBSCRIBED_TO_TOPIC = new ErrorCode(42);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -124,7 +130,8 @@ public record ErrorCode(int code) {
             "RESOURCE_EXISTS", "AUTHENTICATION_FAILED", "UNSUPPORTED_SASL_MECHANISM",
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
             "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE",
-            "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "INCONSISTENT_GROUP_PROTOCOL");
+            "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "INCONSISTENT_GROUP_PROTOCOL", "GROUP_NOT_EMPTY", "GROUP_NOT_FOUND",
+            "GROUP_SUBSCRIBED_TO_TOPIC");
 
     /** Creates a code. */
     public ErrorCode {

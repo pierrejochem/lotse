@@ -281,6 +281,14 @@ impl Access {
                 group(&r.tenant, &r.group_id)?;
                 on(Read, &mut r.resources.iter().map(|x| x.resource_id))
             }
+            // Kafka authorizes deleting a group with DELETE on it, which maps to the consumer role on the group
+            // (ADR 0154): who may use a group may also clean it up once it is empty. Every group named, all or
+            // nothing.
+            Request::DeleteGroups(r) => r.group_ids.iter().try_for_each(|id| group(&r.tenant, id)),
+            Request::DeleteOffsets(r) => {
+                group(&r.tenant, &r.group_id)?;
+                on(Read, &mut r.resources.iter().map(|x| x.resource_id))
+            }
             Request::CreateStream(r) => self.create(p, &r.tenant, &r.name),
             Request::CreateQueue(r) => self.create(p, &r.tenant, &r.name),
             Request::DeclareExchange(r) => self.create(p, &r.tenant, &r.name),

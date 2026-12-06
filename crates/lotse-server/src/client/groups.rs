@@ -1,6 +1,7 @@
 //! The consumer group coordinator's side of the protocol: `GroupHeartbeat`,
 //! `CommitOffsets`, `OffsetFetch` and `AddOffsetsToTxn` (state in
-//! [`crate::groups`]), and the check of a Kafka `OffsetCommit` by the
+//! [`crate::groups`]), the group admin requests `DeleteGroups` and
+//! `DeleteOffsets` (ADR 0154), and the check of a Kafka `OffsetCommit` by the
 //! group's kind ([`Clients::kafka_commit_check`], ADR 0154).
 //!
 //! Like the transaction coordinator it acts only once its leader has applied
@@ -30,7 +31,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lotse_proto::{
-    AddOffsetsToTxnRequest, CommitOffsetsRequest, CommitOffsetsResponse, ErrorCode, GroupHeartbeatRequest,
+    AddOffsetsToTxnRequest, CommitOffsetsRequest, CommitOffsetsResponse, DeleteGroupResult, DeleteGroupsRequest,
+    DeleteGroupsResponse, DeleteOffsetsRequest, DeleteOffsetsResponse, ErrorCode, GroupHeartbeatRequest,
     GroupHeartbeatResponse, NO_OFFSET, OffsetCommitResource, OffsetFetchPartition, OffsetFetchRequest,
     OffsetFetchResource, OffsetFetchResponse, Response, TxnPartitionResult, TxnResource, TxnResourceResult,
 };
@@ -42,7 +44,8 @@ use super::{Clients, ClusterView, Outbox};
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::{
-    Committed, GroupKind, GroupMeta, GroupsState, MemberMeta, Tp, Unwritten, group_change_record, offsets_record,
+    Committed, GroupKind, GroupMeta, GroupsState, MemberMeta, Tp, Unwritten, group_change_record, group_delete_record,
+    offsets_delete_record, offsets_record,
 };
 use crate::replica::{Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
@@ -840,6 +843,239 @@ impl Clients {
             };
             self.propose_record(replica, view.now, record, key, None, Then::Nothing);
         }
+    }
+}
+
+/// What the coordinator knows of the group under `key` for deleting it or its offsets (ADR 0154).
+enum Standing {
+    /// Neither members, nor a classic record, nor committed offsets.
+    Unknown,
+    /// Native, KIP-848 or classic members, in the state or, during a classic group's first rebalance, only in this
+    /// leader's machine.
+    Members,
+    /// No members, but a classic record or committed offsets.
+    Empty,
+}
+
+impl Clients {
+    /// Whether the group under `key` exists and has members, from the coordinator's applied state and this leader's
+    /// classic machines, which must be those of its term.
+    fn standing(&self, state: &GroupsState, key: &str) -> Standing {
+        let native = state.groups.get(key).is_some_and(|g| !g.members.is_empty());
+        let classic = state.classic.get(key).is_some_and(|g| !g.members.is_empty()) || self.classic.has_members(key);
+        if native || classic {
+            return Standing::Members;
+        }
+        let committed = state.offsets.range((key.to_string(), 0, 0)..).next().is_some_and(|((g, _, _), _)| g == key);
+        if state.groups.contains_key(key) || state.classic.contains_key(key) || committed {
+            Standing::Empty
+        } else {
+            Standing::Unknown
+        }
+    }
+
+    /// Whether a change to the group under `key` is on its way or waits: a native change, a classic record, a
+    /// deletion.
+    fn group_busy(&self, key: &str) -> bool {
+        self.busy.contains(&Busy::Group(key.to_string())) || self.classic.queued(key)
+    }
+
+    /// `DeleteGroups` (ADR 0154), on the coordinator's leader: each group without members is deleted with its
+    /// committed offsets by one record (`group_delete_record`, from cluster version 0.5), whatever its kind; a group
+    /// with members is `GROUP_NOT_EMPTY`, one with neither members nor a classic record nor offsets
+    /// `GROUP_NOT_FOUND`, one with a change on its way `CONCURRENT_GROUP_CHANGE`. The records are proposed in the
+    /// request's order and the answer goes out once the last is written, which commits after the others.
+    ///
+    /// A deletion makes the group busy until it is written, so no member joins, no classic record is written and no
+    /// native change is computed from the group as it was before. The group's classic machine goes with the
+    /// proposal: a classic member that joins later starts a new group, as in Kafka.
+    pub(super) fn delete_groups<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        req: DeleteGroupsRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let bare = |key: &str| super::ids::split(key).1.to_string();
+        let mut resp = DeleteGroupsResponse {
+            results: req
+                .group_ids
+                .iter()
+                .map(|key| DeleteGroupResult { group_id: bare(key), error: ErrorCode::NONE })
+                .collect(),
+        };
+        let refuse_all = |mut resp: DeleteGroupsResponse, error| {
+            resp.results.iter_mut().for_each(|g| g.error = error);
+            outbox.push(id, &Response::DeleteGroups(resp));
+        };
+        let writes_kafka = writes_kafka(view, groups);
+        if let Err((code, _)) = Self::coordinator(view, groups) {
+            return refuse_all(resp, code);
+        }
+        // The classic machines of this term, which hold a classic group's members during its first rebalance.
+        if self.classic_ready(view, groups).is_err() {
+            return refuse_all(resp, ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        }
+        if !writes_kafka {
+            return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION);
+        }
+        let (_, replica) = Self::coordinator(view, groups).expect("checked above");
+        let mut doomed: Vec<(usize, String)> = Vec::new();
+        for (i, key) in req.group_ids.iter().enumerate() {
+            let error = if doomed.iter().any(|(_, k)| k == key) {
+                // Named twice: gone with its first mention, as Kafka answers.
+                ErrorCode::GROUP_NOT_FOUND
+            } else if self.group_busy(key) {
+                ErrorCode::CONCURRENT_GROUP_CHANGE
+            } else {
+                match self.standing(replica.coordinator().groups(), key) {
+                    Standing::Members => ErrorCode::GROUP_NOT_EMPTY,
+                    Standing::Unknown => ErrorCode::GROUP_NOT_FOUND,
+                    Standing::Empty => {
+                        doomed.push((i, key.clone()));
+                        continue;
+                    }
+                }
+            };
+            resp.results[i].error = error;
+        }
+        let Some((_, last)) = doomed.pop() else {
+            return outbox.push(id, &Response::DeleteGroups(resp));
+        };
+        for (_, key) in doomed {
+            self.propose_delete(replica, view.now, &key, None, Then::Nothing);
+        }
+        self.propose_delete(replica, view.now, &last, Some((outbox, id)), Then::DeleteGroups(resp));
+    }
+
+    /// Proposes the record deleting the group under `key`, from cluster version 0.5; once proposed the group is busy
+    /// and its classic machine forgotten.
+    fn propose_delete<R: Runtime, S: StateMachine>(
+        &mut self,
+        replica: &mut Replica<R, S>,
+        now: Instant,
+        key: &str,
+        reply: Option<(Arc<Outbox>, u32)>,
+        then: Then,
+    ) {
+        let record = group_delete_record(key, true).expect("written from 0.5, which the caller checked");
+        let busy = Busy::Group(key.to_string());
+        self.propose_record(replica, now, record, busy.clone(), reply, then);
+        if self.busy.contains(&busy) {
+            self.classic.forget(key);
+        }
+    }
+
+    /// `DeleteOffsets` (ADR 0154), on the coordinator's leader: the group's committed offsets of the partitions
+    /// named go, by one record (from cluster version 0.5), except those of streams a member subscribes to,
+    /// `GROUP_SUBSCRIBED_TO_TOPIC`; a group of neither members nor a classic record nor offsets is
+    /// `GROUP_NOT_FOUND`, and a classic group with members whose subscriptions are not the consumer protocol's
+    /// `GROUP_NOT_EMPTY`, as Kafka's coordinator answers. The group is busy until the record is written, so no member
+    /// subscribes to a stream between the check and the deletion.
+    pub(super) fn delete_offsets<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        req: DeleteOffsetsRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let mut resp = DeleteOffsetsResponse {
+            error: ErrorCode::NONE,
+            resources: req
+                .resources
+                .iter()
+                .map(|r| TxnResourceResult {
+                    resource_id: r.resource_id,
+                    partitions: r
+                        .partitions
+                        .iter()
+                        .map(|&partition| TxnPartitionResult { partition, error: ErrorCode::NONE })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let refuse = |mut resp: DeleteOffsetsResponse, error| {
+            resp.error = error;
+            outbox.push(id, &Response::DeleteOffsets(resp));
+        };
+        let writes_kafka = writes_kafka(view, groups);
+        if let Err((code, _)) = Self::coordinator(view, groups) {
+            return refuse(resp, code);
+        }
+        if self.classic_ready(view, groups).is_err() {
+            return refuse(resp, ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        }
+        if !writes_kafka {
+            return refuse(resp, ErrorCode::UNSUPPORTED_VERSION);
+        }
+        let key = req.group_id.clone();
+        if self.group_busy(&key) {
+            return refuse(resp, ErrorCode::CONCURRENT_GROUP_CHANGE);
+        }
+        let (_, replica) = Self::coordinator(view, groups).expect("checked above");
+        let state = replica.coordinator().groups();
+        let subscribed = match self.standing(state, &key) {
+            Standing::Unknown => return refuse(resp, ErrorCode::GROUP_NOT_FOUND),
+            Standing::Empty => BTreeSet::new(),
+            Standing::Members => match self.subscribed_streams(state, &key, view) {
+                Some(s) => s,
+                None => return refuse(resp, ErrorCode::GROUP_NOT_EMPTY),
+            },
+        };
+        let mut tps = Vec::new();
+        for r in &mut resp.resources {
+            for p in &mut r.partitions {
+                if subscribed.contains(&r.resource_id) {
+                    p.error = ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC;
+                } else {
+                    tps.push((r.resource_id, p.partition));
+                }
+            }
+        }
+        if tps.is_empty() {
+            return outbox.push(id, &Response::DeleteOffsets(resp));
+        }
+        let record = match offsets_delete_record(&key, &tps, true) {
+            Ok(record) => record,
+            Err(why) => return refuse(resp, unwritten(why)),
+        };
+        self.propose_record(replica, view.now, record, Busy::Group(key), Some((outbox, id)), Then::DeleteOffsets(resp));
+    }
+
+    /// The streams the members of the group under `key` subscribe to: a native or KIP-848 member's as the group
+    /// holds them; a classic member's the topics of its consumer protocol subscription for the protocol the group
+    /// chose, in the group's tenant, as Kafka's `ClassicGroup.isSubscribedToTopic` reads them (none while no protocol
+    /// is chosen or when one member's metadata is no subscription). `None` for a classic group with members whose
+    /// protocol type is not `consumer`, whose subscriptions Kafka does not read.
+    fn subscribed_streams(&self, state: &GroupsState, key: &str, view: &ClusterView<'_>) -> Option<BTreeSet<u64>> {
+        if let Some(g) = state.groups.get(key) {
+            return Some(g.members.values().flat_map(|m| m.subscribed.iter().copied()).collect());
+        }
+        let classic = self.classic.current(key).map(|(_, g)| g).or_else(|| state.classic.get(key))?;
+        if classic.protocol_type != "consumer" {
+            return None;
+        }
+        let Some(protocol) = &classic.protocol else { return Some(BTreeSet::new()) };
+        let mut topics = BTreeSet::new();
+        for m in classic.members.values() {
+            let metadata = m.protocols.iter().find(|(name, _)| name == protocol).map(|(_, b)| b.clone());
+            match metadata.map(|b| lotse_kafka::consumer::subscribed_topics(&b)) {
+                Some(Ok(t)) => topics.extend(t),
+                _ => return Some(BTreeSet::new()),
+            }
+        }
+        let tenant = super::ids::split(key).0;
+        Some(
+            view.streams
+                .iter()
+                .filter(|s| {
+                    view.access.resources.get(&s.resource_id).is_some_and(|(n, t)| t == tenant && topics.contains(n))
+                })
+                .map(|s| s.resource_id)
+                .collect(),
+        )
     }
 }
 

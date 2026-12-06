@@ -286,6 +286,10 @@ const VERSION_DELTA: u8 = 4;
 /// details, or deletes the group (ADR 0154); written from cluster version
 /// 0.5.
 const VERSION_KAFKA: u8 = 5;
+/// An offsets record that deletes a group's committed offsets of the
+/// partitions it names (ADR 0154); written from cluster version 0.5. Offsets
+/// records number their versions on their own: version 1 commits.
+const VERSION_OFFSETS_DELETE: u8 = 2;
 
 pub(crate) fn put_str(b: &mut BytesMut, s: &str) {
     b.put_u16_le(s.len() as u16);
@@ -628,7 +632,6 @@ pub(crate) fn topic_names_bytes<'a>(names: impl IntoIterator<Item = &'a String>)
 
 /// The record that deletes group `id`, whatever its kind, with its committed
 /// offsets (ADR 0154): a version 5 record, so `None` unless `writes_kafka`.
-#[cfg_attr(not(test), expect(dead_code, reason = "DeleteGroups writes it (ADR 0154)"))]
 pub(crate) fn group_delete_record(id: &str, writes_kafka: bool) -> Option<Bytes> {
     if !writes_kafka {
         return None;
@@ -655,6 +658,25 @@ pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Option<By
         put_offset(&mut b, *tp, c);
     }
     lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b).ok()
+}
+
+/// The record that deletes group `id`'s committed offsets of `tps` (ADR 0154), a `GroupOffsets` record of version 2:
+/// not made while the cluster version in force is below 0.5 ([`Unwritten::BeforeKafka`]), nor when it would be longer
+/// than a batch may be ([`Unwritten::TooLarge`]).
+pub(crate) fn offsets_delete_record(id: &str, tps: &[Tp], writes_kafka: bool) -> Result<Bytes, Unwritten> {
+    if !writes_kafka {
+        return Err(Unwritten::BeforeKafka);
+    }
+    let mut b = BytesMut::new();
+    b.put_u8(VERSION_OFFSETS_DELETE);
+    put_str(&mut b, id);
+    b.put_u32_le(tps.len() as u32);
+    for (r, p) in tps {
+        b.put_u64_le(*r);
+        b.put_u32_le(*p);
+    }
+    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b)
+        .map_err(|_| Unwritten::TooLarge)
 }
 
 impl GroupsState {
@@ -739,7 +761,11 @@ impl GroupsState {
 
     /// Applies a `GroupOffsets` record.
     pub(crate) fn apply_offsets(&mut self, mut b: &[u8]) -> Result<(), String> {
-        if b.remaining() < 1 || b.get_u8() != VERSION {
+        let version = if b.has_remaining() { b.get_u8() } else { 0 };
+        if version == VERSION_OFFSETS_DELETE {
+            return self.apply_offsets_delete(b);
+        }
+        if version != VERSION {
             return Err("offsets record has an unknown version".into());
         }
         let id = get_str(&mut b)?;
@@ -747,6 +773,23 @@ impl GroupsState {
         for _ in 0..b.get_u32_le() {
             let ((r, p), c) = get_offset(&mut b)?;
             self.offsets.insert((id.clone(), r, p), c);
+        }
+        Ok(())
+    }
+
+    /// Applies an offsets record of version 2: the group's offsets of the partitions it names go. Read whole before
+    /// anything changes, so a record cut short changes nothing.
+    fn apply_offsets_delete(&mut self, mut b: &[u8]) -> Result<(), String> {
+        let id = get_str(&mut b)?;
+        need(&b, 4)?;
+        let n = b.get_u32_le() as usize;
+        need(&b, n.saturating_mul(12))?;
+        let tps: Vec<Tp> = (0..n).map(|_| (b.get_u64_le(), b.get_u32_le())).collect();
+        if b.has_remaining() {
+            return Err("offsets record has trailing bytes".into());
+        }
+        for (r, p) in tps {
+            self.offsets.remove(&(id.clone(), r, p));
         }
         Ok(())
     }

@@ -482,15 +482,15 @@ impl OffsetCommitCtx {
 }
 
 /// A topic of a commit or fetch: by name before the version that names topics by id, else by id.
-struct Named {
-    name: String,
-    id: [u8; 16],
+pub(super) struct Named {
+    pub(super) name: String,
+    pub(super) id: [u8; 16],
 }
 
 /// The streams of the listener's tenant that `topics` name and the principal may see, each with what the principal
 /// may do with it: the stream, or Kafka's code for the topic. `probe` is the native request whose access check
 /// stands for reading it; a refusal is recorded in `denied`.
-fn resolve<'k, R: Runtime, S: StateMachine>(
+pub(super) fn resolve<'k, R: Runtime, S: StateMachine>(
     at: &Translating<'_, R, S>,
     topics: &[Named],
     by_id: bool,
@@ -525,7 +525,7 @@ fn resolve<'k, R: Runtime, S: StateMachine>(
 }
 
 /// What the principal may see of the streams `topics` name.
-fn known_of<R: Runtime, S: StateMachine>(
+pub(super) fn known_of<R: Runtime, S: StateMachine>(
     at: &Translating<'_, R, S>,
     topics: &[Named],
     by_id: bool,
@@ -546,7 +546,7 @@ fn known_of<R: Runtime, S: StateMachine>(
 
 /// A group id refused before anything else: `GROUP_AUTHORIZATION_FAILED` without the consumer role on it in the
 /// listener's tenant (with `denial` to record), `INVALID_GROUP_ID` for an id no group can have.
-fn group_refusal<R: Runtime, S: StateMachine>(
+pub(super) fn group_refusal<R: Runtime, S: StateMachine>(
     at: &Translating<'_, R, S>,
     group_id: &str,
     denial: impl FnOnce() -> Request,
