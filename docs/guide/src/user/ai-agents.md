@@ -103,7 +103,7 @@ No tool takes messages from a queue. A consumer that reads takes them out of fli
 
 **Destroy**
 
-`delete_resource`, `purge_queue` and `requeue_dead_letters`. Each needs a `confirm` argument equal to the resource's name, so an agent names what it destroys; nothing happens otherwise. They are marked `destructiveHint`, which a client may use to ask you first. `purge_queue` settles messages that are ready now; those held by consumers stay.
+`delete_resource`, `purge_queue`, `requeue_dead_letters`, `delete_consumer_group` and `delete_consumer_group_offsets`. Each needs a `confirm` argument equal to the resource's name, the group id for the last two, so an agent names what it destroys; nothing happens otherwise. They are marked `destructiveHint`, which a client may use to ask you first. `purge_queue` settles messages that are ready now; those held by consumers stay. `delete_consumer_group` deletes a group that has no members, with its committed offsets; `delete_consumer_group_offsets` deletes a group's committed offsets of one stream, every partition or those named, and leaves those of a stream a member of the group reads. Both need the consumer role on the group.
 
 **Tokens**
 
