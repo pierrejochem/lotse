@@ -321,8 +321,8 @@ fn heartbeat_invalid(r: &ConsumerGroupHeartbeatRequest, version: i16) -> Option<
 /// `range`), topics named by name refused with `TOPIC_AUTHORIZATION_FAILED` where the principal may not read one, as
 /// Kafka refuses them; then the native `GroupHeartbeat` with the topics that exist as resource ids, for its access
 /// check (owned partitions of a topic id no stream has are left out), the regular expression as the native pattern
-/// (ADR 0073), and the member's details beside it, the names as sent among them, which the member keeps and the
-/// coordinator resolves with every heartbeat, so a topic created later joins.
+/// (ADR 0073), an empty one as none, and the member's details beside it, the names as sent among them, which the
+/// member keeps and the coordinator resolves with every heartbeat, so a topic created later joins.
 pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     r: ConsumerGroupHeartbeatRequest,
@@ -344,7 +344,8 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
             subscribed,
             owned,
             instance_id: r.instance_id.clone(),
-            subscribed_pattern: r.subscribed_topic_regex.clone(),
+            // An empty regex is none, as Kafka reads it (`isNotEmpty`): librdkafka sends one beside its names.
+            subscribed_pattern: r.subscribed_topic_regex.clone().filter(|p| !p.is_empty()),
         })
     };
     let mut denied = Vec::new();

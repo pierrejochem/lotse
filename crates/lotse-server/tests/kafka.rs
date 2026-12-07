@@ -6808,6 +6808,24 @@ fn a_regex_subscription_picks_up_a_topic_created_later() {
 }
 
 #[test]
+fn an_empty_regex_beside_topic_names_is_no_regex() {
+    // librdkafka's consumer sends its topic names with the regex "" in every heartbeat; Kafka reads an empty regex
+    // as none, so the member subscribes by its names.
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            let mut b = kip848(&rt, "c2", "readers", &["orders"]);
+            a.regex = Some(String::new());
+            b.regex = Some(String::new());
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            rounds_until_split(&rt, &mut [&mut a, &mut b], 3).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
 fn an_unknown_server_assignor_is_refused() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
