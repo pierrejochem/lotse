@@ -59,8 +59,8 @@ type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
 pub(super) struct GroupTimers {
     /// When each member was last heard of: `(group, member)`.
     seen: BTreeMap<(String, String), Instant>,
-    /// Since when each member has had partitions to release.
-    revoking: BTreeMap<(String, String), Instant>,
+    /// Since when each member has had each of its revoked partitions to release ([`oldest_revocation`]).
+    revoking: BTreeMap<(String, String), BTreeMap<Tp, Instant>>,
     /// Member ids are `<term>-<n>`: unique across leaders.
     term: u64,
     next: u64,
@@ -812,7 +812,7 @@ impl Clients {
                 if m.revoking.is_empty() {
                     t.revoking.remove(&k);
                 } else {
-                    let since = *t.revoking.entry(k).or_insert(view.now);
+                    let since = oldest_revocation(t.revoking.entry(k).or_default(), &m.revoking, view.now);
                     let limit = Duration::from_millis(u64::from(m.rebalance_timeout_ms)).max(view.group_session);
                     gone |= view.now - since >= limit;
                 }
@@ -844,6 +844,21 @@ impl Clients {
             self.propose_record(replica, view.now, record, key, None, Then::Nothing);
         }
     }
+}
+
+/// Since when a member has had a revoked partition to release: the time this leader first saw the oldest of
+/// `revoking` revoked, from `since`, the times it saw each one, which this brings up to date with `now`.
+///
+/// Each partition counts from its own revocation, because one record can release what was revoked before and revoke
+/// something else, so the member never has nothing to release: a timer for the member as a whole would then count
+/// from the first revocation and remove it before it had had the rebalance timeout for the latest one, and before its
+/// session ran out, while it still reads its partitions.
+fn oldest_revocation(since: &mut BTreeMap<Tp, Instant>, revoking: &BTreeSet<Tp>, now: Instant) -> Instant {
+    since.retain(|tp, _| revoking.contains(tp));
+    for tp in revoking {
+        since.entry(*tp).or_insert(now);
+    }
+    since.values().copied().min().unwrap_or(now)
 }
 
 /// What a group's members subscribe to, for `DeleteOffsets` (ADR 0154).
@@ -1125,3 +1140,6 @@ fn refuse_resp(req: &GroupHeartbeatRequest, interval: u32) -> GroupHeartbeatResp
         assignment: None,
     }
 }
+
+#[cfg(test)]
+mod tests;
