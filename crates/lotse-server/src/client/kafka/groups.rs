@@ -109,24 +109,26 @@ pub(super) fn find_coordinator<R: lotse_rt::Runtime, S: StateMachine>(
         .into_iter()
         .map(|key| {
             let result = match r.key_type {
-                GROUP | TRANSACTION if !id_ok(&key) => {
-                    let (error, what) = if r.key_type == GROUP {
-                        (code::INVALID_GROUP_ID, "a group id")
-                    } else {
-                        (code::INVALID_REQUEST, "a transactional id")
-                    };
-                    Err((error, format!("{what} is not empty, holds no NUL and has at most {MAX_ID_BYTES} bytes")))
-                }
+                // Each key is authorized first, then checked, as Kafka's `getCoordinator` does: `DESCRIBE` on the
+                // group or transactional id (the viewer role), a refusal audited as denied.
                 GROUP | TRANSACTION => {
-                    let (allowed, error) = if r.key_type == GROUP {
-                        (at.view.access.check_group_id(at.principal, tenant, &key), code::GROUP_AUTHORIZATION_FAILED)
+                    let (allowed, error, invalid, what) = if r.key_type == GROUP {
+                        let allowed = at.view.access.describe_group_id(at.principal, tenant, &key);
+                        (allowed, code::GROUP_AUTHORIZATION_FAILED, code::INVALID_GROUP_ID, "a group id")
                     } else {
+                        let allowed = at.view.access.describe_transactional_id(at.principal, tenant, &key);
                         (
-                            at.view.access.check_transactional_id(at.principal, tenant, &key),
+                            allowed,
                             code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
+                            code::INVALID_REQUEST,
+                            "a transactional id",
                         )
                     };
                     match allowed {
+                        Ok(()) if !id_ok(&key) => Err((
+                            invalid,
+                            format!("{what} is not empty, holds no NUL and has at most {MAX_ID_BYTES} bytes"),
+                        )),
                         Ok(()) => coordinator
                             .clone()
                             .map_err(|e| (e, "the coordinator group has no leader this node knows of".into())),

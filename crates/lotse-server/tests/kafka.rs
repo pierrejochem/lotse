@@ -67,6 +67,7 @@ fn auth() -> AuthConfig {
     users.insert("alice".to_string(), ScramCredential::new("alice-pw", b"salt-of-alice", 4096));
     users.insert("bob".to_string(), ScramCredential::new("bob-pw", b"salt-of-bob", 4096));
     users.insert("carol".to_string(), ScramCredential::new("carol-pw", b"salt-of-carol", 4096));
+    users.insert("dave".to_string(), ScramCredential::new("dave-pw", b"salt-of-dave", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -5335,7 +5336,8 @@ fn find_coordinator_answers_each_batched_key() {
 }
 
 #[test]
-fn find_coordinator_refuses_a_group_the_principal_may_not_read() {
+fn find_coordinator_needs_describe_and_checks_it_before_the_id() {
+    // Kafka's `getCoordinator` authorizes `DESCRIBE` on each group or transactional id first, then checks the id.
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let node = node_with(&rt, two_listeners()).await;
@@ -5346,37 +5348,49 @@ fn find_coordinator_refuses_a_group_the_principal_may_not_read() {
                 prefix: prefix.into(),
                 ..user_binding(who, role, "payments")
             };
-            // Bob only views; carol consumes under the prefix `app-` and produces under `tx-`, so a group id and a transactional id
-            // need different roles.
+            // Bob only views; carol consumes under the prefix `app-`; dave has no role in the tenant.
             root.alter_role_bindings(
-                vec![
-                    bind("bob", role::VIEWER, ""),
-                    bind("carol", role::CONSUMER, "app-"),
-                    bind("carol", role::PRODUCER, "tx-"),
-                ],
+                vec![bind("bob", role::VIEWER, ""), bind("carol", role::CONSUMER, "app-")],
                 Vec::new(),
             )
             .await
             .unwrap();
             rt.sleep(TICK * 20).await;
 
+            // A viewer finds the coordinator of a group and of a transactional id, and describes the group there,
+            // as Kafka's admin client does.
             let bob = kafka_as(&rt, "c1", "n1:9092", "bob", "bob-pw").await;
             let got = find_coordinator(&bob, 4, 6, 0, &["orders"]).await;
-            assert_eq!(got[0], ("orders".to_string(), GROUP_AUTHORIZATION_FAILED, -1, String::new(), -1));
-            // Version 0 has no batch: the one key's refusal is the answer's own.
+            assert_eq!(got[0].1, 0, "{got:?}");
             let got = find_coordinator(&bob, 5, 0, 0, &["orders"]).await;
-            assert_eq!(got[0].1, GROUP_AUTHORIZATION_FAILED);
+            assert_eq!(got[0].1, 0, "{got:?}");
             let got = find_coordinator(&bob, 6, 3, 1, &["tx"]).await;
-            assert_eq!(got[0].1, TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
+            assert_eq!(got[0].1, 0, "{got:?}");
+            let described = describe_groups(&bob, 7, 5, &["orders"]).await;
+            assert_eq!(described.groups[0].error_code, 0, "{described:?}");
+            // With the right, an id that is none is refused as such.
+            let got = find_coordinator(&bob, 8, 6, 0, &[""]).await;
+            assert_eq!(got[0].1, INVALID_GROUP_ID, "{got:?}");
 
             // Carol's binding names a prefix: a batch answers each key by its own right.
             let carol = kafka_as(&rt, "c3", "n1:9092", "carol", "carol-pw").await;
             let got = find_coordinator(&carol, 4, 6, 0, &["app-1", "other"]).await;
             assert_eq!((got[0].1, got[1].1), (0, GROUP_AUTHORIZATION_FAILED), "{got:?}");
-            let got = find_coordinator(&carol, 5, 6, 1, &["tx-1", "app-1"]).await;
+            let got = find_coordinator(&carol, 5, 6, 1, &["app-1", "other"]).await;
             assert_eq!((got[0].1, got[1].1), (0, TRANSACTIONAL_ID_AUTHORIZATION_FAILED), "{got:?}");
-            let got = find_coordinator(&carol, 6, 6, 0, &["tx-1"]).await;
-            assert_eq!(got[0].1, GROUP_AUTHORIZATION_FAILED, "a producer's prefix is no group's");
+
+            // Without a right, every key is refused for authorization, an id that is none too, before it is checked.
+            let dave = kafka_as(&rt, "c4", "n1:9092", "dave", "dave-pw").await;
+            let got = find_coordinator(&dave, 4, 6, 0, &["orders", ""]).await;
+            assert_eq!((got[0].1, got[1].1), (GROUP_AUTHORIZATION_FAILED, GROUP_AUTHORIZATION_FAILED), "{got:?}");
+            let got = find_coordinator(&dave, 5, 0, 0, &["orders"]).await;
+            assert_eq!(got[0].1, GROUP_AUTHORIZATION_FAILED);
+            let got = find_coordinator(&dave, 6, 6, 1, &["tx", ""]).await;
+            assert_eq!(
+                (got[0].1, got[1].1),
+                (TRANSACTIONAL_ID_AUTHORIZATION_FAILED, TRANSACTIONAL_ID_AUTHORIZATION_FAILED),
+                "{got:?}"
+            );
 
             // Each refusal is in the audit log as denied, with who asked, what, in which tenant and from where.
             let denied = |log: &[lotse_proto::AuditRecord], who: &str, resource: &str, peer: &str| {
@@ -5392,20 +5406,20 @@ fn find_coordinator_refuses_a_group_the_principal_may_not_read() {
             let mut log = Vec::new();
             for _ in 0..300 {
                 log = audit_log(&root).await;
-                if denied(&log, "user:carol", "app-1", "c3") {
+                if denied(&log, "user:dave", "tx", "c4") {
                     break;
                 }
                 rt.sleep(TICK * 10).await;
             }
             for (who, resource, peer) in [
-                ("user:bob", "orders", "c1"),
-                ("user:bob", "tx", "c1"),
                 ("user:carol", "other", "c3"),
-                ("user:carol", "app-1", "c3"),
-                ("user:carol", "tx-1", "c3"),
+                ("user:dave", "orders", "c4"),
+                ("user:dave", "", "c4"),
+                ("user:dave", "tx", "c4"),
             ] {
-                assert!(denied(&log, who, resource, peer), "{who} {resource}: {log:?}");
+                assert!(denied(&log, who, resource, peer), "{who} {resource:?}: {log:?}");
             }
+            assert!(!log.iter().any(|r| r.kind == "denied" && r.principal == "user:bob"), "{log:?}");
             stop(node).await;
         })
     });

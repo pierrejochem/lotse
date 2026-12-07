@@ -444,9 +444,17 @@ impl Access {
         self.id(p, Operation::Read, tenant, id, "the group id")
     }
 
-    /// Whether `p` may use the transactional id `id` in `tenant`: the producer role with the binding's prefix.
-    pub(crate) fn check_transactional_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
-        self.id(p, Operation::Write, tenant, id, "the transactional id")
+    /// Whether `p` may see the consumer group `id` in `tenant`, which Kafka's `FindCoordinator` asks for a group
+    /// (Kafka's `DESCRIBE` on the group, ADR 0154): the viewer role with the binding's prefix is enough, so that a
+    /// tool that describes groups finds their coordinator.
+    pub(crate) fn describe_group_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Describe, tenant, id, "the group id")
+    }
+
+    /// Whether `p` may see the transactional id `id` in `tenant`, which Kafka's `FindCoordinator` asks for a
+    /// transactional id (Kafka's `DESCRIBE` on it, ADR 0154).
+    pub(crate) fn describe_transactional_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Describe, tenant, id, "the transactional id")
     }
 
     fn create(&self, p: &Principal, tenant: &str, name: &str) -> Result<(), String> {
