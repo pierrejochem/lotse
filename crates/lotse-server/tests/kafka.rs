@@ -7790,3 +7790,1287 @@ fn a_change_racing_a_deletion_is_refused_until_it_is_written() {
         })
     });
 }
+
+// The Kafka groups simulation (ADR 0154): classic and KIP-848 consumer groups, and group admin, under faults.
+
+mod groups_simulation {
+    //! Three nodes with Kafka listeners host `orders`, six partitions replicated three times, with data in every
+    //! partition and a producer adding more. Three classic members (`lotse_kafka::testing::ClassicMember`) form
+    //! one group and three KIP-848 members (`ConsumerMember`) another; each member reads the partitions it is
+    //! given from the offset its group committed and commits what it read, all over the simulated network, while
+    //! pairs of hosts (clients included) are cut apart, nodes lose power (half the time the coordinator group's
+    //! leader, half the time in the middle of a write) and restart, the coordinator group's leader hands its
+    //! groups over and restarts, and members other than the first of each group stall now and then, past their
+    //! session or not, and commit as soon as they wake, leave and come back as new members, and send late commits:
+    //! one begun before a rebalance that arrives after it, with the old generation or epoch; a KIP-848 member keeps
+    //! a revoked partition a while and commits it before it reports it released, as Kafka's consumer does in its
+    //! revocation callback. An admin meanwhile deletes the two groups and their offsets, which must be refused while
+    //! they have members, and commits to a third group without members and deletes it. Afterwards the network
+    //! heals, a marker is produced to every partition, and each group reads up to it and settles.
+    //!
+    //! Checked, by an oracle written here from Kafka's rules and what the members were told:
+    //! - (a) within one classic generation, as `SyncGroup` answers give it out, no partition goes to two members,
+    //!   and a member is given the same partitions each time it syncs that generation;
+    //! - (b) in the KIP-848 group, no answer gives a member a partition another member holds by the latest answer
+    //!   it received, whose heartbeat was sent less than the session timeout before;
+    //! - (c) a commit the coordinator accepted came from the member that held the partition then: for a classic
+    //!   member, no `SyncGroup` had answered a newer generation before the commit was sent; for a KIP-848 member,
+    //!   the latest answer received before the commit that named the partition was the committing member's;
+    //! - (d) once faults stop, each group settles (the classic members in one generation, each KIP-848 member
+    //!   holding two partitions, none twice) and between them its members read every record at least once, as
+    //!   the partition holds it;
+    //! - (e) an offset read back from the coordinator, during the faults and after, was sent by a commit that (c)
+    //!   does not call fenced and that was not refused by a check made before writing;
+    //! - a member steady in its group is not removed before its session (or, classic, rebalance) timeout ran out
+    //!   since its last heartbeat, and the group is not deleted nor its offsets deleted while such a member is in
+    //!   it; offsets of the group without members are gone once a deletion of it was accepted.
+    //!
+    //! `LOTSE_SIM_STATS` prints what happened; `LOTSE_SIM_TRACE` prints each member's answers as they come.
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use lotse_client::{Client, ClientConfig, Credentials};
+    use lotse_kafka::messages::OffsetCommitResponse;
+    use lotse_kafka::testing::{self, ClassicMember, Committed, ConsumerMember, KafkaError};
+    use lotse_log::LogConfig;
+    use lotse_raft::NodeId;
+    use lotse_rt::{Clock, Instant, PeerIdentity, Rng, Spawn};
+    use lotse_server::{Node, NodeConfig, NodeHandle};
+    use lotse_sim::{Sim, SimRuntime, check_seeds};
+
+    use super::{COORDINATOR_GROUP, Nothing, TICK, cluster_version_is, config_with, kafka_batches, listener};
+
+    const NODES: NodeId = 3;
+    const KAFKA: [&str; 3] = ["n1:9092", "n2:9092", "n3:9092"];
+    const TOPIC: &str = "orders";
+    const PARTITIONS: i32 = 6;
+    const CLASSIC: &str = "classic-readers";
+    const KIP: &str = "kip-readers";
+    const IDLE: &str = "idle";
+    /// The KIP-848 session timeout, the nodes' `group_session_timeout`.
+    const KIP_SESSION: Duration = Duration::from_millis(1_500);
+    const KIP_REBALANCE_MS: i32 = 2_000;
+    /// Kafka's `group.min.session.timeout.ms`, the shortest a classic member may ask for.
+    const CLASSIC_SESSION_MS: i32 = 6_000;
+    const CLASSIC_REBALANCE_MS: i32 = 3_000;
+
+    // Kafka's error numbers.
+    const REQUEST_TIMED_OUT: i16 = 7;
+    const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+    const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    const NOT_COORDINATOR: i16 = 16;
+    const ILLEGAL_GENERATION: i16 = 22;
+    const UNKNOWN_MEMBER_ID: i16 = 25;
+    const REBALANCE_IN_PROGRESS: i16 = 27;
+    const NON_EMPTY_GROUP: i16 = 68;
+    const GROUP_ID_NOT_FOUND: i16 = 69;
+    const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
+    const FENCED_MEMBER_EPOCH: i16 = 110;
+    const STALE_MEMBER_EPOCH: i16 = 113;
+
+    /// Codes a coordinator answers without acting on the request: ask again.
+    fn not_acted(code: i16) -> bool {
+        matches!(code, COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR)
+    }
+
+    fn kafka_config() -> testing::Config {
+        testing::Config {
+            request_timeout: Duration::from_millis(800),
+            retry_for: Duration::from_millis(1_500),
+            backoff: Duration::from_millis(20),
+            produce_timeout: Duration::from_millis(500),
+            ..testing::Config::new(KAFKA.iter().map(|a| a.to_string()).collect(), "alice", "alice-pw")
+        }
+    }
+
+    fn node_config(id: NodeId, log: LogConfig) -> NodeConfig {
+        let peers: BTreeMap<NodeId, String> = (1..=NODES).map(|i| (i, format!("n{i}:7000"))).collect();
+        NodeConfig {
+            id,
+            listen: peers[&id].clone(),
+            peers,
+            log,
+            client_listen: Some(format!("n{id}:9000")),
+            client_addrs: (1..=NODES).map(|i| (i, format!("n{i}:9000"))).collect(),
+            group_session_timeout: KIP_SESSION,
+            group_heartbeat_interval: Duration::from_millis(200),
+            ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+        }
+    }
+
+    type P = i32;
+
+    /// How a commit of one partition ended, as far as the member can tell.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Pending,
+        Accepted,
+        /// Refused by a check made before anything is written.
+        Refused(i16),
+        /// Lost, timed out, or refused after a write that may still land.
+        Unknown,
+    }
+
+    /// One `OffsetCommit` as a member sent it, by its metadata.
+    #[derive(Debug, Clone)]
+    struct Commit {
+        group: &'static str,
+        member: String,
+        /// The generation or epoch it named.
+        epoch: i32,
+        /// Each partition: the offset, whether (c) calls the commit fenced at the moment it was sent, and how it
+        /// ended.
+        partitions: BTreeMap<P, (i64, bool, Outcome)>,
+    }
+
+    /// What a KIP-848 member holds by its latest answer.
+    #[derive(Debug, Clone, Default)]
+    struct Holding {
+        /// The partitions of its latest answer and when the heartbeat it answered was sent; `None` once it was
+        /// told it is fenced or unknown.
+        held: Option<(BTreeSet<P>, Instant)>,
+        /// No answer of the member was lost since that one.
+        certain: bool,
+        /// When that answer came.
+        at: Option<Instant>,
+    }
+
+    /// A classic member's place, for settling.
+    #[derive(Debug, Clone, Default)]
+    struct Place {
+        generation: i32,
+        assignment: BTreeSet<P>,
+        ok_at: Option<Instant>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Stats {
+        syncs: u64,
+        generations: u64,
+        kip_answers: u64,
+        kip_lost: u64,
+        kip_fenced: u64,
+        classic_rejoins: u64,
+        commits: BTreeMap<(&'static str, &'static str), u64>,
+        commit_refusals: BTreeMap<i16, u64>,
+        fenced_sent: u64,
+        fenced_refused: u64,
+        /// `(group, past its timeout)` → stalls.
+        stalls: BTreeMap<(&'static str, bool), u64>,
+        late_commits: BTreeMap<&'static str, u64>,
+        leaves: BTreeMap<&'static str, u64>,
+        group_deletes: BTreeMap<i16, u64>,
+        offset_deletes: BTreeMap<i16, u64>,
+        offset_deletes_by_partition: BTreeMap<i16, u64>,
+        idle_deletes: u64,
+        offsets_checked: u64,
+        reads: u64,
+        produced: u64,
+    }
+
+    /// Everything the members, the admin and the checker were told, and the oracle's running checks.
+    #[derive(Debug, Default)]
+    struct Book {
+        /// (a): classic generation → member id → the partitions `SyncGroup` gave it.
+        generations: BTreeMap<i32, BTreeMap<String, BTreeSet<P>>>,
+        /// The newest classic generation a `SyncGroup` answered.
+        newest_generation: i32,
+        /// (b): each KIP-848 member's holding, by member id.
+        kip: BTreeMap<String, Holding>,
+        /// (c): per partition, the KIP-848 member whose answer named it last.
+        last_given: BTreeMap<P, String>,
+        /// Members steady in their group: `(group, member id)` → until when nothing may remove them.
+        present: BTreeMap<(&'static str, String), Instant>,
+        /// When each classic member's `SyncGroup` was last answered, by member id.
+        classic_synced: BTreeMap<String, Instant>,
+        commits: BTreeMap<String, Commit>,
+        /// Commits to the group without members that were accepted before a deletion of it was accepted.
+        idle_gone: BTreeSet<String>,
+        /// What each group read: `(group, partition)` → offset → value.
+        reads: BTreeMap<(&'static str, P), BTreeMap<i64, String>>,
+        classic: BTreeMap<String, Place>,
+        /// KIP-848 member names to their member ids.
+        kip_names: BTreeMap<String, String>,
+        /// Members that sent a `LeaveGroup` or a leaving heartbeat: the group may lose them at any moment since.
+        left: BTreeSet<(&'static str, String)>,
+        stats: Stats,
+    }
+
+    impl Book {
+        /// (a), at a `SyncGroup` answered 0.
+        fn synced(&mut self, name: &str, member: &str, generation: i32, assignment: BTreeSet<P>, now: Instant) {
+            self.stats.syncs += 1;
+            if !self.generations.contains_key(&generation) {
+                self.stats.generations += 1;
+            }
+            let g = self.generations.entry(generation).or_default();
+            if let Some(before) = g.get(member) {
+                assert_eq!(before, &assignment, "(a) {member} was given generation {generation} twice, differently");
+            }
+            for (other, theirs) in g.iter().filter(|(o, _)| *o != member) {
+                let both: Vec<&P> = theirs.intersection(&assignment).collect();
+                assert!(both.is_empty(), "(a) generation {generation} gives {both:?} to {member} and {other}: {g:?}");
+            }
+            g.insert(member.to_string(), assignment.clone());
+            self.newest_generation = self.newest_generation.max(generation);
+            let place = self.classic.entry(name.to_string()).or_default();
+            *place = Place { generation, assignment, ok_at: None };
+            self.classic_synced.insert(member.to_string(), now);
+        }
+
+        /// A classic heartbeat sent at `sent` answered 0 at `now`.
+        ///
+        /// It keeps the member present only while its time had not run out when it was sent, since its sync or its
+        /// last such heartbeat: a coordinator still loading its groups answers every heartbeat 0 without looking at
+        /// the group (Kafka's `GroupCoordinatorService.heartbeat`, "blindly respond"), so a member past its time,
+        /// which the coordinator may rightly have removed, is present again only once it has synced again.
+        fn classic_alive(&mut self, name: &str, member: &str, sent: Instant, now: Instant) {
+            let window = Duration::from_millis(CLASSIC_SESSION_MS.min(CLASSIC_REBALANCE_MS) as u64);
+            let key = (CLASSIC, member.to_string());
+            let running = self.present.get(&key).is_some_and(|until| sent < *until)
+                || self.classic_synced.get(member).is_some_and(|at| sent < *at + window);
+            if running {
+                self.present.insert(key, sent + window);
+            }
+            if let Some(p) = self.classic.get_mut(name) {
+                p.ok_at = Some(now);
+            }
+        }
+
+        /// A member told at `now` that the group does not know it.
+        fn unknown(&mut self, group: &'static str, member: &str, now: Instant) {
+            if let Some(until) = self.present.remove(&(group, member.to_string())) {
+                assert!(
+                    now >= until,
+                    "{group}: {member} was removed before its timeout ran out since its last heartbeat ({until:?} > \
+                     {now:?})"
+                );
+            }
+        }
+
+        /// (b), at a KIP-848 heartbeat sent at `sent` answered 0 at `now`: the member holds `after`; `steady` when
+        /// the answer changed neither its epoch nor its partitions, so nothing waited for it to release one.
+        fn kip_ok(&mut self, member: &str, sent: Instant, now: Instant, after: BTreeSet<P>, steady: bool) {
+            self.stats.kip_answers += 1;
+            // A lost answer does not count against a holding: nothing in it can free a partition the member's
+            // client still holds, which goes only once the member reports it released (after an answer it received
+            // left it out) or is removed, no sooner than the session timeout after the last heartbeat it was
+            // answered.
+            for (other, h) in self.kip.iter().filter(|(o, _)| *o != member) {
+                if let Some((theirs, their_sent)) = &h.held
+                    && now < *their_sent + KIP_SESSION
+                {
+                    let both: Vec<&P> = theirs.intersection(&after).collect();
+                    assert!(both.is_empty(), "(b) {member} is given {both:?}, which {other} holds: {:?}", self.kip);
+                }
+            }
+            let h = self.kip.entry(member.to_string()).or_default();
+            *h = Holding { held: Some((after.clone(), sent)), certain: true, at: Some(now) };
+            for p in after {
+                self.last_given.insert(p, member.to_string());
+            }
+            if steady {
+                self.present.insert((KIP, member.to_string()), sent + KIP_SESSION);
+            }
+        }
+
+        /// A KIP-848 member stops reading `ps`, which an answer took from it before, ahead of reporting them
+        /// released.
+        fn kip_release(&mut self, member: &str, ps: &BTreeSet<P>) {
+            if let Some(Some((held, _))) = self.kip.get_mut(member).map(|h| h.held.as_mut()) {
+                held.retain(|p| !ps.contains(p));
+            }
+        }
+
+        fn kip_lost(&mut self, member: &str) {
+            self.stats.kip_lost += 1;
+            self.kip.entry(member.to_string()).or_default().certain = false;
+        }
+
+        fn kip_dropped(&mut self, member: &str, code: i16, now: Instant) {
+            self.stats.kip_fenced += 1;
+            let h = self.kip.entry(member.to_string()).or_default();
+            h.held = None;
+            h.certain = true;
+            if code == UNKNOWN_MEMBER_ID {
+                self.unknown(KIP, member, now);
+            }
+        }
+
+        /// A commit about to be sent; its metadata. `epoch` is the classic generation or the KIP-848 epoch.
+        fn begin_commit(
+            &mut self,
+            group: &'static str,
+            member: &str,
+            epoch: i32,
+            offsets: &BTreeMap<P, i64>,
+            seq: u64,
+        ) -> String {
+            let meta = format!("{member}/{seq}");
+            let partitions = offsets
+                .iter()
+                .map(|(p, o)| {
+                    let fenced = if group == CLASSIC {
+                        let held = self.generations.get(&epoch).and_then(|g| g.get(member));
+                        assert!(held.is_some_and(|h| h.contains(p)), "test: {member} commits {p} it was not given");
+                        self.newest_generation > epoch
+                    } else if group == KIP {
+                        self.last_given.get(p).map(String::as_str) != Some(member)
+                    } else {
+                        // A simple consumer's commit to a group without members: nobody holds anything.
+                        false
+                    };
+                    if fenced {
+                        self.stats.fenced_sent += 1;
+                    }
+                    (*p, (*o, fenced, Outcome::Pending))
+                })
+                .collect();
+            let c = Commit { group, member: member.to_string(), epoch, partitions };
+            assert!(self.commits.insert(meta.clone(), c).is_none());
+            meta
+        }
+
+        /// (c), at a commit's answer.
+        fn end_commit(&mut self, meta: &str, r: &Result<OffsetCommitResponse, KafkaError>) {
+            let c = self.commits.get_mut(meta).expect("begun");
+            let codes: BTreeMap<P, i16> = match r {
+                Ok(r) => r
+                    .topics
+                    .iter()
+                    .flat_map(|t| t.partitions.iter())
+                    .map(|p| (p.partition_index, p.error_code))
+                    .collect(),
+                Err(_) => BTreeMap::new(),
+            };
+            let kind = if c.group == CLASSIC {
+                "classic"
+            } else if c.group == KIP {
+                "kip"
+            } else {
+                "idle"
+            };
+            for (p, (_, fenced, outcome)) in c.partitions.iter_mut() {
+                *outcome = match codes.get(p) {
+                    None => Outcome::Unknown,
+                    Some(0) => {
+                        assert!(
+                            !*fenced,
+                            "(c) {} accepted a commit of partition {p} from {} at {}, which no longer held it",
+                            c.group, c.member, c.epoch
+                        );
+                        Outcome::Accepted
+                    }
+                    // `GROUP_ID_NOT_FOUND`: a KIP-848 group whose last member expired is gone in Lotse, where Kafka
+                    // keeps it empty and answers `UNKNOWN_MEMBER_ID`; refused before writing either way.
+                    Some(
+                        &code @ (ILLEGAL_GENERATION
+                        | UNKNOWN_MEMBER_ID
+                        | REBALANCE_IN_PROGRESS
+                        | STALE_MEMBER_EPOCH
+                        | GROUP_ID_NOT_FOUND
+                        | COORDINATOR_LOAD_IN_PROGRESS
+                        | COORDINATOR_NOT_AVAILABLE),
+                    ) => {
+                        *self.stats.commit_refusals.entry(code).or_default() += 1;
+                        Outcome::Refused(code)
+                    }
+                    Some(&(NOT_COORDINATOR | REQUEST_TIMED_OUT)) => Outcome::Unknown,
+                    Some(code) => panic!("{}: a commit of {p} from {} is answered {code}: {r:?}", c.group, c.member),
+                };
+                if *fenced && matches!(outcome, Outcome::Refused(_)) {
+                    self.stats.fenced_refused += 1;
+                }
+                let what = match outcome {
+                    Outcome::Accepted => "accepted",
+                    Outcome::Refused(_) => "refused",
+                    _ => "unknown",
+                };
+                *self.stats.commits.entry((kind, what)).or_default() += 1;
+            }
+        }
+
+        /// (e): every offset `group`'s coordinator answered was sent by a commit (c) does not call fenced and no
+        /// check refused.
+        fn check_committed(&mut self, group: &'static str, c: &Committed) {
+            for ((_, p), o) in &c.partitions {
+                if o.error_code != 0 || o.offset < 0 {
+                    continue;
+                }
+                self.stats.offsets_checked += 1;
+                let meta = o.metadata.as_deref().unwrap_or_default();
+                let sent = self.commits.get(meta).unwrap_or_else(|| panic!("(e) {group} {p}: {o:?} was never sent"));
+                assert_eq!(sent.group, group, "(e) {group} {p}: {o:?} was sent to {}", sent.group);
+                let (offset, fenced, outcome) =
+                    sent.partitions.get(p).unwrap_or_else(|| panic!("(e) {group} {p}: {o:?} did not commit {p}"));
+                assert_eq!(*offset, o.offset, "(e) {group} {p}: {o:?} committed another offset: {sent:?}");
+                assert!(!fenced, "(e) {group} {p}: {o:?} was sent by a fenced member: {sent:?}");
+                assert!(
+                    !matches!(outcome, Outcome::Refused(_)),
+                    "(e) {group} {p}: {o:?} was refused before it was written: {sent:?}"
+                );
+                if group == IDLE {
+                    assert!(!self.idle_gone.contains(meta), "{IDLE} {p}: {meta} is back after the group was deleted");
+                }
+            }
+        }
+
+        /// Members `group` certainly has, each until when.
+        fn present_in(&self, group: &'static str) -> Vec<(String, Instant)> {
+            self.present.iter().filter(|((g, _), _)| *g == group).map(|((_, m), t)| (m.clone(), *t)).collect()
+        }
+
+        /// Of members `present_in` named, those still in the group at `now`: not past their time, not leaving.
+        fn still_in(
+            &self,
+            group: &'static str,
+            present: Vec<(String, Instant)>,
+            now: Instant,
+        ) -> Vec<(String, Instant)> {
+            present.into_iter().filter(|(m, t)| *t > now && !self.left.contains(&(group, m.clone()))).collect()
+        }
+
+        /// A member about to leave its group for good: from now on nothing counts on it being there, and it holds
+        /// nothing.
+        fn leaving(&mut self, group: &'static str, member: &str) {
+            *self.stats.leaves.entry(group).or_default() += 1;
+            self.left.insert((group, member.to_string()));
+            self.present.remove(&(group, member.to_string()));
+            if let Some(h) = self.kip.get_mut(member) {
+                h.held = None;
+            }
+        }
+
+        fn read(&mut self, group: &'static str, p: P, offset: i64, value: String) {
+            self.stats.reads += 1;
+            let log = self.reads.entry((group, p)).or_default();
+            if let Some(before) = log.insert(offset, value.clone()) {
+                assert_eq!(before, value, "{group} {p}: offset {offset} read as two values");
+            }
+        }
+    }
+
+    type Shared = Arc<Mutex<Book>>;
+
+    fn trace(rt: &SimRuntime, what: impl std::fmt::Display) {
+        if std::env::var_os("LOTSE_SIM_TRACE").is_some() {
+            eprintln!("{:?} {what}", rt.now());
+        }
+    }
+
+    fn set(ps: impl IntoIterator<Item = P>) -> BTreeSet<P> {
+        ps.into_iter().collect()
+    }
+
+    /// Reads the next records of one of `positions`' partitions into the book.
+    async fn read_some(
+        rt: &SimRuntime,
+        reader: &mut testing::Client<SimRuntime>,
+        group: &'static str,
+        positions: &mut BTreeMap<P, i64>,
+        book: &Shared,
+    ) {
+        if positions.is_empty() {
+            return;
+        }
+        let ps: Vec<P> = positions.keys().copied().collect();
+        let p = ps[rt.below(ps.len() as u64) as usize];
+        let at = positions[&p];
+        let Ok(f) = reader.fetch_raw(TOPIC, p, at).await else { return };
+        let mut next = at;
+        let mut b = book.lock().unwrap();
+        for batch in kafka_batches(&f.records) {
+            for r in batch.records.iter().filter(|r| r.offset >= next) {
+                let value = String::from_utf8(r.value.clone().unwrap_or_default()).expect("values are text");
+                b.read(group, p, r.offset, value);
+            }
+            next = next.max(batch.next_offset());
+        }
+        positions.insert(p, next);
+    }
+
+    /// The committed offsets of `ps` for a member that was just given them, as Kafka's consumer starts: from the
+    /// offset committed, or the start without one.
+    fn starts(c: &Committed, ps: &BTreeSet<P>) -> Option<BTreeMap<P, i64>> {
+        if c.error_code != 0 {
+            return None;
+        }
+        ps.iter()
+            .map(|p| {
+                let o = c.partitions.get(&(TOPIC.to_string(), *p))?;
+                (o.error_code == 0).then_some((*p, o.offset.max(0)))
+            })
+            .collect()
+    }
+
+    /// A stall now and then, for members that may stall; whether it happened.
+    async fn stall(rt: &SimRuntime, steady: bool, group: &'static str, longest: Duration, book: &Shared) -> bool {
+        if steady || !rt.chance(1, 60) {
+            return false;
+        }
+        let d = Duration::from_millis(500 + rt.below(longest.as_millis() as u64));
+        {
+            let mut b = book.lock().unwrap();
+            let past =
+                d > if group == CLASSIC { Duration::from_millis(CLASSIC_REBALANCE_MS as u64) } else { KIP_SESSION };
+            *b.stats.stalls.entry((group, past)).or_default() += 1;
+        }
+        trace(rt, format!("{group} stall {d:?}"));
+        rt.sleep(d).await;
+        true
+    }
+
+    fn classic_member(rt: &SimRuntime) -> ClassicMember<SimRuntime> {
+        let mut m = ClassicMember::new(rt.clone(), kafka_config(), CLASSIC, &[TOPIC]);
+        m.session_timeout_ms = CLASSIC_SESSION_MS;
+        m.rebalance_timeout_ms = CLASSIC_REBALANCE_MS;
+        m
+    }
+
+    async fn classic_reader(rt: SimRuntime, name: String, steady: bool, book: Shared, stop: Arc<AtomicBool>) {
+        let mut m = classic_member(&rt);
+        let mut reader = testing::Client::connect(rt.clone(), kafka_config());
+        let mut joined = false;
+        let mut positions: BTreeMap<P, i64> = BTreeMap::new();
+        let mut last_hb = rt.now();
+        let (mut seq, mut round) = (0u64, 0u64);
+        // A commit begun before a rebalance that arrives after it: member id, generation, offsets, when.
+        let mut late: Option<(String, i32, BTreeMap<P, i64>, Instant)> = None;
+        while !stop.load(Ordering::SeqCst) {
+            if late.as_ref().is_some_and(|l| l.3 <= rt.now()) {
+                let (member, generation, offsets, _) = late.take().expect("due");
+                seq += 1;
+                let meta = book.lock().unwrap().begin_commit(CLASSIC, &member, generation, &offsets, seq);
+                let list: Vec<(&str, P, i64, Option<&str>)> =
+                    offsets.iter().map(|(p, o)| (TOPIC, *p, *o, Some(meta.as_str()))).collect();
+                let now =
+                    (std::mem::replace(&mut m.member_id, member), std::mem::replace(&mut m.generation, generation));
+                let r = m.commit(&list).await;
+                (m.member_id, m.generation) = now;
+                let mut b = book.lock().unwrap();
+                *b.stats.late_commits.entry(CLASSIC).or_default() += 1;
+                b.end_commit(&meta, &r);
+            }
+            if !joined {
+                positions.clear();
+                match m.join().await {
+                    Ok(r) if r.error_code == 0 => {}
+                    Ok(r) => {
+                        assert!(
+                            not_acted(r.error_code)
+                                || matches!(r.error_code, UNKNOWN_MEMBER_ID | REBALANCE_IN_PROGRESS),
+                            "{name}: join answered {r:?}"
+                        );
+                        rt.sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        rt.sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                }
+                match m.sync().await {
+                    Ok(r) if r.error_code == 0 => {
+                        let a = set(m.assignment().get(TOPIC).cloned().unwrap_or_default());
+                        book.lock().unwrap().synced(&name, &m.member_id, m.generation, a, rt.now());
+                        joined = true;
+                        last_hb = rt.now();
+                    }
+                    Ok(r) => {
+                        assert!(
+                            not_acted(r.error_code)
+                                || matches!(
+                                    r.error_code,
+                                    UNKNOWN_MEMBER_ID | REBALANCE_IN_PROGRESS | ILLEGAL_GENERATION
+                                ),
+                            "{name}: sync answered {r:?}"
+                        );
+                        if r.error_code == UNKNOWN_MEMBER_ID {
+                            book.lock().unwrap().unknown(CLASSIC, &m.member_id, rt.now());
+                        }
+                        rt.sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(_) => rt.sleep(Duration::from_millis(100)).await,
+                }
+                continue;
+            }
+            let mine = set(m.assignment().get(TOPIC).cloned().unwrap_or_default());
+            let missing: BTreeSet<P> = mine.iter().filter(|p| !positions.contains_key(p)).copied().collect();
+            if !missing.is_empty() {
+                let ps: Vec<P> = missing.iter().copied().collect();
+                if let Ok(c) = m.committed(Some(&[(TOPIC, &ps)])).await
+                    && let Some(s) = starts(&c, &missing)
+                {
+                    positions.extend(s);
+                }
+            }
+            let mut rejoin = false;
+            if rt.now() >= last_hb + Duration::from_millis(300) {
+                let sent = rt.now();
+                let r = m.heartbeat().await;
+                trace(
+                    &rt,
+                    format!("{name} {} hb g{} -> {:?}", m.member_id, m.generation, r.as_ref().map(|r| r.error_code)),
+                );
+                last_hb = rt.now();
+                match r {
+                    Ok(r) if r.error_code == 0 => {
+                        book.lock().unwrap().classic_alive(&name, &m.member_id, sent, rt.now())
+                    }
+                    Ok(r) if matches!(r.error_code, REBALANCE_IN_PROGRESS | ILLEGAL_GENERATION | UNKNOWN_MEMBER_ID) => {
+                        if r.error_code == UNKNOWN_MEMBER_ID {
+                            book.lock().unwrap().unknown(CLASSIC, &m.member_id, rt.now());
+                        }
+                        rejoin = true;
+                    }
+                    Ok(r) => assert!(not_acted(r.error_code), "{name}: heartbeat answered {r:?}"),
+                    Err(_) => {}
+                }
+            }
+            read_some(&rt, &mut reader, CLASSIC, &mut positions, &book).await;
+            round += 1;
+            let stalled = stall(&rt, steady, CLASSIC, Duration::from_millis(8_000), &book).await;
+            // Eager rebalancing: Kafka's consumer commits before it gives its partitions up, and a member that
+            // wakes from a stall commits before it learns what happened meanwhile.
+            if (rejoin || stalled || round % 4 == 0) && !positions.is_empty() {
+                seq += 1;
+                let offsets = positions.clone();
+                let meta = book.lock().unwrap().begin_commit(CLASSIC, &m.member_id, m.generation, &offsets, seq);
+                let list: Vec<(&str, P, i64, Option<&str>)> =
+                    offsets.iter().map(|(p, o)| (TOPIC, *p, *o, Some(meta.as_str()))).collect();
+                let r = m.commit(&list).await;
+                book.lock().unwrap().end_commit(&meta, &r);
+            }
+            if rejoin {
+                book.lock().unwrap().stats.classic_rejoins += 1;
+                joined = false;
+                if rt.chance(1, 2) && !positions.is_empty() {
+                    let due = rt.now() + Duration::from_millis(200 + rt.below(800));
+                    late = Some((m.member_id.clone(), m.generation, positions.clone(), due));
+                }
+            } else if !steady && rt.chance(1, 150) {
+                // The consumer closes, leaving the group, and starts again as a new member.
+                book.lock().unwrap().leaving(CLASSIC, &m.member_id);
+                let r = m.leave().await;
+                trace(&rt, format!("{name} {} leaves: {:?}", m.member_id, r.map(|r| r.error_code)));
+                m = classic_member(&rt);
+                joined = false;
+                rt.sleep(Duration::from_millis(rt.below(500))).await;
+                continue;
+            }
+            rt.sleep(Duration::from_millis(50 + rt.below(100))).await;
+        }
+    }
+
+    fn kip_member(rt: &SimRuntime, name: &str, book: &Shared) -> ConsumerMember<SimRuntime> {
+        let mut m = ConsumerMember::new(rt.clone(), kafka_config(), KIP, &[TOPIC]);
+        m.rebalance_timeout_ms = KIP_REBALANCE_MS;
+        book.lock().unwrap().kip_names.insert(name.to_string(), m.member_id.clone());
+        m
+    }
+
+    async fn kip_reader(rt: SimRuntime, name: String, steady: bool, book: Shared, stop: Arc<AtomicBool>) {
+        let mut m = kip_member(&rt, &name, &book);
+        let mut reader = testing::Client::connect(rt.clone(), kafka_config());
+        let mut positions: BTreeMap<P, i64> = BTreeMap::new();
+        let mut last_hb: Option<Instant> = None;
+        let (mut seq, mut round) = (0u64, 0u64);
+        // What the coordinator assigned it, and what it reads: that and what it keeps while it releases them.
+        let assigned = |m: &ConsumerMember<SimRuntime>| set(m.assignment_by_id().values().flatten().copied());
+        let held = |m: &ConsumerMember<SimRuntime>| {
+            let mut h = assigned(m);
+            h.extend(m.releasing.values().flatten().copied());
+            h
+        };
+        let mut release_at: Option<Instant> = None;
+        // A commit begun before a rebalance that arrives after it: epoch, offsets, when.
+        let mut late: Option<(i32, BTreeMap<P, i64>, Instant)> = None;
+        while !stop.load(Ordering::SeqCst) {
+            if late.as_ref().is_some_and(|l| l.2 <= rt.now()) {
+                let (epoch, offsets, _) = late.take().expect("due");
+                seq += 1;
+                let meta = book.lock().unwrap().begin_commit(KIP, &m.member_id, epoch, &offsets, seq);
+                let list: Vec<(&str, P, i64, Option<&str>)> =
+                    offsets.iter().map(|(p, o)| (TOPIC, *p, *o, Some(meta.as_str()))).collect();
+                let r = m.commit_with_epoch(9, epoch, &list).await;
+                let mut b = book.lock().unwrap();
+                *b.stats.late_commits.entry(KIP).or_default() += 1;
+                b.end_commit(&meta, &r);
+            }
+            if release_at.is_some_and(|t| t <= rt.now()) {
+                // Its revocation callback: commit what it read of the partitions it keeps, then stop reading them;
+                // the next heartbeat reports them released.
+                release_at = None;
+                let kept = set(m.releasing.values().flatten().copied());
+                let offsets: BTreeMap<P, i64> =
+                    positions.iter().filter(|(p, _)| kept.contains(p)).map(|(p, o)| (*p, *o)).collect();
+                if !offsets.is_empty() && m.member_epoch > 0 {
+                    seq += 1;
+                    let meta = book.lock().unwrap().begin_commit(KIP, &m.member_id, m.member_epoch, &offsets, seq);
+                    let list: Vec<(&str, P, i64, Option<&str>)> =
+                        offsets.iter().map(|(p, o)| (TOPIC, *p, *o, Some(meta.as_str()))).collect();
+                    let r = m.commit(9, &list).await;
+                    book.lock().unwrap().end_commit(&meta, &r);
+                }
+                book.lock().unwrap().kip_release(&m.member_id, &kept);
+                m.releasing.clear();
+            }
+            if last_hb.is_none_or(|t| rt.now() >= t + Duration::from_millis(200)) {
+                let (epoch, before, before_by_id) = (m.member_epoch, assigned(&m), m.assignment_by_id().clone());
+                let sent = rt.now();
+                let r = m.heartbeat().await;
+                trace(
+                    &rt,
+                    format!(
+                        "{name} {} hb e{epoch} -> {:?}",
+                        m.member_id,
+                        r.as_ref().map(|r| (r.error_code, r.member_epoch, held(&m)))
+                    ),
+                );
+                last_hb = Some(rt.now());
+                let mut b = book.lock().unwrap();
+                match r {
+                    Ok(r) if r.error_code == 0 => {
+                        let after = assigned(&m);
+                        // Steady: nothing changed and nothing waits for its release, so no revocation's timer runs.
+                        let steady_answer =
+                            epoch > 0 && epoch == m.member_epoch && before == after && m.releasing.is_empty();
+                        if epoch > 0 && !before.is_subset(&after) {
+                            if !positions.is_empty() && rt.chance(1, 2) {
+                                let due = rt.now() + Duration::from_millis(200 + rt.below(800));
+                                late = Some((epoch, positions.clone(), due));
+                            }
+                            if rt.chance(2, 3) {
+                                for (id, ps) in &before_by_id {
+                                    let now = m.assignment_by_id().get(id).cloned().unwrap_or_default();
+                                    let gone: Vec<P> = ps.iter().filter(|p| !now.contains(p)).copied().collect();
+                                    let keep = m.releasing.entry(*id).or_default();
+                                    keep.extend(gone);
+                                    keep.sort();
+                                    keep.dedup();
+                                }
+                                release_at.get_or_insert(rt.now() + Duration::from_millis(100 + rt.below(300)));
+                            }
+                        }
+                        let after = held(&m);
+                        b.kip_ok(&m.member_id, sent, rt.now(), after, steady_answer);
+                    }
+                    Ok(r) if matches!(r.error_code, FENCED_MEMBER_EPOCH | UNKNOWN_MEMBER_ID) => {
+                        b.kip_dropped(&m.member_id, r.error_code, rt.now())
+                    }
+                    Ok(r) => assert!(not_acted(r.error_code), "{name}: heartbeat answered {r:?}"),
+                    Err(_) => b.kip_lost(&m.member_id),
+                }
+            }
+            let mine = held(&m);
+            positions.retain(|p, _| mine.contains(p));
+            let missing: BTreeSet<P> = mine.iter().filter(|p| !positions.contains_key(p)).copied().collect();
+            if !missing.is_empty() {
+                let ps: Vec<P> = missing.iter().copied().collect();
+                if let Ok(c) = m.committed(Some(&[(TOPIC, &ps)])).await
+                    && let Some(s) = starts(&c, &missing)
+                {
+                    positions.extend(s);
+                }
+            }
+            read_some(&rt, &mut reader, KIP, &mut positions, &book).await;
+            round += 1;
+            let stalled = stall(&rt, steady, KIP, Duration::from_millis(3_000), &book).await;
+            if (stalled || round % 4 == 0) && !positions.is_empty() && m.member_epoch > 0 {
+                seq += 1;
+                let offsets = positions.clone();
+                let meta = book.lock().unwrap().begin_commit(KIP, &m.member_id, m.member_epoch, &offsets, seq);
+                let list: Vec<(&str, P, i64, Option<&str>)> =
+                    offsets.iter().map(|(p, o)| (TOPIC, *p, *o, Some(meta.as_str()))).collect();
+                let r = m.commit(9, &list).await;
+                trace(
+                    &rt,
+                    format!(
+                        "{name} commit {meta} e{} -> {:?}",
+                        m.member_epoch,
+                        r.as_ref().map(|r| r
+                            .topics
+                            .iter()
+                            .flat_map(|t| t.partitions.iter().map(|p| p.error_code))
+                            .collect::<Vec<_>>())
+                    ),
+                );
+                book.lock().unwrap().end_commit(&meta, &r);
+            }
+            if !steady && m.member_epoch > 0 && rt.chance(1, 150) {
+                // The consumer closes, leaving the group, and starts again as a new member.
+                book.lock().unwrap().leaving(KIP, &m.member_id);
+                let r = m.leave(-1).await;
+                trace(&rt, format!("{name} {} leaves: {:?}", m.member_id, r.map(|r| r.error_code)));
+                m = kip_member(&rt, &name, &book);
+                positions.clear();
+                release_at = None;
+                rt.sleep(Duration::from_millis(rt.below(500))).await;
+                continue;
+            }
+            rt.sleep(Duration::from_millis(50 + rt.below(100))).await;
+        }
+    }
+
+    async fn producer(rt: SimRuntime, book: Shared, stop: Arc<AtomicBool>) {
+        let mut client = testing::Client::connect(rt.clone(), kafka_config());
+        let mut seq = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            let p = rt.below(PARTITIONS as u64) as P;
+            seq += 1;
+            if client.produce(TOPIC, p, &[Bytes::from(format!("live-{seq}"))]).await.is_ok() {
+                book.lock().unwrap().stats.produced += 1;
+            }
+            rt.sleep(TICK * (5 + rt.below(10) as u32)).await;
+        }
+    }
+
+    /// Deletes the two groups and their offsets, which must be refused while a member is in them, and commits to a
+    /// group without members and deletes it, checking (e) on what the coordinator answers.
+    async fn admin(rt: SimRuntime, book: Shared, stop: Arc<AtomicBool>) {
+        let mut admins = [
+            (CLASSIC, ClassicMember::new(rt.clone(), kafka_config(), CLASSIC, &[TOPIC])),
+            (KIP, ClassicMember::new(rt.clone(), kafka_config(), KIP, &[TOPIC])),
+        ];
+        let mut idle = ClassicMember::new(rt.clone(), kafka_config(), IDLE, &[TOPIC]);
+        let mut seq = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            rt.sleep(Duration::from_millis(200 + rt.below(300))).await;
+            let (group, a) = &mut admins[rt.below(2) as usize];
+            let group: &'static str = group;
+            match rt.below(5) {
+                0 => {
+                    let present = book.lock().unwrap().present_in(group);
+                    let r = a.delete_group().await;
+                    trace(&rt, format!("admin delete {group}: {r:?}"));
+                    let Ok(code) = r else { continue };
+                    let now = rt.now();
+                    let mut b = book.lock().unwrap();
+                    *b.stats.group_deletes.entry(code).or_default() += 1;
+                    match code {
+                        0 => {
+                            let still = b.still_in(group, present, now);
+                            assert!(still.is_empty(), "{group} was deleted with members in it: {still:?}");
+                        }
+                        NON_EMPTY_GROUP | GROUP_ID_NOT_FOUND | REQUEST_TIMED_OUT => {}
+                        code => assert!(not_acted(code), "{group}: DeleteGroups answered {code}"),
+                    }
+                }
+                1 => {
+                    let present = book.lock().unwrap().present_in(group);
+                    let all: Vec<P> = (0..PARTITIONS).collect();
+                    let Ok((code, parts)) = a.offset_delete(&[(TOPIC, &all)]).await else { continue };
+                    let now = rt.now();
+                    let mut b = book.lock().unwrap();
+                    *b.stats.offset_deletes.entry(code).or_default() += 1;
+                    match code {
+                        0 => {
+                            for (_, p, c) in parts {
+                                *b.stats.offset_deletes_by_partition.entry(c).or_default() += 1;
+                                match c {
+                                    0 => {
+                                        let still = b.still_in(group, present.clone(), now);
+                                        assert!(
+                                            still.is_empty(),
+                                            "{group}: offsets of {p} were deleted with members subscribed: {still:?}"
+                                        );
+                                    }
+                                    GROUP_SUBSCRIBED_TO_TOPIC => {}
+                                    c => panic!("{group}: OffsetDelete answered {c} for {p}"),
+                                }
+                            }
+                        }
+                        GROUP_ID_NOT_FOUND | REQUEST_TIMED_OUT => {}
+                        code => assert!(not_acted(code), "{group}: OffsetDelete answered {code}"),
+                    }
+                }
+                2 => {
+                    // The group without members: a simple consumer's commit, then a deletion.
+                    seq += 1;
+                    let p = rt.below(PARTITIONS as u64) as P;
+                    let meta = book.lock().unwrap().begin_commit(IDLE, "", -1, &[(p, seq as i64)].into(), seq);
+                    let r = idle.commit(&[(TOPIC, p, seq as i64, Some(meta.as_str()))]).await;
+                    book.lock().unwrap().end_commit(&meta, &r);
+                    let accepted: BTreeSet<String> = {
+                        let b = book.lock().unwrap();
+                        b.commits
+                            .iter()
+                            .filter(|(_, c)| {
+                                c.group == IDLE && c.partitions.values().all(|(_, _, o)| *o == Outcome::Accepted)
+                            })
+                            .map(|(m, _)| m.clone())
+                            .collect()
+                    };
+                    if let Ok(code) = idle.delete_group().await {
+                        match code {
+                            0 => {
+                                let mut b = book.lock().unwrap();
+                                b.stats.idle_deletes += 1;
+                                b.idle_gone.extend(accepted);
+                            }
+                            GROUP_ID_NOT_FOUND | REQUEST_TIMED_OUT => {}
+                            code => assert!(not_acted(code), "{IDLE}: DeleteGroups answered {code}"),
+                        }
+                    }
+                }
+                3 => {
+                    if let Ok(c) = idle.committed(None).await {
+                        book.lock().unwrap().check_committed(IDLE, &c);
+                    }
+                }
+                _ => {
+                    if let Ok(c) = a.committed(None).await {
+                        book.lock().unwrap().check_committed(group, &c);
+                    }
+                }
+            }
+        }
+    }
+
+    struct World {
+        rt: SimRuntime,
+        hosts: BTreeMap<NodeId, SimRuntime>,
+        cfgs: BTreeMap<NodeId, NodeConfig>,
+        running: BTreeMap<NodeId, Option<(Node<SimRuntime>, NodeHandle)>>,
+        down_until: BTreeMap<NodeId, Instant>,
+        crashes: u64,
+        coordinator_crashes: u64,
+        handovers: u64,
+    }
+
+    impl World {
+        async fn new(rt: SimRuntime) -> World {
+            rt.net().verify_peers(true);
+            let log = LogConfig { segment_bytes: 300 + rt.below(3_000), index_interval_bytes: 64 };
+            let mut w = World {
+                hosts: (1..=NODES)
+                    .map(|id| (id, rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))))
+                    .collect(),
+                cfgs: (1..=NODES).map(|id| (id, node_config(id, log))).collect(),
+                running: BTreeMap::new(),
+                down_until: BTreeMap::new(),
+                crashes: 0,
+                coordinator_crashes: 0,
+                handovers: 0,
+                rt,
+            };
+            for id in 1..=NODES {
+                w.start(id).await;
+            }
+            w
+        }
+
+        async fn start(&mut self, id: NodeId) {
+            let node = Node::start(self.hosts[&id].clone(), self.cfgs[&id].clone(), |_| Nothing)
+                .await
+                .unwrap_or_else(|e| panic!("node {id} cannot start from its disk: {e}"));
+            let handle = node.handle();
+            self.running.insert(id, Some((node, handle)));
+        }
+
+        fn down_for_a_while(&mut self, id: NodeId) {
+            let down = TICK * (5 + self.rt.below(60) as u32);
+            self.down_until.insert(id, self.rt.now() + down);
+        }
+
+        async fn crash(&mut self, id: NodeId, mid_write: bool) {
+            let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
+            let host = self.hosts[&id].clone();
+            if mid_write {
+                host.disk().arm_power_loss(self.rt.below(6));
+                host.sleep(TICK * 3).await;
+            }
+            handle.stop();
+            let _ = node.join().await; // an error is the power loss itself
+            host.crash();
+            self.crashes += 1;
+            trace(&self.rt, format!("crash n{id} mid_write {mid_write}"));
+            self.down_for_a_while(id);
+        }
+
+        /// The coordinator group's leader hands its groups to another voter and stops, as for a restart.
+        async fn hand_over(&mut self, id: NodeId) {
+            let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
+            handle.leave(Duration::from_secs(2));
+            let _ = node.join().await;
+            trace(&self.rt, format!("handed over n{id}"));
+            self.handovers += 1;
+            self.down_for_a_while(id);
+        }
+
+        /// The running node that leads the coordinator group, if one does.
+        fn coordinator(&self) -> Option<NodeId> {
+            self.running.iter().find_map(|(id, r)| {
+                let (_, h) = r.as_ref()?;
+                h.status(COORDINATOR_GROUP).is_some_and(|s| s.role == lotse_raft::Role::Leader).then_some(*id)
+            })
+        }
+    }
+
+    /// Whether the classic members sit in one generation, heartbeating since `since`, with every partition once and
+    /// two each.
+    fn classic_settled(b: &Book, since: Instant) -> bool {
+        let places: Vec<&Place> = b.classic.values().collect();
+        places.len() == 3
+            && places.iter().all(|p| p.generation == places[0].generation && p.ok_at.is_some_and(|t| t > since))
+            && whole(places.iter().map(|p| &p.assignment))
+    }
+
+    /// Whether every KIP-848 member holds two partitions by an answer since `since`, none twice.
+    fn kip_settled(b: &Book, since: Instant) -> bool {
+        let held: Vec<&BTreeSet<P>> = b
+            .kip_names
+            .values()
+            .filter_map(|id| b.kip.get(id))
+            .filter(|h| h.certain && h.at.is_some_and(|t| t > since))
+            .filter_map(|h| h.held.as_ref().map(|(s, _)| s))
+            .collect();
+        held.len() == 3 && whole(held.into_iter())
+    }
+
+    fn whole<'a>(sets: impl Iterator<Item = &'a BTreeSet<P>>) -> bool {
+        let mut all = Vec::new();
+        for s in sets {
+            if s.len() != 2 {
+                return false;
+            }
+            all.extend(s.iter().copied());
+        }
+        all.sort();
+        all == (0..PARTITIONS).collect::<Vec<P>>()
+    }
+
+    /// Whether `group` read every record of `log` up to its marker.
+    fn read_all(b: &Book, group: &'static str, log: &BTreeMap<P, BTreeMap<i64, String>>) -> bool {
+        log.iter().all(|(p, records)| {
+            let read = b.reads.get(&(group, *p));
+            records.keys().all(|o| read.is_some_and(|r| r.contains_key(o)))
+        })
+    }
+
+    async fn run(rt: SimRuntime) {
+        let mut w = World::new(rt.clone()).await;
+        rt.sleep(TICK * 100).await;
+        let root = Client::new(
+            rt.node("admin-native"),
+            ClientConfig {
+                retry_for: Duration::from_secs(20),
+                credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                ..ClientConfig::new((1..=NODES).map(|i| format!("n{i}:9000")).collect())
+            },
+        );
+        cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+        root.create_stream(TOPIC, PARTITIONS as u32, 3).await.expect("orders is created");
+        let mut checker = testing::Client::connect(
+            rt.node("checker"),
+            testing::Config { retry_for: Duration::from_secs(20), ..kafka_config() },
+        );
+        for p in 0..PARTITIONS {
+            for i in 0..4 {
+                checker.produce(TOPIC, p, &[Bytes::from(format!("first-{p}-{i}"))]).await.unwrap_or_else(|e| {
+                    panic!("{TOPIC} {p} takes data before the faults: {e}");
+                });
+            }
+        }
+
+        let book = Shared::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut members = Vec::new();
+        for i in 1..=3 {
+            let name = format!("c{i}");
+            members.push(rt.spawn(classic_reader(rt.node(&name), name, i == 1, book.clone(), stop.clone())));
+            let name = format!("k{i}");
+            members.push(rt.spawn(kip_reader(rt.node(&name), name, i == 1, book.clone(), stop.clone())));
+        }
+        // Both groups formed before the faults begin.
+        let begun = rt.now();
+        for _ in 0..3_000 {
+            {
+                let b = book.lock().unwrap();
+                if classic_settled(&b, begun) && kip_settled(&b, begun) {
+                    break;
+                }
+            }
+            rt.sleep(TICK * 2).await;
+        }
+        {
+            let b = book.lock().unwrap();
+            assert!(classic_settled(&b, begun) && kip_settled(&b, begun), "the groups form: {b:?}");
+        }
+
+        let quiet = Arc::new(AtomicBool::new(false));
+        let others = vec![
+            rt.spawn(producer(rt.node("producer"), book.clone(), quiet.clone())),
+            rt.spawn(admin(rt.node("admin"), book.clone(), quiet.clone())),
+        ];
+        let mut hosts: Vec<String> = (1..=NODES).map(|i| format!("n{i}")).collect();
+        hosts.extend(["c1", "c2", "c3", "k1", "k2", "k3", "producer", "admin"].map(String::from));
+        let (mut cuts, end) = (0u64, rt.now() + Duration::from_secs(10));
+        let mut partition_until = None;
+        while rt.now() < end {
+            rt.sleep(TICK * 2).await;
+            let back: Vec<NodeId> = w.down_until.iter().filter(|(_, t)| **t <= rt.now()).map(|(id, _)| *id).collect();
+            for id in back {
+                w.down_until.remove(&id);
+                w.start(id).await;
+            }
+            if partition_until.is_none() && rt.chance(1, 30) {
+                let a = &hosts[rt.below(hosts.len() as u64) as usize];
+                let b = &hosts[rt.below(hosts.len() as u64) as usize];
+                if a != b {
+                    rt.net().block(a, b);
+                    cuts += 1;
+                    partition_until = Some(rt.now() + TICK * (10 + rt.below(80) as u32));
+                }
+            }
+            if partition_until.is_some_and(|t| t <= rt.now()) {
+                rt.net().heal();
+                partition_until = None;
+            }
+            // At most one of three down at once: a crash, in half of them the coordinator's leader, or the
+            // coordinator's leader handing over.
+            let down = w.running.values().filter(|r| r.is_none()).count();
+            if down == 0 && rt.chance(1, 40) {
+                let coordinator = w.coordinator();
+                if let Some(c) = coordinator
+                    && rt.chance(1, 3)
+                {
+                    w.hand_over(c).await;
+                } else {
+                    let leader = if rt.chance(1, 2) { coordinator } else { None };
+                    if leader.is_some() {
+                        w.coordinator_crashes += 1;
+                    }
+                    let id = leader.unwrap_or_else(|| 1 + rt.below(NODES));
+                    let mid_write = rt.chance(1, 2);
+                    w.crash(id, mid_write).await;
+                }
+            }
+        }
+
+        quiet.store(true, Ordering::SeqCst);
+        trace(&rt, "faults end");
+        for t in others {
+            t.await;
+        }
+        rt.net().heal();
+        for id in std::mem::take(&mut w.down_until).into_keys() {
+            w.start(id).await;
+        }
+        let healed = rt.now();
+        trace(&rt, "healed");
+
+        // A marker in every partition: the log up to it is what every group must read.
+        let mut markers = BTreeMap::new();
+        for p in 0..PARTITIONS {
+            for attempt in 0..20 {
+                match checker.produce(TOPIC, p, &[Bytes::from(format!("marker-{p}-{attempt}"))]).await {
+                    Ok(offset) => {
+                        markers.insert(p, offset);
+                        break;
+                    }
+                    Err(e) if e.maybe_written() || matches!(e, KafkaError::GaveUp { .. }) => {}
+                    Err(e) => panic!("{TOPIC} {p}: the marker is refused after healing: {e}"),
+                }
+            }
+            assert!(markers.contains_key(&p), "{TOPIC} {p}: no produce settled after healing");
+        }
+        let mut log: BTreeMap<P, BTreeMap<i64, String>> = BTreeMap::new();
+        for (p, marker) in &markers {
+            let mut position = 0;
+            while position <= *marker {
+                let f = checker.fetch_raw(TOPIC, *p, position).await.unwrap_or_else(|e| panic!("{p} reads: {e}"));
+                for batch in kafka_batches(&f.records) {
+                    for r in batch.records.iter().filter(|r| r.offset >= position && r.offset <= *marker) {
+                        let value = String::from_utf8(r.value.clone().unwrap_or_default()).expect("values are text");
+                        log.entry(*p).or_default().insert(r.offset, value);
+                    }
+                    position = position.max(batch.next_offset());
+                }
+            }
+        }
+
+        // (d): each group settles and reads everything up to the markers.
+        let deadline = rt.now() + Duration::from_secs(120);
+        loop {
+            {
+                let b = book.lock().unwrap();
+                let done = classic_settled(&b, healed)
+                    && kip_settled(&b, healed)
+                    && read_all(&b, CLASSIC, &log)
+                    && read_all(&b, KIP, &log);
+                if done {
+                    break;
+                }
+                assert!(
+                    rt.now() < deadline,
+                    "(d) the groups settle and read everything: classic settled {}, kip settled {}, classic read all \
+                     {}, kip read all {}; {:?}",
+                    classic_settled(&b, healed),
+                    kip_settled(&b, healed),
+                    read_all(&b, CLASSIC, &log),
+                    read_all(&b, KIP, &log),
+                    b.classic,
+                );
+            }
+            rt.sleep(TICK * 10).await;
+        }
+        trace(&rt, "settled");
+        stop.store(true, Ordering::SeqCst);
+        for t in members {
+            t.await;
+        }
+
+        // What was read is what the partitions hold, and the offsets the coordinator keeps pass (e).
+        {
+            let b = book.lock().unwrap();
+            for ((group, p), read) in &b.reads {
+                for (o, v) in read.range(..=markers[p]) {
+                    assert_eq!(
+                        log[p].get(o),
+                        Some(v),
+                        "{group} read {v} at {p} {o}, which the partition does not hold"
+                    );
+                }
+            }
+        }
+        for group in [CLASSIC, KIP, IDLE] {
+            let mut m = ClassicMember::new(
+                rt.node("final"),
+                testing::Config { retry_for: Duration::from_secs(20), ..kafka_config() },
+                group,
+                &[TOPIC],
+            );
+            let c = m.committed(None).await.unwrap_or_else(|e| panic!("{group}'s offsets are read: {e}"));
+            assert_eq!(c.error_code, 0, "{group}: {c:?}");
+            book.lock().unwrap().check_committed(group, &c);
+        }
+        {
+            let b = book.lock().unwrap();
+            let accepted = |kind| b.stats.commits.get(&(kind, "accepted")).copied().unwrap_or(0);
+            assert!(accepted("classic") > 0 && accepted("kip") > 0, "no commit was accepted: {:?}", b.stats);
+            if std::env::var_os("LOTSE_SIM_STATS").is_some() {
+                eprintln!(
+                    "kafka groups sim: crashes {} (coordinator {}), handovers {}, cuts {cuts}, newest generation {}, \
+                     {:?}",
+                    w.crashes, w.coordinator_crashes, w.handovers, b.newest_generation, b.stats
+                );
+            }
+        }
+        drop(root);
+        drop(checker);
+        for (node, handle) in std::mem::take(&mut w.running).into_values().flatten() {
+            handle.stop();
+            let _ = node.join().await;
+        }
+    }
+
+    #[test]
+    fn kafka_groups_keep_kafka_s_guarantees_under_faults() {
+        check_seeds(10, |seed| Sim::new(seed).run(run));
+    }
+}

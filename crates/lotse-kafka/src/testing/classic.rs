@@ -6,7 +6,8 @@
 //! keeps what the answers tell it (member id, generation, assignment) for its next call, and forgets the
 //! coordinator when an answer says it is no longer that. It commits offsets with `OffsetCommit` as its member id and
 //! generation (a member that never joined commits as Kafka's simple consumers do, with no member id and generation
-//! −1) and reads them with `OffsetFetch`, from version 10 naming topics by id.
+//! −1) and reads them with `OffsetFetch`, from version 10 naming topics by id. As an admin of its group it sends
+//! `DeleteGroups` and `OffsetDelete` to the coordinator.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -21,14 +22,16 @@ use crate::messages::join_group_response::JoinGroupResponseMember;
 use crate::messages::leave_group_request::MemberIdentity;
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic};
+use crate::messages::offset_delete_request::{OffsetDeleteRequestPartition, OffsetDeleteRequestTopic};
 use crate::messages::offset_fetch_request::{
     OffsetFetchRequestGroup, OffsetFetchRequestTopic, OffsetFetchRequestTopics,
 };
 use crate::messages::sync_group_request::SyncGroupRequestAssignment;
 use crate::messages::{
-    FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse, JoinGroupRequest,
-    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse,
+    DeleteGroupsRequest, DeleteGroupsResponse, FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest,
+    HeartbeatResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, MetadataRequest,
+    MetadataResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest, OffsetDeleteResponse,
+    OffsetFetchRequest, OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse,
 };
 use crate::wire::{Decode, Encode};
 
@@ -418,6 +421,50 @@ impl<R: Runtime> ClassicMember<R> {
         let top = if v >= 8 { r.groups.first().map_or(0, |g| g.error_code) } else { r.error_code };
         self.on_error(top);
         Ok(r)
+    }
+
+    /// `DeleteGroups` v3 of its group, as an admin asks the group's coordinator: the group's code.
+    pub async fn delete_group(&mut self) -> Result<i16, KafkaError> {
+        let req = DeleteGroupsRequest { groups_names: vec![self.group.clone()], ..Default::default() };
+        let wait = self.config.request_timeout;
+        let r: DeleteGroupsResponse =
+            self.ask(DeleteGroupsRequest::API_KEY, 3, DeleteGroupsRequest::FLEXIBLE_FROM, &req, wait).await?;
+        let code = r.results.iter().find(|g| g.group_id == self.group).map_or(-1, |g| g.error_code);
+        self.on_error(code);
+        Ok(code)
+    }
+
+    /// `OffsetDelete` v0 of its group for `(topic, partitions)`, as an admin asks the group's coordinator: the
+    /// answer's code and each partition's `(topic, partition, code)`.
+    pub async fn offset_delete(
+        &mut self,
+        topics: Partitions<'_>,
+    ) -> Result<(i16, Vec<(String, i32, i16)>), KafkaError> {
+        let req = OffsetDeleteRequest {
+            group_id: self.group.clone(),
+            topics: topics
+                .iter()
+                .map(|(name, ps)| OffsetDeleteRequestTopic {
+                    name: name.to_string(),
+                    partitions: ps
+                        .iter()
+                        .map(|&p| OffsetDeleteRequestPartition { partition_index: p, ..Default::default() })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let wait = self.config.request_timeout;
+        let r: OffsetDeleteResponse =
+            self.ask(OffsetDeleteRequest::API_KEY, 0, OffsetDeleteRequest::FLEXIBLE_FROM, &req, wait).await?;
+        self.on_error(r.error_code);
+        let parts = r
+            .topics
+            .into_iter()
+            .flat_map(|t| t.partitions.into_iter().map(move |p| (t.name.clone(), p.partition_index, p.error_code)))
+            .collect();
+        Ok((r.error_code, parts))
     }
 
     /// The topic ids of `topics`, from `Metadata` on the coordinator's connection; also kept for reading answers.

@@ -2,10 +2,11 @@
 //! `ConsumerGroupHeartbeat` after another to the coordinator, the first (epoch 0) a full request naming its
 //! subscription, its rebalance timeout and an empty list of owned partitions, later ones with its epoch and the
 //! partitions it owns, which are what the last assignment gave it, since it releases a revoked partition as soon as
-//! an answer leaves it out. It chooses its member id itself, as Kafka's consumer does from version 1. A fenced epoch
-//! or an unknown member id drops its partitions and makes it join again with epoch 0 under the same member id. It
-//! commits and fetches offsets as its member id and epoch through a [`ClassicMember`], which also finds the
-//! coordinator and holds the connection.
+//! an answer leaves it out, unless a test keeps it in `releasing` a while, as Kafka's consumer keeps a revoked
+//! partition until its revocation callback has run. It chooses its member id itself, as Kafka's consumer does from
+//! version 1. A fenced epoch or an unknown member id drops its partitions and makes it join again with epoch 0 under
+//! the same member id. It commits and fetches offsets as its member id and epoch through a [`ClassicMember`], which
+//! also finds the coordinator and holds the connection.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -64,6 +65,10 @@ pub struct ConsumerMember<R: Runtime> {
     pub member_epoch: i32,
     /// Its partitions by topic id, from the last answer that named an assignment.
     assignment: BTreeMap<[u8; 16], Vec<i32>>,
+    /// Partitions an answer took from it that it still reads, as Kafka's consumer keeps them until its revocation
+    /// callback has run: reported as owned beside the assignment. A test fills and empties it; a fenced epoch or
+    /// an unknown member id empties it.
+    pub releasing: BTreeMap<[u8; 16], Vec<i32>>,
     /// Topic names by id, as `Metadata` gave them.
     names: BTreeMap<[u8; 16], String>,
 }
@@ -96,6 +101,7 @@ impl<R: Runtime> ConsumerMember<R> {
             member_id,
             member_epoch: 0,
             assignment: BTreeMap::new(),
+            releasing: BTreeMap::new(),
             names: BTreeMap::new(),
         }
     }
@@ -135,10 +141,16 @@ impl<R: Runtime> ConsumerMember<R> {
     /// assignment and sets the epoch to 0.
     pub async fn heartbeat(&mut self) -> Result<ConsumerGroupHeartbeatResponse, KafkaError> {
         let joining = self.member_epoch == 0;
-        let owned: Vec<TopicPartitions> = self
-            .assignment
-            .iter()
-            .map(|(id, ps)| TopicPartitions { topic_id: *id, partitions: ps.clone(), ..Default::default() })
+        let mut owned_by_id = self.assignment.clone();
+        for (id, ps) in &self.releasing {
+            let o = owned_by_id.entry(*id).or_default();
+            o.extend(ps);
+            o.sort();
+            o.dedup();
+        }
+        let owned: Vec<TopicPartitions> = owned_by_id
+            .into_iter()
+            .map(|(id, partitions)| TopicPartitions { topic_id: id, partitions, ..Default::default() })
             .collect();
         let req = ConsumerGroupHeartbeatRequest {
             group_id: self.group.clone(),
@@ -167,6 +179,7 @@ impl<R: Runtime> ConsumerMember<R> {
             consumer_code::FENCED_MEMBER_EPOCH | consumer_code::UNKNOWN_MEMBER_ID => {
                 self.member_epoch = 0;
                 self.assignment.clear();
+                self.releasing.clear();
             }
             code => self.on_error(code),
         }
@@ -188,6 +201,7 @@ impl<R: Runtime> ConsumerMember<R> {
         if r.error_code == 0 {
             self.member_epoch = 0;
             self.assignment.clear();
+            self.releasing.clear();
         }
         self.on_error(r.error_code);
         self.sync_link();
