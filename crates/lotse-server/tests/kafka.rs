@@ -7804,8 +7804,22 @@ async fn native_answer(conn: &SimConn, req: &lotse_proto::Request) -> lotse_prot
 
 #[test]
 fn a_change_racing_a_deletion_is_refused_until_it_is_written() {
-    lotse_sim::check_few_seeds(3, |seed| {
-        Sim::new(seed).run(|rt| async move {
+    lotse_sim::check_few_seeds(3, |seed| Sim::new(seed).run(|rt| race_a_deletion(rt, false)));
+}
+
+#[test]
+fn a_join_racing_an_offset_deletion_is_refused_until_it_is_written() {
+    // The offsets' deletion keeps the group busy until written, so no member subscribes to the stream between the
+    // check that none does and the deletion.
+    lotse_sim::check_few_seeds(3, |seed| Sim::new(seed).run(|rt| race_a_deletion(rt, true)));
+}
+
+/// Three nodes, group `g` with an offset of `orders` and no members, and the coordinator's followers writing
+/// slowly: a deletion sent first (the group's, or with `offsets_first` its offsets') finds the requests sent after
+/// it refused with `CONCURRENT_GROUP_CHANGE` while its record is on its way.
+async fn race_a_deletion(rt: SimRuntime, offsets_first: bool) {
+    {
+        {
             // Three nodes: the deletion's record commits only once a follower has it, rounds after it is proposed.
             rt.net().verify_peers(true);
             let mut nodes = BTreeMap::new();
@@ -7865,6 +7879,27 @@ fn a_change_racing_a_deletion_is_refused_until_it_is_written() {
                 tenant: tenant.clone(),
                 resources: vec![lotse_proto::TxnResource { resource_id: orders, partitions: vec![0] }],
             });
+            if offsets_first {
+                send_native(&c, &offsets).await;
+                rt.sleep(TICK).await;
+                send_native(&b, &join).await;
+                let answers = [native_answer(&c, &offsets).await, native_answer(&b, &join).await];
+                for f in &followers {
+                    f.set_sync_delay(Duration::ZERO);
+                }
+                let lotse_proto::Response::DeleteOffsets(o) = &answers[0] else { panic!("{answers:?}") };
+                assert_eq!(o.error, lotse_proto::ErrorCode::NONE, "{answers:?}");
+                assert!(
+                    o.resources.iter().flat_map(|r| &r.partitions).all(|p| p.error == lotse_proto::ErrorCode::NONE),
+                    "{answers:?}"
+                );
+                let lotse_proto::Response::GroupHeartbeat(h) = &answers[1] else { panic!("{answers:?}") };
+                assert_eq!(h.error, lotse_proto::ErrorCode::CONCURRENT_GROUP_CHANGE, "the join waits: {answers:?}");
+                let left = committer.committed(None).await.unwrap();
+                assert!(left.partitions.values().all(|c| c.offset == -1), "no offset left: {left:?}");
+                stop_all(nodes).await;
+                return;
+            }
             send_native(&a, &delete).await;
             rt.sleep(TICK).await;
             send_native(&b, &join).await;
@@ -7888,8 +7923,8 @@ fn a_change_racing_a_deletion_is_refused_until_it_is_written() {
             let left = committer.committed(None).await.unwrap();
             assert!(left.partitions.values().all(|c| c.offset == -1), "no offset left: {left:?}");
             stop_all(nodes).await;
-        })
-    });
+        }
+    }
 }
 
 // The Kafka groups simulation (ADR 0154): classic and KIP-848 consumer groups, and group admin, under faults.
