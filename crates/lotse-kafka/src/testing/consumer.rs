@@ -71,6 +71,8 @@ pub struct ConsumerMember<R: Runtime> {
     pub releasing: BTreeMap<[u8; 16], Vec<i32>>,
     /// Topic names by id, as `Metadata` gave them.
     names: BTreeMap<[u8; 16], String>,
+    /// Whether its subscription changed since its last answered heartbeat, which then names it again.
+    resubscribed: bool,
 }
 
 impl<R: Runtime> std::fmt::Debug for ConsumerMember<R> {
@@ -103,7 +105,15 @@ impl<R: Runtime> ConsumerMember<R> {
             assignment: BTreeMap::new(),
             releasing: BTreeMap::new(),
             names: BTreeMap::new(),
+            resubscribed: false,
         }
+    }
+
+    /// Changes what it subscribes to, by name, by regular expression or both (`Some("")` clears a regex, as
+    /// librdkafka sends it beside its names): its next heartbeat names the subscription, as Kafka's consumer sends one
+    /// only when joining or when it changed.
+    pub fn subscribe(&mut self, topics: Option<Vec<String>>, regex: Option<String>) {
+        (self.topics, self.regex, self.resubscribed) = (topics, regex, true);
     }
 
     /// Its partitions by topic id, from the last answer that named an assignment.
@@ -141,6 +151,7 @@ impl<R: Runtime> ConsumerMember<R> {
     /// assignment and sets the epoch to 0.
     pub async fn heartbeat(&mut self) -> Result<ConsumerGroupHeartbeatResponse, KafkaError> {
         let joining = self.member_epoch == 0;
+        let naming = joining || self.resubscribed;
         let mut owned_by_id = self.assignment.clone();
         for (id, ps) in &self.releasing {
             let o = owned_by_id.entry(*id).or_default();
@@ -159,8 +170,8 @@ impl<R: Runtime> ConsumerMember<R> {
             instance_id: self.instance_id.clone(),
             rack_id: None,
             rebalance_timeout_ms: if joining { self.rebalance_timeout_ms } else { -1 },
-            subscribed_topic_names: if joining { self.topics.clone() } else { None },
-            subscribed_topic_regex: if joining && self.version >= 1 { self.regex.clone() } else { None },
+            subscribed_topic_names: if naming { self.topics.clone() } else { None },
+            subscribed_topic_regex: if naming && self.version >= 1 { self.regex.clone() } else { None },
             server_assignor: if joining { self.server_assignor.clone() } else { None },
             topic_partitions: Some(if joining { Vec::new() } else { owned }),
             ..Default::default()
@@ -172,6 +183,7 @@ impl<R: Runtime> ConsumerMember<R> {
                     self.member_id = id.clone();
                 }
                 self.member_epoch = r.member_epoch;
+                self.resubscribed = false;
                 if let Some(a) = &r.assignment {
                     self.assignment = a.topic_partitions.iter().map(|t| (t.topic_id, t.partitions.clone())).collect();
                 }

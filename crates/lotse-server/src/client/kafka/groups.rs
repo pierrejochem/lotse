@@ -408,6 +408,7 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
         rack: r.rack_id.clone(),
         server_assignor: r.server_assignor.clone(),
         topic_names,
+        topic_regex: r.subscribed_topic_regex.clone(),
     };
     let ctx = KafkaCtx::ConsumerGroupHeartbeat(ConsumerHeartbeatCtx { header: at.header.clone() });
     Plan { side: Vec::new(), then: Then::Member(Box::new((native(subscribed, owned), member, ctx))), denied }

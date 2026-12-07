@@ -6825,6 +6825,75 @@ fn an_empty_regex_beside_topic_names_is_no_regex() {
     });
 }
 
+/// Heartbeat rounds of `m` alone until it holds exactly `want` (topic name to partitions), then five rounds more in
+/// which it must keep holding it: a subscription changed once sticks while later heartbeats name none.
+async fn rounds_until_holding(rt: &SimRuntime, m: &mut ConsumerMember<SimRuntime>, want: &[(&str, Vec<i32>)]) {
+    let want: BTreeMap<String, Vec<i32>> = want.iter().map(|(t, p)| (t.to_string(), p.clone())).collect();
+    let mut got = BTreeMap::new();
+    for _ in 0..300 {
+        heartbeat_round(&mut [&mut *m]).await;
+        got = m.assignment().await.unwrap();
+        if got == want {
+            break;
+        }
+        rt.sleep(TICK * 2).await;
+    }
+    assert_eq!(got, want, "{m:?}");
+    for _ in 0..5 {
+        rt.sleep(TICK * 2).await;
+        heartbeat_round(&mut [&mut *m]).await;
+        assert_eq!(m.assignment().await.unwrap(), want, "the old subscription came back: {m:?}");
+    }
+}
+
+#[test]
+fn a_kip_848_member_switches_from_one_regex_to_another() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("invoices", 2, 1).await.unwrap();
+            let mut a = kip848(&rt, "c1", "readers", &[]);
+            (a.topics, a.regex) = (None, Some("ord.*".into()));
+            rounds_until_holding(&rt, &mut a, &[("orders", (0..6).collect())]).await;
+            a.subscribe(None, Some("inv.*".into()));
+            rounds_until_holding(&rt, &mut a, &[("invoices", vec![0, 1])]).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kip_848_member_switches_from_names_to_a_regex() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("invoices", 2, 1).await.unwrap();
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            rounds_until_holding(&rt, &mut a, &[("orders", (0..6).collect())]).await;
+            a.subscribe(Some(Vec::new()), Some("inv.*".into()));
+            rounds_until_holding(&rt, &mut a, &[("invoices", vec![0, 1])]).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kip_848_member_switches_from_a_regex_to_names_with_an_empty_regex() {
+    // librdkafka's shape: the names with the regex "", which clears the regex as in Kafka.
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("invoices", 2, 1).await.unwrap();
+            let mut a = kip848(&rt, "c1", "readers", &[]);
+            (a.topics, a.regex) = (None, Some("ord.*".into()));
+            rounds_until_holding(&rt, &mut a, &[("orders", (0..6).collect())]).await;
+            a.subscribe(Some(vec!["invoices".into()]), Some(String::new()));
+            rounds_until_holding(&rt, &mut a, &[("invoices", vec![0, 1])]).await;
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn an_unknown_server_assignor_is_refused() {
     lotse_sim::check_few_seeds(2, |seed| {

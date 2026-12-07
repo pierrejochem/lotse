@@ -241,6 +241,9 @@ pub(crate) struct KafkaMember {
     /// The topics it subscribes to by name as it named them, also those no stream has yet; `None` when the heartbeat
     /// names none (unchanged).
     pub(crate) topic_names: Option<BTreeSet<String>>,
+    /// The regular expression it subscribes by, as sent: `Some("")` subscribes by no regex and clears the one it had,
+    /// as Kafka reads it (librdkafka sends it beside its names); `None` when the heartbeat names none (unchanged).
+    pub(crate) topic_regex: Option<String>,
 }
 
 impl KafkaMember {
@@ -398,12 +401,15 @@ impl Clients {
         let mut g = before.clone().unwrap_or_default();
         g.kind = kind;
         let tenant = super::ids::split(&req.group_id).0.to_string();
-        // The pattern this heartbeat subscribes by: the one it sends when
-        // joining, otherwise the member's own (ADR 0073).
-        let pattern = match (&req.subscribed_pattern, req.member_epoch) {
-            (Some(p), _) => Some(p.clone()),
-            (None, 0) => None,
-            (None, _) => g.members.get(&req.member_id).and_then(|m| m.pattern.clone()),
+        // The pattern this heartbeat subscribes by: the one it sends, otherwise
+        // none when joining and the member's own after (ADR 0073). A KIP-848
+        // member's regex as sent decides, "" meaning none (ADR 0154).
+        let sent_regex = kafka.as_ref().and_then(|k| k.topic_regex.as_ref());
+        let pattern = match (sent_regex, &req.subscribed_pattern, req.member_epoch) {
+            (Some(r), _, _) => Some(r.clone()).filter(|r| !r.is_empty()),
+            (None, Some(p), _) => Some(p.clone()),
+            (None, None, 0) => None,
+            (None, None, _) => g.members.get(&req.member_id).and_then(|m| m.pattern.clone()),
         };
         // A KIP-848 member's names: those it sends, otherwise its own, kept as Kafka keeps them.
         let names = kafka.as_ref().and_then(|k| {
@@ -593,6 +599,11 @@ impl Clients {
                     let was = m.clone();
                     k.describe(m);
                     changed |= *m != was;
+                }
+                // A subscription changed after joining sticks: later heartbeats name none and fall back to it.
+                if m.pattern != pattern {
+                    m.pattern = pattern.clone();
+                    changed = true;
                 }
                 if let Some(s) = subscribed.filter(|s| *s != m.subscribed) {
                     m.subscribed = s;
