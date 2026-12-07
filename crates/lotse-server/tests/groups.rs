@@ -25,7 +25,7 @@ use lotse_client::{Client, ClientConfig, ClientError, GroupConfig};
 use lotse_log::LogConfig;
 use lotse_raft::NodeId;
 use lotse_record::{Batch, BatchBuilder, BatchOptions};
-use lotse_rt::{Clock, Rng, Spawn};
+use lotse_rt::{Clock, Conn, Net, Rng, Spawn};
 use lotse_server::{Node, NodeConfig, NodeHandle, StateMachine, StreamConfig};
 use lotse_sim::{Sim, SimRuntime, check_few_seeds, check_seeds};
 
@@ -695,6 +695,97 @@ fn delete_offsets_refuses_a_partition_of_a_subscribed_stream() {
             member.close().await;
             node.handle().stop();
             node.join().await.unwrap();
+        })
+    });
+}
+
+/// One request to node `n1` on a connection of its own, without a principal (the node requires none), and its answer.
+async fn raw_call(rt: &SimRuntime, req: &lotse_proto::Request) -> lotse_proto::Response {
+    let conn = rt.node("raw").connect("n1:9000", lotse_rt::Link::Client).await.unwrap();
+    conn.send(lotse_proto::encode_request(1, req)).await.unwrap();
+    let frame = conn.recv().await.unwrap().expect("an answer");
+    lotse_proto::decode_response(frame, req.api_key()).unwrap().1
+}
+
+/// A transaction's offsets add up over its `AddOffsetsToTxn` requests and are written as one record; once they would
+/// no longer fit a batch, the request is refused with `MESSAGE_TOO_LARGE` and the transaction stays as it was,
+/// where the coordinator's leader used to stop on an `expect`.
+#[test]
+fn transaction_offsets_past_a_batch_are_refused_and_the_coordinator_stays() {
+    use lotse_proto::{
+        AddOffsetsToTxnRequest, ErrorCode, InitProducerRequest, OffsetCommitPartition, OffsetCommitResource, Request,
+        Response,
+    };
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (_node, client) = admin_node(&rt).await;
+            const PARTITIONS: u32 = 24;
+            client.create_stream("wide", PARTITIONS, 1).await.expect("created");
+            let mut member = client.join_group("big", &["wide"], GroupConfig::default()).await.expect("joined");
+            for _ in 0..200 {
+                member.poll(TICK * 10).await.expect("polled");
+                if member.assignment().len() == PARTITIONS as usize {
+                    break;
+                }
+            }
+            assert_eq!(member.assignment().len(), PARTITIONS as usize);
+            let wide = client.metadata(&["wide"]).await.unwrap().resources[0].resource_id;
+            let init = Request::InitProducer(InitProducerRequest {
+                txn_id: Some("tx-big".into()),
+                tenant: lotse_server::DEFAULT_TENANT.into(),
+                txn_timeout_ms: 60_000,
+            });
+            let Response::InitProducer(p) = raw_call(&rt, &init).await else { panic!("not an InitProducer answer") };
+            assert_eq!(p.error, ErrorCode::NONE, "{p:?}");
+            // Four partitions a request, 60,000 bytes of metadata each: about 240 KB a request, and a batch's
+            // worth after five.
+            let add = |first: u32| {
+                Request::AddOffsetsToTxn(AddOffsetsToTxnRequest {
+                    txn_id: "tx-big".into(),
+                    tenant: lotse_server::DEFAULT_TENANT.into(),
+                    producer_id: p.producer_id,
+                    producer_epoch: p.producer_epoch,
+                    group_id: "big".into(),
+                    member_id: member.member_id().into(),
+                    member_epoch: member.member_epoch(),
+                    resources: vec![OffsetCommitResource {
+                        resource_id: wide,
+                        partitions: (first..first + 4)
+                            .map(|partition| OffsetCommitPartition {
+                                partition,
+                                offset: 0,
+                                leader_term: 0,
+                                metadata: Some("m".repeat(60_000)),
+                            })
+                            .collect(),
+                    }],
+                })
+            };
+            let code = |r: &Response| match r {
+                Response::CommitOffsets(c) => c.resources[0].partitions[0].error,
+                other => panic!("not a commit answer: {other:?}"),
+            };
+            let mut refused_at = None;
+            for (i, first) in (0..PARTITIONS).step_by(4).enumerate() {
+                let r = raw_call(&rt, &add(first)).await;
+                match code(&r) {
+                    ErrorCode::NONE => {}
+                    ErrorCode::MESSAGE_TOO_LARGE => {
+                        refused_at = Some(i);
+                        break;
+                    }
+                    other => panic!("request {i}: {other:?}"),
+                }
+            }
+            let at = refused_at.expect("the offsets grew past a batch and were refused");
+            assert!(at >= 4, "refused only once past a batch, at request {at}");
+            // The coordinator is still there, and the transaction as it was: the same request is refused again,
+            // and a small one is taken.
+            assert_eq!(code(&raw_call(&rt, &add(at as u32 * 4)).await), ErrorCode::MESSAGE_TOO_LARGE);
+            let Request::AddOffsetsToTxn(mut small) = add(0) else { unreachable!() };
+            small.resources[0].partitions.truncate(1);
+            small.resources[0].partitions[0].metadata = None;
+            assert_eq!(code(&raw_call(&rt, &Request::AddOffsetsToTxn(small)).await), ErrorCode::NONE);
         })
     });
 }

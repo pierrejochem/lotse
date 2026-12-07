@@ -164,12 +164,13 @@ fn get_meta(b: &mut &[u8]) -> Result<(String, TxnMeta), String> {
     Ok((txn_id, TxnMeta { producer_id, epoch, phase, timeout_ms, partitions, offsets }))
 }
 
-/// The record that sets `txn_id` to `meta`, as an internal control batch.
-pub(crate) fn record(txn_id: &str, meta: &TxnMeta) -> Bytes {
+/// The record that sets `txn_id` to `meta`, as an internal control batch; `None` when it would be longer than a
+/// batch, which a transaction's partitions and offsets, added up over its requests, can make it.
+pub(crate) fn record(txn_id: &str, meta: &TxnMeta) -> Option<Bytes> {
     let mut b = BytesMut::new();
     b.put_u8(VERSION);
     put_meta(&mut b, txn_id, meta);
-    lotse_record::internal_control_batch(InternalControl::TxnState, &b).expect("one record")
+    lotse_record::internal_control_batch(InternalControl::TxnState, &b).ok()
 }
 
 /// The record that forgets `keys` (ADR 0069): a tenant incarnation that
@@ -365,6 +366,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_transaction_record_past_a_batch_is_none() {
+        // 12 bytes a partition: 100,000 partitions are past any batch, as `AddPartitionsToTxn` could add them up.
+        let partitions: BTreeSet<(u64, u32)> = (0..100_000).map(|p| (7, p)).collect();
+        let meta = TxnMeta {
+            producer_id: 1,
+            epoch: 0,
+            phase: Phase::Ongoing,
+            timeout_ms: 60_000,
+            partitions,
+            offsets: BTreeMap::new(),
+        };
+        assert!(record("t", &meta).is_none());
+        let small = TxnMeta { partitions: BTreeSet::from([(7, 0)]), ..meta };
+        assert!(record("t", &small).is_some());
+    }
+
+    #[test]
     fn records_apply_and_the_state_round_trips() {
         let mut s = CoordinatorState::default();
         let m = TxnMeta {
@@ -375,7 +393,7 @@ mod tests {
             partitions: BTreeSet::new(),
             offsets: BTreeMap::new(),
         };
-        let r = record("payments", &m);
+        let r = record("payments", &m).unwrap();
         s.applied(17, &Batch::parse(&r).unwrap().0).unwrap();
         assert_eq!(s.get("payments").unwrap().producer_id, 17, "a new id is the record's index");
         let m2 = TxnMeta {
@@ -386,21 +404,21 @@ mod tests {
             partitions: [(7, 0), (7, 1)].into(),
             offsets: BTreeMap::new(),
         };
-        s.applied(20, &Batch::parse(&record("payments", &m2)).unwrap().0).unwrap();
+        s.applied(20, &Batch::parse(&record("payments", &m2).unwrap()).unwrap().0).unwrap();
         assert_eq!(s.get("payments"), Some(&m2));
         // Offsets in a transaction wait for its commit decision.
         let key = ("g".to_string(), 7, 0);
         let c = Committed { offset: 5, leader_term: 1, metadata: None };
         let ongoing = TxnMeta { phase: Phase::Ongoing, offsets: [(key.clone(), c.clone())].into(), ..m2.clone() };
-        s.applied(21, &Batch::parse(&record("payments", &ongoing)).unwrap().0).unwrap();
+        s.applied(21, &Batch::parse(&record("payments", &ongoing).unwrap()).unwrap().0).unwrap();
         assert!(s.offset_pending(&key) && !s.groups().offsets.contains_key(&key));
         let commit = TxnMeta { phase: Phase::PrepareCommit, ..ongoing.clone() };
-        s.applied(22, &Batch::parse(&record("payments", &commit)).unwrap().0).unwrap();
+        s.applied(22, &Batch::parse(&record("payments", &commit).unwrap()).unwrap().0).unwrap();
         assert!(!s.offset_pending(&key) && s.groups().offsets.get(&key) == Some(&c), "committed with the decision");
         let other = ("g".to_string(), 7, 1);
         let aborted =
             TxnMeta { phase: Phase::PrepareAbort, offsets: [(other.clone(), c.clone())].into(), ..m2.clone() };
-        s.applied(23, &Batch::parse(&record("payments", &aborted)).unwrap().0).unwrap();
+        s.applied(23, &Batch::parse(&record("payments", &aborted).unwrap()).unwrap().0).unwrap();
         assert!(!s.groups().offsets.contains_key(&other), "an abort drops them");
         // Forgetting a key drops its transaction, group and offsets, and
         // nothing else.

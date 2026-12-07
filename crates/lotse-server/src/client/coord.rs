@@ -160,7 +160,9 @@ impl Clients {
         Ok((g, replica))
     }
 
-    /// Proposes a record setting `txn_id` to `meta`, answered by `then`.
+    /// Proposes a record setting `txn_id` to `meta`, answered by `then`. Only for a meta that fits a batch: a fresh
+    /// one, or one written before with fixed-size fields changed or its partitions and offsets dropped. The two
+    /// requests that grow a meta, `AddPartitionsToTxn` and `AddOffsetsToTxn`, check its record themselves.
     fn write<R: Runtime, S: StateMachine>(
         &mut self,
         replica: &mut Replica<R, S>,
@@ -170,7 +172,7 @@ impl Clients {
         reply: Option<(Arc<Outbox>, u32)>,
         then: Then,
     ) {
-        let record = crate::coordinator::record(txn_id, meta);
+        let record = crate::coordinator::record(txn_id, meta).expect("a meta no larger than one that fit");
         self.propose_record(replica, now, record, Busy::Txn(txn_id.into()), reply, then);
     }
 
@@ -335,7 +337,13 @@ impl Clients {
         }
         let offsets = if m.phase == Phase::Ongoing { m.offsets.clone() } else { Default::default() };
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
-        self.write(replica, view.now, &req.txn_id, &meta, Some((outbox, id)), Then::Add(resp));
+        // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
+        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
+            all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
+            return outbox.push(id, &Response::AddPartitionsToTxn(resp));
+        };
+        let key = Busy::Txn(req.txn_id.clone());
+        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Add(resp));
     }
 
     /// `VerifyTxn`: a partition's leader asks, before it takes a producer's

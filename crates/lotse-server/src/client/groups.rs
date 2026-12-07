@@ -789,7 +789,12 @@ impl Clients {
         }
         let partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
-        let record = crate::coordinator::record(&req.txn_id, &meta);
+        // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
+        // commit outside one is (`offsets_record`).
+        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
+            set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
+            return outbox.push(id, &Response::CommitOffsets(resp));
+        };
         let key = Busy::Txn(req.txn_id.clone());
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Offsets(resp));
     }
