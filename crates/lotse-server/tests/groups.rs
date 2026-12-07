@@ -579,12 +579,18 @@ async fn read<'c>(
 ) -> (lotse_client::GroupConsumer<'c, SimRuntime>, Vec<String>) {
     let mut member = client.join_group(group, streams, GroupConfig::default()).await.expect("joined");
     let mut seen = Vec::new();
+    // Every stream read has one partition: a position in each means the member got them, so a read of nothing
+    // means it resumed after a commit rather than never started.
+    let placed = |m: &lotse_client::GroupConsumer<'_, SimRuntime>| {
+        streams.iter().all(|s| m.positions().keys().any(|(n, _)| n == s))
+    };
     for _ in 0..100 {
         seen.extend(member.poll(TICK * 20).await.expect("polled").into_iter().map(value_of));
-        if seen.len() >= want && !member.positions().is_empty() {
+        if seen.len() >= want && placed(&member) {
             break;
         }
     }
+    assert!(placed(&member), "{group} got a position in each of {streams:?}: {:?}", member.positions());
     (member, seen)
 }
 

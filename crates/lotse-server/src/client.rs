@@ -656,7 +656,7 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
             Some(x) => by_id(x.resource_id),
             None => (r.group_id.clone(), r.tenant.clone()),
         },
-        // The first group refused names the request: a Kafka client's is denied one group at a time.
+        // A Kafka client's is denied one group at a time; a native one names the group refused (`record_denied`).
         Request::DeleteGroups(r) => (r.group_ids.first().cloned().unwrap_or_default(), r.tenant.clone()),
         Request::DeleteOffsets(r) => match r.resources.first() {
             Some(x) => by_id(x.resource_id),
@@ -1110,6 +1110,13 @@ impl Clients {
         );
         e.action = request_name(request);
         (e.resource, e.tenant) = request_resource(request, view.access);
+        // A native `DeleteGroups` is refused as a whole: it names the first group the roles refuse.
+        if let Request::DeleteGroups(r) = request
+            && let Some(refused) =
+                r.group_ids.iter().find(|g| view.access.check_group_id(principal, &r.tenant, g).is_err())
+        {
+            e.resource = refused.clone();
+        }
         // A Kafka listener acts in one tenant, which a request that names none (a coordinator key) is in.
         if e.tenant.is_empty()
             && let Some(tenant) = tenant

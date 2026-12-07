@@ -846,6 +846,23 @@ impl Clients {
     }
 }
 
+/// What a group's members subscribe to, for `DeleteOffsets` (ADR 0154).
+enum Subscribed {
+    /// These streams.
+    Streams(BTreeSet<u64>),
+    /// Every stream: a classic group whose subscription cannot be told.
+    All,
+}
+
+impl Subscribed {
+    fn contains(&self, resource_id: u64) -> bool {
+        match self {
+            Subscribed::Streams(s) => s.contains(&resource_id),
+            Subscribed::All => true,
+        }
+    }
+}
+
 /// What the coordinator knows of the group under `key` for deleting it or its offsets (ADR 0154).
 enum Standing {
     /// Neither members, nor a classic record, nor committed offsets.
@@ -940,26 +957,35 @@ impl Clients {
             };
             resp.results[i].error = error;
         }
-        let Some((_, last)) = doomed.pop() else {
+        // Every record is made before any is proposed: the builder writes nothing before cluster version 0.5, which
+        // refuses the request as a whole.
+        let mut records = Vec::with_capacity(doomed.len());
+        for (_, key) in doomed {
+            match group_delete_record(&key, writes_kafka) {
+                Some(record) => records.push((key, record)),
+                None => return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION),
+            }
+        }
+        let Some((last, last_record)) = records.pop() else {
             return outbox.push(id, &Response::DeleteGroups(resp));
         };
-        for (_, key) in doomed {
-            self.propose_delete(replica, view.now, &key, None, Then::Nothing);
+        for (key, record) in records {
+            self.propose_delete(replica, view.now, &key, record, None, Then::Nothing);
         }
-        self.propose_delete(replica, view.now, &last, Some((outbox, id)), Then::DeleteGroups(resp));
+        self.propose_delete(replica, view.now, &last, last_record, Some((outbox, id)), Then::DeleteGroups(resp));
     }
 
-    /// Proposes the record deleting the group under `key`, from cluster version 0.5; once proposed the group is busy
-    /// and its classic machine forgotten.
+    /// Proposes `record`, which deletes the group under `key`; once proposed the group is busy and its classic
+    /// machine forgotten.
     fn propose_delete<R: Runtime, S: StateMachine>(
         &mut self,
         replica: &mut Replica<R, S>,
         now: Instant,
         key: &str,
+        record: bytes::Bytes,
         reply: Option<(Arc<Outbox>, u32)>,
         then: Then,
     ) {
-        let record = group_delete_record(key, true).expect("written from 0.5, which the caller checked");
         let busy = Busy::Group(key.to_string());
         self.propose_record(replica, now, record, busy.clone(), reply, then);
         if self.busy.contains(&busy) {
@@ -1018,7 +1044,7 @@ impl Clients {
         let state = replica.coordinator().groups();
         let subscribed = match self.standing(state, &key) {
             Standing::Unknown => return refuse(resp, ErrorCode::GROUP_NOT_FOUND),
-            Standing::Empty => BTreeSet::new(),
+            Standing::Empty => Subscribed::Streams(BTreeSet::new()),
             Standing::Members => match self.subscribed_streams(state, &key, view) {
                 Some(s) => s,
                 None => return refuse(resp, ErrorCode::GROUP_NOT_EMPTY),
@@ -1027,7 +1053,7 @@ impl Clients {
         let mut tps = Vec::new();
         for r in &mut resp.resources {
             for p in &mut r.partitions {
-                if subscribed.contains(&r.resource_id) {
+                if subscribed.contains(r.resource_id) {
                     p.error = ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC;
                 } else {
                     tps.push((r.resource_id, p.partition));
@@ -1037,37 +1063,39 @@ impl Clients {
         if tps.is_empty() {
             return outbox.push(id, &Response::DeleteOffsets(resp));
         }
-        let record = match offsets_delete_record(&key, &tps, true) {
+        let record = match offsets_delete_record(&key, &tps, writes_kafka) {
             Ok(record) => record,
             Err(why) => return refuse(resp, unwritten(why)),
         };
         self.propose_record(replica, view.now, record, Busy::Group(key), Some((outbox, id)), Then::DeleteOffsets(resp));
     }
 
-    /// The streams the members of the group under `key` subscribe to: a native or KIP-848 member's as the group
+    /// What the members of the group under `key` subscribe to: a native or KIP-848 member's streams as the group
     /// holds them; a classic member's the topics of its consumer protocol subscription for the protocol the group
-    /// chose, in the group's tenant, as Kafka's `ClassicGroup.isSubscribedToTopic` reads them (none while no protocol
-    /// is chosen or when one member's metadata is no subscription). `None` for a classic group with members whose
-    /// protocol type is not `consumer`, whose subscriptions Kafka does not read.
-    fn subscribed_streams(&self, state: &GroupsState, key: &str, view: &ClusterView<'_>) -> Option<BTreeSet<u64>> {
+    /// chose, in the group's tenant. Where a classic group's subscription cannot be told (no protocol chosen yet, a
+    /// member's metadata that is no subscription, a joining member without the chosen protocol), every stream counts
+    /// as subscribed, as Kafka's `ClassicGroup.isSubscribedToTopic` falls back to the group using the consumer
+    /// protocol: offsets the members may be reading are kept. `None` for a classic group with members whose protocol
+    /// type is not `consumer`, whose subscriptions Kafka does not read.
+    fn subscribed_streams(&self, state: &GroupsState, key: &str, view: &ClusterView<'_>) -> Option<Subscribed> {
         if let Some(g) = state.groups.get(key) {
-            return Some(g.members.values().flat_map(|m| m.subscribed.iter().copied()).collect());
+            return Some(Subscribed::Streams(g.members.values().flat_map(|m| m.subscribed.iter().copied()).collect()));
         }
         let classic = self.classic.current(key).map(|(_, g)| g).or_else(|| state.classic.get(key))?;
         if classic.protocol_type != "consumer" {
             return None;
         }
-        let Some(protocol) = &classic.protocol else { return Some(BTreeSet::new()) };
+        let Some(protocol) = &classic.protocol else { return Some(Subscribed::All) };
         let mut topics = BTreeSet::new();
         for m in classic.members.values() {
             let metadata = m.protocols.iter().find(|(name, _)| name == protocol).map(|(_, b)| b.clone());
             match metadata.map(|b| lotse_kafka::consumer::subscribed_topics(&b)) {
                 Some(Ok(t)) => topics.extend(t),
-                _ => return Some(BTreeSet::new()),
+                _ => return Some(Subscribed::All),
             }
         }
         let tenant = super::ids::split(key).0;
-        Some(
+        Some(Subscribed::Streams(
             view.streams
                 .iter()
                 .filter(|s| {
@@ -1075,7 +1103,7 @@ impl Clients {
                 })
                 .map(|s| s.resource_id)
                 .collect(),
-        )
+        ))
     }
 }
 

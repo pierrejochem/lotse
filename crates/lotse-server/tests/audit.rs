@@ -520,6 +520,42 @@ fn a_denied_request_is_recorded_with_its_resource() {
     });
 }
 
+/// A native `DeleteGroups` refused as a whole is recorded under the group the roles refused, not the first named.
+#[test]
+fn a_denied_group_deletion_names_the_refused_group() {
+    use lotse_proto::{RoleBindingData, role, subject_kind};
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = secure_cluster(&rt).await;
+            let admin = signed_in(&rt, "c1", "admin", "admin-pw");
+            at_0_4(&rt, &admin).await;
+            admin.set_user_password("bob", "bob-pw").await.expect("bob");
+            let mine = RoleBindingData {
+                subject_kind: subject_kind::USER,
+                subject: "bob".into(),
+                role: role::CONSUMER,
+                tenant: lotse_server::DEFAULT_TENANT.into(),
+                prefix: "mine-".into(),
+            };
+            admin.alter_role_bindings(vec![mine], vec![]).await.expect("bound");
+            rt.sleep(TICK * 50).await;
+            let bob = signed_in(&rt, "c2", "bob", "bob-pw");
+            let refused = bob.delete_groups(&["mine-a", "theirs"]).await.unwrap_err();
+            assert!(
+                matches!(refused, ClientError::Broker { code: ErrorCode::UNAUTHORIZED, .. }),
+                "all or nothing: {refused:?}"
+            );
+            let log = audit_until(&rt, &admin, "bob's denial", |log| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:bob")
+            })
+            .await;
+            let d = log.iter().find(|r| r.kind == "denied" && r.principal == "user:bob").unwrap();
+            assert_eq!((d.action.as_str(), d.resource.as_str()), ("DeleteGroups", "theirs"), "{d:?}");
+            stop(nodes).await;
+        });
+    });
+}
+
 /// Many wrong passwords at once fold into few records with a count.
 #[test]
 fn refused_sign_ins_fold_per_round() {

@@ -7520,3 +7520,273 @@ fn kafka_delete_groups_and_offset_delete_answer_kafkas_codes() {
         })
     });
 }
+
+// Group admin, fix round 1 (ADR 0154): the cluster-version gate, OffsetDelete on a classic group whose subscription
+// is unknown, and a deletion racing another change of its group.
+
+/// Joins `group` natively reading `orders` from where it committed and polls until it holds a position in every
+/// partition: what it read.
+async fn resumed(rt: &SimRuntime, root: &Client<SimRuntime>, group: &str, partitions: usize) -> Vec<Bytes> {
+    let mut member = root.join_group(group, &["orders"], lotse_client::GroupConfig::default()).await.expect("joined");
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        seen.extend(member.poll(TICK * 20).await.expect("polled").into_iter().filter_map(|r| r.record.value));
+        if member.positions().len() == partitions {
+            break;
+        }
+    }
+    assert_eq!(member.positions().len(), partitions, "a position in every partition: {:?}", member.positions());
+    member.close().await;
+    let _ = rt;
+    seen
+}
+
+#[test]
+fn group_admin_below_0_5_is_refused_and_changes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            root.produce("orders", 0, native_batch(&[(0, None, b"a"), (0, None, b"b")])).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            // A native member reads both records, commits as it leaves.
+            let mut member =
+                root.join_group("g", &["orders"], lotse_client::GroupConfig::default()).await.expect("joined");
+            let mut read = 0;
+            for _ in 0..100 {
+                read += member.poll(TICK * 20).await.expect("polled").len();
+                if read == 2 {
+                    break;
+                }
+            }
+            assert_eq!(read, 2, "both records read");
+            member.close().await;
+
+            let deleted = root.delete_groups(&["g"]).await.expect("answered");
+            assert_eq!(deleted, [("g".to_string(), lotse_proto::ErrorCode::UNSUPPORTED_VERSION)]);
+            let offsets = root.delete_offsets("g", &[("orders", 0)]).await.unwrap_err().to_string();
+            let expected =
+                lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::UNSUPPORTED_VERSION, message: None };
+            assert_eq!(offsets, expected.to_string());
+            let conn = kafka_as(&rt, "k", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(delete_groups_kafka(&conn, 1, &["g"]).await, [("g".to_string(), UNSUPPORTED_VERSION)]);
+            let (error, _) = offset_delete(&conn, 2, "g", &[("orders", &[0])]).await;
+            assert_eq!(error, UNSUPPORTED_VERSION);
+            // Refused before the coordinator looks at the group: a group nobody has is no different.
+            let never = root.delete_groups(&["never"]).await.expect("answered");
+            assert_eq!(never, [("never".to_string(), lotse_proto::ErrorCode::UNSUPPORTED_VERSION)]);
+            let never = root.delete_offsets("never", &[("orders", 0)]).await.unwrap_err().to_string();
+            assert_eq!(never, expected.to_string());
+            assert_eq!(delete_groups_kafka(&conn, 3, &["never"]).await, [("never".to_string(), UNSUPPORTED_VERSION)]);
+            let (error, _) = offset_delete(&conn, 4, "never", &[("orders", &[0])]).await;
+            assert_eq!(error, UNSUPPORTED_VERSION);
+            // The group and its offset are as they were: a new member resumes after the commit.
+            assert!(resumed(&rt, &root, "g", 1).await.is_empty(), "resumed after the commit");
+            stop(node).await;
+        })
+    });
+}
+
+/// A `JoinGroup` v3 of `group` (no member id needed) with these protocols, sent without waiting for its answer.
+async fn join_without_answer(conn: &SimConn, id: i32, group: &str, protocols: &[(&str, Bytes)]) {
+    let req = JoinGroupRequest {
+        group_id: group.into(),
+        session_timeout_ms: 10_000,
+        rebalance_timeout_ms: 10_000,
+        member_id: String::new(),
+        protocol_type: "consumer".into(),
+        protocols: protocols
+            .iter()
+            .map(|(name, metadata)| JoinGroupRequestProtocol {
+                name: name.to_string(),
+                metadata: metadata.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    send(conn, JoinGroupRequest::API_KEY, 3, id, JoinGroupRequest::FLEXIBLE_FROM, &req).await;
+}
+
+/// A simple consumer's commit of offset 4 to `orders` partition 0 for `group`, and how the group's offsets read
+/// after an OffsetDelete of that partition that must answer 86.
+async fn offsets_stay_subscribed(
+    rt: &SimRuntime,
+    conn: &SimConn,
+    group: &str,
+    committer: &mut ClassicMember<SimRuntime>,
+) {
+    let (error, parts) = offset_delete(conn, 900, group, &[("orders", &[0])]).await;
+    assert_eq!((error, parts), (0, vec![("orders".to_string(), 0, GROUP_SUBSCRIBED_TO_TOPIC)]), "every topic counts");
+    let left = committer.committed(None).await.unwrap();
+    assert_eq!(orders_at(&left, 0).offset, 4, "the offset stays: {left:?}");
+    let _ = rt;
+}
+
+#[test]
+fn offset_delete_counts_every_topic_subscribed_while_no_protocol_is_chosen() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut committer = simple(&rt, "c0", "g");
+            assert_eq!(commit_codes(&committer.commit(&[("orders", 0, 4, None)]).await.unwrap()), [0]);
+            // A member joins: the first rebalance waits 3 s with no protocol chosen.
+            let joiner = kafka_as(&rt, "j", KAFKA_ADDR, "alice", "alice-pw").await;
+            join_without_answer(&joiner, 1, "g", &[("range", testing::subscription(&["other".to_string()]))]).await;
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "admin-k", KAFKA_ADDR, "alice", "alice-pw").await;
+            offsets_stay_subscribed(&rt, &conn, "g", &mut committer).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn offset_delete_counts_every_topic_subscribed_when_a_subscription_does_not_read() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut committer = simple(&rt, "c0", "g");
+            assert_eq!(commit_codes(&committer.commit(&[("orders", 0, 4, None)]).await.unwrap()), [0]);
+            // One member whose metadata for the chosen protocol is no subscription.
+            let joiner = kafka_as(&rt, "j", KAFKA_ADDR, "alice", "alice-pw").await;
+            join_without_answer(&joiner, 1, "g", &[("range", Bytes::from_static(&[0xff, 0xff, 0x01]))]).await;
+            let joined: JoinGroupResponse = answer(&joiner, 1, 3, false).await;
+            assert_eq!((joined.error_code, joined.protocol_name.as_deref()), (0, Some("range")), "{joined:?}");
+            let conn = kafka_as(&rt, "admin-k", KAFKA_ADDR, "alice", "alice-pw").await;
+            offsets_stay_subscribed(&rt, &conn, "g", &mut committer).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn offset_delete_counts_every_topic_subscribed_while_a_joiner_lacks_the_chosen_protocol() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut committer = simple(&rt, "c0", "g");
+            assert_eq!(commit_codes(&committer.commit(&[("orders", 0, 4, None)]).await.unwrap()), [0]);
+            // A member that reads `other` with either protocol: the group chooses `range`.
+            let first = kafka_as(&rt, "j1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let other = testing::subscription(&["other".to_string()]);
+            join_without_answer(&first, 1, "g", &[("range", other.clone()), ("roundrobin", other.clone())]).await;
+            let joined: JoinGroupResponse = answer(&first, 1, 3, false).await;
+            assert_eq!((joined.error_code, joined.protocol_name.as_deref()), (0, Some("range")), "{joined:?}");
+            // A second member that speaks only `roundrobin` starts a rebalance; the group's protocol is still
+            // `range`, which it has no metadata for.
+            let second = kafka_as(&rt, "j2", KAFKA_ADDR, "alice", "alice-pw").await;
+            join_without_answer(&second, 1, "g", &[("roundrobin", other)]).await;
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "admin-k", KAFKA_ADDR, "alice", "alice-pw").await;
+            offsets_stay_subscribed(&rt, &conn, "g", &mut committer).await;
+            stop(node).await;
+        })
+    });
+}
+
+/// Sends native `req` as request 1 on `conn` without reading its answer.
+async fn send_native(conn: &SimConn, req: &lotse_proto::Request) {
+    conn.send(lotse_proto::encode_request(1, req)).await.unwrap();
+}
+
+/// The answer to native request 1 on `conn`, decoded as an answer to `req`.
+async fn native_answer(conn: &SimConn, req: &lotse_proto::Request) -> lotse_proto::Response {
+    let frame = conn.recv().await.unwrap().expect("an answer");
+    lotse_proto::decode_response(frame, req.api_key()).unwrap().1
+}
+
+#[test]
+fn a_change_racing_a_deletion_is_refused_until_it_is_written() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // Three nodes: the deletion's record commits only once a follower has it, rounds after it is proposed.
+            rt.net().verify_peers(true);
+            let mut nodes = BTreeMap::new();
+            let mut hosts = BTreeMap::new();
+            for id in 1..=3 {
+                let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+                hosts.insert(format!("n{id}"), host.clone());
+                let config = cluster_config_of(id, 3, Default::default());
+                nodes.insert(id, Node::start(host, config, |_| Nothing).await.unwrap());
+            }
+            rt.sleep(TICK * 100).await;
+            let root = Client::new(
+                rt.node("admin"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("orders", 6, 3).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let mut committer = classic_member(&rt, "c0", "g", 3);
+            assert_eq!(commit_codes(&committer.commit(&[("orders", 0, 4, None)]).await.unwrap()), [0]);
+            let coordinator = committer.coordinator().expect("found").split(':').next().unwrap().to_string();
+            let orders = root.metadata(&["orders"]).await.unwrap().resources[0].resource_id;
+            let tenant = lotse_server::DEFAULT_TENANT.to_string();
+            let addr = format!("{coordinator}:9000");
+            let (a, b, c) = (
+                native_conn(&rt, "racer-a", &addr).await,
+                native_conn(&rt, "racer-b", &addr).await,
+                native_conn(&rt, "racer-c", &addr).await,
+            );
+            // The followers write slowly, so the requests sent after the deletion find it on its way.
+            let followers: Vec<&SimRuntime> =
+                hosts.iter().filter(|(n, _)| **n != coordinator).map(|(_, h)| h).collect();
+            for f in &followers {
+                f.set_sync_delay(TICK * 4);
+            }
+            let delete = lotse_proto::Request::DeleteGroups(lotse_proto::DeleteGroupsRequest {
+                group_ids: vec!["g".into()],
+                tenant: tenant.clone(),
+            });
+            let join = lotse_proto::Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+                group_id: "g".into(),
+                tenant: tenant.clone(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rebalance_timeout_ms: 10_000,
+                subscribed: Some(vec![orders]),
+                owned: None,
+                instance_id: None,
+                subscribed_pattern: None,
+            });
+            let offsets = lotse_proto::Request::DeleteOffsets(lotse_proto::DeleteOffsetsRequest {
+                group_id: "g".into(),
+                tenant: tenant.clone(),
+                resources: vec![lotse_proto::TxnResource { resource_id: orders, partitions: vec![0] }],
+            });
+            send_native(&a, &delete).await;
+            rt.sleep(TICK).await;
+            send_native(&b, &join).await;
+            send_native(&c, &offsets).await;
+            let answers =
+                [native_answer(&a, &delete).await, native_answer(&b, &join).await, native_answer(&c, &offsets).await];
+            for f in &followers {
+                f.set_sync_delay(Duration::ZERO);
+            }
+            let lotse_proto::Response::DeleteGroups(d) = &answers[0] else { panic!("{answers:?}") };
+            assert_eq!(d.results[0].error, lotse_proto::ErrorCode::NONE, "{answers:?}");
+            let lotse_proto::Response::GroupHeartbeat(h) = &answers[1] else { panic!("{answers:?}") };
+            assert_eq!(h.error, lotse_proto::ErrorCode::CONCURRENT_GROUP_CHANGE, "the join waits: {answers:?}");
+            let lotse_proto::Response::DeleteOffsets(o) = &answers[2] else { panic!("{answers:?}") };
+            assert_eq!(o.error, lotse_proto::ErrorCode::CONCURRENT_GROUP_CHANGE, "{answers:?}");
+            // Written: the group is gone with its offset.
+            assert_eq!(
+                root.delete_groups(&["g"]).await.unwrap(),
+                [("g".to_string(), lotse_proto::ErrorCode::GROUP_NOT_FOUND)]
+            );
+            let left = committer.committed(None).await.unwrap();
+            assert!(left.partitions.values().all(|c| c.offset == -1), "no offset left: {left:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
