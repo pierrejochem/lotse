@@ -5821,3 +5821,112 @@ fn a_kafka_transaction_request_before_the_leader_applied_its_term_is_load_in_pro
         assert_eq!(kafka::txn::not_coordinating(&elsewhere, &groups), Some(16), "NOT_COORDINATOR");
     });
 }
+
+/// A version-1 `EndTxn` as Kafka's coordinator answers it.
+const KAFKA_END_V1: coord::KafkaTxn = coord::KafkaTxn { api_key: 26, version: 4 };
+
+/// Kafka's `endTransactionWithTV1` table: the epoch must be the current one; an ongoing transaction is decided at the
+/// same epoch, numbered; a completed decision asked again is done, the other one invalid; a decision being carried
+/// out is asked again; `Empty` takes neither.
+#[test]
+fn end_step_v1_follows_kafkas_table() {
+    use crate::coordinator::{Phase, TxnMeta};
+    use coord::{EndStep, TxnRefusal, end_step_v1};
+    let at = |phase| TxnMeta { decisions: 3, ..meta_at(5, 2, phase) };
+    assert_eq!(end_step_v1(None, false, 5, 2, true), EndStep::Refuse(TxnRefusal::UnknownId));
+    assert_eq!(end_step_v1(Some(&at(Phase::Ongoing)), true, 6, 2, true), EndStep::Refuse(TxnRefusal::OtherProducer));
+    // Kafka's order: the epoch before a change in flight, so a zombie is fenced rather than asked to wait.
+    assert_eq!(end_step_v1(Some(&at(Phase::Ongoing)), true, 5, 1, true), EndStep::Refuse(TxnRefusal::Fenced));
+    assert_eq!(end_step_v1(Some(&at(Phase::Ongoing)), false, 5, 3, true), EndStep::Refuse(TxnRefusal::Fenced));
+    assert_eq!(end_step_v1(Some(&at(Phase::Ongoing)), true, 5, 2, true), EndStep::Refuse(TxnRefusal::Concurrent));
+    for (commit, phase) in [(true, Phase::PrepareCommit), (false, Phase::PrepareAbort)] {
+        let decided = TxnMeta { phase, same_epoch: true, decisions: 4, ..at(Phase::Ongoing) };
+        assert_eq!(end_step_v1(Some(&at(Phase::Ongoing)), false, 5, 2, commit), EndStep::Write(decided));
+    }
+    let answers = [
+        (Phase::CompleteCommit, true, ErrorCode::NONE),
+        (Phase::CompleteCommit, false, ErrorCode::INVALID_TXN_STATE),
+        (Phase::CompleteAbort, false, ErrorCode::NONE),
+        (Phase::CompleteAbort, true, ErrorCode::INVALID_TXN_STATE),
+        (Phase::PrepareCommit, false, ErrorCode::INVALID_TXN_STATE),
+        (Phase::PrepareAbort, true, ErrorCode::INVALID_TXN_STATE),
+        (Phase::Empty, true, ErrorCode::INVALID_TXN_STATE),
+        (Phase::Empty, false, ErrorCode::INVALID_TXN_STATE),
+    ];
+    for (phase, commit, code) in answers {
+        assert_eq!(end_step_v1(Some(&at(phase)), false, 5, 2, commit), EndStep::Answer(code), "{phase:?} {commit}");
+    }
+    for (phase, commit) in [(Phase::PrepareCommit, true), (Phase::PrepareAbort, false)] {
+        let r = end_step_v1(Some(&at(phase)), false, 5, 2, commit);
+        assert_eq!(r, EndStep::Refuse(TxnRefusal::Concurrent), "{phase:?}");
+    }
+}
+
+/// Two version-1 decisions through `end_txn`: each keeps the epoch, sets `same_epoch` and takes the next number,
+/// which its marker job carries, so a partition tells the second decision's markers from a copy of the first's.
+#[test]
+fn v1_end_txn_keeps_the_epoch_and_numbers_each_decision() {
+    use crate::coordinator::Phase;
+    Sim::new(41).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_txn(&mut groups, &crate::coordinator::TxnMeta { same_epoch: false, ..txn_meta(Phase::Ongoing) }).await;
+        let mut d = CoordDriver::new(&rt);
+        let term = groups[&G].raft_ref().term();
+        for (round, commit) in [(4, true), (5, false)] {
+            if round == 5 {
+                let Some(Response::AddPartitionsToTxn(a)) = d.ask(&mut groups, Some(native_add(42, 5))).await else {
+                    panic!()
+                };
+                assert_eq!(a.resources[0].partitions[0].error, ErrorCode::NONE);
+            }
+            let view = d.view();
+            d.jobs.clear();
+            let lotse_proto::Request::EndTxn(req) = native_end(42, 5, commit) else { unreachable!() };
+            d.clients.end_txn(d.outbox.clone(), 1, req, &view, &mut groups, Some(KAFKA_END_V1));
+            d.rounds(&mut groups).await;
+            let [Response::EndTxn(e)] = &drain(&d.outbox, ApiKey::END_TXN).0[..] else { panic!() };
+            assert_eq!(e.error, ErrorCode::NONE);
+            let m = groups[&G].coordinator().get("t").unwrap().clone();
+            let phase = if commit { Phase::PrepareCommit } else { Phase::PrepareAbort };
+            assert_eq!((m.phase, m.epoch, m.same_epoch, m.decisions), (phase, 5, true, round));
+            let job = d.jobs.pop().expect("a marker job");
+            assert_eq!((job.epoch, job.commit, job.decision), (5, commit, Some(round)));
+            d.clients.markers_written("t", term, &view, &mut groups);
+            d.rounds(&mut groups).await;
+            let done = if commit { Phase::CompleteCommit } else { Phase::CompleteAbort };
+            assert_eq!(groups[&G].coordinator().get("t").unwrap().phase, done);
+            // A job started again before the completion was applied reports too, as the node's would.
+            for j in std::mem::take(&mut d.jobs) {
+                d.clients.markers_written(&j.txn_id, j.term, &view, &mut groups);
+            }
+        }
+    });
+}
+
+/// A version-1 `EndTxn` cannot be written while 0.4 is in force: refused with `UNSUPPORTED_VERSION` before its record
+/// is made, and the transaction is left as it was.
+#[test]
+fn v1_end_txn_while_0_4_is_in_force_is_unsupported_and_writes_nothing() {
+    use crate::coordinator::Phase;
+    Sim::new(42).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
+        // A transaction of a native producer, without Kafka's fields, as 0.4 writes it.
+        let meta =
+            crate::coordinator::TxnMeta { partitions: BTreeSet::from([(7, 0)]), ..meta_at(42, 5, Phase::Ongoing) };
+        let r = groups.get_mut(&G).unwrap();
+        r.propose_internal(crate::coordinator::record("t", &meta, false).unwrap()).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        let before = groups[&G].raft_ref().last_index();
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let lotse_proto::Request::EndTxn(req) = native_end(42, 5, true) else { unreachable!() };
+        d.clients.end_txn(d.outbox.clone(), 1, req, &view, &mut groups, Some(KAFKA_END_V1));
+        d.rounds(&mut groups).await;
+        let [Response::EndTxn(e)] = &drain(&d.outbox, ApiKey::END_TXN).0[..] else { panic!() };
+        assert_eq!(e.error, ErrorCode::UNSUPPORTED_VERSION);
+        assert_eq!(groups[&G].raft_ref().last_index(), before, "nothing was proposed");
+        assert_eq!(groups[&G].coordinator().get("t"), Some(&meta));
+    });
+}

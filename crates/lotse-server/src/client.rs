@@ -645,6 +645,13 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         // Only a Kafka client's is ever denied; the listener names the tenant.
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
         Request::InitProducer(r) => (r.txn_id.clone().unwrap_or_default(), r.tenant.clone()),
+        // A Kafka client's is denied with one topic for a topic it may not write, and with none for the transactional
+        // id.
+        Request::AddPartitionsToTxn(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.txn_id.clone(), r.tenant.clone()),
+        },
+        Request::EndTxn(r) => (r.txn_id.clone(), r.tenant.clone()),
         // A Kafka client's classic group request is denied as the native request of the same meaning.
         Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
         // The topic a commit or fetch names, or the group when it names none: a Kafka client's is denied with one
@@ -1004,7 +1011,7 @@ impl Clients {
             },
             Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
-            Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups),
+            Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, None),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
             Request::Subscribe(req) => self.subscribe(outbox, id, req, &principal, view, groups),
             Request::Credit(req) => self.credit(&outbox, req),
@@ -1117,6 +1124,19 @@ impl Clients {
                 r.group_ids.iter().find(|g| view.access.check_group_id(principal, &r.tenant, g).is_err())
         {
             e.resource = refused.clone();
+        }
+        // `AddPartitionsToTxn` is refused for its transactional id or a resource: it names the one refused.
+        if let Request::AddPartitionsToTxn(r) = request {
+            let probe = |resources| {
+                Request::AddPartitionsToTxn(lotse_proto::AddPartitionsToTxnRequest { resources, ..r.clone() })
+            };
+            if view.access.check(principal, &probe(Vec::new())).is_err() {
+                (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
+            } else if let Some(one) =
+                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            {
+                (e.resource, e.tenant) = request_resource(&one, view.access);
+            }
         }
         // A Kafka listener acts in one tenant, which a request that names none (a coordinator key) is in.
         if e.tenant.is_empty()

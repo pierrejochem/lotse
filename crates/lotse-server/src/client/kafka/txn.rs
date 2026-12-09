@@ -9,21 +9,30 @@
 //! leader a request is `NOT_COORDINATOR`, on the leader before it applied an entry of its term
 //! `COORDINATOR_LOAD_IN_PROGRESS`.
 //!
-//! This part answers `InitProducerId` with a transactional id; the native coordinator decides it with Kafka's rules
+//! So far it answers `InitProducerId` with a transactional id, which the native coordinator decides with Kafka's rules
 //! (`init_step`): a new producer id once the epoch reaches 32,766, and the id and epoch a client holds checked as
-//! KIP-360 says.
+//! KIP-360 says; and Kafka's transaction version 1: `AddPartitionsToTxn` versions 0 to 3 (each topic's `WRITE`
+//! checked first, and nothing added when one fails) and `EndTxn` versions 0 to 4, decided at the same epoch
+//! (`end_step_v1`). An unknown transactional id or another producer id is Kafka's `INVALID_PRODUCER_ID_MAPPING`, which
+//! the native answer has no code for: [`Clients::kafka_txn`] answers it before the native handler runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lotse_kafka::frame::{self, KafkaResponse, RequestHeader};
-use lotse_kafka::messages::{InitProducerIdRequest, InitProducerIdResponse};
-use lotse_proto::{ErrorCode, InitProducerRequest, Request, Response};
+use lotse_kafka::messages::add_partitions_to_txn_response::{
+    AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult,
+};
+use lotse_kafka::messages::{
+    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, EndTxnRequest, EndTxnResponse, InitProducerIdRequest,
+    InitProducerIdResponse,
+};
+use lotse_proto::{ErrorCode, InitProducerRequest, MetadataRequest, Request, Response, TxnResource, kind};
 use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error};
-use crate::client::coord::{KafkaInit, KafkaTxn, TxnRefusal};
+use crate::client::coord::{Busy, EndStep, KafkaInit, KafkaTxn, TxnRefusal, end_step_v1, txn_refusal};
 use crate::client::{Clients, ClusterView, Outbox};
 use crate::replica::{Replica, StateMachine};
 use crate::wire::GroupId;
@@ -55,7 +64,8 @@ fn fenced_code(api_key: i16, version: i16) -> i16 {
 /// `COORDINATOR_LOAD_IN_PROGRESS` for a coordinator not ready to write (natively `COORDINATOR_NOT_AVAILABLE`: not yet
 /// loaded, or a record whose form the cluster version does not have yet), and, as Kafka's `TransactionStateManager`
 /// answers a log write that timed out, `COORDINATOR_NOT_AVAILABLE` for a record that did not commit in time; clients
-/// retry all three. Everything else from the one table, [`kafka_error`].
+/// retry all three. A record too long for the group is `UNKNOWN_SERVER_ERROR`, as that manager answers a log write
+/// refused for its size. Everything else from the one table, [`kafka_error`].
 pub(super) fn txn_code(native: ErrorCode, api_key: i16, version: i16) -> i16 {
     match native {
         ErrorCode::PRODUCER_FENCED if api_key == TXN_OFFSET_COMMIT => code::INVALID_PRODUCER_EPOCH,
@@ -63,6 +73,9 @@ pub(super) fn txn_code(native: ErrorCode, api_key: i16, version: i16) -> i16 {
         ErrorCode::NOT_LEADER => code::NOT_COORDINATOR,
         ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_LOAD_IN_PROGRESS,
         ErrorCode::REQUEST_TIMED_OUT => code::COORDINATOR_NOT_AVAILABLE,
+        // A record longer than the group takes, as Kafka's `TransactionStateManager` answers a transaction log append
+        // refused for its size.
+        ErrorCode::MESSAGE_TOO_LARGE => code::UNKNOWN_SERVER_ERROR,
         other => kafka_error(other, code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED),
     }
 }
@@ -70,7 +83,6 @@ pub(super) fn txn_code(native: ErrorCode, api_key: i16, version: i16) -> i16 {
 /// Kafka's code for a refusal of the shared check ([`crate::client::coord::txn_refusal`]): an unknown transactional
 /// id or another producer id is `INVALID_PRODUCER_ID_MAPPING`, another epoch fenced by version, a change in flight
 /// `CONCURRENT_TRANSACTIONS`.
-#[cfg_attr(not(test), expect(dead_code, reason = "answered by AddPartitionsToTxn, AddOffsetsToTxn and EndTxn next"))]
 pub(super) fn refusal_code(r: TxnRefusal, api_key: i16, version: i16) -> i16 {
     match r {
         TxnRefusal::UnknownId | TxnRefusal::OtherProducer => code::INVALID_PRODUCER_ID_MAPPING,
@@ -98,19 +110,28 @@ pub(crate) struct KafkaTxnCall {
 pub(crate) enum TxnCtx {
     /// `InitProducerId`.
     Init(RequestHeader),
+    /// `AddPartitionsToTxn` versions 0 to 3: each topic as asked, with its native resource id, and its partitions.
+    Add(RequestHeader, Vec<(String, u64, Vec<i32>)>),
+    /// `EndTxn`.
+    End(RequestHeader),
 }
 
 impl TxnCtx {
     fn header(&self) -> &RequestHeader {
         match self {
-            TxnCtx::Init(h) => h,
+            TxnCtx::Init(h) | TxnCtx::Add(h, _) | TxnCtx::End(h) => h,
         }
     }
 
-    /// Kafka's answer with only an error.
+    /// Kafka's answer with only an error: every partition's, for `AddPartitionsToTxn`.
     fn refused(&self, error_code: i16) -> Reply {
         match self {
             TxnCtx::Init(header) => init_answer(header, Err(error_code)),
+            TxnCtx::Add(header, topics) => {
+                let results = topics.iter().map(|(name, _, ps)| (name.clone(), ps.iter().map(|p| (*p, error_code))));
+                add_answer(header, results.map(|(n, ps)| (n, ps.collect())).collect())
+            }
+            TxnCtx::End(header) => end_answer(header, error_code),
         }
     }
 
@@ -123,6 +144,24 @@ impl TxnCtx {
                 init_answer(header, Ok((r.producer_id, r.producer_epoch)))
             }
             (TxnCtx::Init(_), Response::InitProducer(r)) => self.refused(txn_code(r.error, api_key, version)),
+            (TxnCtx::Add(header, topics), Response::AddPartitionsToTxn(r)) => {
+                let code_of = |resource_id: u64, partition: i32| {
+                    let native = r
+                        .resources
+                        .iter()
+                        .filter(|x| x.resource_id == resource_id)
+                        .flat_map(|x| x.partitions.iter())
+                        .find(|p| i64::from(p.partition) == i64::from(partition))
+                        .map_or(ErrorCode::NONE, |p| p.error);
+                    txn_code(native, api_key, version)
+                };
+                let results = topics
+                    .iter()
+                    .map(|(name, id, ps)| (name.clone(), ps.iter().map(|p| (*p, code_of(*id, *p))).collect()))
+                    .collect();
+                add_answer(header, results)
+            }
+            (TxnCtx::End(header), Response::EndTxn(r)) => end_answer(header, txn_code(r.error, api_key, version)),
             (_, other) => match super::refusal(other) {
                 Some((native, _)) => self.refused(txn_code(native, api_key, version)),
                 None => self.refused(code::UNKNOWN_SERVER_ERROR),
@@ -145,6 +184,36 @@ fn init_answer(header: &RequestHeader, result: Result<(u64, u16), i16>) -> Reply
         }
     };
     Reply::Frame(frame::encode_response(header, &KafkaResponse::InitProducerId(response)))
+}
+
+/// Kafka's `AddPartitionsToTxn` answer of versions 0 to 3: each topic's partitions with their codes.
+fn add_answer(header: &RequestHeader, topics: Vec<(String, Vec<(i32, i16)>)>) -> Reply {
+    let response = AddPartitionsToTxnResponse {
+        results_by_topic_v3_and_below: topics
+            .into_iter()
+            .map(|(name, partitions)| AddPartitionsToTxnTopicResult {
+                name,
+                results_by_partition: partitions
+                    .into_iter()
+                    .map(|(partition_index, partition_error_code)| AddPartitionsToTxnPartitionResult {
+                        partition_index,
+                        partition_error_code,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    Reply::Frame(frame::encode_response(header, &KafkaResponse::AddPartitionsToTxn(response)))
+}
+
+/// Kafka's `EndTxn` answer: the code, and no producer id or epoch (−1 both, as Kafka's coordinator writes them for
+/// transaction version 1; versions below 5 do not carry them).
+fn end_answer(header: &RequestHeader, error_code: i16) -> Reply {
+    let response = EndTxnResponse { error_code, producer_id: -1, producer_epoch: -1, ..Default::default() };
+    Reply::Frame(frame::encode_response(header, &KafkaResponse::EndTxn(response)))
 }
 
 /// `InitProducerId` with a transactional id, versions 0 to 5, checked in Kafka's order: `WRITE` on the id
@@ -190,6 +259,179 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
 }
 
+/// The producer id and epoch a Kafka transaction request names, or Kafka's code when no transactional id can hold
+/// them: a negative id is held by none (`INVALID_PRODUCER_ID_MAPPING`, as Kafka's coordinator finds no such id), a
+/// negative epoch is never the current one (fenced, by version).
+fn producer_of(producer_id: i64, epoch: i16, api_key: i16, version: i16) -> Result<(u64, u16), i16> {
+    let id = u64::try_from(producer_id).map_err(|_| code::INVALID_PRODUCER_ID_MAPPING)?;
+    let epoch = u16::try_from(epoch).map_err(|_| refusal_code(TxnRefusal::Fenced, api_key, version))?;
+    Ok((id, epoch))
+}
+
+/// A topic of `AddPartitionsToTxn` as checked: its name, its resource id, and its partitions, each with the code it
+/// failed with (`None`: none).
+type Checked = (String, u64, Vec<(i32, Option<i16>)>);
+
+/// `AddPartitionsToTxn`. Versions 4 and 5, which only brokers send (KIP-890's verification), are refused with
+/// `CLUSTER_AUTHORIZATION_FAILED` at the top level, as Kafka answers a client without `CLUSTER_ACTION`, and audited.
+/// Versions 0 to 3 are checked in `KafkaApis`' order: `WRITE` on the transactional id
+/// (`TRANSACTIONAL_ID_AUTHORIZATION_FAILED` for every partition, audited); then `WRITE` on each topic, a topic the
+/// principal may see but not write `TOPIC_AUTHORIZATION_FAILED` (audited), one it may not see or that does not exist,
+/// and a partition the topic does not have, `UNKNOWN_TOPIC_OR_PARTITION`, and when any partition failed every other
+/// one `OPERATION_NOT_ATTEMPTED`, nothing added; then the coordinator's own checks: an empty id `INVALID_REQUEST`,
+/// `UNSUPPORTED_VERSION` while 0.4 is in force, and the producer id and epoch ([`Clients::kafka_txn`]).
+pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    r: AddPartitionsToTxnRequest,
+) -> Plan {
+    let tenant = at.listener.tenant.clone();
+    let (api_key, version) = (at.header.api_key, at.header.api_version);
+    let native = |txn_id: &str, producer: (u64, u16), resources| {
+        Request::AddPartitionsToTxn(lotse_proto::AddPartitionsToTxnRequest {
+            tenant: tenant.clone(),
+            txn_id: txn_id.to_string(),
+            producer_id: producer.0,
+            producer_epoch: producer.1,
+            resources,
+        })
+    };
+    if version >= 4 {
+        let response =
+            AddPartitionsToTxnResponse { error_code: code::CLUSTER_AUTHORIZATION_FAILED, ..Default::default() };
+        let reply = Reply::Frame(frame::encode_response(&at.header, &KafkaResponse::AddPartitionsToTxn(response)));
+        let denied = r.transactions.iter().map(|t| native(&t.transactional_id, (0, 0), Vec::new())).collect();
+        return Plan { side: Vec::new(), then: Then::Answer(reply), denied };
+    }
+    let txn_id = r.v3_and_below_transactional_id.clone();
+    let asked: Vec<(String, Vec<i32>)> =
+        r.v3_and_below_topics.iter().map(|t| (t.name.clone(), t.partitions.clone())).collect();
+    let refuse_all = |error_code, denied| {
+        let ctx = TxnCtx::Add(at.header.clone(), asked.iter().map(|(n, ps)| (n.clone(), 0, ps.clone())).collect());
+        Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied }
+    };
+    let txn_probe = native(&txn_id, (0, 0), Vec::new());
+    if at.view.access.check(at.principal, &txn_probe).is_err() {
+        return refuse_all(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![txn_probe]);
+    }
+    // What the principal may see of the topics: one it may not is unknown to it (ADR 0039).
+    let names: BTreeSet<String> = asked.iter().map(|(n, _)| n.clone()).collect();
+    let known = crate::client::metadata(
+        &MetadataRequest { names: if names.is_empty() { vec![String::new()] } else { names.into_iter().collect() } },
+        at.view,
+        at.groups,
+        at.principal,
+    );
+    let mut denied = Vec::new();
+    let mut failed = false;
+    let mut checked: Vec<Checked> = Vec::new();
+    for (name, partitions) in &asked {
+        let res = known
+            .resources
+            .iter()
+            .find(|x| &x.name == name && x.error == ErrorCode::NONE && x.kind == kind::STREAM && x.tenant == tenant);
+        let (resource_id, topic_code) = match res {
+            Some(x) => {
+                let probe =
+                    native(&txn_id, (0, 0), vec![TxnResource { resource_id: x.resource_id, partitions: Vec::new() }]);
+                match at.view.access.check(at.principal, &probe) {
+                    Ok(()) => (x.resource_id, None),
+                    Err(_) => {
+                        denied.push(probe);
+                        (x.resource_id, Some(code::TOPIC_AUTHORIZATION_FAILED))
+                    }
+                }
+            }
+            None => (0, Some(code::UNKNOWN_TOPIC_OR_PARTITION)),
+        };
+        let count = res.map_or(0, |x| x.partitions.len());
+        let codes: Vec<(i32, Option<i16>)> = partitions
+            .iter()
+            .map(|p| {
+                let exists = usize::try_from(*p).is_ok_and(|i| i < count);
+                (*p, topic_code.or((!exists).then_some(code::UNKNOWN_TOPIC_OR_PARTITION)))
+            })
+            .collect();
+        failed |= codes.iter().any(|(_, c)| c.is_some());
+        checked.push((name.clone(), resource_id, codes));
+    }
+    if failed {
+        let results = checked
+            .into_iter()
+            .map(|(name, _, ps)| {
+                (name, ps.into_iter().map(|(p, c)| (p, c.unwrap_or(code::OPERATION_NOT_ATTEMPTED))).collect())
+            })
+            .collect();
+        return Plan { side: Vec::new(), then: Then::Answer(add_answer(&at.header, results)), denied };
+    }
+    if txn_id.is_empty() || txn_id.contains('\0') {
+        return refuse_all(code::INVALID_REQUEST, Vec::new());
+    }
+    if !crate::client::groups::writes_kafka(at.view, at.groups) {
+        return refuse_all(code::UNSUPPORTED_VERSION, Vec::new());
+    }
+    let producer = match producer_of(r.v3_and_below_producer_id, r.v3_and_below_producer_epoch, api_key, version) {
+        Ok(p) => p,
+        Err(error_code) => return refuse_all(error_code, Vec::new()),
+    };
+    let mut resources: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
+    for (_, id, ps) in &checked {
+        // Every partition was checked to exist, so none is negative.
+        resources.entry(*id).or_default().extend(ps.iter().filter_map(|(p, _)| u32::try_from(*p).ok()));
+    }
+    let resources = resources
+        .into_iter()
+        .map(|(resource_id, ps)| TxnResource { resource_id, partitions: ps.into_iter().collect() })
+        .collect();
+    let topics = checked.into_iter().map(|(n, id, ps)| (n, id, ps.into_iter().map(|(p, _)| p).collect())).collect();
+    let ctx = TxnCtx::Add(at.header.clone(), topics);
+    let txn = KafkaTxn { api_key, version };
+    let request = native(&txn_id, producer, resources);
+    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, ctx };
+    Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied }
+}
+
+/// `EndTxn`. Version 5 (transaction version 2) is answered `UNSUPPORTED_VERSION` until Lotse advertises the
+/// finalized feature `transaction.version`, which no client picks before. Versions 0 to 4 are checked in Kafka's
+/// order: `WRITE` on the transactional id (`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`, audited), an empty id
+/// `INVALID_REQUEST`, `UNSUPPORTED_VERSION` while 0.4 is in force, the producer id and epoch; then the coordinator
+/// decides it at the same epoch ([`end_step_v1`]).
+pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: EndTxnRequest) -> Plan {
+    let tenant = at.listener.tenant.clone();
+    let (api_key, version) = (at.header.api_key, at.header.api_version);
+    let ctx = TxnCtx::End(at.header.clone());
+    let refuse = |error_code, denied| Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied };
+    if version >= 5 {
+        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    }
+    let native = |producer: (u64, u16)| {
+        Request::EndTxn(lotse_proto::EndTxnRequest {
+            tenant: tenant.clone(),
+            txn_id: r.transactional_id.clone(),
+            producer_id: producer.0,
+            producer_epoch: producer.1,
+            commit: r.committed,
+        })
+    };
+    let probe = native((0, 0));
+    if at.view.access.check(at.principal, &probe).is_err() {
+        return refuse(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![probe]);
+    }
+    if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
+        return refuse(code::INVALID_REQUEST, Vec::new());
+    }
+    if !crate::client::groups::writes_kafka(at.view, at.groups) {
+        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    }
+    let producer = match producer_of(r.producer_id, r.producer_epoch, api_key, version) {
+        Ok(p) => p,
+        Err(error_code) => return refuse(error_code, Vec::new()),
+    };
+    let txn = KafkaTxn { api_key, version };
+    let request = native(producer);
+    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, ctx };
+    Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
+}
+
 /// Kafka's refusal when this node cannot coordinate: `NOT_COORDINATOR` on any node but the coordinator group's
 /// leader, `COORDINATOR_LOAD_IN_PROGRESS` on the leader before it applied an entry of its term.
 pub(in crate::client) fn not_coordinating<R: Runtime, S: StateMachine>(
@@ -226,6 +468,42 @@ impl Clients {
                 outbox.expect(id, KafkaCtx::Txn(ctx));
                 let kafka = Some(KafkaInit { txn, expected });
                 self.init_transactional(outbox, id, req, txn_key, view, groups, kafka);
+            }
+            mut request @ (Request::AddPartitionsToTxn(_) | Request::EndTxn(_)) => {
+                if crate::client::ids::scope(&mut request, view.access).is_err() {
+                    return outbox.kafka_fulfil(id, ctx.refused(code::INVALID_REQUEST));
+                }
+                // Checked by `not_coordinating`: this node leads the coordinator group.
+                let Some(replica) = view.coordinator.and_then(|g| groups.get(&g)) else {
+                    return outbox.kafka_fulfil(id, ctx.refused(code::NOT_COORDINATOR));
+                };
+                let state = replica.coordinator();
+                // Kafka's refusals of the producer id and epoch, which the native answer cannot say in Kafka's codes
+                // (`INVALID_PRODUCER_ID_MAPPING`), from the state the native handler then reads the same.
+                let refusal = match &request {
+                    Request::AddPartitionsToTxn(req) => {
+                        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+                        txn_refusal(state.get(&req.txn_id), busy, req.producer_id, req.producer_epoch)
+                    }
+                    Request::EndTxn(req) => {
+                        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+                        match end_step_v1(state.get(&req.txn_id), busy, req.producer_id, req.producer_epoch, req.commit)
+                        {
+                            EndStep::Refuse(r @ (TxnRefusal::UnknownId | TxnRefusal::OtherProducer)) => Some(r),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(r) = refusal {
+                    return outbox.kafka_fulfil(id, ctx.refused(refusal_code(r, txn.api_key, txn.version)));
+                }
+                outbox.expect(id, KafkaCtx::Txn(ctx));
+                match request {
+                    Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
+                    Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, Some(txn)),
+                    _ => unreachable!("matched above"),
+                }
             }
             other => {
                 tracing::warn!(request = ?other.api_key(), "a Kafka transaction request with no handler");

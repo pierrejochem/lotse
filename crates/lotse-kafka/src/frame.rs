@@ -151,6 +151,10 @@ apis! {
     LeaveGroup(LeaveGroupRequest, LeaveGroupResponse),
     SyncGroup(SyncGroupRequest, SyncGroupResponse),
     InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
+    AddPartitionsToTxn(AddPartitionsToTxnRequest, AddPartitionsToTxnResponse),
+    // The whole stable range is listed; version 5 (transaction version 2) is answered `UNSUPPORTED_VERSION` until
+    // the broker advertises the finalized feature `transaction.version`, which no client picks before.
+    EndTxn(EndTxnRequest, EndTxnResponse),
     OffsetForLeaderEpoch(OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse),
     DescribeCluster(DescribeClusterRequest, DescribeClusterResponse),
     CreateTopics(CreateTopicsRequest, CreateTopicsResponse),

@@ -1,0 +1,234 @@
+//! A transactional producer, as Kafka's producer runs a transaction: it finds its transaction coordinator with
+//! `FindCoordinator` (key type 1), initialises with `InitProducerId` naming its transactional id, and then runs one
+//! transaction after another. In Kafka's transaction version 1 it adds each partition with `AddPartitionsToTxn`
+//! (version 3) before the partition's first batch of a transaction, writes transactional batches with `Produce`
+//! (version 11) and ends with `EndTxn` (version 4), keeping its producer id and epoch from one transaction to the
+//! next. In version 2 (KIP-890) it adds nothing itself, writes with `Produce` 12 and ends with `EndTxn` 5, whose
+//! answer carries the epoch of its next transaction.
+//!
+//! The coordinator's retriable answers (`CONCURRENT_TRANSACTIONS`, `COORDINATOR_LOAD_IN_PROGRESS`,
+//! `COORDINATOR_NOT_AVAILABLE`) are asked again after Kafka's `retry.backoff.ms` of 20 ms, `NOT_COORDINATOR` after
+//! looking for the coordinator again, until `retry_for` runs out; any other code ends the call with it, so a test
+//! sees a fenced producer as Kafka's producer does.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use bytes::Bytes;
+use lotse_rt::Runtime;
+
+use super::{Batch, Client, KafkaError};
+use crate::messages::add_partitions_to_txn_request::AddPartitionsToTxnTopic;
+use crate::messages::{
+    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, EndTxnRequest, EndTxnResponse, FindCoordinatorRequest,
+    FindCoordinatorResponse, InitProducerIdRequest, InitProducerIdResponse,
+};
+
+/// Kafka's error numbers a transactional producer retries.
+mod retried {
+    pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+    pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    pub const NOT_COORDINATOR: i16 = 16;
+    pub const CONCURRENT_TRANSACTIONS: i16 = 51;
+}
+
+/// Kafka's pause before asking a coordinator again (`retry.backoff.ms`).
+const BACKOFF: Duration = Duration::from_millis(20);
+
+/// Which of Kafka's transaction versions a [`TxnProducer`] speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnVersion {
+    /// Version 1: partitions added with `AddPartitionsToTxn`, one epoch for every transaction.
+    V1,
+    /// Version 2 (KIP-890): partitions added by their leaders, the epoch raised by every `EndTxn`.
+    V2,
+}
+
+/// A transactional producer; see the module documentation.
+pub struct TxnProducer<R: Runtime> {
+    client: Client<R>,
+    transactional_id: String,
+    version: TxnVersion,
+    /// The producer id and epoch.
+    producer: (i64, i16),
+    /// The coordinator's `host:port`, once found.
+    coordinator: Option<String>,
+    /// The partitions of the open transaction.
+    added: BTreeSet<(String, i32)>,
+    /// The next sequence per partition, for this producer id and epoch.
+    sequences: BTreeMap<(String, i32), i32>,
+}
+
+impl<R: Runtime> std::fmt::Debug for TxnProducer<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxnProducer")
+            .field("transactional_id", &self.transactional_id)
+            .field("version", &self.version)
+            .field("producer", &self.producer)
+            .field("coordinator", &self.coordinator)
+            .field("added", &self.added)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Runtime> TxnProducer<R> {
+    /// A producer of `transactional_id` on `client`'s brokers, with a transaction timeout of `timeout_ms`,
+    /// initialised: its producer id and epoch come from the coordinator.
+    pub async fn init(
+        client: Client<R>,
+        transactional_id: &str,
+        timeout_ms: i32,
+        version: TxnVersion,
+    ) -> Result<Self, KafkaError> {
+        let mut p = TxnProducer {
+            client,
+            transactional_id: transactional_id.to_string(),
+            version,
+            producer: (-1, -1),
+            coordinator: None,
+            added: BTreeSet::new(),
+            sequences: BTreeMap::new(),
+        };
+        let req = InitProducerIdRequest {
+            transactional_id: Some(transactional_id.to_string()),
+            transaction_timeout_ms: timeout_ms,
+            producer_id: -1,
+            producer_epoch: -1,
+            ..Default::default()
+        };
+        let r: InitProducerIdResponse =
+            p.coordinated(InitProducerIdRequest::API_KEY, 4, &req, |r: &InitProducerIdResponse| r.error_code).await?;
+        p.producer = (r.producer_id, r.producer_epoch);
+        Ok(p)
+    }
+
+    /// The producer id and epoch it writes with.
+    pub fn producer(&self) -> (i64, i16) {
+        self.producer
+    }
+
+    /// Writes `values` as one transactional batch to `partition` of `topic` in the open transaction (adding the
+    /// partition first in version 1): the offset of its first record.
+    pub async fn produce(&mut self, topic: &str, partition: i32, values: &[Bytes]) -> Result<i64, KafkaError> {
+        let key = (topic.to_string(), partition);
+        if self.version == TxnVersion::V1 && !self.added.contains(&key) {
+            let (producer_id, producer_epoch) = self.producer;
+            let req = AddPartitionsToTxnRequest {
+                v3_and_below_transactional_id: self.transactional_id.clone(),
+                v3_and_below_producer_id: producer_id,
+                v3_and_below_producer_epoch: producer_epoch,
+                v3_and_below_topics: vec![AddPartitionsToTxnTopic {
+                    name: topic.into(),
+                    partitions: vec![partition],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let first = |r: &AddPartitionsToTxnResponse| {
+                r.results_by_topic_v3_and_below
+                    .iter()
+                    .flat_map(|t| t.results_by_partition.iter())
+                    .map(|p| p.partition_error_code)
+                    .find(|c| *c != 0)
+                    .unwrap_or(r.error_code)
+            };
+            self.coordinated::<_, AddPartitionsToTxnResponse>(AddPartitionsToTxnRequest::API_KEY, 3, &req, first)
+                .await?;
+        }
+        self.added.insert(key.clone());
+        self.client.know(topic);
+        let deadline = self.client.rt.now() + self.client.config.retry_for;
+        let sequence = self.sequences.get(&key).copied().unwrap_or(0);
+        let batch = Batch { producer: self.producer, sequence, txn: Some(&self.transactional_id) };
+        let offset = self.client.send_batch(deadline, topic, partition, values, batch).await?;
+        self.sequences.insert(key, sequence.wrapping_add(values.len() as i32));
+        Ok(offset)
+    }
+
+    /// Commits the open transaction.
+    pub async fn commit(&mut self) -> Result<(), KafkaError> {
+        self.end(true).await
+    }
+
+    /// Aborts the open transaction.
+    pub async fn abort(&mut self) -> Result<(), KafkaError> {
+        self.end(false).await
+    }
+
+    async fn end(&mut self, committed: bool) -> Result<(), KafkaError> {
+        let (producer_id, producer_epoch) = self.producer;
+        let req = EndTxnRequest {
+            transactional_id: self.transactional_id.clone(),
+            producer_id,
+            producer_epoch,
+            committed,
+            ..Default::default()
+        };
+        let version = if self.version == TxnVersion::V1 { 4 } else { 5 };
+        let r: EndTxnResponse =
+            self.coordinated(EndTxnRequest::API_KEY, version, &req, |r: &EndTxnResponse| r.error_code).await?;
+        self.added.clear();
+        if self.version == TxnVersion::V2 && (r.producer_id, r.producer_epoch) != self.producer {
+            // The next transaction's epoch, or a new id once the epoch was used up: sequences start afresh.
+            self.producer = (r.producer_id, r.producer_epoch);
+            self.sequences.clear();
+        }
+        Ok(())
+    }
+
+    /// Sends one request to the coordinator, found first, until its answer's code (`code`) is not one to retry: the
+    /// answer when it is 0, else the code as a refusal.
+    async fn coordinated<Q: crate::wire::Encode, A: crate::wire::Decode>(
+        &mut self,
+        api_key: i16,
+        version: i16,
+        body: &Q,
+        code: impl Fn(&A) -> i16,
+    ) -> Result<A, KafkaError> {
+        let deadline = self.client.rt.now() + self.client.config.retry_for;
+        let mut last = None;
+        while self.client.rt.now() < deadline {
+            let Some(addr) = self.find().await else {
+                self.client.rt.sleep(BACKOFF).await;
+                continue;
+            };
+            // Flexible from version 2 (`InitProducerId`) or 3 (`AddPartitionsToTxn`, `EndTxn`).
+            let flexible = version >= if api_key == InitProducerIdRequest::API_KEY { 2 } else { 3 };
+            let answer = self.client.call::<_, A>(&addr, api_key, version, flexible, body).await;
+            let Ok(a) = answer else {
+                self.coordinator = None;
+                self.client.rt.sleep(BACKOFF).await;
+                continue;
+            };
+            let c = code(&a);
+            last = Some(c);
+            match c {
+                0 => return Ok(a),
+                retried::NOT_COORDINATOR | retried::COORDINATOR_NOT_AVAILABLE => self.coordinator = None,
+                retried::COORDINATOR_LOAD_IN_PROGRESS | retried::CONCURRENT_TRANSACTIONS => {}
+                c => return Err(KafkaError::Refused { code: c, maybe_written: false }),
+            }
+            self.client.rt.sleep(BACKOFF).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: false })
+    }
+
+    /// The coordinator's address, asked of the next broker with `FindCoordinator` v4 when not known.
+    async fn find(&mut self) -> Option<String> {
+        if let Some(c) = &self.coordinator {
+            return Some(c.clone());
+        }
+        let broker = self.client.next_broker();
+        let req = FindCoordinatorRequest {
+            key_type: 1,
+            coordinator_keys: vec![self.transactional_id.clone()],
+            ..Default::default()
+        };
+        let r: FindCoordinatorResponse =
+            self.client.call(&broker, FindCoordinatorRequest::API_KEY, 4, true, &req).await.ok()?;
+        let c = r.coordinators.first().filter(|c| c.error_code == 0)?;
+        let addr = format!("{}:{}", c.host, c.port);
+        self.coordinator = Some(addr.clone());
+        Some(addr)
+    }
+}

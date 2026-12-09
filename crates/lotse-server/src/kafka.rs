@@ -386,6 +386,8 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         KafkaRequest::ListOffsets(_)
         | KafkaRequest::OffsetForLeaderEpoch(_)
         | KafkaRequest::InitProducerId(_)
+        | KafkaRequest::AddPartitionsToTxn(_)
+        | KafkaRequest::EndTxn(_)
         | KafkaRequest::ApiVersions(_)
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)

@@ -9525,3 +9525,477 @@ fn a_kafka_epoch_never_exceeds_32767() {
         })
     });
 }
+
+// Kafka transactions of version 1 (ADR 0155): `AddPartitionsToTxn` and `EndTxn`, the epoch kept from one transaction
+// to the next, and the partitions' same-epoch markers numbered by the coordinator's decisions.
+
+const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+const INVALID_TXN_STATE: i16 = 48;
+const INVALID_PRODUCER_ID_MAPPING: i16 = 49;
+const OPERATION_NOT_ATTEMPTED: i16 = 55;
+
+/// A transactional producer of Kafka's version 1 for `transactional_id`, signed in as alice, that knows the Kafka
+/// listeners of `n` nodes.
+async fn txn_producer(
+    rt: &SimRuntime,
+    host: &str,
+    transactional_id: &str,
+    n: NodeId,
+) -> testing::TxnProducer<SimRuntime> {
+    let mut config = testing::Config::new((1..=n).map(|i| format!("n{i}:9092")).collect(), "alice", "alice-pw");
+    config.retry_for = Duration::from_secs(10);
+    let client = testing::Client::connect(rt.node(host), config);
+    testing::TxnProducer::init(client, transactional_id, 60_000, testing::TxnVersion::V1).await.expect("initialised")
+}
+
+/// Kafka's `AddPartitionsToTxn` at `version` from a client: below version 4 the one transaction's fields, from 4 the
+/// list of transactions, as Kafka's request of that version holds them.
+async fn add_partitions(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    transactional_id: &str,
+    producer: (i64, i16),
+    topics: &[(&str, &[i32])],
+) -> lotse_kafka::messages::AddPartitionsToTxnResponse {
+    use lotse_kafka::messages::add_partitions_to_txn_request::{
+        AddPartitionsToTxnTopic, AddPartitionsToTxnTransaction,
+    };
+    let topics: Vec<AddPartitionsToTxnTopic> = topics
+        .iter()
+        .map(|(name, partitions)| AddPartitionsToTxnTopic {
+            name: name.to_string(),
+            partitions: partitions.to_vec(),
+            ..Default::default()
+        })
+        .collect();
+    let req = if version >= 4 {
+        lotse_kafka::messages::AddPartitionsToTxnRequest {
+            transactions: vec![AddPartitionsToTxnTransaction {
+                transactional_id: transactional_id.into(),
+                producer_id: producer.0,
+                producer_epoch: producer.1,
+                verify_only: false,
+                topics,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    } else {
+        lotse_kafka::messages::AddPartitionsToTxnRequest {
+            v3_and_below_transactional_id: transactional_id.into(),
+            v3_and_below_producer_id: producer.0,
+            v3_and_below_producer_epoch: producer.1,
+            v3_and_below_topics: topics,
+            ..Default::default()
+        }
+    };
+    send(conn, 24, version, correlation_id, 3, &req).await;
+    answer(conn, correlation_id, version, version >= 3).await
+}
+
+/// Each partition's code of a version 0 to 3 answer, `(topic, partition, code)` sorted.
+fn add_codes(r: &lotse_kafka::messages::AddPartitionsToTxnResponse) -> Vec<(String, i32, i16)> {
+    let mut out: Vec<(String, i32, i16)> = r
+        .results_by_topic_v3_and_below
+        .iter()
+        .flat_map(|t| {
+            t.results_by_partition.iter().map(|p| (t.name.clone(), p.partition_index, p.partition_error_code))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Kafka's `EndTxn` at `version`.
+async fn end_txn(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    transactional_id: &str,
+    producer: (i64, i16),
+    committed: bool,
+) -> lotse_kafka::messages::EndTxnResponse {
+    let req = lotse_kafka::messages::EndTxnRequest {
+        transactional_id: transactional_id.into(),
+        producer_id: producer.0,
+        producer_epoch: producer.1,
+        committed,
+        ..Default::default()
+    };
+    send(conn, 26, version, correlation_id, 3, &req).await;
+    answer(conn, correlation_id, version, version >= 3).await
+}
+
+/// An `InitProducerId` for `transactional_id` asked again while it answers `CONCURRENT_TRANSACTIONS`.
+async fn init_txn_settled(rt: &SimRuntime, conn: &SimConn, ids: i32, transactional_id: &str) -> (i64, i16) {
+    for i in 0..200 {
+        let r = init_txn(conn, ids + i, 4, transactional_id, 60_000, (-1, -1)).await;
+        if r.error_code == 0 {
+            return (r.producer_id, r.producer_epoch);
+        }
+        assert_eq!(r.error_code, CONCURRENT_TRANSACTIONS, "{r:?}");
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("{transactional_id} initialises");
+}
+
+/// The read_committed records of partition 0 of `topic`, as values.
+async fn committed_values(conn: &SimConn, ids: std::ops::Range<i32>, topic: &str) -> Vec<String> {
+    values(&consume(conn, ids, 12, topic, 1, 1 << 20).await.0)
+}
+
+#[test]
+fn a_v1_transaction_commits_across_two_topics_and_a_read_committed_fetch_sees_both() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("payments", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"order-1")]).await.unwrap();
+            p.produce("payments", 0, &[Bytes::from_static(b"payment-1")]).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert!(committed_values(&conn, 10..20, "orders").await.is_empty(), "nothing before the commit");
+            p.commit().await.unwrap();
+            let mut seen = (Vec::new(), Vec::new());
+            for i in 0..100 {
+                seen = (
+                    committed_values(&conn, 100 + i * 40..120 + i * 40, "orders").await,
+                    committed_values(&conn, 120 + i * 40..140 + i * 40, "payments").await,
+                );
+                if !seen.0.is_empty() && !seen.1.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, (vec!["order-1".to_string()], vec!["payment-1".to_string()]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_v1_abort_hides_its_records_from_read_committed_and_lists_them_as_aborted() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let first = p.produce("orders", 0, &[Bytes::from_static(b"aborted")]).await.unwrap();
+            p.abort().await.unwrap();
+            p.produce("orders", 0, &[Bytes::from_static(b"committed")]).await.unwrap();
+            p.commit().await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut seen = Vec::new();
+            for i in 0..100 {
+                seen = committed_values(&conn, 10 + i * 20..30 + i * 20, "orders").await;
+                if !seen.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, ["committed"]);
+            let mut req = fetch_of("orders", 0, 0, 1 << 20);
+            req.isolation_level = 1;
+            let r = kafka_fetch(&conn, 5000, 12, &req).await;
+            let aborted = fetched(&r).aborted_transactions.clone().unwrap_or_default();
+            let listed: Vec<(i64, i64)> = aborted.iter().map(|a| (a.producer_id, a.first_offset)).collect();
+            assert_eq!(listed, [(p.producer().0, first)], "the aborted transaction is listed from its first record");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_v1_producer_runs_ten_transactions_at_one_epoch() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let producer = p.producer();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut expected = Vec::new();
+            for i in 0..10 {
+                let value = format!("txn-{i}");
+                p.produce("orders", 0, &[Bytes::from(value.clone())]).await.unwrap();
+                p.commit().await.unwrap();
+                assert_eq!(p.producer(), producer, "transaction {i} kept the producer id and epoch");
+                expected.push(value);
+            }
+            let mut seen = Vec::new();
+            for i in 0..100 {
+                seen = committed_values(&conn, 10 + i * 40..50 + i * 40, "orders").await;
+                if seen.len() == expected.len() {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, expected, "every commit is visible");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn end_txn_v1_follows_kafkas_states() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            // Nothing added: Empty takes neither a commit nor an abort.
+            for (i, committed) in [true, false].into_iter().enumerate() {
+                let r = end_txn(&conn, 300 + i as i32, 4, "tx", producer, committed).await;
+                assert_eq!(r.error_code, INVALID_TXN_STATE, "committed {committed}: {r:?}");
+                assert_eq!((r.producer_id, r.producer_epoch), (-1, -1), "no id or epoch below version 5");
+            }
+            let r = add_partitions(&conn, 310, 3, "tx", producer, &[("orders", &[0])]).await;
+            assert_eq!(add_codes(&r), [("orders".to_string(), 0, 0)]);
+            let r = end_txn(&conn, 311, 4, "tx", producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            // The commit asked again: CONCURRENT_TRANSACTIONS while it is carried out, then NONE.
+            let mut retried = None;
+            for i in 0..200 {
+                let r = end_txn(&conn, 400 + i, 4, "tx", producer, true).await;
+                if r.error_code != CONCURRENT_TRANSACTIONS {
+                    retried = Some(r.error_code);
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(retried, Some(0), "a retried commit after CompleteCommit is answered NONE");
+            let r = end_txn(&conn, 700, 4, "tx", producer, false).await;
+            assert_eq!(r.error_code, INVALID_TXN_STATE, "CompleteCommit takes no abort: {r:?}");
+            // A new instance raises the epoch: the old one is fenced, by version.
+            let new = init_txn_settled(&rt, &conn, 710, "tx").await;
+            assert_eq!(new, (producer.0, producer.1 + 1));
+            let r = end_txn(&conn, 950, 1, "tx", producer, true).await;
+            assert_eq!(r.error_code, INVALID_PRODUCER_EPOCH, "version 1: {r:?}");
+            let r = end_txn(&conn, 951, 2, "tx", producer, true).await;
+            assert_eq!(r.error_code, PRODUCER_FENCED, "version 2: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_partitions_refuses_the_whole_request_when_one_topic_is_not_writable() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("payments", 1, 1).await.unwrap();
+            // Carol writes under `orders` and sees everything.
+            let producer_on_orders = RoleBindingData {
+                prefix: "orders".into(),
+                ..user_binding("carol", role::PRODUCER, lotse_server::DEFAULT_TENANT)
+            };
+            let viewer = user_binding("carol", role::VIEWER, lotse_server::DEFAULT_TENANT);
+            root.alter_role_bindings(vec![producer_on_orders, viewer], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let carol = kafka_as(&rt, "c1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let producer = init_txn_settled(&rt, &carol, 1, "orders-tx").await;
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let r =
+                add_partitions(&carol, 300, 3, "orders-tx", producer, &[("orders", &[0]), ("payments", &[0])]).await;
+            assert_eq!(
+                add_codes(&r),
+                [
+                    ("orders".to_string(), 0, OPERATION_NOT_ATTEMPTED),
+                    ("payments".to_string(), 0, TOPIC_AUTHORIZATION_FAILED)
+                ]
+            );
+            // A topic that does not exist, and a partition the topic does not have, as Kafka's broker answers them.
+            let r =
+                add_partitions(&carol, 301, 3, "orders-tx", producer, &[("orders", &[0, 7]), ("ordersx", &[0])]).await;
+            assert_eq!(
+                add_codes(&r),
+                [
+                    ("orders".to_string(), 0, OPERATION_NOT_ATTEMPTED),
+                    ("orders".to_string(), 7, UNKNOWN_TOPIC_OR_PARTITION),
+                    ("ordersx".to_string(), 0, UNKNOWN_TOPIC_OR_PARTITION),
+                ]
+            );
+            rt.sleep(TICK * 20).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!(after.commit, before.commit, "nothing was written");
+            let r = end_txn(&carol, 302, 4, "orders-tx", producer, true).await;
+            assert_eq!(r.error_code, INVALID_TXN_STATE, "the transaction holds nothing: {r:?}");
+            assert!(
+                denied_in_audit(&rt, &root, "user:carol", "AddPartitionsToTxn", "payments").await,
+                "the topic's refusal is audited"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_partitions_v4_from_a_client_is_cluster_authorization_failed() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            for version in [4, 5] {
+                let r =
+                    add_partitions(&conn, 300 + i32::from(version), version, "tx", producer, &[("orders", &[0])]).await;
+                assert_eq!(r.error_code, CLUSTER_AUTHORIZATION_FAILED, "version {version}: {r:?}");
+                assert!(r.results_by_transaction.is_empty(), "{r:?}");
+            }
+            let r = end_txn(&conn, 310, 4, "tx", producer, true).await;
+            assert_eq!(r.error_code, INVALID_TXN_STATE, "nothing was added: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_partitions_and_end_txn_need_write_on_the_transactional_id() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let alice = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &alice, 1, "tx").await;
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "c2", KAFKA_ADDR, "bob", "bob-pw").await;
+            let r = add_partitions(&bob, 1, 3, "tx", producer, &[("orders", &[0])]).await;
+            assert_eq!(add_codes(&r), [("orders".to_string(), 0, TRANSACTIONAL_ID_AUTHORIZATION_FAILED)]);
+            let r = end_txn(&bob, 2, 4, "tx", producer, true).await;
+            assert_eq!(r.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED, "{r:?}");
+            assert!(denied_in_audit(&rt, &root, "user:bob", "AddPartitionsToTxn", "tx").await, "audited");
+            assert!(denied_in_audit(&rt, &root, "user:bob", "EndTxn", "tx").await, "audited");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_partitions_with_an_unknown_producer_id_is_invalid_producer_id_mapping() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (id, epoch) = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let r = add_partitions(&conn, 300, 3, "tx", (id + 1000, epoch), &[("orders", &[0])]).await;
+            assert_eq!(add_codes(&r), [("orders".to_string(), 0, INVALID_PRODUCER_ID_MAPPING)], "another id");
+            let r = add_partitions(&conn, 301, 3, "unknown-tx", (id, epoch), &[("orders", &[0])]).await;
+            assert_eq!(add_codes(&r), [("orders".to_string(), 0, INVALID_PRODUCER_ID_MAPPING)], "an unknown id");
+            let r = end_txn(&conn, 302, 4, "tx", (id + 1000, epoch), true).await;
+            assert_eq!(r.error_code, INVALID_PRODUCER_ID_MAPPING, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_partitions_and_end_txn_while_0_4_is_in_force_are_refused_and_nothing_is_written() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("orders", 1, 1).await.unwrap();
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for version in 0..=3 {
+                let r = add_partitions(&conn, 1 + i32::from(version), version, "tx", (1, 0), &[("orders", &[0])]).await;
+                assert_eq!(add_codes(&r), [("orders".to_string(), 0, UNSUPPORTED_VERSION)], "version {version}");
+            }
+            for version in 0..=4 {
+                let r = end_txn(&conn, 10 + i32::from(version), version, "tx", (1, 0), true).await;
+                assert_eq!(r.error_code, UNSUPPORTED_VERSION, "version {version}: {r:?}");
+            }
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn end_txn_version_5_is_unsupported_until_transaction_version_2() {
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let r = add_partitions(&conn, 300, 3, "tx", producer, &[("orders", &[0])]).await;
+            assert_eq!(add_codes(&r), [("orders".to_string(), 0, 0)]);
+            let r = end_txn(&conn, 301, 5, "tx", producer, true).await;
+            assert_eq!((r.error_code, r.producer_id, r.producer_epoch), (UNSUPPORTED_VERSION, -1, -1), "{r:?}");
+            let r = end_txn(&conn, 302, 4, "tx", producer, true).await;
+            assert_eq!(r.error_code, 0, "the transaction was left open: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// Review Focus 2 (ADR 0155): a second instance initialises while the first has a transaction open, and group 2's
+/// leadership moves; every later request of the first instance is fenced, none of its data becomes readable, and the
+/// second instance commits.
+#[test]
+fn an_older_instance_is_fenced_everywhere_after_a_coordinator_failover() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (mut nodes, _root) = classic_cluster(&rt).await;
+            let mut a = txn_producer(&rt, "pa", "tx", 3).await;
+            a.produce("orders", 0, &[Bytes::from_static(b"zombie-1")]).await.unwrap();
+            let mut b = txn_producer(&rt, "pb", "tx", 3).await;
+            assert_eq!(b.producer(), (a.producer().0, a.producer().1 + 2), "A's transaction aborted, then B's epoch");
+
+            let l = leader_among(&rt, &nodes, &[1, 2, 3], COORDINATOR_GROUP).await;
+            nodes[&l].handle().leave(Duration::from_secs(30));
+            let gone = nodes.remove(&l).unwrap();
+            gone.join().await.unwrap();
+            let survivors: Vec<NodeId> = (1..=3).filter(|n| *n != l).collect();
+            assert_ne!(leader_among(&rt, &nodes, &survivors, COORDINATOR_GROUP).await, l);
+
+            let fenced = |r: Result<i64, testing::KafkaError>| match r {
+                Err(testing::KafkaError::Refused { code, .. }) => code,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                fenced(a.produce("orders", 0, &[Bytes::from_static(b"zombie-2")]).await),
+                INVALID_PRODUCER_EPOCH,
+                "produce"
+            );
+            assert_eq!(
+                fenced(a.produce("orders", 1, &[Bytes::from_static(b"zombie-3")]).await),
+                PRODUCER_FENCED,
+                "add partitions"
+            );
+            match a.commit().await {
+                Err(testing::KafkaError::Refused { code, .. }) => assert_eq!(code, PRODUCER_FENCED, "end txn"),
+                other => panic!("{other:?}"),
+            }
+
+            b.produce("orders", 0, &[Bytes::from_static(b"b-1")]).await.unwrap();
+            b.commit().await.unwrap();
+            let s = survivors[0];
+            let probe = kafka_as(&rt, "probe2", &format!("n{s}:9092"), "alice", "alice-pw").await;
+            let mut seen = Vec::new();
+            for i in 0..100 {
+                let (error, leader, _) = kafka_leader(&probe, 10 + i * 50, "orders").await;
+                if error == 0 && leader > 0 {
+                    let conn = kafka_as(&rt, "reader", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+                    seen = committed_values(&conn, 11..40, "orders").await;
+                    if !seen.is_empty() {
+                        break;
+                    }
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, ["b-1"], "only the second instance's records are readable");
+            stop_all(nodes).await;
+        })
+    });
+}

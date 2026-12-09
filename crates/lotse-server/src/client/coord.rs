@@ -60,7 +60,6 @@ impl KafkaTxn {
     /// part 2): `EndTxn` from version 5, `Produce` from 12 and
     /// `TxnOffsetCommit` from 5. `AddPartitionsToTxn` up to version 3,
     /// `AddOffsetsToTxn` and `InitProducerId` say nothing of it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by EndTxn, Produce and TxnOffsetCommit in later tasks"))]
     pub(crate) fn tv2(&self) -> bool {
         // Kafka's API keys: `Produce` 0, `EndTxn` 26, `TxnOffsetCommit` 28.
         match self.api_key {
@@ -124,6 +123,50 @@ pub(crate) fn txn_refusal(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, 
         return Some(TxnRefusal::Fenced);
     }
     m.phase.preparing().is_some().then_some(TxnRefusal::Concurrent)
+}
+
+/// What a Kafka client's `EndTxn` of transaction version 1 comes to on the applied state ([`end_step_v1`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EndStep {
+    /// Write `meta`, the decision, and answer `NONE` once it is written.
+    Write(TxnMeta),
+    /// Answer this code; nothing is written.
+    Answer(ErrorCode),
+    /// Refused by the producer's id, epoch or a change in flight; nothing is written.
+    Refuse(TxnRefusal),
+}
+
+/// Kafka's `endTransactionWithTV1` on the applied state `meta` of the transactional id, `busy` while a change of it
+/// is being written: `producer_id` must hold the id (else [`TxnRefusal::UnknownId`] or
+/// [`TxnRefusal::OtherProducer`]) and `epoch` must be its epoch exactly ([`TxnRefusal::Fenced`]), checked before a
+/// change in flight ([`TxnRefusal::Concurrent`]), in Kafka's order for this request. An ongoing transaction is decided
+/// at the same epoch: `PrepareCommit` or `PrepareAbort` with `same_epoch` set and the next decision's number, which
+/// its markers carry, so a partition tells them from a copy of an earlier decision's (ADR 0155). The decision just
+/// completed asked again is done (`NONE`), the decision being carried out asked again is asked to wait, and anything
+/// else, `Empty` included, is `INVALID_TXN_STATE`. Kafka keeps no previous producer id for this version, so no retry
+/// is read from `prev_producer_id`: a completed commit or abort answers its repeat whatever came before it.
+pub(crate) fn end_step_v1(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, epoch: u16, commit: bool) -> EndStep {
+    let Some(m) = meta else { return EndStep::Refuse(TxnRefusal::UnknownId) };
+    if m.producer_id != producer_id {
+        return EndStep::Refuse(TxnRefusal::OtherProducer);
+    }
+    if m.epoch != epoch {
+        return EndStep::Refuse(TxnRefusal::Fenced);
+    }
+    if busy {
+        return EndStep::Refuse(TxnRefusal::Concurrent);
+    }
+    match (m.phase, commit) {
+        (Phase::Ongoing, _) => EndStep::Write(TxnMeta {
+            phase: if commit { Phase::PrepareCommit } else { Phase::PrepareAbort },
+            same_epoch: true,
+            decisions: m.decisions.saturating_add(1),
+            ..m.clone()
+        }),
+        (Phase::CompleteCommit, true) | (Phase::CompleteAbort, false) => EndStep::Answer(ErrorCode::NONE),
+        (Phase::PrepareCommit, true) | (Phase::PrepareAbort, false) => EndStep::Refuse(TxnRefusal::Concurrent),
+        _ => EndStep::Answer(ErrorCode::INVALID_TXN_STATE),
+    }
 }
 
 /// What an `InitProducer` with a transactional id comes to on the applied
@@ -571,6 +614,8 @@ impl Clients {
         outbox.push(id, &Response::Outcome(OutcomeResponse { error, leader_hint: None }));
     }
 
+    /// `EndTxn`, natively or as a Kafka client's (`kafka`). Natively the decision raises the epoch (ADR 0029); a Kafka
+    /// client of transaction version 1 gets [`end_step_v1`], which keeps it. Kafka's version 2 is not answered yet.
     pub(super) fn end_txn<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -578,7 +623,11 @@ impl Clients {
         req: EndTxnRequest,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
+        kafka: Option<KafkaTxn>,
     ) {
+        if let Some(k) = kafka {
+            return self.end_txn_kafka(outbox, id, req, view, groups, k);
+        }
         let answer = |error, producer_id, producer_epoch| {
             Response::EndTxn(EndTxnResponse { error, producer_id, producer_epoch })
         };
@@ -626,6 +675,40 @@ impl Clients {
                 self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
             }
             Phase::PrepareCommit | Phase::PrepareAbort => outbox.push(id, &answer(ErrorCode::INVALID_TXN_STATE, 0, 0)),
+        }
+    }
+
+    /// A Kafka client's `EndTxn`: version 1 by [`end_step_v1`], refused with `UNSUPPORTED_VERSION` while cluster
+    /// version 0.4 is in force, since its record keeps the epoch, which only 0.5 can write (ADR 0155), and for version
+    /// 2, which is not answered yet. The answer carries no producer id or epoch: below `EndTxn` version 5 Kafka's has
+    /// none.
+    fn end_txn_kafka<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        req: EndTxnRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+        kafka: KafkaTxn,
+    ) {
+        let answer = |error| Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 });
+        let writes_kafka = super::groups::writes_kafka(view, groups);
+        if !writes_kafka || kafka.tv2() {
+            return outbox.push(id, &answer(ErrorCode::UNSUPPORTED_VERSION));
+        }
+        let (_, replica) = match Self::coordinator(view, groups) {
+            Ok(c) => c,
+            Err((code, _)) => return outbox.push(id, &answer(code)),
+        };
+        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+        let current = replica.coordinator().get(&req.txn_id);
+        match end_step_v1(current, busy, req.producer_id, req.producer_epoch, req.commit) {
+            EndStep::Write(meta) => {
+                let then = Then::End { producer_id: meta.producer_id, epoch: meta.epoch };
+                self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
+            }
+            EndStep::Answer(code) => outbox.push(id, &answer(code)),
+            EndStep::Refuse(r) => outbox.push(id, &answer(r.native())),
         }
     }
 

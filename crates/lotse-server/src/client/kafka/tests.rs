@@ -596,3 +596,12 @@ fn transaction_codes_follow_kafka_s_versions() {
     assert_eq!(refusal_code(TxnRefusal::Fenced, 28, 5), code::INVALID_PRODUCER_EPOCH);
     assert_eq!(refusal_code(TxnRefusal::Concurrent, 26, 3), code::CONCURRENT_TRANSACTIONS);
 }
+
+/// A coordinator record too long for its group is `UNKNOWN_SERVER_ERROR` to a Kafka client, as Kafka's
+/// `TransactionStateManager` answers a transaction log append refused with `MESSAGE_TOO_LARGE`.
+#[test]
+fn a_coordinator_record_too_large_is_unknown_server_error_to_kafka() {
+    for api_key in [22, 24, 26] {
+        assert_eq!(txn::txn_code(ErrorCode::MESSAGE_TOO_LARGE, api_key, 3), code::UNKNOWN_SERVER_ERROR, "{api_key}");
+    }
+}

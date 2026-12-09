@@ -83,6 +83,7 @@ mod code {
     pub(super) const CONCURRENT_TRANSACTIONS: i16 = 51;
     pub(super) const TRANSACTION_COORDINATOR_FENCED: i16 = 52;
     pub(super) const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
+    pub(super) const OPERATION_NOT_ATTEMPTED: i16 = 55;
     pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
@@ -475,6 +476,8 @@ impl Clients {
         let plan = match request {
             KafkaRequest::Produce(p) => produce::produce(at, p),
             KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at, r),
+            KafkaRequest::AddPartitionsToTxn(r) => txn::add_partitions_to_txn(at, r),
+            KafkaRequest::EndTxn(r) => txn::end_txn(at, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::FindCoordinator(r) => groups::find_coordinator(at, r),
             KafkaRequest::JoinGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Join(r)),
