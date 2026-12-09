@@ -475,7 +475,8 @@ impl<R: Runtime> Client<R> {
 
     /// The records of one read_committed fetch of `partition` of `topic` from `offset`, as Kafka's consumer reads
     /// them: a producer's transactional batches from an aborted transaction's first offset up to that producer's
-    /// abort marker are dropped, and every control batch; the batches must be uncompressed.
+    /// abort marker are dropped, and every control batch; the batches must be uncompressed. It is one fetch, which
+    /// ends at a segment boundary: a caller that wants more fetches again from after the last batch.
     pub async fn fetch_committed(
         &mut self,
         topic: &str,

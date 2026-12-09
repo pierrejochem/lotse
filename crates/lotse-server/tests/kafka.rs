@@ -10856,17 +10856,23 @@ fn kafka_values(records: &[testing::KafkaRecord]) -> Vec<String> {
     records.iter().map(|r| String::from_utf8(r.value.clone().unwrap_or_default()).unwrap()).collect()
 }
 
-/// The most segment files any group of `node` but the fixed ones (metadata, coordinator, audit) has on `disk`, its
-/// host.
-async fn stream_segments(node: &Node<SimRuntime>, disk: &SimRuntime) -> usize {
+/// The base offsets of the segment files of the groups of `node` but the fixed ones (metadata, coordinator, audit)
+/// on `disk`, its host, sorted: the last is the active segment's.
+async fn stream_segment_bases(node: &Node<SimRuntime>, disk: &SimRuntime) -> Vec<u64> {
     use lotse_rt::Disk;
-    let mut most = 0;
+    let mut bases = Vec::new();
     for g in node.handle().statuses().into_keys().filter(|g| *g > AUDIT) {
         let dir = std::path::PathBuf::from("groups").join(g.to_string()).join("log");
-        let files = disk.list(&dir).await.unwrap_or_default();
-        most = most.max(files.iter().filter(|p| p.extension().is_some_and(|e| e == "log")).count());
+        for p in disk.list(&dir).await.unwrap_or_default() {
+            if p.extension().is_some_and(|e| e == "log")
+                && let Some(base) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok())
+            {
+                bases.push(base);
+            }
+        }
     }
-    most
+    bases.sort();
+    bases
 }
 
 #[test]
@@ -10923,14 +10929,16 @@ fn a_hanging_kafka_transaction_holds_the_lso_only_until_its_timeout() {
             root.create_stream("orders", 1, 1).await.unwrap();
             rt.sleep(TICK * 20).await;
             kafka_groups_on(&rt, &root).await;
-            // The shortest segment age a stream takes is a minute, counted from the segment's first batch: a
-            // record written now makes the segment roll a few seconds into the transaction.
+            // The shortest segment age a stream takes is a minute, counted from when the replica sees the age on a
+            // non-empty active segment: the term's first entry is there already, so the age runs from this change,
+            // and the segment rolls a few seconds into a transaction begun 57 s later.
             root.alter_configs("orders", &[("segment.ms", "60000")], &[]).await.unwrap();
             rt.sleep(TICK * 20).await;
             let mut plain = kafka_client(&rt, "c1");
             plain.produce("orders", 0, &[Bytes::from_static(b"before")]).await.unwrap();
-            let segments = stream_segments(&node, &host).await;
             rt.sleep(Duration::from_secs(57)).await;
+            // The coordinator times the transaction from when it began, before its first batch was written.
+            let begun = rt.now();
             let mut config = testing::Config::new(vec![KAFKA_ADDR.to_string()], "alice", "alice-pw");
             config.retry_for = Duration::from_secs(10);
             let client = testing::Client::connect(rt.node("p1"), config);
@@ -10940,8 +10948,19 @@ fn a_hanging_kafka_transaction_holds_the_lso_only_until_its_timeout() {
             let started = rt.now();
             // The producer goes away without a word.
             drop(p);
-            while stream_segments(&node, &host).await <= segments {
-                assert!(rt.now() - started < Duration::from_secs(4), "the segment of {first} never rolled");
+            // The segment holding the first batch is sealed: a segment starts at or below it, and the active one
+            // after it.
+            let first_u = u64::try_from(first).unwrap();
+            loop {
+                let bases = stream_segment_bases(&node, &host).await;
+                if bases.last().is_some_and(|active| *active > first_u) {
+                    assert!(bases.iter().any(|b| *b <= first_u), "a sealed segment holds {first}: {bases:?}");
+                    break;
+                }
+                assert!(
+                    rt.now() - started < Duration::from_secs(4),
+                    "the segment of {first} never rolled with it inside: {bases:?}"
+                );
                 rt.sleep(TICK * 10).await;
             }
             let after = plain.produce("orders", 0, &[Bytes::from_static(b"after")]).await.unwrap();
@@ -10962,7 +10981,7 @@ fn a_hanging_kafka_transaction_holds_the_lso_only_until_its_timeout() {
                 rt.sleep(TICK * 10).await;
             }
             assert!(o.last_stable_offset > after, "the reader moves past the abandoned transaction: {o:?}");
-            assert!(rt.now() - started >= Duration::from_secs(5), "not before the timeout");
+            assert!(rt.now() - begun >= Duration::from_secs(5), "not before the timeout");
             let listed: Vec<(i64, i64)> =
                 o.aborted_transactions.iter().flatten().map(|a| (a.producer_id, a.first_offset)).collect();
             assert_eq!(listed, [(producer_id, first)], "the abandoned transaction is listed as aborted");
