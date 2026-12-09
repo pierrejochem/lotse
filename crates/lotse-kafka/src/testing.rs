@@ -387,6 +387,17 @@ impl<R: Runtime> Client<R> {
         self.fetch_isolated(topic, partition, offset, 0).await
     }
 
+    /// One read_committed fetch of `partition` of `topic` from `offset` at its leader, as [`Client::fetch_raw`]: the
+    /// answer's batches up to its last stable offset, with the aborted transactions it lists.
+    pub async fn fetch_committed_raw(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<Fetched, KafkaError> {
+        self.fetch_isolated(topic, partition, offset, 1).await
+    }
+
     /// One fetch at `isolation_level` (0 read_uncommitted, 1 read_committed), as [`Client::fetch_raw`].
     async fn fetch_isolated(
         &mut self,

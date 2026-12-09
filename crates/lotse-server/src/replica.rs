@@ -170,6 +170,9 @@ pub fn enough_in_sync(in_sync: usize, min: usize) -> Result<(), ProposeError> {
 pub(crate) enum MarkerOutcome {
     /// Proposed at `last` in `term`; written once that commits.
     Proposed { last: u64, term: u64 },
+    /// Already in the log's uncommitted tail: delivered once the log up to
+    /// `last`, of `term`, commits.
+    Covered { last: u64, term: u64 },
     /// Nothing to write: closed already, or superseded by a newer epoch.
     Done,
     /// A newer coordinator already wrote markers for this producer.
@@ -892,7 +895,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             MarkerCheck::Covered => {
                 let last = self.raft.last_index();
                 let term = self.raft.log().term_at(last).expect("the last index is in the log");
-                return Ok(MarkerOutcome::Proposed { last, term });
+                return Ok(MarkerOutcome::Covered { last, term });
             }
             MarkerCheck::StaleCoordinator => return Ok(MarkerOutcome::StaleCoordinator),
         }

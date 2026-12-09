@@ -14,7 +14,9 @@
 //! The coordinator's retriable answers (`CONCURRENT_TRANSACTIONS`, `COORDINATOR_LOAD_IN_PROGRESS`,
 //! `COORDINATOR_NOT_AVAILABLE`) are asked again after Kafka's `retry.backoff.ms` of 20 ms, `NOT_COORDINATOR` after
 //! looking for the coordinator again, until `retry_for` runs out; any other code ends the call with it, so a test
-//! sees a fenced producer as Kafka's producer does.
+//! sees a fenced producer as Kafka's producer does. A call that fails says whether an earlier attempt may have acted
+//! (`maybe_written`): its answer was lost, or was `NOT_COORDINATOR` or `COORDINATOR_NOT_AVAILABLE`, which a
+//! coordinator also answers when its write was cut short or its term ended after it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -254,7 +256,7 @@ impl<R: Runtime> TxnProducer<R> {
         code: impl Fn(&A) -> i16,
     ) -> Result<A, KafkaError> {
         let deadline = self.client.rt.now() + self.client.config.retry_for;
-        let mut last = None;
+        let (mut last, mut maybe_written) = (None, false);
         while self.client.rt.now() < deadline {
             let Some(addr) = self.find().await else {
                 self.client.rt.sleep(BACKOFF).await;
@@ -264,22 +266,29 @@ impl<R: Runtime> TxnProducer<R> {
             // `TxnOffsetCommit`).
             let flexible = version >= if api_key == InitProducerIdRequest::API_KEY { 2 } else { 3 };
             let answer = self.client.call::<_, A>(&addr, api_key, version, flexible, body).await;
-            let Ok(a) = answer else {
-                self.coordinator = None;
-                self.client.rt.sleep(BACKOFF).await;
-                continue;
+            let a = match answer {
+                Ok(a) => a,
+                Err(miss) => {
+                    maybe_written |= matches!(miss, super::Miss::Lost);
+                    self.coordinator = None;
+                    self.client.rt.sleep(BACKOFF).await;
+                    continue;
+                }
             };
             let c = code(&a);
             last = Some(c);
             match c {
                 0 => return Ok(a),
-                retried::NOT_COORDINATOR | retried::COORDINATOR_NOT_AVAILABLE => self.coordinator = None,
+                retried::NOT_COORDINATOR | retried::COORDINATOR_NOT_AVAILABLE => {
+                    maybe_written = true;
+                    self.coordinator = None;
+                }
                 retried::COORDINATOR_LOAD_IN_PROGRESS | retried::CONCURRENT_TRANSACTIONS => {}
-                c => return Err(KafkaError::Refused { code: c, maybe_written: false }),
+                c => return Err(KafkaError::Refused { code: c, maybe_written }),
             }
             self.client.rt.sleep(BACKOFF).await;
         }
-        Err(KafkaError::GaveUp { last, maybe_written: false })
+        Err(KafkaError::GaveUp { last, maybe_written })
     }
 
     /// The coordinator's address, asked of the next broker with `FindCoordinator` v4 when not known.

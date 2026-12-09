@@ -938,6 +938,9 @@ struct Shared {
     leader_reports: Mutex<BTreeMap<NodeId, Led>>,
     /// How many such reports this node took, for tests.
     leader_reports_heard: std::sync::atomic::AtomicU64,
+    /// How many same-epoch markers reached a partition this node leads
+    /// again, after a copy was written (ADR 0155), for tests.
+    markers_again: std::sync::atomic::AtomicU64,
     work: Signal,
     stop: Signal,
 }
@@ -1024,6 +1027,14 @@ impl NodeHandle {
     /// taken (ADR 0151): none while the cluster version is below 0.5.
     pub fn leader_reports_heard(&self) -> u64 {
         self.shared.leader_reports_heard.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many same-epoch transaction markers (Kafka's transaction version
+    /// 1, ADR 0155) reached a partition this node leads once more, after a
+    /// copy was written: a marker job sent again after a lost answer or
+    /// started again by a new coordinator. Counted since the node started.
+    pub fn markers_again(&self) -> u64 {
+        self.shared.markers_again.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Asks the node to stop; its task finishes once everything is closed.
@@ -2069,6 +2080,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             sends.entry(g).or_default().extend(out?.messages);
         }
         let marker_jobs = clients.after_round(&view, groups).await?;
+        shared.markers_again.store(clients.markers_again, std::sync::atomic::Ordering::Relaxed);
         let again = groups.iter_mut().filter(|(_, group)| group.raft_ref().has_ready());
         for (g, out) in
             crate::join::all(again.map(|(&g, group)| async move { (g, group.process_unfilled().await) })).await

@@ -825,6 +825,9 @@ pub(crate) fn preferred_replica(
 /// Requests in flight.
 #[derive(Default)]
 pub(crate) struct Clients {
+    /// Same-epoch markers (ADR 0155) that reached a partition this node
+    /// leads once more, after a copy was written: for tests.
+    pub(crate) markers_again: u64,
     produces: Vec<PendingProduce>,
     inits: Vec<PendingInit>,
     fetches: Vec<PendingFetch>,
@@ -1335,7 +1338,15 @@ impl Clients {
                                     waiting.push((mi, ri, pi, g, last, term));
                                     ErrorCode::NONE
                                 }
-                                Ok(MarkerOutcome::Done) => ErrorCode::NONE,
+                                Ok(MarkerOutcome::Covered { last, term }) => {
+                                    self.markers_again += u64::from(m.decision.is_some());
+                                    waiting.push((mi, ri, pi, g, last, term));
+                                    ErrorCode::NONE
+                                }
+                                Ok(MarkerOutcome::Done) => {
+                                    self.markers_again += u64::from(m.decision.is_some());
+                                    ErrorCode::NONE
+                                }
                                 Ok(MarkerOutcome::StaleCoordinator) => ErrorCode::COORDINATOR_FENCED,
                                 Err(ProposeError::NotLeader(_)) => ErrorCode::NOT_LEADER,
                                 Err(_) => ErrorCode::CORRUPT_BATCH,

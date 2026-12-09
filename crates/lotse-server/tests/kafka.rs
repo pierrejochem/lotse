@@ -2034,6 +2034,7 @@ struct KBatch {
     leader_epoch: i32,
     attributes: i16,
     producer_id: i64,
+    producer_epoch: i16,
     count: i32,
     records: Vec<KRecord>,
 }
@@ -2147,6 +2148,7 @@ fn kafka_batches(mut b: &[u8]) -> Vec<KBatch> {
             leader_epoch: be32(batch, 12),
             attributes,
             producer_id: be64(batch, 43),
+            producer_epoch: be16(batch, 51),
             count,
             records,
         });
@@ -11080,4 +11082,1274 @@ fn read_uncommitted_answers_no_aborted_transactions() {
             stop(node).await;
         })
     });
+}
+
+// The Kafka transactions simulation (ADR 0155): transactional producers of both transaction versions, fenced
+// instances, abandoned transactions and consume-transform-produce under faults.
+
+mod transactions_simulation {
+    //! Three nodes with Kafka listeners host `alpha` and `beta`, three partitions each, and `input`, three
+    //! partitions, all replicated three times. Four transactional producers (`lotse_kafka::testing::TxnProducer`),
+    //! two of Kafka's transaction version 1 and two of version 2, each with its own transactional id, run one
+    //! transaction after another of one to four batches over both topics, committing most and aborting some; now and
+    //! then one starts a second instance of its transactional id while a transaction is open, which opens a
+    //! transaction of its own while the first goes on as a zombie (a produce, a commit), and now and then one leaves a
+    //! transaction open past its timeout before it asks to commit.
+    //! A consume-transform-producer per version reads `input` as the only member of a classic group, writes what it
+    //! read to `alpha` and `beta` and commits its group's offsets in the same transaction. A plain producer adds to
+    //! `input`, and a reader reads `alpha` and `beta` read_committed. All of it runs over the simulated network
+    //! while frames sent for a while are delayed past a request's timeout, pairs of hosts (clients included) are cut
+    //! apart, nodes lose power (half the time the coordinator
+    //! group's leader, half the time in the middle of a write) and restart, the coordinator group's leader hands its
+    //! groups over and restarts, and partitions' leaders are moved to other nodes. Afterwards the network heals, a
+    //! plain marker is produced to every partition, and every partition is read up to it.
+    //!
+    //! Checked, by an oracle written here from Kafka's rules and what the clients were told:
+    //! - (a) after the faults stop, a read_committed reader of every partition sees each transaction whose commit
+    //!   was answered 0 whole, none whose commit was never asked for or was refused before it was written, and each
+    //!   transaction whose outcome the client does not know whole or not at all, across partitions and topics;
+    //!   no record is there twice, and none that no transaction sent;
+    //! - (b) no record a fenced instance sent after the instance that fenced it was initialised is visible, and
+    //!   nothing a fenced instance asks for afterwards (a produce, a commit) is answered 0;
+    //! - (c) each input record below the group's committed offset is in the transformed output exactly once among
+    //!   committed records, none at or above it, with the value it was read with; every committed offset a
+    //!   consume-transform-producer read, during the faults and after, has the output of everything below it from
+    //!   transactions it asked to commit before it read the offset, and a group's committed offsets never fall;
+    //! - (d) every record a read_committed answer returns during the faults lies below the answer's last stable
+    //!   offset, comes from a transaction its client had asked to commit before the answer came, and is in the
+    //!   partition after the faults;
+    //! - (e) every version-1 instance writes its batches and its decisions' markers at the epoch it was initialised
+    //!   with, so the epoch stays fixed between fencings, and every version-2 `EndTxn` answered 0 names the next
+    //!   epoch, one higher, at which the transaction's markers are written.
+    //!
+    //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`: commits, aborts, fencings, timeouts,
+    //! same-epoch (version-1) markers that reached a partition again (`NodeHandle::markers_again`), and coordinator
+    //! failovers (new terms of the coordinator group's leader). `LOTSE_SIM_TRACE` prints what the clients do.
+
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use lotse_client::{Client, ClientConfig, Credentials};
+    use lotse_kafka::testing::{self, ClassicMember, KafkaError, TxnProducer, TxnVersion};
+    use lotse_log::LogConfig;
+    use lotse_raft::NodeId;
+    use lotse_rt::{Clock, Instant, PeerIdentity, Rng, Spawn};
+    use lotse_server::{Node, NodeConfig, NodeHandle};
+    use lotse_sim::{Sim, SimRuntime, check_seeds};
+
+    use super::{COORDINATOR_GROUP, KBatch, Nothing, TICK, cluster_version_is, config_with, kafka_batches, listener};
+
+    const NODES: NodeId = 3;
+    const KAFKA: [&str; 3] = ["n1:9092", "n2:9092", "n3:9092"];
+    /// The topics transactions write to, three partitions each.
+    const TOPICS: [&str; 2] = ["alpha", "beta"];
+    const INPUT: &str = "input";
+    const PARTITIONS: i32 = 3;
+    /// The transaction timeout every producer asks for.
+    const TXN_TIMEOUT_MS: i32 = 2_000;
+    const CLASSIC_SESSION_MS: i32 = 6_000;
+    const CLASSIC_REBALANCE_MS: i32 = 3_000;
+
+    // Kafka's error numbers.
+    const ILLEGAL_GENERATION: i16 = 22;
+    const UNKNOWN_MEMBER_ID: i16 = 25;
+    const REBALANCE_IN_PROGRESS: i16 = 27;
+    const INVALID_PRODUCER_EPOCH: i16 = 47;
+    const INVALID_TXN_STATE: i16 = 48;
+    const INVALID_PRODUCER_ID_MAPPING: i16 = 49;
+    const PRODUCER_FENCED: i16 = 90;
+
+    /// What a coordinator answers a producer whose transaction or epoch is over: its decision, its timeout or a
+    /// newer instance ended it.
+    fn over(code: i16) -> bool {
+        matches!(code, INVALID_PRODUCER_EPOCH | INVALID_TXN_STATE | INVALID_PRODUCER_ID_MAPPING | PRODUCER_FENCED)
+    }
+
+    type Partition = (String, i32);
+
+    fn kafka_config() -> testing::Config {
+        testing::Config {
+            request_timeout: Duration::from_millis(800),
+            retry_for: Duration::from_millis(1_500),
+            backoff: Duration::from_millis(20),
+            produce_timeout: Duration::from_millis(500),
+            ..testing::Config::new(KAFKA.iter().map(|a| a.to_string()).collect(), "alice", "alice-pw")
+        }
+    }
+
+    fn node_config(id: NodeId, log: LogConfig) -> NodeConfig {
+        let peers: BTreeMap<NodeId, String> = (1..=NODES).map(|i| (i, format!("n{i}:7000"))).collect();
+        NodeConfig {
+            id,
+            listen: peers[&id].clone(),
+            peers,
+            log,
+            client_listen: Some(format!("n{id}:9000")),
+            client_addrs: (1..=NODES).map(|i| (i, format!("n{i}:9000"))).collect(),
+            ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+        }
+    }
+
+    fn trace(rt: &SimRuntime, what: impl std::fmt::Display) {
+        if std::env::var_os("LOTSE_SIM_TRACE").is_some() {
+            eprintln!("{:?} {what}", rt.now());
+        }
+    }
+
+    /// How a transaction ended, as far as its client can tell.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum End {
+        /// Still running.
+        Running,
+        /// Its commit was answered 0.
+        Committed,
+        /// Its abort was answered 0.
+        Aborted,
+        /// Never committed: no commit was asked for, or the commit was refused before anything was written, or a
+        /// newer instance ended it first.
+        NotCommitted,
+        /// A commit was asked for and its outcome is not known.
+        Unknown,
+    }
+
+    /// One batch a transaction sent.
+    #[derive(Debug, Clone)]
+    struct Sent {
+        partition: Partition,
+        values: Vec<String>,
+        at: Instant,
+        /// `Some(true)` answered 0, `Some(false)` certainly not written, `None` not known.
+        acked: Option<bool>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Txn {
+        instance: usize,
+        /// The producer id and epoch its batches carry.
+        producer: (i64, i16),
+        batches: Vec<Sent>,
+        /// When its client asked to commit it.
+        commit_at: Option<Instant>,
+        end: End,
+        /// The epoch its markers must carry, once its client's own `EndTxn` was answered 0.
+        marker_epoch: Option<i16>,
+        /// The consume-transform-producer's group, input partition and the offset it commits.
+        ctp: Option<(&'static str, i32, i64)>,
+    }
+
+    /// One initialised producer instance of a transactional id.
+    #[derive(Debug, Clone)]
+    struct Instance {
+        slot: &'static str,
+        version: TxnVersion,
+        producer: (i64, i16),
+        /// When the next instance of its transactional id was initialised.
+        fenced_at: Option<Instant>,
+    }
+
+    #[derive(Debug, Default)]
+    struct Stats {
+        commits: u64,
+        aborts: u64,
+        fencings: u64,
+        timeouts: u64,
+        abandoned: u64,
+        abandoned_committed: u64,
+        unknown: u64,
+        not_committed: u64,
+        ctp_commits: u64,
+        ctp_refusals: BTreeMap<i16, u64>,
+        zombie_codes: BTreeMap<i16, u64>,
+        end_codes: BTreeMap<i16, u64>,
+        produce_codes: BTreeMap<i16, u64>,
+        reads: u64,
+        offsets_read: u64,
+        inputs: u64,
+        moves: u64,
+    }
+
+    /// Everything the clients were told, and the oracle's running checks.
+    #[derive(Debug, Default)]
+    struct Book {
+        txns: BTreeMap<String, Txn>,
+        /// Each value sent, to its transaction.
+        owner: BTreeMap<String, String>,
+        instances: Vec<Instance>,
+        /// Each transactional id's newest instance.
+        latest: BTreeMap<&'static str, usize>,
+        next_txn: u64,
+        /// Transformed values: the group, and the input partition, offset and value they came from.
+        outputs: BTreeMap<String, (&'static str, i32, i64, String)>,
+        /// (c): committed offsets a consume-transform-producer read, with when.
+        observed: Vec<(&'static str, Instant, BTreeMap<i32, i64>)>,
+        /// (d): records read_committed answers returned during the faults, with when they came.
+        reads: Vec<(Partition, i64, String, Instant)>,
+        /// The groups whose consume-transform-producer has joined and read its offsets.
+        ready: BTreeSet<&'static str>,
+        stats: Stats,
+    }
+
+    impl Book {
+        /// An instance of `slot` initialised at `now`: the one before it is fenced from now on.
+        fn instance(&mut self, slot: &'static str, version: TxnVersion, producer: (i64, i16), now: Instant) -> usize {
+            if let Some(&before) = self.latest.get(slot) {
+                let b = &mut self.instances[before];
+                b.fenced_at.get_or_insert(now);
+                // (e): a new instance never reuses an epoch of the producer id it fenced.
+                if b.producer.0 == producer.0 {
+                    assert!(producer.1 > b.producer.1, "(e) {slot}: {producer:?} after {:?}", b.producer);
+                }
+            }
+            self.instances.push(Instance { slot, version, producer, fenced_at: None });
+            let i = self.instances.len() - 1;
+            self.latest.insert(slot, i);
+            i
+        }
+
+        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16)) -> String {
+            self.next_txn += 1;
+            let id = format!("{slot}.{:06}", self.next_txn);
+            let t = Txn {
+                instance,
+                producer,
+                batches: Vec::new(),
+                commit_at: None,
+                end: End::Running,
+                marker_epoch: None,
+                ctp: None,
+            };
+            self.txns.insert(id.clone(), t);
+            id
+        }
+
+        /// A batch about to be sent: its values.
+        fn sending(&mut self, id: &str, partition: Partition, n: u64, now: Instant) -> Vec<String> {
+            let t = self.txns.get_mut(id).expect("begun");
+            let b = t.batches.len();
+            let values: Vec<String> = (0..n).map(|i| format!("{id}-{b}-{i}")).collect();
+            for v in &values {
+                self.owner.insert(v.clone(), id.to_string());
+            }
+            t.batches.push(Sent { partition, values: values.clone(), at: now, acked: None });
+            values
+        }
+
+        fn sent(&mut self, id: &str, r: &Result<i64, KafkaError>) {
+            let t = self.txns.get_mut(id).expect("begun");
+            let b = t.batches.last_mut().expect("sending");
+            b.acked = match r {
+                Ok(_) => Some(true),
+                Err(e) if !e.maybe_written() => Some(false),
+                Err(_) => None,
+            };
+            let code = match r {
+                Ok(_) => 0,
+                Err(KafkaError::Refused { code, .. }) => *code,
+                Err(_) => -1,
+            };
+            *self.stats.produce_codes.entry(code).or_default() += 1;
+        }
+
+        fn fenced(&self, instance: usize) -> bool {
+            self.instances[instance].fenced_at.is_some()
+        }
+
+        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after.
+        fn ended(
+            &mut self,
+            id: &str,
+            commit: bool,
+            r: &Result<(), KafkaError>,
+            after: (i64, i16),
+            abandoned: bool,
+        ) -> End {
+            let t = self.txns.get_mut(id).expect("begun");
+            let instance = &self.instances[t.instance];
+            let zombie = instance.fenced_at.is_some();
+            let code = match r {
+                Ok(()) => 0,
+                Err(KafkaError::Refused { code, .. }) => *code,
+                Err(_) => -1,
+            };
+            *self.stats.end_codes.entry(code).or_default() += 1;
+            if zombie {
+                *self.stats.zombie_codes.entry(code).or_default() += 1;
+                assert!(r.is_err(), "(b) {id}: the EndTxn of a fenced instance {instance:?} was answered 0");
+            } else if over(code) {
+                // Only the coordinator's timeout ends a transaction of an instance nobody fenced (an earlier attempt
+                // of the same `EndTxn` that acted is answered 0 when asked again).
+                self.stats.timeouts += 1;
+            }
+            t.end = match r {
+                Ok(()) => {
+                    // (e): version 1 keeps the epoch, version 2 names the next one.
+                    let (id0, epoch) = t.producer;
+                    match instance.version {
+                        TxnVersion::V1 => {
+                            assert_eq!(after, t.producer, "(e) {id}: a version-1 EndTxn changes nothing");
+                            t.marker_epoch = Some(epoch);
+                        }
+                        TxnVersion::V2 => {
+                            assert_eq!(after, (id0, epoch + 1), "(e) {id}: a version-2 EndTxn names the next epoch");
+                            t.marker_epoch = Some(after.1);
+                        }
+                    }
+                    if commit {
+                        self.stats.commits += 1;
+                        if abandoned {
+                            self.stats.abandoned_committed += 1;
+                        }
+                        if t.ctp.is_some() {
+                            self.stats.ctp_commits += 1;
+                        }
+                        End::Committed
+                    } else {
+                        self.stats.aborts += 1;
+                        End::Aborted
+                    }
+                }
+                Err(KafkaError::Refused { code, maybe_written: false }) => {
+                    assert!(over(*code), "{id}: EndTxn answered {code}");
+                    self.stats.not_committed += 1;
+                    End::NotCommitted
+                }
+                Err(_) if commit && !zombie => {
+                    self.stats.unknown += 1;
+                    End::Unknown
+                }
+                Err(_) => {
+                    self.stats.not_committed += 1;
+                    End::NotCommitted
+                }
+            };
+            t.end
+        }
+
+        /// A transaction given up before a commit was asked for.
+        fn dropped(&mut self, id: &str) {
+            let t = self.txns.get_mut(id).expect("begun");
+            if t.end == End::Running {
+                t.end = End::NotCommitted;
+                self.stats.not_committed += 1;
+            }
+        }
+    }
+
+    type Shared = Arc<Mutex<Book>>;
+
+    async fn init(
+        rt: &SimRuntime,
+        slot: &'static str,
+        version: TxnVersion,
+    ) -> Result<TxnProducer<SimRuntime>, KafkaError> {
+        let client = testing::Client::connect(rt.clone(), kafka_config());
+        TxnProducer::init(client, slot, TXN_TIMEOUT_MS, version).await
+    }
+
+    fn pick(rt: &SimRuntime) -> Partition {
+        (TOPICS[rt.below(2) as usize].to_string(), rt.below(PARTITIONS as u64) as i32)
+    }
+
+    /// Runs transactions under the transactional id `slot`; see the module documentation.
+    async fn producer(rt: SimRuntime, slot: &'static str, version: TxnVersion, book: Shared, stop: Arc<AtomicBool>) {
+        let mut current: Option<(TxnProducer<SimRuntime>, usize)> = None;
+        while !stop.load(Ordering::SeqCst) {
+            let (mut p, instance) = match current.take() {
+                Some(c) => c,
+                None => match init(&rt, slot, version).await {
+                    Ok(p) => {
+                        let i = book.lock().unwrap().instance(slot, version, p.producer(), rt.now());
+                        trace(&rt, format!("{slot} instance {i} {:?}", p.producer()));
+                        (p, i)
+                    }
+                    Err(e) => {
+                        trace(&rt, format!("{slot} init: {e}"));
+                        rt.sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                },
+            };
+            let id = book.lock().unwrap().begin(slot, instance, p.producer());
+            let n = 1 + rt.below(4);
+            // Now and then a second instance starts while this transaction is open and opens a transaction of its
+            // own, and this one goes on.
+            let fence_before = rt.chance(1, 8).then(|| rt.below(n));
+            let mut next: Option<(TxnProducer<SimRuntime>, usize, Option<String>)> = None;
+            let mut failed = false;
+            for b in 0..n {
+                if fence_before == Some(b) {
+                    match init(&rt, slot, version).await {
+                        Ok(mut q) => {
+                            let i = {
+                                let mut bk = book.lock().unwrap();
+                                let i = bk.instance(slot, version, q.producer(), rt.now());
+                                bk.stats.fencings += 1;
+                                i
+                            };
+                            trace(&rt, format!("{slot} instance {i} {:?} fences {instance}", q.producer()));
+                            let id2 = book.lock().unwrap().begin(slot, i, q.producer());
+                            let partition = pick(&rt);
+                            let values = book.lock().unwrap().sending(&id2, partition.clone(), 1, rt.now());
+                            let r = q.produce(&partition.0, partition.1, &[Bytes::from(values[0].clone())]).await;
+                            trace(&rt, format!("{id2} batch 0 to {partition:?}: {r:?}"));
+                            let mut bk = book.lock().unwrap();
+                            bk.sent(&id2, &r);
+                            if r.is_ok() {
+                                next = Some((q, i, Some(id2)));
+                            } else {
+                                bk.dropped(&id2);
+                                next = Some((q, i, None));
+                            }
+                        }
+                        Err(e) => {
+                            // It may have fenced this one or not: give the transaction up.
+                            trace(&rt, format!("{slot} second init: {e}"));
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                let partition = pick(&rt);
+                let values = book.lock().unwrap().sending(&id, partition.clone(), 1 + rt.below(3), rt.now());
+                let bytes: Vec<Bytes> = values.iter().map(|v| Bytes::from(v.clone())).collect();
+                let r = p.produce(&partition.0, partition.1, &bytes).await;
+                trace(&rt, format!("{id} batch {b} to {partition:?}: {r:?}"));
+                let mut bk = book.lock().unwrap();
+                bk.sent(&id, &r);
+                if bk.fenced(instance) {
+                    let code = match &r {
+                        Ok(_) => 0,
+                        Err(KafkaError::Refused { code, .. }) => *code,
+                        Err(_) => -1,
+                    };
+                    *bk.stats.zombie_codes.entry(code).or_default() += 1;
+                    assert!(r.is_err(), "(b) {id}: a fenced instance's produce to {partition:?} was taken");
+                }
+                if r.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                let Some((mut q, i, open)) = next else {
+                    book.lock().unwrap().dropped(&id);
+                    continue;
+                };
+                // The zombie asks to commit too, while its successor's transaction is open.
+                book.lock().unwrap().txns.get_mut(&id).expect("begun").commit_at = Some(rt.now());
+                let r = p.commit().await;
+                trace(&rt, format!("{id} zombie commit: {r:?}"));
+                book.lock().unwrap().ended(&id, true, &r, p.producer(), false);
+                // The successor ends its transaction.
+                let Some(id2) = open else { continue };
+                let commit = !rt.chance(1, 4);
+                if commit {
+                    book.lock().unwrap().txns.get_mut(&id2).expect("begun").commit_at = Some(rt.now());
+                }
+                let r = if commit { q.commit().await } else { q.abort().await };
+                trace(&rt, format!("{id2} {}: {r:?} -> {:?}", if commit { "commit" } else { "abort" }, q.producer()));
+                let ok = r.is_ok();
+                book.lock().unwrap().ended(&id2, commit, &r, q.producer(), false);
+                if ok {
+                    current = Some((q, i));
+                }
+                continue;
+            }
+            // Now and then the client leaves the transaction open past its timeout. A coordinator measures the
+            // timeout from when it saw the transaction ongoing, so after a failover it may still take the commit.
+            let abandoned = rt.chance(1, 15);
+            if abandoned {
+                book.lock().unwrap().stats.abandoned += 1;
+                rt.sleep(Duration::from_millis(TXN_TIMEOUT_MS as u64 + 500 + rt.below(2_500))).await;
+            }
+            let commit = abandoned || !rt.chance(1, 4);
+            if commit {
+                book.lock().unwrap().txns.get_mut(&id).expect("begun").commit_at = Some(rt.now());
+            }
+            let r = if commit { p.commit().await } else { p.abort().await };
+            trace(&rt, format!("{id} {}: {r:?} -> {:?}", if commit { "commit" } else { "abort" }, p.producer()));
+            let ok = r.is_ok();
+            book.lock().unwrap().ended(&id, commit, &r, p.producer(), abandoned);
+            if ok {
+                current = Some((p, instance));
+            }
+            rt.sleep(TICK * (1 + rt.below(5) as u32)).await;
+        }
+    }
+
+    fn classic_member(rt: &SimRuntime, group: &str) -> ClassicMember<SimRuntime> {
+        let mut m = ClassicMember::new(rt.clone(), kafka_config(), group, &[INPUT]);
+        m.session_timeout_ms = CLASSIC_SESSION_MS;
+        m.rebalance_timeout_ms = CLASSIC_REBALANCE_MS;
+        m
+    }
+
+    /// A consume-transform-producer of transactional id `slot` in `group`; see the module documentation.
+    async fn transformer(
+        rt: SimRuntime,
+        slot: &'static str,
+        group: &'static str,
+        version: TxnVersion,
+        book: Shared,
+        stop: Arc<AtomicBool>,
+    ) {
+        let mut current: Option<(TxnProducer<SimRuntime>, usize)> = None;
+        let mut member = classic_member(&rt, group);
+        let mut joined = false;
+        let mut positions: Option<BTreeMap<i32, i64>> = None;
+        let mut reader = testing::Client::connect(rt.clone(), kafka_config());
+        let mut last_hb = rt.now();
+        while !stop.load(Ordering::SeqCst) {
+            if current.is_none() {
+                match init(&rt, slot, version).await {
+                    Ok(p) => {
+                        let i = book.lock().unwrap().instance(slot, version, p.producer(), rt.now());
+                        trace(&rt, format!("{slot} instance {i} {:?}", p.producer()));
+                        current = Some((p, i));
+                        // Where the group stands now that every earlier transaction is over.
+                        positions = None;
+                    }
+                    Err(_) => {
+                        rt.sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                }
+            }
+            if !joined {
+                positions = None;
+                let joined_now = member.join().await;
+                let synced = match &joined_now {
+                    Ok(r) if r.error_code == 0 => Some(member.sync().await),
+                    _ => None,
+                };
+                trace(
+                    &rt,
+                    format!(
+                        "{slot} join {:?} sync {:?}",
+                        joined_now.as_ref().map(|r| r.error_code),
+                        synced.as_ref().map(|r| r.as_ref().map(|r| r.error_code))
+                    ),
+                );
+                let ok = matches!(synced, Some(Ok(ref r)) if r.error_code == 0);
+                if !ok {
+                    rt.sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                joined = true;
+                last_hb = rt.now();
+            }
+            if rt.now() >= last_hb + Duration::from_millis(500) {
+                last_hb = rt.now();
+                if let Ok(r) = member.heartbeat().await
+                    && matches!(r.error_code, ILLEGAL_GENERATION | UNKNOWN_MEMBER_ID | REBALANCE_IN_PROGRESS)
+                {
+                    joined = false;
+                    continue;
+                }
+            }
+            let mine: Vec<i32> = member.assignment().get(INPUT).cloned().unwrap_or_default();
+            if mine.is_empty() {
+                joined = false;
+                continue;
+            }
+            if positions.is_none() {
+                let c = member.committed(Some(&[(INPUT, &mine)])).await;
+                trace(&rt, format!("{slot} committed {c:?}"));
+                let Ok(c) = c else { continue };
+                if c.error_code != 0 {
+                    continue;
+                }
+                let mut got = BTreeMap::new();
+                for p in &mine {
+                    match c.partitions.get(&(INPUT.to_string(), *p)) {
+                        Some(o) if o.error_code == 0 => {
+                            got.insert(*p, o.offset.max(0));
+                        }
+                        _ => break,
+                    }
+                }
+                if got.len() != mine.len() {
+                    continue;
+                }
+                let mut b = book.lock().unwrap();
+                b.stats.offsets_read += 1;
+                b.observed.push((group, rt.now(), got.clone()));
+                b.ready.insert(group);
+                positions = Some(got);
+            }
+            let ps = positions.as_ref().expect("read");
+            let p = mine[rt.below(mine.len() as u64) as usize];
+            let at = ps[&p];
+            let Ok(f) = reader.fetch_raw(INPUT, p, at).await else { continue };
+            let mut taken: Vec<(i64, String)> = Vec::new();
+            let mut next = at;
+            'batches: for batch in kafka_batches(&f.records) {
+                for r in batch.records.iter().filter(|r| r.offset >= at) {
+                    if taken.len() == 3 {
+                        break 'batches;
+                    }
+                    taken.push((r.offset, String::from_utf8(r.value.clone().unwrap_or_default()).expect("text")));
+                    next = r.offset + 1;
+                }
+                if batch.records.is_empty() || batch.control() {
+                    next = next.max(batch.next_offset());
+                }
+            }
+            if taken.is_empty() {
+                // Nothing but entries that are not data: a consumer moves past them.
+                positions.as_mut().expect("read").insert(p, next);
+                rt.sleep(TICK * 5).await;
+                continue;
+            }
+            let (mut p_txn, instance) = current.take().expect("initialised");
+            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer());
+            book.lock().unwrap().txns.get_mut(&id).expect("begun").ctp = Some((group, p, next));
+            let mut failed = false;
+            for (o, v) in &taken {
+                let to = (TOPICS[(*o % 2) as usize].to_string(), ((p as i64 + o) % PARTITIONS as i64) as i32);
+                let values = {
+                    let mut b = book.lock().unwrap();
+                    let values = b.sending(&id, to.clone(), 1, rt.now());
+                    b.outputs.insert(values[0].clone(), (group, p, *o, v.clone()));
+                    values
+                };
+                let r = p_txn.produce(&to.0, to.1, &[Bytes::from(values[0].clone())]).await;
+                book.lock().unwrap().sent(&id, &r);
+                if r.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                book.lock().unwrap().dropped(&id);
+                positions = None;
+                continue;
+            }
+            let r = p_txn.send_offsets(group, Some((&member.member_id, member.generation)), &[(INPUT, p, next)]).await;
+            trace(&rt, format!("{id} offsets {p} {next} g{}: {r:?}", member.generation));
+            let commit = match &r {
+                Ok(()) => !rt.chance(1, 6),
+                Err(KafkaError::Refused { code, .. }) => {
+                    *book.lock().unwrap().stats.ctp_refusals.entry(*code).or_default() += 1;
+                    if matches!(*code, ILLEGAL_GENERATION | UNKNOWN_MEMBER_ID | REBALANCE_IN_PROGRESS) {
+                        joined = false;
+                    }
+                    false
+                }
+                Err(_) => false,
+            };
+            if commit {
+                book.lock().unwrap().txns.get_mut(&id).expect("begun").commit_at = Some(rt.now());
+            }
+            let r = if commit { p_txn.commit().await } else { p_txn.abort().await };
+            trace(&rt, format!("{id} {}: {r:?}", if commit { "commit" } else { "abort" }));
+            let end = book.lock().unwrap().ended(&id, commit, &r, p_txn.producer(), false);
+            match end {
+                End::Committed => {
+                    positions.as_mut().expect("read").insert(p, next);
+                    current = Some((p_txn, instance));
+                }
+                End::Aborted => {
+                    positions = None;
+                    current = Some((p_txn, instance));
+                }
+                _ => positions = None,
+            }
+            rt.sleep(TICK * (1 + rt.below(5) as u32)).await;
+        }
+    }
+
+    /// Adds records to `input`.
+    async fn feeder(rt: SimRuntime, book: Shared, stop: Arc<AtomicBool>) {
+        let mut client = testing::Client::connect(rt.clone(), kafka_config());
+        let mut seq = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            seq += 1;
+            let p = rt.below(PARTITIONS as u64) as i32;
+            if client.produce(INPUT, p, &[Bytes::from(format!("in-{seq}"))]).await.is_ok() {
+                book.lock().unwrap().stats.inputs += 1;
+            }
+            rt.sleep(TICK * (5 + rt.below(10) as u32)).await;
+        }
+    }
+
+    /// The records a read_committed consumer keeps of `batches`, given the answer's aborted transactions: Kafka's
+    /// consumer (`CompletedFetch`) takes a producer into its aborting set once a batch reaches an aborted
+    /// transaction's first offset, drops that producer's transactional batches while it is there, takes it out at
+    /// its abort marker, and skips every control batch.
+    fn kept(batches: &[KBatch], aborted: &[(i64, i64)]) -> Vec<(i64, String)> {
+        let mut pending: Vec<(i64, i64)> = aborted.iter().map(|(producer, first)| (*first, *producer)).collect();
+        pending.sort();
+        let mut pending = VecDeque::from(pending);
+        let mut aborting = BTreeSet::new();
+        let mut out = Vec::new();
+        for b in batches {
+            let last = b.next_offset() - 1;
+            while pending.front().is_some_and(|(first, _)| *first <= last) {
+                aborting.insert(pending.pop_front().expect("a front").1);
+            }
+            if b.control() {
+                if b.records.first().and_then(|r| r.key.as_deref()) == Some(&[0, 0, 0, 0]) {
+                    aborting.remove(&b.producer_id);
+                }
+                continue;
+            }
+            if b.transactional() && aborting.contains(&b.producer_id) {
+                continue;
+            }
+            for r in &b.records {
+                out.push((r.offset, String::from_utf8(r.value.clone().unwrap_or_default()).expect("text")));
+            }
+        }
+        out
+    }
+
+    /// Reads `alpha` and `beta` read_committed from the start again and again, checking (d) at every answer.
+    async fn reader(rt: SimRuntime, book: Shared, stop: Arc<AtomicBool>) {
+        let mut client = testing::Client::connect(rt.clone(), kafka_config());
+        while !stop.load(Ordering::SeqCst) {
+            let p = pick(&rt);
+            let mut position = 0;
+            loop {
+                let Ok(f) = client.fetch_committed_raw(&p.0, p.1, position).await else { break };
+                let batches = kafka_batches(&f.records);
+                let Some(last) = batches.last() else { break };
+                let next = last.next_offset();
+                let now = rt.now();
+                let aborted = f.aborted_transactions.clone().unwrap_or_default();
+                let mut b = book.lock().unwrap();
+                for (o, v) in kept(&batches, &aborted) {
+                    if o < position {
+                        continue;
+                    }
+                    assert!(
+                        o < f.last_stable_offset,
+                        "(d) {p:?}: {v} at {o} is returned at or above the last stable offset {}",
+                        f.last_stable_offset
+                    );
+                    b.stats.reads += 1;
+                    b.reads.push((p.clone(), o, v, now));
+                }
+                drop(b);
+                assert!(next > position, "{p:?}: the reader moves on at {position}");
+                position = next;
+            }
+            rt.sleep(TICK * (1 + rt.below(10) as u32)).await;
+        }
+    }
+
+    struct World {
+        rt: SimRuntime,
+        hosts: BTreeMap<NodeId, SimRuntime>,
+        cfgs: BTreeMap<NodeId, NodeConfig>,
+        running: BTreeMap<NodeId, Option<(Node<SimRuntime>, NodeHandle)>>,
+        down_until: BTreeMap<NodeId, Instant>,
+        crashes: u64,
+        coordinator_crashes: u64,
+        handovers: u64,
+        /// Same-epoch markers that reached a partition again, of nodes that stopped.
+        markers_again: u64,
+    }
+
+    impl World {
+        async fn new(rt: SimRuntime) -> World {
+            rt.net().verify_peers(true);
+            let log = LogConfig { segment_bytes: 300 + rt.below(3_000), index_interval_bytes: 64 };
+            let mut w = World {
+                hosts: (1..=NODES)
+                    .map(|id| (id, rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))))
+                    .collect(),
+                cfgs: (1..=NODES).map(|id| (id, node_config(id, log))).collect(),
+                running: BTreeMap::new(),
+                down_until: BTreeMap::new(),
+                crashes: 0,
+                coordinator_crashes: 0,
+                handovers: 0,
+                markers_again: 0,
+                rt,
+            };
+            for id in 1..=NODES {
+                w.start(id).await;
+            }
+            w
+        }
+
+        async fn start(&mut self, id: NodeId) {
+            let node = Node::start(self.hosts[&id].clone(), self.cfgs[&id].clone(), |_| Nothing)
+                .await
+                .unwrap_or_else(|e| panic!("node {id} cannot start from its disk: {e}"));
+            let handle = node.handle();
+            self.running.insert(id, Some((node, handle)));
+        }
+
+        fn down_for_a_while(&mut self, id: NodeId) {
+            let down = TICK * (5 + self.rt.below(60) as u32);
+            self.down_until.insert(id, self.rt.now() + down);
+        }
+
+        async fn crash(&mut self, id: NodeId, mid_write: bool) {
+            let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
+            let host = self.hosts[&id].clone();
+            if mid_write {
+                host.disk().arm_power_loss(self.rt.below(6));
+                host.sleep(TICK * 3).await;
+            }
+            handle.stop();
+            let _ = node.join().await; // an error is the power loss itself
+            self.markers_again += handle.markers_again();
+            host.crash();
+            self.crashes += 1;
+            trace(&self.rt, format!("crash n{id} mid_write {mid_write}"));
+            self.down_for_a_while(id);
+        }
+
+        /// The coordinator group's leader hands its groups to another voter and stops, as for a restart.
+        async fn hand_over(&mut self, id: NodeId) {
+            let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
+            handle.leave(Duration::from_secs(2));
+            let _ = node.join().await;
+            self.markers_again += handle.markers_again();
+            trace(&self.rt, format!("handed over n{id}"));
+            self.handovers += 1;
+            self.down_for_a_while(id);
+        }
+
+        /// The running node that leads the coordinator group and its term, if one does.
+        fn coordinator(&self) -> Option<(NodeId, u64)> {
+            self.running.iter().find_map(|(id, r)| {
+                let (_, h) = r.as_ref()?;
+                let s = h.status(COORDINATOR_GROUP)?;
+                (s.role == lotse_raft::Role::Leader).then_some((*id, s.term))
+            })
+        }
+    }
+
+    /// Moves the leaders of partitions to other nodes now and then, and lets them spread again.
+    async fn mover(rt: SimRuntime, root: Arc<Client<SimRuntime>>, book: Shared, stop: Arc<AtomicBool>) {
+        while !stop.load(Ordering::SeqCst) {
+            rt.sleep(Duration::from_millis(300 + rt.below(700))).await;
+            let topic = [TOPICS[0], TOPICS[1], INPUT][rt.below(3) as usize];
+            let p = rt.below(PARTITIONS as u64) as u32;
+            let to = if rt.chance(1, 4) { None } else { Some(1 + rt.below(NODES)) };
+            if root.move_leader(topic, p, to).await.is_ok() {
+                trace(&rt, format!("move {topic} {p} to {to:?}"));
+                book.lock().unwrap().stats.moves += 1;
+            }
+        }
+    }
+
+    /// Reads `partition` of `topic` from the start through `until`: read_committed, the records kept, or
+    /// read_uncommitted, every batch; and the last stable offset the last answer named.
+    async fn read_through(
+        rt: &SimRuntime,
+        client: &mut testing::Client<SimRuntime>,
+        topic: &str,
+        partition: i32,
+        until: i64,
+        committed: bool,
+    ) -> (Vec<(i64, String)>, Vec<KBatch>, i64) {
+        let (mut position, mut records, mut all, mut stable) = (0i64, Vec::new(), Vec::new(), 0);
+        let deadline = rt.now() + Duration::from_secs(60);
+        while position <= until {
+            assert!(rt.now() < deadline, "{topic} {partition} is read through {until} after healing, at {position}");
+            let f = if committed {
+                client.fetch_committed_raw(topic, partition, position).await
+            } else {
+                client.fetch_raw(topic, partition, position).await
+            };
+            let f = f.unwrap_or_else(|e| panic!("{topic} {partition} reads after healing: {e}"));
+            stable = f.last_stable_offset;
+            let batches = kafka_batches(&f.records);
+            if batches.is_empty() {
+                rt.sleep(TICK * 5).await;
+                continue;
+            }
+            let aborted = f.aborted_transactions.clone().unwrap_or_default();
+            if committed {
+                records.extend(kept(&batches, &aborted).into_iter().filter(|(o, _)| *o >= position && *o <= until));
+            }
+            for b in batches {
+                assert!(b.next_offset() > position, "{topic} {partition}: the reader moves on at {position}");
+                position = b.next_offset();
+                if b.base_offset <= until {
+                    all.push(b);
+                }
+            }
+        }
+        (records, all, stable)
+    }
+
+    async fn run(rt: SimRuntime, seed: u64) {
+        let mut w = World::new(rt.clone()).await;
+        rt.sleep(TICK * 100).await;
+        let root = Arc::new(Client::new(
+            rt.node("admin"),
+            ClientConfig {
+                retry_for: Duration::from_secs(20),
+                credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                ..ClientConfig::new((1..=NODES).map(|i| format!("n{i}:9000")).collect())
+            },
+        ));
+        cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+        for topic in [TOPICS[0], TOPICS[1], INPUT] {
+            root.create_stream(topic, PARTITIONS as u32, 3).await.unwrap_or_else(|e| panic!("{topic}: {e}"));
+        }
+        let mut checker = testing::Client::connect(
+            rt.node("checker"),
+            testing::Config { retry_for: Duration::from_secs(20), ..kafka_config() },
+        );
+        for p in 0..PARTITIONS {
+            for i in 0..5 {
+                checker.produce(INPUT, p, &[Bytes::from(format!("first-{p}-{i}"))]).await.unwrap_or_else(|e| {
+                    panic!("{INPUT} {p} takes data before the faults: {e}");
+                });
+            }
+            for topic in TOPICS {
+                checker.fetch_raw(topic, p, 0).await.unwrap_or_else(|e| panic!("{topic} {p} is readable: {e}"));
+            }
+        }
+
+        let book = Shared::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut tasks = Vec::new();
+        for (slot, version) in
+            [("t1", TxnVersion::V1), ("t2", TxnVersion::V1), ("t3", TxnVersion::V2), ("t4", TxnVersion::V2)]
+        {
+            tasks.push(rt.spawn(producer(rt.node(slot), slot, version, book.clone(), stop.clone())));
+        }
+        for (slot, group, version) in [("c1", "ctp-v1", TxnVersion::V1), ("c2", "ctp-v2", TxnVersion::V2)] {
+            tasks.push(rt.spawn(transformer(rt.node(slot), slot, group, version, book.clone(), stop.clone())));
+        }
+        // Both groups formed before the faults begin: a classic group's first join waits out its initial delay,
+        // longer than the coordinator's leader stays in place under the faults.
+        for _ in 0..1_500 {
+            if book.lock().unwrap().ready.len() == 2 {
+                break;
+            }
+            rt.sleep(TICK * 2).await;
+        }
+        assert_eq!(book.lock().unwrap().ready.len(), 2, "the consume-transform-producers join their groups");
+        tasks.push(rt.spawn(feeder(rt.node("feeder"), book.clone(), stop.clone())));
+        tasks.push(rt.spawn(reader(rt.node("reader"), book.clone(), stop.clone())));
+        tasks.push(rt.spawn(mover(rt.node("mover"), root.clone(), book.clone(), stop.clone())));
+
+        let mut hosts: Vec<String> = (1..=NODES).map(|i| format!("n{i}")).collect();
+        hosts.extend(["t1", "t2", "t3", "t4", "c1", "c2", "feeder", "reader"].map(String::from));
+        let (mut cuts, mut failovers, end) = (0u64, 0u64, rt.now() + Duration::from_secs(10));
+        let mut coordinator_term = w.coordinator().map(|(_, t)| t);
+        let (mut partition_until, mut slow_until, mut slowdowns) = (None, None, 0u64);
+        while rt.now() < end {
+            rt.sleep(TICK * 2).await;
+            // Now and then frames sent for a while take up to 1.5 s, longer than a request's timeout: a request
+            // sent again on a new connection overtakes them, and they arrive after it, a marker among them after
+            // the producer's next transaction began.
+            if slow_until.is_none() && rt.chance(1, 100) {
+                rt.net().set_max_latency(Duration::from_millis(300 + rt.below(1_200)));
+                slow_until = Some(rt.now() + TICK * (5 + rt.below(25) as u32));
+                slowdowns += 1;
+            }
+            if slow_until.is_some_and(|t| t <= rt.now()) {
+                rt.net().set_max_latency(Duration::from_millis(5));
+                slow_until = None;
+            }
+            if let Some((_, term)) = w.coordinator() {
+                if coordinator_term.is_some_and(|t| t != term) {
+                    failovers += 1;
+                }
+                coordinator_term = Some(term);
+            }
+            let back: Vec<NodeId> = w.down_until.iter().filter(|(_, t)| **t <= rt.now()).map(|(id, _)| *id).collect();
+            for id in back {
+                w.down_until.remove(&id);
+                w.start(id).await;
+            }
+            if partition_until.is_none() && rt.chance(1, 30) {
+                let a = &hosts[rt.below(hosts.len() as u64) as usize];
+                let b = &hosts[rt.below(hosts.len() as u64) as usize];
+                if a != b {
+                    rt.net().block(a, b);
+                    cuts += 1;
+                    partition_until = Some(rt.now() + TICK * (10 + rt.below(80) as u32));
+                }
+            }
+            if partition_until.is_some_and(|t| t <= rt.now()) {
+                rt.net().heal();
+                partition_until = None;
+            }
+            // At most one of three down at once: a crash, in half of them the coordinator's leader, or the
+            // coordinator's leader handing over.
+            let down = w.running.values().filter(|r| r.is_none()).count();
+            if down == 0 && rt.chance(1, 40) {
+                let coordinator = w.coordinator().map(|(id, _)| id);
+                if let Some(c) = coordinator
+                    && rt.chance(1, 3)
+                {
+                    w.hand_over(c).await;
+                } else {
+                    let leader = if rt.chance(1, 2) { coordinator } else { None };
+                    if leader.is_some() {
+                        w.coordinator_crashes += 1;
+                    }
+                    let id = leader.unwrap_or_else(|| 1 + rt.below(NODES));
+                    let mid_write = rt.chance(1, 2);
+                    w.crash(id, mid_write).await;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        trace(&rt, "faults end");
+        rt.net().set_max_latency(Duration::from_millis(5));
+        rt.net().heal();
+        for id in std::mem::take(&mut w.down_until).into_keys() {
+            w.start(id).await;
+        }
+        for t in tasks {
+            t.await;
+        }
+        trace(&rt, "healed");
+
+        // A plain marker in every partition: every transaction before it is decided once a read_committed reader
+        // reaches it.
+        let mut markers: BTreeMap<Partition, i64> = BTreeMap::new();
+        for topic in [TOPICS[0], TOPICS[1], INPUT] {
+            for p in 0..PARTITIONS {
+                for attempt in 0..20 {
+                    match checker.produce(topic, p, &[Bytes::from(format!("marker-{topic}-{p}-{attempt}"))]).await {
+                        Ok(offset) => {
+                            markers.insert((topic.to_string(), p), offset);
+                            break;
+                        }
+                        Err(e) if e.maybe_written() || matches!(e, KafkaError::GaveUp { .. }) => {}
+                        Err(e) => panic!("{topic} {p}: the marker is refused after healing: {e}"),
+                    }
+                }
+                assert!(markers.contains_key(&(topic.to_string(), p)), "{topic} {p}: no produce settled after healing");
+            }
+        }
+        let mut visible: BTreeMap<String, (Partition, i64)> = BTreeMap::new();
+        let mut logs: BTreeMap<Partition, Vec<KBatch>> = BTreeMap::new();
+        let mut inputs: BTreeMap<i32, BTreeMap<i64, String>> = BTreeMap::new();
+        for (key, marker) in &markers {
+            let (topic, p) = (key.0.as_str(), key.1);
+            if topic == INPUT {
+                let (_, batches, _) = read_through(&rt, &mut checker, topic, p, *marker, false).await;
+                for b in batches {
+                    for r in b.records.iter().filter(|r| r.offset < *marker) {
+                        let v = String::from_utf8(r.value.clone().unwrap_or_default()).expect("text");
+                        inputs.entry(p).or_default().insert(r.offset, v);
+                    }
+                }
+                continue;
+            }
+            let (records, _, stable) = read_through(&rt, &mut checker, topic, p, *marker, true).await;
+            for (o, v) in records.into_iter().filter(|(o, _)| o < marker) {
+                if let Some(before) = visible.insert(v.clone(), (key.clone(), o)) {
+                    panic!("(a) {v} is visible twice: in {:?} at {} and in {key:?} at {o}", before.0, before.1);
+                }
+            }
+            // Every transaction before the marker is decided, but the markers of one decided last may come after
+            // it: the log is read up to where the read_committed reader saw every transaction closed.
+            let (_, batches, _) = read_through(&rt, &mut checker, topic, p, stable - 1, false).await;
+            logs.insert(key.clone(), batches);
+        }
+        let mut offsets: BTreeMap<&'static str, BTreeMap<i32, i64>> = BTreeMap::new();
+        for group in ["ctp-v1", "ctp-v2"] {
+            let mut m = ClassicMember::new(
+                rt.node("final"),
+                testing::Config { retry_for: Duration::from_secs(20), ..kafka_config() },
+                group,
+                &[INPUT],
+            );
+            let c = m.committed(None).await.unwrap_or_else(|e| panic!("{group}'s offsets are read: {e}"));
+            assert_eq!(c.error_code, 0, "{group}: {c:?}");
+            let got: BTreeMap<i32, i64> = c
+                .partitions
+                .iter()
+                .filter(|(_, o)| o.error_code == 0 && o.offset >= 0)
+                .map(|((_, p), o)| (*p, o.offset))
+                .collect();
+            book.lock().unwrap().observed.push((group, rt.now(), got.clone()));
+            offsets.insert(group, got);
+        }
+
+        let mut markers_again = w.markers_again;
+        for (_, h) in w.running.values().flatten() {
+            markers_again += h.markers_again();
+        }
+
+        // The oracle.
+        let b = std::mem::take(&mut *book.lock().unwrap());
+        for (v, (p, o)) in &visible {
+            if v.starts_with("marker-") || v.starts_with("first-") {
+                continue;
+            }
+            let id = b.owner.get(v).unwrap_or_else(|| panic!("(a) {p:?}: {v} at {o} was never sent"));
+            let t = &b.txns[id];
+            let batch = t.batches.iter().find(|s| s.values.contains(v)).expect("its batch");
+            assert_eq!(&batch.partition, p, "(a) {v} is visible in {p:?}, sent to {:?}", batch.partition);
+            assert!(
+                matches!(t.end, End::Committed | End::Unknown),
+                "(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}",
+                t.end
+            );
+            // (b)
+            let instance = &b.instances[t.instance];
+            if let Some(fenced) = instance.fenced_at {
+                assert!(
+                    batch.at <= fenced,
+                    "(b) {p:?}: {v} at {o} was sent by an instance of {} after its fencing: {instance:?}, {t:?}",
+                    instance.slot
+                );
+            }
+        }
+        for (id, t) in &b.txns {
+            assert_ne!(t.end, End::Running, "{id} never ended");
+            let sent: Vec<&String> = t.batches.iter().flat_map(|s| s.values.iter()).collect();
+            let seen = sent.iter().filter(|v| visible.contains_key(**v)).count();
+            match t.end {
+                End::Committed => assert_eq!(seen, sent.len(), "(a) {id} was committed and is not whole: {t:?}"),
+                End::Unknown => assert!(seen == 0 || seen == sent.len(), "(a) {id} is visible in part: {t:?}"),
+                _ => assert_eq!(seen, 0, "(a) {id} ended {:?} and is visible: {t:?}", t.end),
+            }
+        }
+        // (d)
+        for (p, o, v, at) in &b.reads {
+            let id = b.owner.get(v).unwrap_or_else(|| panic!("(d) {p:?}: {v} at {o} was read and never sent"));
+            let t = &b.txns[id];
+            assert!(
+                t.commit_at.is_some_and(|c| c < *at),
+                "(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}"
+            );
+            assert_eq!(visible.get(v), Some(&(p.clone(), *o)), "(d) {p:?}: {v} was read at {o} and is not there after");
+        }
+        // (e): the markers that close each transaction its client ended, in the log as written.
+        for (id, t) in &b.txns {
+            let Some(epoch) = t.marker_epoch else { continue };
+            let instance = &b.instances[t.instance];
+            if instance.version == TxnVersion::V1 {
+                assert_eq!(t.producer, instance.producer, "(e) {id}: a version-1 instance keeps its epoch");
+            }
+            let touched: BTreeSet<&Partition> = t.batches.iter().map(|s| &s.partition).collect();
+            for p in touched {
+                let log = &logs[p];
+                let mine: Vec<&KBatch> = log
+                    .iter()
+                    .filter(|k| {
+                        !k.control()
+                            && k.records.iter().any(|r| {
+                                r.value.as_deref().is_some_and(|v| {
+                                    b.owner.get(std::str::from_utf8(v).unwrap_or_default()) == Some(id)
+                                })
+                            })
+                    })
+                    .collect();
+                let Some(last) = mine.last() else { continue };
+                for k in &mine {
+                    assert_eq!(
+                        (k.producer_id, k.producer_epoch),
+                        t.producer,
+                        "(e) {id}: a batch in {p:?} at {} carries another producer",
+                        k.base_offset
+                    );
+                }
+                let marker = log
+                    .iter()
+                    .find(|k| k.control() && k.base_offset > last.base_offset && k.producer_id == t.producer.0)
+                    .unwrap_or_else(|| {
+                        let around: Vec<(i64, i64, i16, bool, bool, usize)> = log
+                            .iter()
+                            .filter(|k| k.base_offset + 40 > last.base_offset)
+                            .map(|k| {
+                                (
+                                    k.base_offset,
+                                    k.producer_id,
+                                    k.producer_epoch,
+                                    k.control(),
+                                    k.transactional(),
+                                    k.records.len(),
+                                )
+                            })
+                            .collect();
+                        panic!("(e) {id}: no marker after its batch at {} in {p:?}: {around:?}", last.base_offset)
+                    });
+                let commit = marker.records.first().and_then(|r| r.key.as_deref()) == Some(&[0, 0, 0, 1]);
+                assert_eq!(
+                    commit,
+                    t.end == End::Committed,
+                    "(e) {id}: the marker in {p:?} decides otherwise: {marker:?}"
+                );
+                assert_eq!(
+                    marker.producer_epoch, epoch,
+                    "(e) {id} ({:?}): its marker in {p:?} at {} carries another epoch",
+                    instance.version, marker.base_offset
+                );
+            }
+        }
+        // (c)
+        for (group, c) in &offsets {
+            let mut out: BTreeMap<(i32, i64), Vec<&String>> = BTreeMap::new();
+            for v in visible.keys() {
+                if let Some((g, p, o, input)) = b.outputs.get(v)
+                    && g == group
+                {
+                    assert_eq!(inputs[p].get(o), Some(input), "(c) {group}: {v} transformed {input} from {p} {o}");
+                    assert!(
+                        *o < c.get(p).copied().unwrap_or(0),
+                        "(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}"
+                    );
+                    out.entry((*p, *o)).or_default().push(v);
+                }
+            }
+            for ((p, o), vs) in &out {
+                assert_eq!(vs.len(), 1, "(c) {group}: {p} {o} is in the output {} times: {vs:?}", vs.len());
+            }
+            for (p, records) in &inputs {
+                for o in records.keys().filter(|o| **o < c.get(p).copied().unwrap_or(0)) {
+                    assert!(
+                        out.contains_key(&(*p, *o)),
+                        "(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output"
+                    );
+                }
+            }
+            let mut before: BTreeMap<i32, i64> = BTreeMap::new();
+            for (g, at, seen) in b.observed.iter().filter(|(g, _, _)| g == group) {
+                for (p, o) in seen {
+                    let last = before.insert(*p, *o).unwrap_or(0);
+                    assert!(*o >= last, "(c) {g}: the committed offset of {p} falls from {last} to {o}");
+                    for i in inputs[p].keys().filter(|i| *i < o) {
+                        let from = out.get(&(*p, *i)).and_then(|vs| vs.first()).map(|v| &b.txns[&b.owner[*v]]);
+                        assert!(
+                            from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at)),
+                            "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed before"
+                        );
+                    }
+                }
+            }
+        }
+        let s = &b.stats;
+        assert!(s.commits > 0, "no transaction was committed: {s:?}");
+        if std::env::var_os("LOTSE_SIM_STATS").is_some() {
+            eprintln!(
+                "kafka transactions sim seed {seed}: commits {}, aborts {}, fencings {}, timeouts {}, markers again \
+                 {markers_again}, coordinator failovers {failovers}; crashes {} (coordinator {}), handovers {}, cuts \
+                 {cuts}, slowdowns {slowdowns}, {s:?}",
+                s.commits, s.aborts, s.fencings, s.timeouts, w.crashes, w.coordinator_crashes, w.handovers
+            );
+        }
+        drop(root);
+        drop(checker);
+        for (node, handle) in std::mem::take(&mut w.running).into_values().flatten() {
+            handle.stop();
+            let _ = node.join().await;
+        }
+    }
+
+    #[test]
+    fn kafka_transactions_keep_kafka_s_guarantees_under_faults() {
+        check_seeds(10, |seed| Sim::new(seed).run(move |rt| run(rt, seed)));
+    }
 }
