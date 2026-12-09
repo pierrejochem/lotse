@@ -276,7 +276,7 @@ async fn serve_frame<R: Runtime>(
     let decoded = if signed_in { frame::decode_request(bytes) } else { frame::decode_request_before_sign_in(bytes) };
     // A frame that does not decode leaves nothing to answer.
     let (header, request) = match decoded.ok()? {
-        Decoded::Request(header, request) => (header, request),
+        Decoded::Request(header, request) => (header, *request),
         Decoded::UnsupportedApiVersions(header) => {
             c.outbox.kafka_reply(header.correlation_id as u32, frame::unsupported_api_versions(&header));
             return Some(true);
@@ -390,13 +390,26 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)
         | KafkaRequest::Metadata(_)
+        | KafkaRequest::FindCoordinator(_)
+        | KafkaRequest::JoinGroup(_)
+        | KafkaRequest::Heartbeat(_)
+        | KafkaRequest::LeaveGroup(_)
+        | KafkaRequest::SyncGroup(_)
+        | KafkaRequest::OffsetCommit(_)
+        | KafkaRequest::OffsetFetch(_)
         | KafkaRequest::DescribeCluster(_)
         | KafkaRequest::CreateTopics(_)
         | KafkaRequest::DeleteTopics(_)
         | KafkaRequest::CreatePartitions(_)
         | KafkaRequest::DescribeConfigs(_)
         | KafkaRequest::AlterConfigs(_)
-        | KafkaRequest::IncrementalAlterConfigs(_) => None,
+        | KafkaRequest::IncrementalAlterConfigs(_)
+        | KafkaRequest::ConsumerGroupHeartbeat(_)
+        | KafkaRequest::ListGroups(_)
+        | KafkaRequest::DescribeGroups(_)
+        | KafkaRequest::ConsumerGroupDescribe(_)
+        | KafkaRequest::DeleteGroups(_)
+        | KafkaRequest::OffsetDelete(_) => None,
     }
 }
 

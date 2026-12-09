@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the librdkafka tests (test_basic.py) against three Lotse nodes on this machine.
+# Runs the librdkafka tests (test_basic.py, test_groups.py) against three Lotse nodes on this machine.
 #
 # Builds `lotse` with Kafka listeners (the cargo feature `kafka`, ADR 0150), makes the cluster's CA and node
 # certificates with `lotse certs`, starts three nodes on loopback addresses 127.0.0.1 to 127.0.0.3 (each node's
@@ -113,5 +113,5 @@ LOTSE_KAFKA_BOOTSTRAP="127.0.0.1:$kafka,127.0.0.2:$kafka,127.0.0.3:$kafka" \
     LOTSE_KAFKA_CA="$work/tls/ca.pem" \
     LOTSE_KAFKA_USER=$user \
     LOTSE_KAFKA_PASSWORD=$password \
-    python3 -m unittest -v test_basic "$@"
+    python3 -m unittest -v test_basic test_groups "$@"
 status=0

@@ -157,5 +157,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0151 | [Nodes tell each other which groups they lead](0151-nodes-tell-each-other-which-groups-they-lead.md) | Accepted |
 | 0152 | [A node forwards an admin write with the principal](0152-a-node-forwards-an-admin-write-with-the-principal.md) | Accepted |
 | 0153 | [The Kafka client suite is a required check](0153-the-kafka-client-suite-is-a-required-check.md) | Accepted; amends 0082 and 0088 |
+| 0154 | [Kafka consumer groups on the coordinator](0154-kafka-consumer-groups-on-the-coordinator.md) | Accepted |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

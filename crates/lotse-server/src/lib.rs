@@ -11,6 +11,7 @@
 mod access;
 mod audit;
 mod auth;
+mod classic;
 mod client;
 mod coordinator;
 mod disk;

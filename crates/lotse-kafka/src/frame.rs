@@ -35,8 +35,8 @@ pub struct RequestHeader {
 /// What a frame holds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decoded {
-    /// A request Lotse answers.
-    Request(RequestHeader, KafkaRequest),
+    /// A request Lotse answers; boxed, as the largest request is far larger than a header.
+    Request(RequestHeader, Box<KafkaRequest>),
     /// An `ApiVersions` request of a version Lotse does not have: answer with [`unsupported_api_versions`].
     UnsupportedApiVersions(RequestHeader),
     /// Any other API key or version Lotse does not list: Kafka closes the connection.
@@ -138,11 +138,18 @@ apis! {
     Produce(ProduceRequest, ProduceResponse),
     Fetch(FetchRequest, FetchResponse),
     ListOffsets(ListOffsetsRequest, ListOffsetsResponse),
+    OffsetCommit(OffsetCommitRequest, OffsetCommitResponse),
+    OffsetFetch(OffsetFetchRequest, OffsetFetchResponse),
     ApiVersions(ApiVersionsRequest, ApiVersionsResponse),
     // Kafka 4.4.0 still defines version 0, which clients have stopped sending: it is not offered.
     SaslHandshake(SaslHandshakeRequest, SaslHandshakeResponse, lowest = 1),
     SaslAuthenticate(SaslAuthenticateRequest, SaslAuthenticateResponse),
     Metadata(MetadataRequest, MetadataResponse),
+    FindCoordinator(FindCoordinatorRequest, FindCoordinatorResponse),
+    JoinGroup(JoinGroupRequest, JoinGroupResponse),
+    Heartbeat(HeartbeatRequest, HeartbeatResponse),
+    LeaveGroup(LeaveGroupRequest, LeaveGroupResponse),
+    SyncGroup(SyncGroupRequest, SyncGroupResponse),
     InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
     OffsetForLeaderEpoch(OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse),
     DescribeCluster(DescribeClusterRequest, DescribeClusterResponse),
@@ -152,6 +159,12 @@ apis! {
     DescribeConfigs(DescribeConfigsRequest, DescribeConfigsResponse),
     AlterConfigs(AlterConfigsRequest, AlterConfigsResponse),
     IncrementalAlterConfigs(IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse),
+    ConsumerGroupHeartbeat(ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse),
+    ListGroups(ListGroupsRequest, ListGroupsResponse),
+    DescribeGroups(DescribeGroupsRequest, DescribeGroupsResponse),
+    ConsumerGroupDescribe(ConsumerGroupDescribeRequest, ConsumerGroupDescribeResponse),
+    DeleteGroups(DeleteGroupsRequest, DeleteGroupsResponse),
+    OffsetDelete(OffsetDeleteRequest, OffsetDeleteResponse),
 }
 
 /// Reads a request frame of a signed-in client.
@@ -205,7 +218,7 @@ fn decode(frame: Bytes, signed_in: bool) -> Result<Decoded, WireError> {
     // `Metadata` for every topic at v9+ as a 4-byte array count it never turns into the compact varint, so a reader
     // of the schema takes its first byte as null topics, its next bytes as the request's last fields, and three bytes
     // remain. Kafka parses it so too and answers.
-    Ok(Decoded::Request(header, request))
+    Ok(Decoded::Request(header, Box::new(request)))
 }
 
 /// Writes the answer to the request `header` named, without Kafka's four-byte size.

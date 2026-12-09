@@ -281,6 +281,14 @@ impl Access {
                 group(&r.tenant, &r.group_id)?;
                 on(Read, &mut r.resources.iter().map(|x| x.resource_id))
             }
+            // Kafka authorizes deleting a group with DELETE on it, which maps to the consumer role on the group
+            // (ADR 0154): who may use a group may also clean it up once it is empty. Every group named, all or
+            // nothing.
+            Request::DeleteGroups(r) => r.group_ids.iter().try_for_each(|id| group(&r.tenant, id)),
+            Request::DeleteOffsets(r) => {
+                group(&r.tenant, &r.group_id)?;
+                on(Read, &mut r.resources.iter().map(|x| x.resource_id))
+            }
             Request::CreateStream(r) => self.create(p, &r.tenant, &r.name),
             Request::CreateQueue(r) => self.create(p, &r.tenant, &r.name),
             Request::DeclareExchange(r) => self.create(p, &r.tenant, &r.name),
@@ -428,6 +436,25 @@ impl Access {
             return Err(format!("{p} has no role that allows using {what} {id} in tenant {tenant}"));
         }
         Ok(())
+    }
+
+    /// Whether `p` may use the consumer group `id` in `tenant`: the consumer role with the binding's prefix
+    /// (ADR 0062). For a Kafka client's `FindCoordinator`, which the native one is not asked this for.
+    pub(crate) fn check_group_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Read, tenant, id, "the group id")
+    }
+
+    /// Whether `p` may see the consumer group `id` in `tenant`, which Kafka's `FindCoordinator` asks for a group
+    /// (Kafka's `DESCRIBE` on the group, ADR 0154): the viewer role with the binding's prefix is enough, so that a
+    /// tool that describes groups finds their coordinator.
+    pub(crate) fn describe_group_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Describe, tenant, id, "the group id")
+    }
+
+    /// Whether `p` may see the transactional id `id` in `tenant`, which Kafka's `FindCoordinator` asks for a
+    /// transactional id (Kafka's `DESCRIBE` on it, ADR 0154).
+    pub(crate) fn describe_transactional_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, Operation::Describe, tenant, id, "the transactional id")
     }
 
     fn create(&self, p: &Principal, tenant: &str, name: &str) -> Result<(), String> {

@@ -7,7 +7,11 @@
 //! changed: the group's epoch, the members removed and each changed member
 //! in full, computed against the applied state, which a coordinator only
 //! changes one record per group at a time. Records holding the whole group
-//! (versions 1 to 3) are still read. Committed offsets are
+//! (versions 1 to 3) are still read. From cluster version 0.5 a record
+//! (version 5) also names the group's kind and the details Kafka describes
+//! of each member, or deletes the group with its committed offsets (ADR
+//! 0154); classic Kafka groups have records of their own
+//! ([`crate::classic`]). Committed offsets are
 //! records of their own (`GroupOffsets`); offsets committed within a
 //! transaction wait in the transaction's state and join these when the
 //! transaction's `PrepareCommit` is applied (see [`crate::coordinator`]).
@@ -22,6 +26,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+
+use crate::classic::ClassicStable;
 
 /// A partition: `(resource id, partition)`.
 pub(crate) type Tp = (u64, u32);
@@ -46,6 +52,20 @@ pub(crate) struct MemberMeta {
     /// The pattern it subscribes by, if it does (ADR 0073); `subscribed`
     /// then holds the streams it matched last.
     pub(crate) pattern: Option<String>,
+    /// What a KIP-848 member tells about itself and Kafka's
+    /// `ConsumerGroupDescribe` reports (ADR 0154); empty for native
+    /// members.
+    pub(crate) client_id: String,
+    /// The member's address as the node saw it.
+    pub(crate) client_host: String,
+    /// The rack the member names.
+    pub(crate) rack: Option<String>,
+    /// The server-side assignor the member asks for.
+    pub(crate) server_assignor: Option<String>,
+    /// The topics a KIP-848 member subscribes to by name, kept as named, as Kafka keeps them, so a topic created
+    /// later joins its subscription without the member naming it again; `subscribed` holds the streams they
+    /// resolved to last. `None` for a native member and one subscribing by pattern.
+    pub(crate) topic_names: Option<BTreeSet<String>>,
 }
 
 impl MemberMeta {
@@ -56,15 +76,101 @@ impl MemberMeta {
     }
 }
 
+/// Who a group on the native state serves (ADR 0154). A group changes kind
+/// only while it has no members.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum GroupKind {
+    /// Native consumers.
+    #[default]
+    Native,
+    /// Kafka consumers of the KIP-848 protocol.
+    Kafka,
+}
+
+impl GroupKind {
+    fn to_u8(self) -> u8 {
+        match self {
+            GroupKind::Native => 0,
+            GroupKind::Kafka => 1,
+        }
+    }
+
+    fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(GroupKind::Native),
+            1 => Ok(GroupKind::Kafka),
+            _ => Err("group record has an unknown kind".into()),
+        }
+    }
+}
+
 /// One group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GroupMeta {
     /// Raised whenever membership or subscriptions change.
     pub(crate) epoch: i32,
     pub(crate) members: BTreeMap<String, MemberMeta>,
+    /// Native for every record before version 5.
+    pub(crate) kind: GroupKind,
 }
 
+/// Kafka's server-side assignors Lotse has, in Kafka's order (`group.consumer.assignors`): the first is the
+/// default. `uniform` is the native assignor ([`GroupMeta::retarget`]).
+pub(crate) const ASSIGNORS: [&str; 2] = ["uniform", "range"];
+
 impl GroupMeta {
+    /// The assignor the group uses: the one most of its members name, as Kafka's
+    /// `computePreferredServerAssignor` chooses, a tie going to the one first in [`ASSIGNORS`]; `uniform`, the
+    /// default, when none names one. Native members name none.
+    pub(crate) fn assignor(&self) -> &'static str {
+        let count = |a: &str| self.members.values().filter(|m| m.server_assignor.as_deref() == Some(a)).count();
+        let mut best = ASSIGNORS[0];
+        for a in ASSIGNORS {
+            if count(a) > count(best) {
+                best = a;
+            }
+        }
+        best
+    }
+
+    /// Recomputes every member's target with the group's assignor ([`GroupMeta::assignor`]).
+    pub(crate) fn retarget_by_assignor(&mut self, partitions_of: impl Fn(u64) -> u32) {
+        match self.assignor() {
+            "range" => self.retarget_range(partitions_of),
+            _ => self.retarget(partitions_of),
+        }
+    }
+
+    /// Recomputes every member's target as Kafka's server-side `range` assignor does: per stream, its partitions
+    /// in order split into contiguous ranges over the members subscribed to it, sorted by member id, the first
+    /// `partitions % members` of them one partition more. Not sticky: the cooperative steps
+    /// ([`GroupMeta::reconcile`]) still give a partition to its new member only once the old one released it.
+    pub(crate) fn retarget_range(&mut self, partitions_of: impl Fn(u64) -> u32) {
+        let streams: BTreeSet<u64> = self.members.values().flat_map(|m| m.subscribed.iter().copied()).collect();
+        let mut targets: BTreeMap<String, BTreeSet<Tp>> =
+            self.members.keys().map(|id| (id.clone(), BTreeSet::new())).collect();
+        for r in streams {
+            let n = partitions_of(r) as usize;
+            // The map's order is the member ids' order.
+            let subs: Vec<&String> =
+                self.members.iter().filter(|(_, m)| m.subscribed.contains(&r)).map(|(id, _)| id).collect();
+            if n == 0 || subs.is_empty() {
+                continue;
+            }
+            let (each, extra) = (n / subs.len(), n % subs.len());
+            let mut next = 0;
+            for (i, id) in subs.into_iter().enumerate() {
+                let take = each + usize::from(i < extra);
+                let t = targets.get_mut(id).expect("a member");
+                t.extend((next..next + take).map(|p| (r, p as u32)));
+                next += take;
+            }
+        }
+        for (id, t) in targets {
+            self.members.get_mut(&id).expect("a member").target = t;
+        }
+    }
+
     /// Recomputes every member's target: per stream, its partitions spread
     /// evenly over the members subscribed to it, each keeping as many of its
     /// current targets as its share allows (sticky).
@@ -164,6 +270,8 @@ pub(crate) type OffsetKey = (String, u64, u32);
 pub(crate) struct GroupsState {
     pub(crate) groups: BTreeMap<String, GroupMeta>,
     pub(crate) offsets: BTreeMap<OffsetKey, Committed>,
+    /// Classic Kafka groups, each at its last stable generation (ADR 0154).
+    pub(crate) classic: BTreeMap<String, ClassicStable>,
 }
 
 const VERSION: u8 = 1;
@@ -174,13 +282,21 @@ const VERSION_INSTANCES: u8 = 2;
 const VERSION_EXTRAS: u8 = 3;
 /// A record holding only what changed in a group (ADR 0125).
 const VERSION_DELTA: u8 = 4;
+/// A change record that also names the group's kind and its members'
+/// details, or deletes the group (ADR 0154); written from cluster version
+/// 0.5.
+const VERSION_KAFKA: u8 = 5;
+/// An offsets record that deletes a group's committed offsets of the
+/// partitions it names (ADR 0154); written from cluster version 0.5. Offsets
+/// records number their versions on their own: version 1 commits.
+const VERSION_OFFSETS_DELETE: u8 = 2;
 
-fn put_str(b: &mut BytesMut, s: &str) {
+pub(crate) fn put_str(b: &mut BytesMut, s: &str) {
     b.put_u16_le(s.len() as u16);
     b.put_slice(s.as_bytes());
 }
 
-fn get_str(b: &mut &[u8]) -> Result<String, String> {
+pub(crate) fn get_str(b: &mut &[u8]) -> Result<String, String> {
     if b.remaining() < 2 {
         return Err("group record is truncated".into());
     }
@@ -193,8 +309,22 @@ fn get_str(b: &mut &[u8]) -> Result<String, String> {
     Ok(s)
 }
 
-fn need(b: &&[u8], n: usize) -> Result<(), String> {
+pub(crate) fn need(b: &&[u8], n: usize) -> Result<(), String> {
     if b.remaining() < n { Err("group record is truncated".into()) } else { Ok(()) }
+}
+
+/// Writes a flag, then the string if there is one.
+pub(crate) fn put_opt(b: &mut BytesMut, s: &Option<String>) {
+    b.put_u8(u8::from(s.is_some()));
+    if let Some(s) = s {
+        put_str(b, s);
+    }
+}
+
+/// Reads what [`put_opt`] wrote.
+pub(crate) fn get_opt(b: &mut &[u8]) -> Result<Option<String>, String> {
+    need(b, 1)?;
+    if b.get_u8() != 0 { get_str(b).map(Some) } else { Ok(None) }
 }
 
 fn put_tps(b: &mut BytesMut, tps: &BTreeSet<Tp>) {
@@ -243,19 +373,11 @@ pub(crate) fn get_group(b: &mut &[u8]) -> Result<(String, GroupMeta), String> {
         need(b, s.saturating_mul(8))?;
         let subscribed = (0..s).map(|_| b.get_u64_le()).collect();
         let (target, assigned, revoking) = (get_tps(b)?, get_tps(b)?, get_tps(b)?);
-        let m = MemberMeta {
-            epoch,
-            subscribed,
-            rebalance_timeout_ms,
-            target,
-            assigned,
-            revoking,
-            instance_id: None,
-            pattern: None,
-        };
+        let m =
+            MemberMeta { epoch, subscribed, rebalance_timeout_ms, target, assigned, revoking, ..MemberMeta::default() };
         members.insert(mid, m);
     }
-    Ok((id, GroupMeta { epoch, members }))
+    Ok((id, GroupMeta { epoch, members, kind: GroupKind::Native }))
 }
 
 pub(crate) fn put_offset(b: &mut BytesMut, (r, p): (u64, u32), c: &Committed) {
@@ -363,12 +485,43 @@ fn put_member(b: &mut BytesMut, mid: &str, m: &MemberMeta) {
     put_tps(b, &m.target);
     put_tps(b, &m.assigned);
     put_tps(b, &m.revoking);
-    for s in [&m.instance_id, &m.pattern] {
-        b.put_u8(u8::from(s.is_some()));
-        if let Some(s) = s {
-            put_str(b, s);
+    put_opt(b, &m.instance_id);
+    put_opt(b, &m.pattern);
+}
+
+/// Writes one member in full with what Kafka describes of it (version 5).
+fn put_kafka_member(b: &mut BytesMut, mid: &str, m: &MemberMeta) {
+    put_member(b, mid, m);
+    put_str(b, &m.client_id);
+    put_str(b, &m.client_host);
+    put_opt(b, &m.rack);
+    put_opt(b, &m.server_assignor);
+    b.put_u8(u8::from(m.topic_names.is_some()));
+    if let Some(names) = &m.topic_names {
+        b.put_u32_le(names.len() as u32);
+        for n in names {
+            put_str(b, n);
         }
     }
+}
+
+/// Reads what [`put_kafka_member`] wrote.
+fn get_kafka_member(b: &mut &[u8]) -> Result<(String, MemberMeta), String> {
+    let (mid, mut m) = get_member(b)?;
+    m.client_id = get_str(b)?;
+    m.client_host = get_str(b)?;
+    m.rack = get_opt(b)?;
+    m.server_assignor = get_opt(b)?;
+    need(b, 1)?;
+    if b.get_u8() != 0 {
+        need(b, 4)?;
+        let mut names = BTreeSet::new();
+        for _ in 0..b.get_u32_le() {
+            names.insert(get_str(b)?);
+        }
+        m.topic_names = Some(names);
+    }
+    Ok((mid, m))
 }
 
 /// Reads what [`put_member`] wrote.
@@ -379,29 +532,68 @@ fn get_member(b: &mut &[u8]) -> Result<(String, MemberMeta), String> {
     need(b, s.saturating_mul(8))?;
     let subscribed = (0..s).map(|_| b.get_u64_le()).collect();
     let (target, assigned, revoking) = (get_tps(b)?, get_tps(b)?, get_tps(b)?);
-    let mut opt = || -> Result<Option<String>, String> {
-        need(b, 1)?;
-        if b.get_u8() != 0 { get_str(b).map(Some) } else { Ok(None) }
+    let (instance_id, pattern) = (get_opt(b)?, get_opt(b)?);
+    let m = MemberMeta {
+        epoch,
+        subscribed,
+        rebalance_timeout_ms,
+        target,
+        assigned,
+        revoking,
+        instance_id,
+        pattern,
+        ..MemberMeta::default()
     };
-    let (instance_id, pattern) = (opt()?, opt()?);
-    Ok((mid, MemberMeta { epoch, subscribed, rebalance_timeout_ms, target, assigned, revoking, instance_id, pattern }))
+    Ok((mid, m))
 }
+
+/// The flags of a version 5 record: the group existed when it was
+/// computed, and the record deletes it.
+const EXISTED: u8 = 1;
+const DELETED: u8 = 2;
 
 /// The record that takes group `id` from `before` (the applied state, `None`
 /// if the coordinator holds no such group) to `after` (ADR 0125): the new
 /// epoch, the members `after` no longer has, and each member that is new or
 /// differs, in full. Members that did not change are not written. A group
 /// left without members is removed when the record applies.
-pub(crate) fn group_change_record(id: &str, before: Option<&GroupMeta>, after: &GroupMeta) -> Bytes {
+///
+/// With `writes_kafka` (cluster version 0.5 in force) the record is version
+/// 5, which also names the kind and each member's details (ADR 0154).
+/// Without it a native group is written as version 4, and a Kafka group not
+/// at all ([`Unwritten::BeforeKafka`]): callers refuse before that.
+///
+/// A record longer than a batch may be is not made ([`Unwritten::TooLarge`]):
+/// a member's details are bounded ([`MAX_TOPIC_NAMES_BYTES`]), but a change
+/// writes every member it moves in full, so a large group of members with
+/// long subscriptions can still reach the limit, and a client's request must
+/// never stop the node.
+pub(crate) fn group_change_record(
+    id: &str,
+    before: Option<&GroupMeta>,
+    after: &GroupMeta,
+    writes_kafka: bool,
+) -> Result<Bytes, Unwritten> {
+    let kafka = |g: Option<&GroupMeta>| g.is_some_and(|g| g.kind == GroupKind::Kafka);
+    if !writes_kafka && (kafka(before) || kafka(Some(after))) {
+        return Err(Unwritten::BeforeKafka);
+    }
     let empty = GroupMeta::default();
     let base = before.unwrap_or(&empty);
     let removed: Vec<&String> = base.members.keys().filter(|mid| !after.members.contains_key(*mid)).collect();
     let changed: Vec<(&String, &MemberMeta)> =
         after.members.iter().filter(|(mid, m)| base.members.get(*mid) != Some(m)).collect();
     let mut b = BytesMut::new();
-    b.put_u8(VERSION_DELTA);
-    put_str(&mut b, id);
-    b.put_u8(u8::from(before.is_some()));
+    if writes_kafka {
+        b.put_u8(VERSION_KAFKA);
+        put_str(&mut b, id);
+        b.put_u8(if before.is_some() { EXISTED } else { 0 });
+        b.put_u8(after.kind.to_u8());
+    } else {
+        b.put_u8(VERSION_DELTA);
+        put_str(&mut b, id);
+        b.put_u8(u8::from(before.is_some()));
+    }
     b.put_i32_le(after.epoch);
     b.put_u32_le(removed.len() as u32);
     for mid in removed {
@@ -409,13 +601,55 @@ pub(crate) fn group_change_record(id: &str, before: Option<&GroupMeta>, after: &
     }
     b.put_u32_le(changed.len() as u32);
     for (mid, m) in changed {
-        put_member(&mut b, mid, m);
+        if writes_kafka {
+            put_kafka_member(&mut b, mid, m);
+        } else {
+            put_member(&mut b, mid, m);
+        }
     }
-    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupState, &b).expect("one record")
+    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupState, &b).map_err(|_| Unwritten::TooLarge)
 }
 
-/// The record that commits `offsets` for group `id`.
-pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Bytes {
+/// Why [`group_change_record`] made no record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unwritten {
+    /// The group is Kafka's, and the cluster version in force is below 0.5, which introduced its record.
+    BeforeKafka,
+    /// The record would be longer than a batch may be.
+    TooLarge,
+}
+
+/// The most a KIP-848 member's subscribed topic names may take in its record: each name with its 2-byte length,
+/// 32 KiB in all, some 130 names of Kafka's longest (249 bytes) and many more of ordinary length. Kafka has no such
+/// bound; Lotse keeps the names in the member's record, which a batch must hold with the group's other changed
+/// members, so a heartbeat naming more is refused.
+pub(crate) const MAX_TOPIC_NAMES_BYTES: usize = 32 * 1024;
+
+/// The bytes `names` take in a member's record, as [`MAX_TOPIC_NAMES_BYTES`] counts them.
+pub(crate) fn topic_names_bytes<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
+    names.into_iter().map(|n| n.len() + 2).sum()
+}
+
+/// The record that deletes group `id`, whatever its kind, with its committed
+/// offsets (ADR 0154): a version 5 record, so `None` unless `writes_kafka`.
+pub(crate) fn group_delete_record(id: &str, writes_kafka: bool) -> Option<Bytes> {
+    if !writes_kafka {
+        return None;
+    }
+    let mut b = BytesMut::new();
+    b.put_u8(VERSION_KAFKA);
+    put_str(&mut b, id);
+    b.put_u8(DELETED);
+    b.put_u8(GroupKind::Native.to_u8());
+    b.put_i32_le(0);
+    b.put_u32_le(0);
+    b.put_u32_le(0);
+    Some(lotse_record::internal_control_batch(lotse_record::InternalControl::GroupState, &b).expect("one record"))
+}
+
+/// The record that commits `offsets` for group `id`; `None` when it would be longer than a batch may be, which a
+/// commit of many partitions with long metadata can reach.
+pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Option<Bytes> {
     let mut b = BytesMut::new();
     b.put_u8(VERSION);
     put_str(&mut b, id);
@@ -423,15 +657,34 @@ pub(crate) fn offsets_record(id: &str, offsets: &[(Tp, Committed)]) -> Bytes {
     for (tp, c) in offsets {
         put_offset(&mut b, *tp, c);
     }
-    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b).expect("one record")
+    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b).ok()
+}
+
+/// The record that deletes group `id`'s committed offsets of `tps` (ADR 0154), a `GroupOffsets` record of version 2:
+/// not made while the cluster version in force is below 0.5 ([`Unwritten::BeforeKafka`]), nor when it would be longer
+/// than a batch may be ([`Unwritten::TooLarge`]).
+pub(crate) fn offsets_delete_record(id: &str, tps: &[Tp], writes_kafka: bool) -> Result<Bytes, Unwritten> {
+    if !writes_kafka {
+        return Err(Unwritten::BeforeKafka);
+    }
+    let mut b = BytesMut::new();
+    b.put_u8(VERSION_OFFSETS_DELETE);
+    put_str(&mut b, id);
+    b.put_u32_le(tps.len() as u32);
+    for (r, p) in tps {
+        b.put_u64_le(*r);
+        b.put_u32_le(*p);
+    }
+    lotse_record::internal_control_batch(lotse_record::InternalControl::GroupOffsets, &b)
+        .map_err(|_| Unwritten::TooLarge)
 }
 
 impl GroupsState {
     /// Applies a `GroupState` record.
     pub(crate) fn apply_group(&mut self, mut b: &[u8]) -> Result<(), String> {
         let version = if b.has_remaining() { b.get_u8() } else { 0 };
-        if version == VERSION_DELTA {
-            return self.apply_change(b);
+        if version == VERSION_DELTA || version == VERSION_KAFKA {
+            return self.apply_change(b, version == VERSION_KAFKA);
         }
         if !(VERSION..=VERSION_EXTRAS).contains(&version) {
             return Err("group record has an unknown version".into());
@@ -451,11 +704,23 @@ impl GroupsState {
         Ok(())
     }
 
-    /// Applies a record of what changed in a group (ADR 0125).
-    fn apply_change(&mut self, mut b: &[u8]) -> Result<(), String> {
+    /// Applies a record of what changed in a group (ADR 0125), of version 5
+    /// if `kafka` (ADR 0154).
+    fn apply_change(&mut self, mut b: &[u8], kafka: bool) -> Result<(), String> {
         let id = get_str(&mut b)?;
-        need(&b, 9)?;
-        let existed = b.get_u8() != 0;
+        let (flags, kind) = if kafka {
+            need(&b, 2)?;
+            let flags = b.get_u8();
+            if flags & !(EXISTED | DELETED) != 0 {
+                return Err("group record has unknown flags".into());
+            }
+            (flags, GroupKind::from_u8(b.get_u8())?)
+        } else {
+            need(&b, 1)?;
+            (if b.get_u8() != 0 { EXISTED } else { 0 }, GroupKind::Native)
+        };
+        let existed = flags & EXISTED != 0;
+        need(&b, 8)?;
         let epoch = b.get_i32_le();
         let mut removed = Vec::new();
         for _ in 0..b.get_u32_le() {
@@ -464,10 +729,16 @@ impl GroupsState {
         need(&b, 4)?;
         let mut changed = Vec::new();
         for _ in 0..b.get_u32_le() {
-            changed.push(get_member(&mut b)?);
+            changed.push(if kafka { get_kafka_member(&mut b)? } else { get_member(&mut b)? });
         }
         if b.has_remaining() {
             return Err("group record has trailing bytes".into());
+        }
+        if flags & DELETED != 0 {
+            self.groups.remove(&id);
+            self.classic.remove(&id);
+            self.offsets.retain(|(g, _, _), _| *g != id);
+            return Ok(());
         }
         // Computed against a group that has since been forgotten with its
         // tenant (ADR 0069): it stays forgotten, rather than coming back
@@ -477,6 +748,7 @@ impl GroupsState {
         }
         let g = self.groups.entry(id.clone()).or_default();
         g.epoch = epoch;
+        g.kind = kind;
         for mid in removed {
             g.members.remove(&mid);
         }
@@ -489,7 +761,11 @@ impl GroupsState {
 
     /// Applies a `GroupOffsets` record.
     pub(crate) fn apply_offsets(&mut self, mut b: &[u8]) -> Result<(), String> {
-        if b.remaining() < 1 || b.get_u8() != VERSION {
+        let version = if b.has_remaining() { b.get_u8() } else { 0 };
+        if version == VERSION_OFFSETS_DELETE {
+            return self.apply_offsets_delete(b);
+        }
+        if version != VERSION {
             return Err("offsets record has an unknown version".into());
         }
         let id = get_str(&mut b)?;
@@ -497,6 +773,23 @@ impl GroupsState {
         for _ in 0..b.get_u32_le() {
             let ((r, p), c) = get_offset(&mut b)?;
             self.offsets.insert((id.clone(), r, p), c);
+        }
+        Ok(())
+    }
+
+    /// Applies an offsets record of version 2: the group's offsets of the partitions it names go. Read whole before
+    /// anything changes, so a record cut short changes nothing.
+    fn apply_offsets_delete(&mut self, mut b: &[u8]) -> Result<(), String> {
+        let id = get_str(&mut b)?;
+        need(&b, 4)?;
+        let n = b.get_u32_le() as usize;
+        need(&b, n.saturating_mul(12))?;
+        let tps: Vec<Tp> = (0..n).map(|_| (b.get_u64_le(), b.get_u32_le())).collect();
+        if b.has_remaining() {
+            return Err("offsets record has trailing bytes".into());
+        }
+        for (r, p) in tps {
+            self.offsets.remove(&(id.clone(), r, p));
         }
         Ok(())
     }
@@ -546,16 +839,93 @@ impl GroupsState {
         Ok(())
     }
 
-    pub(crate) fn encode(&self, b: &mut BytesMut) {
+    /// Whether a snapshot of this state needs the form of cluster version
+    /// 0.5 (ADR 0154): a Kafka group, a member with Kafka's details, or a
+    /// classic group. Only records written from 0.5 make such state, so the
+    /// form is written only from then, and state 0.4 holds keeps its form.
+    pub(crate) fn needs_kafka_form(&self) -> bool {
+        !self.classic.is_empty()
+            || self.groups.values().any(|g| {
+                g.kind != GroupKind::Native
+                    || g.members.values().any(|m| {
+                        !m.client_id.is_empty()
+                            || !m.client_host.is_empty()
+                            || m.rack.is_some()
+                            || m.server_assignor.is_some()
+                            || m.topic_names.is_some()
+                    })
+            })
+    }
+
+    /// The whole state in the form of cluster version 0.5: groups with
+    /// their kind and members in full, the offsets, then classic groups.
+    pub(crate) fn encode_kafka(&self, b: &mut BytesMut) {
         b.put_u32_le(self.groups.len() as u32);
         for (id, g) in &self.groups {
-            put_group(b, id, g);
+            put_str(b, id);
+            b.put_u8(g.kind.to_u8());
+            b.put_i32_le(g.epoch);
+            b.put_u32_le(g.members.len() as u32);
+            for (mid, m) in &g.members {
+                put_kafka_member(b, mid, m);
+            }
         }
+        self.encode_offsets(b);
+        b.put_u32_le(self.classic.len() as u32);
+        for (id, g) in &self.classic {
+            crate::classic::put_classic(b, id, g);
+        }
+    }
+
+    /// Reads what [`GroupsState::encode_kafka`] wrote.
+    pub(crate) fn decode_kafka(b: &mut &[u8]) -> Result<Self, String> {
+        let mut s = GroupsState::default();
+        need(b, 4)?;
+        for _ in 0..b.get_u32_le() {
+            let id = get_str(b)?;
+            need(b, 9)?;
+            let kind = GroupKind::from_u8(b.get_u8())?;
+            let epoch = b.get_i32_le();
+            let mut members = BTreeMap::new();
+            for _ in 0..b.get_u32_le() {
+                let (mid, m) = get_kafka_member(b)?;
+                members.insert(mid, m);
+            }
+            s.groups.insert(id, GroupMeta { epoch, members, kind });
+        }
+        s.decode_offsets(b)?;
+        need(b, 4)?;
+        for _ in 0..b.get_u32_le() {
+            let (id, g) = crate::classic::get_classic(b)?;
+            s.classic.insert(id, g);
+        }
+        Ok(s)
+    }
+
+    fn encode_offsets(&self, b: &mut BytesMut) {
         b.put_u32_le(self.offsets.len() as u32);
         for ((g, r, p), c) in &self.offsets {
             put_str(b, g);
             put_offset(b, (*r, *p), c);
         }
+    }
+
+    fn decode_offsets(&mut self, b: &mut &[u8]) -> Result<(), String> {
+        need(b, 4)?;
+        for _ in 0..b.get_u32_le() {
+            let g = get_str(b)?;
+            let ((r, p), c) = get_offset(b)?;
+            self.offsets.insert((g, r, p), c);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self, b: &mut BytesMut) {
+        b.put_u32_le(self.groups.len() as u32);
+        for (id, g) in &self.groups {
+            put_group(b, id, g);
+        }
+        self.encode_offsets(b);
     }
 
     pub(crate) fn decode(b: &mut &[u8]) -> Result<Self, String> {
@@ -565,12 +935,7 @@ impl GroupsState {
             let (id, g) = get_group(b)?;
             s.groups.insert(id, g);
         }
-        need(b, 4)?;
-        for _ in 0..b.get_u32_le() {
-            let g = get_str(b)?;
-            let ((r, p), c) = get_offset(b)?;
-            s.offsets.insert((g, r, p), c);
-        }
+        s.decode_offsets(b)?;
         Ok(s)
     }
 }

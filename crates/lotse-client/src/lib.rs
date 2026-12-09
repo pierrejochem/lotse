@@ -1323,6 +1323,100 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Deletes consumer groups that have no members, each with its committed offsets (ADR 0154), whatever their kind:
+    /// native, classic Kafka or KIP-848. Each group's outcome, in the order given: `NONE` once deleted,
+    /// `GROUP_NOT_EMPTY` while it has members, `GROUP_NOT_FOUND` for a group with neither members nor offsets. A group
+    /// whose outcome is retriable (a change on its way, a coordinator moving) is asked for again until the client's
+    /// retry time runs out; after an attempt whose answer was lost, a group deleted by it reads `GROUP_NOT_FOUND`.
+    /// Needs the consumer role on every group and cluster version 0.5.
+    pub async fn delete_groups(&self, groups: &[&str]) -> Result<Vec<(String, ErrorCode)>, ClientError> {
+        let outcomes: Mutex<BTreeMap<String, ErrorCode>> = Mutex::new(BTreeMap::new());
+        self.retrying(|| async {
+            let pending: Vec<String> = {
+                let done = outcomes.lock().expect("outcomes lock");
+                groups.iter().filter(|g| !done.contains_key(**g)).map(|g| g.to_string()).collect()
+            };
+            let Some(first) = pending.first() else { return Ok(()) };
+            let req = Request::DeleteGroups(lotse_proto::DeleteGroupsRequest {
+                group_ids: pending.clone(),
+                tenant: self.cfg.tenant.clone(),
+            });
+            let Response::DeleteGroups(r) = self.call_coordinator(first, &req).await? else {
+                return Err(Attempt::Retry("unexpected response to DeleteGroups".into()));
+            };
+            let mut retry = None;
+            let mut done = outcomes.lock().expect("outcomes lock");
+            for g in r.results {
+                if g.error.retriable() {
+                    retry = Some(g.error);
+                } else {
+                    done.insert(g.group_id, g.error);
+                }
+            }
+            match retry {
+                Some(code) => {
+                    self.forget_coordinator();
+                    Err(Attempt::Refused(code, format!("deleting a group: {code}")))
+                }
+                None => Ok(()),
+            }
+        })
+        .await?;
+        let done = outcomes.into_inner().expect("outcomes lock");
+        Ok(groups.iter().map(|g| (g.to_string(), done.get(*g).copied().unwrap_or(ErrorCode::NONE))).collect())
+    }
+
+    /// Deletes group `group`'s committed offsets of `partitions`, each a stream's name and a partition (ADR 0154): only
+    /// of streams no member of the group subscribes to. Each partition's outcome, in the order given: `NONE` once
+    /// deleted (also when nothing was committed), `GROUP_SUBSCRIBED_TO_TOPIC` for a stream a member subscribes to. A
+    /// group with neither members nor offsets fails with `GROUP_NOT_FOUND`. Needs the consumer role on the group and
+    /// on each stream, and cluster version 0.5.
+    pub async fn delete_offsets(
+        &self,
+        group: &str,
+        partitions: &[(&str, u32)],
+    ) -> Result<Vec<((String, u32), ErrorCode)>, ClientError> {
+        let mut by: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        let mut ids = Vec::with_capacity(partitions.len());
+        for (stream, p) in partitions {
+            let id = self.resource_id(stream).await?;
+            by.entry(id).or_default().push(*p);
+            ids.push(id);
+        }
+        let req = Request::DeleteOffsets(lotse_proto::DeleteOffsetsRequest {
+            group_id: group.to_string(),
+            tenant: self.cfg.tenant.clone(),
+            resources: by
+                .into_iter()
+                .map(|(resource_id, partitions)| lotse_proto::TxnResource { resource_id, partitions })
+                .collect(),
+        });
+        let r = self
+            .retrying(|| async {
+                let Response::DeleteOffsets(r) = self.call_coordinator(group, &req).await? else {
+                    return Err(Attempt::Retry("unexpected response to DeleteOffsets".into()));
+                };
+                match r.error {
+                    ErrorCode::NONE => Ok(r),
+                    code if code.retriable() => {
+                        self.forget_coordinator();
+                        Err(Attempt::Refused(code, format!("deleting offsets: {code}")))
+                    }
+                    code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+                }
+            })
+            .await?;
+        let code = |id: u64, p: u32| {
+            r.resources
+                .iter()
+                .filter(|res| res.resource_id == id)
+                .flat_map(|res| &res.partitions)
+                .find(|x| x.partition == p)
+                .map_or(ErrorCode::NONE, |x| x.error)
+        };
+        Ok(partitions.iter().zip(ids).map(|((s, p), id)| ((s.to_string(), *p), code(id, *p))).collect())
+    }
+
     /// Where `at` falls in a partition, as a read_committed reader sees it
     /// (ADR 0059): [`OffsetAt::Earliest`] is the first offset still stored,
     /// [`OffsetAt::Latest`] the offset after the last one it may read, and

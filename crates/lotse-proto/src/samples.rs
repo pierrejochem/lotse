@@ -603,6 +603,18 @@ pub fn requests() -> Vec<Request> {
             request: Bytes::new(),
             kafka_topic: None,
         }),
+        // Group admin (ADR 0154); left out of the client vectors until the
+        // SDKs speak them.
+        Request::DeleteGroups(DeleteGroupsRequest { group_ids: vec!["pipe".into()], tenant: DEFAULT_TENANT.into() }),
+        Request::DeleteGroups(DeleteGroupsRequest {
+            group_ids: vec!["pipe".into(), "old".into()],
+            tenant: "shop".into(),
+        }),
+        Request::DeleteOffsets(DeleteOffsetsRequest {
+            group_id: "pipe".into(),
+            tenant: "shop".into(),
+            resources: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
+        }),
     ]
 }
 
@@ -1615,6 +1627,35 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
             }),
         ),
         (ApiKey::FORWARD, Response::Refused { code: ErrorCode::UNAUTHORIZED, message: "only nodes".into() }),
+        // Group admin (ADR 0154); left out of the client vectors until the
+        // SDKs speak them.
+        (
+            ApiKey::DELETE_GROUPS,
+            Response::DeleteGroups(DeleteGroupsResponse {
+                results: vec![
+                    DeleteGroupResult { group_id: "pipe".into(), error: ErrorCode::NONE },
+                    DeleteGroupResult { group_id: "busy".into(), error: ErrorCode::GROUP_NOT_EMPTY },
+                    DeleteGroupResult { group_id: "none".into(), error: ErrorCode::GROUP_NOT_FOUND },
+                ],
+            }),
+        ),
+        (
+            ApiKey::DELETE_OFFSETS,
+            Response::DeleteOffsets(DeleteOffsetsResponse {
+                error: ErrorCode::NONE,
+                resources: vec![TxnResourceResult {
+                    resource_id: 7,
+                    partitions: vec![
+                        TxnPartitionResult { partition: 0, error: ErrorCode::NONE },
+                        TxnPartitionResult { partition: 2, error: ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC },
+                    ],
+                }],
+            }),
+        ),
+        (
+            ApiKey::DELETE_OFFSETS,
+            Response::DeleteOffsets(DeleteOffsetsResponse { error: ErrorCode::GROUP_NOT_FOUND, resources: vec![] }),
+        ),
     ]
 }
 

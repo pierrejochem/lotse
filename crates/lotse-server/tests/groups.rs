@@ -25,7 +25,7 @@ use lotse_client::{Client, ClientConfig, ClientError, GroupConfig};
 use lotse_log::LogConfig;
 use lotse_raft::NodeId;
 use lotse_record::{Batch, BatchBuilder, BatchOptions};
-use lotse_rt::{Clock, Rng, Spawn};
+use lotse_rt::{Clock, Conn, Net, Rng, Spawn};
 use lotse_server::{Node, NodeConfig, NodeHandle, StateMachine, StreamConfig};
 use lotse_sim::{Sim, SimRuntime, check_few_seeds, check_seeds};
 
@@ -500,6 +500,292 @@ fn a_transaction_that_only_sent_offsets_commits_them() {
                 }
             }
             assert_eq!(next, ["c"], "the committed offsets are the group's: only what came after");
+        })
+    });
+}
+
+// Group admin (ADR 0154): `DeleteGroups` and `DeleteOffsets` on one node with the metadata and coordinator groups, at
+// the cluster version that writes their records.
+
+/// One node with the metadata group (1) and the coordinator group (2), streams `in` and `other` created at runtime
+/// with one partition each and two messages in each, at cluster version 0.5 or later; and a client.
+async fn admin_node(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>) {
+    let id: NodeId = 1;
+    let peers: BTreeMap<NodeId, String> = [(id, "n1:7000".to_string())].into();
+    let cfg = NodeConfig {
+        id,
+        listen: peers[&id].clone(),
+        peers,
+        groups: vec![1, 2],
+        tick: TICK,
+        election_timeout: TICK * 10,
+        heartbeat_interval: TICK * 2,
+        pre_vote: true,
+        log: LogConfig::default(),
+        client_listen: Some("n1:9000".into()),
+        client_addrs: [(id, "n1:9000".to_string())].into(),
+        zones: Default::default(),
+        streams: Vec::new(),
+        queues: Vec::new(),
+        exchanges: Vec::new(),
+        group_session_timeout: SESSION,
+        group_heartbeat_interval: TICK * 10,
+        metadata: Some(1),
+        coordinator: Some(2),
+        max_producers: lotse_server::DEFAULT_MAX_PRODUCERS,
+        producer_expiration: lotse_server::DEFAULT_PRODUCER_EXPIRATION,
+        leader_settle: lotse_server::DEFAULT_LEADER_SETTLE,
+        follower_max_lag: lotse_server::DEFAULT_FOLLOWER_MAX_LAG,
+        disk_free_limit: lotse_server::FreeLimit::default(),
+        disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
+        quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
+        connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        kafka: None,
+        audit: lotse_server::AuditConfig::default(),
+        versions: Default::default(),
+        retention: lotse_server::RetentionConfig::keep(),
+        join: false,
+        auth: lotse_server::AuthConfig::none(),
+    };
+    let node = Node::start(rt.node("n1"), cfg, |_| Nothing).await.unwrap();
+    let client = Client::new(
+        rt.clone(),
+        ClientConfig { retry_for: Duration::from_secs(10), ..ClientConfig::new(vec!["n1:9000".into()]) },
+    );
+    for _ in 0..600 {
+        let v = client.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+        if v.is_some_and(|v| v >= lotse_proto::cluster_version::of(0, 5)) {
+            break;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    for name in ["in", "other"] {
+        client.create_stream(name, 1, 1).await.expect("created");
+        for value in ["a", "b"] {
+            client.produce(name, 0, message(value)).await.expect("produced");
+        }
+    }
+    (node, client)
+}
+
+/// Joins `group` reading `streams` from the start where nothing is committed, and polls until it has `want` records:
+/// the member and what it read.
+async fn read<'c>(
+    client: &'c Client<SimRuntime>,
+    group: &str,
+    streams: &[&str],
+    want: usize,
+) -> (lotse_client::GroupConsumer<'c, SimRuntime>, Vec<String>) {
+    let mut member = client.join_group(group, streams, GroupConfig::default()).await.expect("joined");
+    let mut seen = Vec::new();
+    // Every stream read has one partition: a position in each means the member got them, so a read of nothing
+    // means it resumed after a commit rather than never started.
+    let placed = |m: &lotse_client::GroupConsumer<'_, SimRuntime>| {
+        streams.iter().all(|s| m.positions().keys().any(|(n, _)| n == s))
+    };
+    for _ in 0..100 {
+        seen.extend(member.poll(TICK * 20).await.expect("polled").into_iter().map(value_of));
+        if seen.len() >= want && placed(&member) {
+            break;
+        }
+    }
+    assert!(placed(&member), "{group} got a position in each of {streams:?}: {:?}", member.positions());
+    (member, seen)
+}
+
+#[test]
+fn delete_groups_removes_an_empty_groups_state_and_offsets() {
+    check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, client) = admin_node(&rt).await;
+            let (mut member, seen) = read(&client, "g", &["in"], 2).await;
+            assert_eq!(seen, ["a", "b"]);
+            member.commit().await.expect("committed");
+            member.close().await;
+            // The offsets hold while the group is kept: a new member resumes after them.
+            let (member, seen) = read(&client, "g", &["in"], 0).await;
+            assert!(seen.is_empty(), "resumed after the commit: {seen:?}");
+            member.close().await;
+            let deleted = client.delete_groups(&["g", "never"]).await.expect("answered");
+            assert_eq!(
+                deleted,
+                [
+                    ("g".to_string(), lotse_proto::ErrorCode::NONE),
+                    ("never".to_string(), lotse_proto::ErrorCode::GROUP_NOT_FOUND)
+                ]
+            );
+            let again = client.delete_groups(&["g"]).await.expect("answered");
+            assert_eq!(again, [("g".to_string(), lotse_proto::ErrorCode::GROUP_NOT_FOUND)], "gone with its offsets");
+            // With its offsets gone, the group starts where nothing is committed: at the start.
+            let (member, seen) = read(&client, "g", &["in"], 2).await;
+            assert_eq!(seen, ["a", "b"], "read again from the start");
+            member.close().await;
+            node.handle().stop();
+            node.join().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn delete_groups_refuses_a_group_with_members() {
+    check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, client) = admin_node(&rt).await;
+            let (mut member, seen) = read(&client, "busy", &["in"], 2).await;
+            assert_eq!(seen, ["a", "b"]);
+            member.commit().await.expect("committed");
+            let refused = client.delete_groups(&["busy"]).await.expect("answered");
+            assert_eq!(refused, [("busy".to_string(), lotse_proto::ErrorCode::GROUP_NOT_EMPTY)]);
+            // The member keeps its partition and its offsets.
+            client.produce("in", 0, message("c")).await.expect("produced");
+            let mut more = Vec::new();
+            for _ in 0..100 {
+                more.extend(member.poll(TICK * 20).await.expect("still a member").into_iter().map(value_of));
+                if !more.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(more, ["c"]);
+            member.close().await;
+            let (member, seen) = read(&client, "busy", &["in"], 0).await;
+            assert!(seen.is_empty(), "its offsets stayed: {seen:?}");
+            member.close().await;
+            let deleted = client.delete_groups(&["busy"]).await.expect("answered");
+            assert_eq!(deleted, [("busy".to_string(), lotse_proto::ErrorCode::NONE)], "once its members are gone");
+            node.handle().stop();
+            node.join().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn delete_offsets_refuses_a_partition_of_a_subscribed_stream() {
+    check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, client) = admin_node(&rt).await;
+            for stream in ["other", "in"] {
+                let (mut member, seen) = read(&client, "g", &[stream], 2).await;
+                assert_eq!(seen, ["a", "b"]);
+                member.commit().await.expect("committed");
+                member.close().await;
+            }
+            assert_eq!(
+                client.delete_offsets("none", &[("in", 0)]).await.unwrap_err().to_string(),
+                lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::GROUP_NOT_FOUND, message: None }
+                    .to_string()
+            );
+            // A member that reads `in` keeps its offsets; those of `other` go.
+            let (member, seen) = read(&client, "g", &["in"], 0).await;
+            assert!(seen.is_empty());
+            let deleted = client.delete_offsets("g", &[("in", 0), ("other", 0)]).await.expect("answered");
+            assert_eq!(
+                deleted,
+                [
+                    (("in".to_string(), 0), lotse_proto::ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC),
+                    (("other".to_string(), 0), lotse_proto::ErrorCode::NONE),
+                ]
+            );
+            member.close().await;
+            let (member, seen) = read(&client, "g", &["in"], 0).await;
+            assert!(seen.is_empty(), "the offset of `in` stayed: {seen:?}");
+            member.close().await;
+            let (member, seen) = read(&client, "g", &["other"], 2).await;
+            assert_eq!(seen, ["a", "b"], "the offset of `other` went");
+            member.close().await;
+            node.handle().stop();
+            node.join().await.unwrap();
+        })
+    });
+}
+
+/// One request to node `n1` on a connection of its own, without a principal (the node requires none), and its answer.
+async fn raw_call(rt: &SimRuntime, req: &lotse_proto::Request) -> lotse_proto::Response {
+    let conn = rt.node("raw").connect("n1:9000", lotse_rt::Link::Client).await.unwrap();
+    conn.send(lotse_proto::encode_request(1, req)).await.unwrap();
+    let frame = conn.recv().await.unwrap().expect("an answer");
+    lotse_proto::decode_response(frame, req.api_key()).unwrap().1
+}
+
+/// A transaction's offsets add up over its `AddOffsetsToTxn` requests and are written as one record; once they would
+/// no longer fit a batch, the request is refused with `MESSAGE_TOO_LARGE` and the transaction stays as it was,
+/// where the coordinator's leader used to stop on an `expect`.
+#[test]
+fn transaction_offsets_past_a_batch_are_refused_and_the_coordinator_stays() {
+    use lotse_proto::{
+        AddOffsetsToTxnRequest, ErrorCode, InitProducerRequest, OffsetCommitPartition, OffsetCommitResource, Request,
+        Response,
+    };
+    check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (_node, client) = admin_node(&rt).await;
+            const PARTITIONS: u32 = 24;
+            client.create_stream("wide", PARTITIONS, 1).await.expect("created");
+            let mut member = client.join_group("big", &["wide"], GroupConfig::default()).await.expect("joined");
+            for _ in 0..200 {
+                member.poll(TICK * 10).await.expect("polled");
+                if member.assignment().len() == PARTITIONS as usize {
+                    break;
+                }
+            }
+            assert_eq!(member.assignment().len(), PARTITIONS as usize);
+            let wide = client.metadata(&["wide"]).await.unwrap().resources[0].resource_id;
+            let init = Request::InitProducer(InitProducerRequest {
+                txn_id: Some("tx-big".into()),
+                tenant: lotse_server::DEFAULT_TENANT.into(),
+                txn_timeout_ms: 60_000,
+            });
+            let Response::InitProducer(p) = raw_call(&rt, &init).await else { panic!("not an InitProducer answer") };
+            assert_eq!(p.error, ErrorCode::NONE, "{p:?}");
+            // Four partitions a request, 60,000 bytes of metadata each: about 240 KB a request, and a batch's
+            // worth after five.
+            let add = |first: u32| {
+                Request::AddOffsetsToTxn(AddOffsetsToTxnRequest {
+                    txn_id: "tx-big".into(),
+                    tenant: lotse_server::DEFAULT_TENANT.into(),
+                    producer_id: p.producer_id,
+                    producer_epoch: p.producer_epoch,
+                    group_id: "big".into(),
+                    member_id: member.member_id().into(),
+                    member_epoch: member.member_epoch(),
+                    resources: vec![OffsetCommitResource {
+                        resource_id: wide,
+                        partitions: (first..first + 4)
+                            .map(|partition| OffsetCommitPartition {
+                                partition,
+                                offset: 0,
+                                leader_term: 0,
+                                metadata: Some("m".repeat(60_000)),
+                            })
+                            .collect(),
+                    }],
+                })
+            };
+            let code = |r: &Response| match r {
+                Response::CommitOffsets(c) => c.resources[0].partitions[0].error,
+                other => panic!("not a commit answer: {other:?}"),
+            };
+            let mut refused_at = None;
+            for (i, first) in (0..PARTITIONS).step_by(4).enumerate() {
+                let r = raw_call(&rt, &add(first)).await;
+                match code(&r) {
+                    ErrorCode::NONE => {}
+                    ErrorCode::MESSAGE_TOO_LARGE => {
+                        refused_at = Some(i);
+                        break;
+                    }
+                    other => panic!("request {i}: {other:?}"),
+                }
+            }
+            let at = refused_at.expect("the offsets grew past a batch and were refused");
+            assert!(at >= 4, "refused only once past a batch, at request {at}");
+            // The coordinator is still there, and the transaction as it was: the same request is refused again,
+            // and a small one is taken.
+            assert_eq!(code(&raw_call(&rt, &add(at as u32 * 4)).await), ErrorCode::MESSAGE_TOO_LARGE);
+            let Request::AddOffsetsToTxn(mut small) = add(0) else { unreachable!() };
+            small.resources[0].partitions.truncate(1);
+            small.resources[0].partitions[0].metadata = None;
+            assert_eq!(code(&raw_call(&rt, &Request::AddOffsetsToTxn(small)).await), ErrorCode::NONE);
         })
     });
 }

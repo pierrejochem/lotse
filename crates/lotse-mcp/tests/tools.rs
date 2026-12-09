@@ -484,6 +484,76 @@ fn destructive_tools_need_the_name_to_confirm() {
     });
 }
 
+/// A group's member as a native client of `user`, reading `stream` from the start: polls until it has a position.
+async fn member<'c>(
+    rt: &SimRuntime,
+    c: &'c Client<SimRuntime>,
+    group: &str,
+    stream: &str,
+) -> lotse_client::GroupConsumer<'c, SimRuntime> {
+    let mut m = c.join_group(group, &[stream], lotse_client::GroupConfig::default()).await.expect("joined");
+    for _ in 0..100 {
+        m.poll(TICK * 20).await.expect("polled");
+        if !m.positions().is_empty() {
+            break;
+        }
+    }
+    let _ = rt;
+    m
+}
+
+#[test]
+fn delete_consumer_group_needs_confirm() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let t = tools(&rt, "root", "default");
+            ok(&t, "create_stream", json!({"name": "s", "partitions": 2})).await;
+            ok(&t, "create_stream", json!({"name": "old", "partitions": 1})).await;
+            ok(&t, "produce", json!({"name": "s", "records": [{"value": "a"}]})).await;
+            settle(&rt).await;
+            let c = Client::new(
+                rt.node("c-member"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "root".into(), password: "root-pw".into() }),
+                    ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            // Offsets of `old` from an earlier member, then a member reading `s`.
+            let mut m = member(&rt, &c, "g", "old").await;
+            m.commit().await.expect("committed");
+            m.close().await;
+            let mut m = member(&rt, &c, "g", "s").await;
+            m.commit().await.expect("committed");
+
+            fails(&t, "delete_consumer_group", json!({"group_id": "g"}), "INVALID_ARGUMENT").await;
+            fails(&t, "delete_consumer_group", json!({"group_id": "g", "confirm": "G"}), "CONFIRMATION_MISMATCH").await;
+            let wrong = json!({"group_id": "g", "stream": "old", "confirm": "old"});
+            fails(&t, "delete_consumer_group_offsets", wrong, "CONFIRMATION_MISMATCH").await;
+            // A group with a member is not deleted, and a stream it reads keeps its offsets.
+            fails(&t, "delete_consumer_group", json!({"group_id": "g", "confirm": "g"}), "GROUP_NOT_EMPTY").await;
+            let kept =
+                ok(&t, "delete_consumer_group_offsets", json!({"group_id": "g", "stream": "s", "confirm": "g"})).await;
+            assert_eq!(kept["deleted"], json!([]), "{kept}");
+            let refused: Vec<&str> =
+                kept["refused"].as_array().unwrap().iter().map(|p| p["error"].as_str().unwrap()).collect();
+            assert_eq!(refused, ["GROUP_SUBSCRIBED_TO_TOPIC", "GROUP_SUBSCRIBED_TO_TOPIC"], "both partitions: {kept}");
+            let gone = json!({"group_id": "g", "stream": "old", "partitions": [0], "confirm": "g"});
+            let gone = ok(&t, "delete_consumer_group_offsets", gone).await;
+            assert_eq!(gone["deleted"], json!([0]), "{gone}");
+            m.close().await;
+            let deleted = ok(&t, "delete_consumer_group", json!({"group_id": "g", "confirm": "g"})).await;
+            assert_eq!(deleted["deleted"], true, "{deleted}");
+            fails(&t, "delete_consumer_group", json!({"group_id": "g", "confirm": "g"}), "GROUP_NOT_FOUND").await;
+            // A viewer may not delete the group of another.
+            let v = tools(&rt, "v", "default");
+            fails(&v, "delete_consumer_group", json!({"group_id": "x", "confirm": "x"}), "UNAUTHORIZED").await;
+            stop(nodes).await;
+        });
+    });
+}
+
 #[test]
 fn invalid_arguments_are_tool_errors_not_panics() {
     lotse_sim::check_few_seeds(2, |seed| {

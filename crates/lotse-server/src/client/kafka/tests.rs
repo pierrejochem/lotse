@@ -402,3 +402,148 @@ fn validate_only_on_a_node_behind_asks_again() {
         });
     }
 }
+
+/// A node that does not host the coordinator group names its leader as the leaders reported it, at the address
+/// the listener advertises for that node, and says `COORDINATOR_NOT_AVAILABLE` once there is none to name.
+#[test]
+fn a_node_not_hosting_the_coordinator_group_names_the_reported_leader() {
+    use std::time::Duration;
+
+    use lotse_rt::Instant;
+
+    let access =
+        crate::access::Access::build(&crate::AuthConfig::none(), &[], &crate::metadata::MetadataState::default());
+    let (voters, zones) = (BTreeMap::new(), BTreeMap::new());
+    let (lagging, current) = (BTreeSet::new(), BTreeMap::new());
+    let deleted = crate::metadata::Deleted::NONE;
+    let addrs: BTreeMap<NodeId, String> =
+        [(1, "n1:9000".to_string()), (3, "n3:9000".to_string()), (4, "no-port".to_string())].into();
+    let view = |coordinator: Option<GroupId>, now: Instant| ClusterView {
+        streams: &[],
+        queues: &[],
+        exchanges: &[],
+        deleted: &deleted,
+        group_session: Duration::from_secs(1),
+        group_heartbeat: Duration::from_millis(100),
+        admin: super::super::AdminView { voters: &voters, ..super::super::AdminView::default() },
+        client_addrs: &addrs,
+        zones: &zones,
+        coordinator,
+        node: super::super::NodeView::default(),
+        now,
+        unix_ms: 0,
+        access: &access,
+        lagging: &lagging,
+        current_voters: &current,
+        metadata_behind: false,
+    };
+    let at = |ms: u64| Instant::ZERO + Duration::from_millis(ms);
+    let groups: BTreeMap<GroupId, Replica<lotse_sim::SimRuntime, Nothing>> = BTreeMap::new();
+    let listener = KafkaListener { advertise: "kafka-{node}.{host}:{port}".into(), ..(*listener()).clone() };
+    let mut leaders = Leaders::default();
+
+    assert_eq!(
+        groups::kafka_coordinator(&view(Some(2), at(0)), &groups, &leaders, &listener),
+        Err(15),
+        "nobody reported"
+    );
+    leaders.report(3, &[(2, 7)], at(0));
+    assert_eq!(
+        groups::kafka_coordinator(&view(Some(2), at(100)), &groups, &leaders, &listener),
+        Ok((3, "kafka-3.n3".to_string(), 9092)),
+        "the reported leader, at the advertised address"
+    );
+    assert_eq!(
+        groups::kafka_coordinator(&view(None, at(100)), &groups, &leaders, &listener),
+        Err(15),
+        "no coordinator group"
+    );
+    assert_eq!(
+        groups::kafka_coordinator(&view(Some(2), at(7_000)), &groups, &leaders, &listener),
+        Err(15),
+        "a report not renewed for three intervals names nobody"
+    );
+    // A leader whose client address is unknown or has no port cannot be named.
+    leaders.report(4, &[(2, 8)], at(7_000));
+    assert_eq!(groups::kafka_coordinator(&view(Some(2), at(7_100)), &groups, &leaders, &listener), Err(15));
+    leaders.report(5, &[(2, 9)], at(7_000));
+    assert_eq!(groups::kafka_coordinator(&view(Some(2), at(7_100)), &groups, &leaders, &listener), Err(15));
+}
+
+#[test]
+fn group_and_transactional_ids_follow_kafka_s_limits() {
+    assert!(groups::id_ok("orders"));
+    assert!(groups::id_ok(&"x".repeat(32_767)));
+    assert!(!groups::id_ok(""));
+    assert!(!groups::id_ok(&"x".repeat(32_768)));
+    assert!(!groups::id_ok("a\0b"));
+}
+
+/// A node that hosts the coordinator group names the leader its replica knows, not the one the reports name; and a
+/// replica leader whose client address is unknown is no coordinator to name, whatever the reports say.
+#[test]
+fn a_node_hosting_the_coordinator_group_names_its_replica_s_leader() {
+    use std::time::Duration;
+
+    use lotse_rt::Clock;
+
+    lotse_sim::Sim::new(3).run(|rt| async move {
+        const G: GroupId = 2;
+        // A one-voter group: its replica leads and knows it.
+        let cfg = lotse_raft::Config::new(1, vec![1]);
+        let r = Replica::open(rt.clone(), "c", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+        let mut groups: BTreeMap<GroupId, Replica<lotse_sim::SimRuntime, Nothing>> = BTreeMap::from([(G, r)]);
+        for _ in 0..40 {
+            let replica = groups.get_mut(&G).unwrap();
+            replica.raft().tick();
+            replica.process().await.unwrap();
+        }
+        assert_eq!(groups[&G].raft_ref().leader(), Some(1), "the replica leads its group");
+
+        let access =
+            crate::access::Access::build(&crate::AuthConfig::none(), &[], &crate::metadata::MetadataState::default());
+        let (voters, zones) = (BTreeMap::new(), BTreeMap::new());
+        let (lagging, current) = (BTreeSet::new(), BTreeMap::new());
+        let deleted = crate::metadata::Deleted::NONE;
+        let known: BTreeMap<NodeId, String> = [(1, "n1:9000".to_string()), (3, "n3:9000".to_string())].into();
+        let unknown: BTreeMap<NodeId, String> = [(3, "n3:9000".to_string())].into();
+        let now = rt.now();
+        macro_rules! view {
+            ($addrs:expr) => {
+                ClusterView {
+                    streams: &[],
+                    queues: &[],
+                    exchanges: &[],
+                    deleted: &deleted,
+                    group_session: Duration::from_secs(1),
+                    group_heartbeat: Duration::from_millis(100),
+                    admin: super::super::AdminView { voters: &voters, ..super::super::AdminView::default() },
+                    client_addrs: $addrs,
+                    zones: &zones,
+                    coordinator: Some(G),
+                    node: super::super::NodeView::default(),
+                    now,
+                    unix_ms: 0,
+                    access: &access,
+                    lagging: &lagging,
+                    current_voters: &current,
+                    metadata_behind: false,
+                }
+            };
+        }
+        let listener = listener();
+        // The reports name node 3 in a later term, as a node that is behind its replica might hold.
+        let mut leaders = Leaders::default();
+        leaders.report(3, &[(G, 99)], now);
+        assert_eq!(
+            groups::kafka_coordinator(&view!(&known), &groups, &leaders, &listener),
+            Ok((1, "n1".to_string(), 9092)),
+            "the replica's leader, not the reported one"
+        );
+        assert_eq!(
+            groups::kafka_coordinator(&view!(&unknown), &groups, &leaders, &listener),
+            Err(15),
+            "a replica leader with no client address is not named, and the reports do not stand in for it"
+        );
+    });
+}

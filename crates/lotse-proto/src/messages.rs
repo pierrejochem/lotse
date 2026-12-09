@@ -2102,6 +2102,122 @@ impl OffsetFetchResponse {
     }
 }
 
+/// Deletes consumer groups that have no members, each with its committed
+/// offsets (ADR 0154): a group of any kind, native, classic Kafka or
+/// KIP-848. Needs the consumer role on every group named; from cluster
+/// version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteGroupsRequest {
+    /// The groups.
+    pub group_ids: Vec<String>,
+    /// The tenant the group ids live in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+}
+
+impl DeleteGroupsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.group_ids, |w, g| w.string(g));
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let group_ids = r.array(2, Reader::string)?;
+        Ok(DeleteGroupsRequest { group_ids, tenant: get_tenant(r)? })
+    }
+}
+
+/// One group's outcome of a `DeleteGroups`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteGroupResult {
+    /// The group, as the request named it.
+    pub group_id: String,
+    /// `NONE` once deleted; `GROUP_NOT_EMPTY` while it has members,
+    /// `GROUP_NOT_FOUND` for a group with neither members nor committed
+    /// offsets.
+    pub error: ErrorCode,
+}
+
+/// The answer to [`DeleteGroupsRequest`]: one result per group, in the
+/// request's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteGroupsResponse {
+    /// Per group.
+    pub results: Vec<DeleteGroupResult>,
+}
+
+impl DeleteGroupsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.results, |w, g| {
+            w.string(&g.group_id);
+            w.u16(g.error.0);
+            w.no_tags();
+        });
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let results = r.array(5, |r| {
+            let g = DeleteGroupResult { group_id: r.string()?, error: ErrorCode(r.u16()?) };
+            r.tags()?;
+            Ok(g)
+        })?;
+        r.tags()?;
+        Ok(DeleteGroupsResponse { results })
+    }
+}
+
+/// Deletes a group's committed offsets for some partitions (ADR 0154): only
+/// of partitions of streams no member of the group subscribes to. Needs the
+/// consumer role on the group and on each stream; from cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteOffsetsRequest {
+    /// The group.
+    pub group_id: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// The partitions.
+    pub resources: Vec<TxnResource>,
+}
+
+impl DeleteOffsetsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group_id);
+        put_txn_resources(w, &self.resources);
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let group_id = r.string()?;
+        let resources = get_txn_resources(r)?;
+        Ok(DeleteOffsetsRequest { group_id, tenant: get_tenant(r)?, resources })
+    }
+}
+
+/// The answer to [`DeleteOffsetsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteOffsetsResponse {
+    /// The group's outcome: `NONE`, or why nothing was deleted
+    /// (`GROUP_NOT_FOUND`; `GROUP_NOT_EMPTY` for a classic group with
+    /// members whose subscriptions the coordinator cannot read).
+    pub error: ErrorCode,
+    /// Per partition, in the request's order: `NONE` once deleted (also
+    /// when nothing was committed), `GROUP_SUBSCRIBED_TO_TOPIC` for a
+    /// partition of a stream a member subscribes to.
+    pub resources: Vec<TxnResourceResult>,
+}
+
+impl DeleteOffsetsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        put_txn_results(w, &self.resources);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let resp = DeleteOffsetsResponse { error: ErrorCode(r.u16()?), resources: get_txn_results(r)? };
+        r.tags()?;
+        Ok(resp)
+    }
+}
+
 /// Commits a group's offsets within a transaction: they take effect when it
 /// commits, and are dropped when it aborts. Answered like `CommitOffsets`.
 #[derive(Debug, Clone, PartialEq, Eq)]

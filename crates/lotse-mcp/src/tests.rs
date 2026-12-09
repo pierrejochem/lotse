@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 31] = [
     "cluster_overview",
     "list_resources",
     "describe_stream",
@@ -31,6 +31,8 @@ const NAMES: [&str; 29] = [
     "delete_resource",
     "purge_queue",
     "requeue_dead_letters",
+    "delete_consumer_group",
+    "delete_consumer_group_offsets",
     "list_tokens",
 ];
 
@@ -60,7 +62,14 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
         "list_offsets",
         "list_tokens",
     ];
-    let destructive = ["delete_resource", "purge_queue", "requeue_dead_letters", "alter_configs"];
+    let destructive = [
+        "delete_resource",
+        "purge_queue",
+        "requeue_dead_letters",
+        "delete_consumer_group",
+        "delete_consumer_group_offsets",
+        "alter_configs",
+    ];
     for s in &specs {
         assert_eq!(s.read_only, read_only.contains(&s.name), "{}", s.name);
         assert_eq!(s.destructive, destructive.contains(&s.name), "{}", s.name);

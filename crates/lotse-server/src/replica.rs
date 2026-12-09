@@ -721,6 +721,21 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         Ok(Some((self.batch_at(lo - 1).await?.term(), lo)))
     }
 
+    /// The term of the entry at the log's start, which Kafka names as the
+    /// leader epoch of the earliest offset; `None` for an empty log. Offset
+    /// `o` is Raft index `o + 1`: the core knows it after its snapshot, the
+    /// log's batch header below it.
+    pub(crate) async fn start_term(&self) -> Result<Option<u64>, Error> {
+        let start = self.log.start_offset();
+        if start >= self.log.next_offset() {
+            return Ok(None);
+        }
+        if let Some(term) = self.raft.log().term_at(start + 1) {
+            return Ok(Some(term));
+        }
+        Ok(Some(self.batch_at(start).await?.term()))
+    }
+
     /// The offset after the last one a reader may see: the commit index, or
     /// for read_committed the last stable offset below it. `Fetch` and
     /// `ListOffsets` bound what they answer by it.
@@ -761,7 +776,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
 
     /// Proposes a data batch as the leader. Returns the indices it occupies;
     /// it is stamped when it is persisted. An idempotent batch that is in
-    /// the log already is not proposed again: the original is returned.
+    /// the log already is not proposed again: the original is returned. A
+    /// batch whose records differ from what its header counts is refused,
+    /// compressed or plain: a compressed block is decoded once, a plain one
+    /// walked for its count (ADR 0058).
     pub fn propose(&mut self, batch: Bytes) -> Result<Proposed, ProposeError> {
         self.propose_admitted(batch, |_| Ok(()))
     }
@@ -803,9 +821,8 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         // A compressed block is decoded once here (ADR 0058): what does not
         // decode, decodes to too much or holds other records than its
         // header says never reaches the log, where every reader would fail.
-        if parsed.attributes().compression != lotse_record::Compression::None {
-            parsed.records().map_err(ProposeError::Invalid)?;
-        }
+        // A plain block is walked for its count the same way.
+        parsed.validate_records().map_err(ProposeError::Invalid)?;
         // Only a leader answers for the log, duplicates included.
         if self.raft.role() != lotse_raft::Role::Leader {
             return Err(ProposeError::NotLeader(NotLeader { leader: self.raft.leader() }));

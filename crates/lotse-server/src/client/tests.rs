@@ -2071,6 +2071,34 @@ fn a_compressed_batch_that_does_not_decode_is_never_written() {
     });
 }
 
+/// An uncompressed batch whose header claims other records than its block
+/// holds is refused like a block that does not decode, and never written.
+#[test]
+fn a_native_produce_with_a_wrong_record_count_is_refused_and_nothing_is_written() {
+    Sim::new(5).run(|rt| async move {
+        let mut r = single(&rt).await;
+        lead(&mut r).await;
+        let mut b = BatchBuilder::new(BatchOptions::default());
+        for _ in 0..3 {
+            b.push(0, None, Some(b"x"), &[]);
+        }
+        let good = b.finish().unwrap();
+        let last = r.raft_ref().last_index();
+        for claimed in [2u32, 4] {
+            let mut bad = bytes::BytesMut::from(&good[..]);
+            bad[61..65].copy_from_slice(&claimed.to_le_bytes());
+            bad[27..31].copy_from_slice(&(claimed - 1).to_le_bytes());
+            let crc = crc32c::crc32c(&bad[25..]);
+            bad[21..25].copy_from_slice(&crc.to_le_bytes());
+            let bad = bad.freeze();
+            assert!(Batch::parse(&bad).is_ok(), "header and checksum are fine");
+            assert!(matches!(r.propose(bad), Err(ProposeError::Invalid(_))), "claiming {claimed} is refused");
+            assert_eq!(r.raft_ref().last_index(), last, "and not written");
+        }
+        r.propose(good).expect("the honest batch");
+    });
+}
+
 fn timed_batch(ts: i64, records: u32) -> Bytes {
     let mut b = BatchBuilder::new(BatchOptions::default());
     for i in 0..records {
@@ -4116,7 +4144,7 @@ fn offset_fetch_on_a_coordinator_voter_serves_its_applied_offsets() {
         five.campaign(1);
         five.run(6, &all, Some(1), |_, _| true).await;
         let committed = crate::groups::Committed { offset: 9, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&1).unwrap().get_mut(&G).unwrap().propose_internal(record).unwrap();
         five.run(8, &all, Some(1), |_, _| true).await;
         let applied = five.nodes[&3][&G].applied();
@@ -4174,7 +4202,7 @@ fn offset_fetch_on_a_follower_waits_for_the_metadata_index_before_it_judges_acce
             assert_eq!(five.get(1).role(), Role::Leader);
         }
         let committed = crate::groups::Committed { offset: 9, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&1).unwrap().get_mut(&C).unwrap().propose_internal(record).unwrap();
         five.run(8, &all, Some(1), |_, _| true).await;
         let c = five.nodes[&2][&C].applied();
@@ -4282,13 +4310,13 @@ fn a_deposed_coordinator_behind_the_client_refuses_an_offset_fetch() {
         five.campaign(1);
         five.run(6, &all, Some(1), |_, _| true).await;
         let committed = crate::groups::Committed { offset: 9, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&1).unwrap().get_mut(&G).unwrap().propose_internal(record).unwrap();
         five.run(8, &all, Some(1), |_, _| true).await;
         let newer = depose_node_1(&mut five).await;
         // The new leader commits the offset the next owner went on from.
         let committed = crate::groups::Committed { offset: 12, leader_term: 0, metadata: None };
-        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]);
+        let record = crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap();
         five.nodes.get_mut(&2).unwrap().get_mut(&G).unwrap().propose_internal(record).unwrap();
         five.run(8, &[2, 3, 4, 5], Some(2), |_, _| true).await;
         let newer = five.nodes[&2][&G].applied().max(newer);

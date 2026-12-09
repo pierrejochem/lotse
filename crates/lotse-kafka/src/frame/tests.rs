@@ -46,7 +46,8 @@ fn metadata_request() -> MetadataRequest {
 fn request_header_v2_for_flexible_versions() {
     let request = metadata_request();
     let v12 = frame(3, 12, 7, Some("client"), true, &body_of(&request, 12));
-    let Decoded::Request(header, KafkaRequest::Metadata(got)) = decode_request(v12).unwrap() else {
+    let Decoded::Request(header, decoded) = decode_request(v12).unwrap() else { panic!("a request") };
+    let KafkaRequest::Metadata(got) = *decoded else {
         panic!("not a metadata request");
     };
     assert_eq!(
@@ -56,7 +57,8 @@ fn request_header_v2_for_flexible_versions() {
     assert_eq!(got, request);
 
     let v8 = frame(3, 8, -2, None, false, &body_of(&request, 8));
-    let Decoded::Request(header, KafkaRequest::Metadata(_)) = decode_request(v8).unwrap() else {
+    let Decoded::Request(header, decoded) = decode_request(v8).unwrap() else { panic!("a request") };
+    let KafkaRequest::Metadata(_) = *decoded else {
         panic!("not a metadata request");
     };
     assert_eq!((header.api_version, header.correlation_id, header.client_id), (8, -2, None));
@@ -167,8 +169,8 @@ fn an_unknown_api_key_or_version_is_unsupported() {
         }
     }
     // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
-    let offset_commit = frame(8, 9, 5, None, true, b"");
-    assert!(matches!(decode_request(offset_commit).unwrap(), Decoded::Unsupported(_)));
+    let describe_acls = frame(29, 3, 5, None, true, b"");
+    assert!(matches!(decode_request(describe_acls).unwrap(), Decoded::Unsupported(_)));
     // Fetch before version 4, which Kafka 4 dropped.
     let old_fetch = frame(1, 3, 5, None, false, b"");
     assert!(matches!(decode_request(old_fetch).unwrap(), Decoded::Unsupported(_)));
@@ -186,7 +188,14 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(0), Some((3, 13)), "Produce");
     assert_eq!(range(22), Some((0, 5)), "InitProducerId");
     assert_eq!(range(1), Some((4, 18)), "Fetch");
+    assert_eq!(range(10), Some(crate::messages::FindCoordinatorRequest::VERSIONS), "FindCoordinator");
+    assert_eq!(range(11), Some((0, 9)), "JoinGroup");
+    assert_eq!(range(12), Some((0, 4)), "Heartbeat");
+    assert_eq!(range(13), Some((0, 5)), "LeaveGroup");
+    assert_eq!(range(14), Some((0, 5)), "SyncGroup");
     assert_eq!(range(2), Some((1, 11)), "ListOffsets");
+    assert_eq!(range(8), Some((2, 10)), "OffsetCommit");
+    assert_eq!(range(9), Some((1, 10)), "OffsetFetch");
     assert_eq!(range(23), Some((2, 4)), "OffsetForLeaderEpoch");
     assert_eq!(range(19), Some((2, 7)), "CreateTopics");
     assert_eq!(range(20), Some((1, 6)), "DeleteTopics");
@@ -194,10 +203,16 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(33), Some((0, 2)), "AlterConfigs");
     assert_eq!(range(37), Some((0, 3)), "CreatePartitions");
     assert_eq!(range(44), Some((0, 1)), "IncrementalAlterConfigs");
+    assert_eq!(range(68), Some((0, 1)), "ConsumerGroupHeartbeat");
+    assert_eq!(range(15), Some((0, 6)), "DescribeGroups");
+    assert_eq!(range(16), Some((0, 5)), "ListGroups");
+    assert_eq!(range(42), Some((0, 3)), "DeleteGroups");
+    assert_eq!(range(47), Some((0, 0)), "OffsetDelete");
+    assert_eq!(range(69), Some((0, 1)), "ConsumerGroupDescribe");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
-        [0, 1, 2, 3, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 44, 60],
+        [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 32, 33, 36, 37, 42, 44, 47, 60, 68, 69],
         "only what is answered, in key order"
     );
     assert!(table.iter().all(|a| a.unknown_tags.is_empty()));
@@ -215,9 +230,8 @@ fn bytes_after_a_request_are_left_as_kafka_leaves_them_and_a_cut_header_is_an_er
         0x00, 0x03, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x06, 0x00, 0x07, b'r', b'd', b'k', b'a', b'f', b'k', b'a', 0x00,
         0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
     ]);
-    let Ok(Decoded::Request(header, KafkaRequest::Metadata(m))) = decode_request(librdkafka) else {
-        panic!("librdkafka's Metadata request is refused")
-    };
+    let Ok(Decoded::Request(header, request)) = decode_request(librdkafka) else { panic!("a request") };
+    let KafkaRequest::Metadata(m) = *request else { panic!("librdkafka's Metadata request is refused") };
     assert_eq!((header.api_version, header.correlation_id, header.client_id.as_deref()), (13, 6, Some("rdkafka")));
     assert_eq!((m.topics, m.allow_auto_topic_creation, m.include_topic_authorized_operations), (None, false, false));
     let whole = frame(3, 8, 1, Some("client"), false, &body_of(&metadata_request(), 8));
@@ -248,17 +262,19 @@ fn before_sign_in_only_api_versions_and_sasl_bodies_are_read() {
     let bytes = frame(17, 1, 2, None, false, &body_of(&handshake, 1));
     assert!(matches!(
         decode_request_before_sign_in(bytes).unwrap(),
-        Decoded::Request(_, KafkaRequest::SaslHandshake(_))
+        Decoded::Request(_, r) if matches!(*r, KafkaRequest::SaslHandshake(_))
     ));
     let authenticate =
         SaslAuthenticateRequest { auth_bytes: Bytes::from_static(b"n,,n=alice,r=x"), ..Default::default() };
     let bytes = frame(36, 2, 3, None, true, &body_of(&authenticate, 2));
     assert!(matches!(
         decode_request_before_sign_in(bytes).unwrap(),
-        Decoded::Request(_, KafkaRequest::SaslAuthenticate(_))
+        Decoded::Request(_, r) if matches!(*r, KafkaRequest::SaslAuthenticate(_))
     ));
     let bytes = frame(18, 3, 4, None, true, &body_of(&crate::messages::ApiVersionsRequest::default(), 3));
-    assert!(matches!(decode_request_before_sign_in(bytes).unwrap(), Decoded::Request(_, KafkaRequest::ApiVersions(_))));
+    assert!(
+        matches!(decode_request_before_sign_in(bytes).unwrap(), Decoded::Request(_, r) if matches!(*r, KafkaRequest::ApiVersions(_)))
+    );
     // An ApiVersions of a version Lotse does not have is still answered with the table.
     let bytes = frame(18, 9, 5, None, true, b"");
     assert!(matches!(decode_request_before_sign_in(bytes).unwrap(), Decoded::UnsupportedApiVersions(_)));

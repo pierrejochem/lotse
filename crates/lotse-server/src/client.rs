@@ -241,6 +241,9 @@ pub(crate) enum Dialect {
     Translated {
         /// The Kafka produce asked for `acks=all`.
         acks_all: bool,
+        /// A `GroupHeartbeat` made from a KIP-848 `ConsumerGroupHeartbeat`:
+        /// the member id it chose and what it tells of itself (ADR 0154).
+        member: Option<Box<groups::KafkaMember>>,
     },
 }
 
@@ -639,6 +642,26 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::CreatePartitions(r) => by_id(r.resource_id),
         Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        // Only a Kafka client's is ever denied; the listener names the tenant.
+        Request::FindCoordinator(r) => (r.key.clone(), String::new()),
+        // A Kafka client's classic group request is denied as the native request of the same meaning.
+        Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
+        // The topic a commit or fetch names, or the group when it names none: a Kafka client's is denied with one
+        // topic for a topic it may not read, and with none for a group it may not use.
+        Request::CommitOffsets(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.group_id.clone(), r.tenant.clone()),
+        },
+        Request::OffsetFetch(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.group_id.clone(), r.tenant.clone()),
+        },
+        // A Kafka client's is denied one group at a time; a native one names the group refused (`record_denied`).
+        Request::DeleteGroups(r) => (r.group_ids.first().cloned().unwrap_or_default(), r.tenant.clone()),
+        Request::DeleteOffsets(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.group_id.clone(), r.tenant.clone()),
+        },
         _ => (String::new(), String::new()),
     }
 }
@@ -703,7 +726,9 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::EndTxn(_)
         | Request::AddOffsetsToTxn(_)
         | Request::GroupHeartbeat(_)
-        | Request::CommitOffsets(_) => [coordinator, None],
+        | Request::CommitOffsets(_)
+        | Request::DeleteGroups(_)
+        | Request::DeleteOffsets(_) => [coordinator, None],
         // Its access check reads the metadata group (`Clients::offset_read`).
         Request::OffsetFetch(_) => [coordinator, metadata],
         // Answered from partitions, queues, the node itself or the
@@ -855,6 +880,8 @@ pub(crate) struct Clients {
     producer_ids: kafka::ProducerIds,
     /// Kafka's fetch sessions on this node (KIP-227).
     fetch_sessions: kafka::SharedSessions,
+    /// Kafka's classic groups while this node coordinates (ADR 0154).
+    classic: kafka::classic::ClassicGroups,
 }
 
 impl Clients {
@@ -913,8 +940,12 @@ impl Clients {
     ) -> Result<(), Error> {
         // A Kafka request arrives here translated ([`Clients::kafka`]).
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
-        // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150).
-        let acks_all = !matches!(dialect, Dialect::Translated { acks_all: false });
+        // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150); a KIP-848 member's
+        // heartbeat carries what the native request has no room for (ADR 0154).
+        let (acks_all, kafka_member) = match dialect {
+            Dialect::Translated { acks_all, member } => (acks_all, member.map(|m| *m)),
+            _ => (true, None),
+        };
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
         // other request ignores the tag.
@@ -940,7 +971,7 @@ impl Clients {
         };
         if !behind && let Err(why) = view.access.check(&principal, &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
-            self.record_denied(&principal, mechanism, view, &outbox.peer, &request);
+            self.record_denied(&principal, mechanism, view, &outbox.peer, &request, None);
             return Ok(());
         }
         self.acting = crate::audit::actor(&principal, mechanism, view.access);
@@ -980,11 +1011,15 @@ impl Clients {
             Request::Nack(req) => self.nack(outbox, id, req, view, groups),
             Request::Unsubscribe(req) => self.unsubscribe(outbox, id, req),
             Request::DeadLetter(req) => self.dead_letter(outbox, id, req, view, groups),
-            Request::GroupHeartbeat(req) => self.group_heartbeat(outbox, id, req, &principal, view, groups),
+            Request::GroupHeartbeat(req) => {
+                self.group_heartbeat(outbox, id, req, kafka_member, &principal, view, groups)
+            }
             Request::Publish(req) => self.publish(outbox, id, req, &principal, view),
             Request::CommitOffsets(req) => self.commit_offsets(outbox, id, req, view, groups),
             Request::OffsetFetch(req) => self.offset_fetch(outbox, id, req, offsets_at_least, view, groups),
             Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups),
+            Request::DeleteGroups(req) => self.delete_groups(outbox, id, req, view, groups),
+            Request::DeleteOffsets(req) => self.delete_offsets(outbox, id, req, view, groups),
             Request::CreateStream(req) => self.create_stream(outbox, id, req, view, groups),
             Request::CreateQueue(req) => self.create_queue(outbox, id, req, view, groups),
             Request::DeclareExchange(req) => self.declare_exchange(outbox, id, req, view, groups),
@@ -1065,6 +1100,7 @@ impl Clients {
         view: &ClusterView<'_>,
         peer: &str,
         request: &Request,
+        tenant: Option<&str>,
     ) {
         let mut e = crate::audit::node_event(
             crate::audit::Kind::Denied,
@@ -1074,6 +1110,19 @@ impl Clients {
         );
         e.action = request_name(request);
         (e.resource, e.tenant) = request_resource(request, view.access);
+        // A native `DeleteGroups` is refused as a whole: it names the first group the roles refuse.
+        if let Request::DeleteGroups(r) = request
+            && let Some(refused) =
+                r.group_ids.iter().find(|g| view.access.check_group_id(principal, &r.tenant, g).is_err())
+        {
+            e.resource = refused.clone();
+        }
+        // A Kafka listener acts in one tenant, which a request that names none (a coordinator key) is in.
+        if e.tenant.is_empty()
+            && let Some(tenant) = tenant
+        {
+            e.tenant = tenant.to_string();
+        }
         e.outcome = Some(ErrorCode::UNAUTHORIZED);
         self.audit_sink.record(e);
     }
@@ -1260,6 +1309,7 @@ impl Clients {
         self.markers = markers.into_iter().filter_map(|p| settle_markers(p, view.now, groups)).collect();
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
+        self.classic_round(view, groups);
         self.settle_admin(view, groups);
         self.settle_audit(view, groups);
         self.settle_queue_writes(view.now, groups);

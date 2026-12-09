@@ -957,7 +957,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
 
     /// The id of the resource called `name`, asking every broker before
     /// calling it unknown.
-    async fn resource_id(&self, name: &str) -> Result<u64, ClientError> {
+    pub(crate) async fn resource_id(&self, name: &str) -> Result<u64, ClientError> {
         let m = self.metadata_from_all(&[name]).await;
         let found = m.resources.iter().find(|r| r.name == name && r.error == ErrorCode::NONE);
         found.map(|r| r.resource_id).ok_or_else(|| ClientError::UnknownStream(name.into(), 0))

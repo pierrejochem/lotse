@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lotse_proto::{
-    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, CommitOffsetsResponse, EndTxnRequest, EndTxnResponse,
-    ErrorCode, GroupHeartbeatResponse, InitProducerRequest, InitProducerResponse, OutcomeResponse, Response,
-    TxnPartitionResult, TxnResourceResult, VerifyTxnRequest,
+    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, CommitOffsetsResponse, DeleteGroupsResponse,
+    DeleteOffsetsResponse, EndTxnRequest, EndTxnResponse, ErrorCode, GroupHeartbeatResponse, InitProducerRequest,
+    InitProducerResponse, OutcomeResponse, Response, TxnPartitionResult, TxnResourceResult, VerifyTxnRequest,
 };
 use lotse_rt::{Instant, Runtime};
 
@@ -51,6 +51,11 @@ pub(super) enum Then {
     Heartbeat(GroupHeartbeatResponse),
     /// `CommitOffsets` or `AddOffsetsToTxn`: the answer, `NONE` once written.
     Offsets(CommitOffsetsResponse),
+    /// `DeleteGroups`: the answer once its last group's record is written, which commits after the others; the
+    /// groups refused before anything was written keep their codes.
+    DeleteGroups(DeleteGroupsResponse),
+    /// `DeleteOffsets`: the answer once the record is written; partitions refused before keep their codes.
+    DeleteOffsets(DeleteOffsetsResponse),
     /// The coordinator's own record (completion, timeout): nobody waits.
     Nothing,
 }
@@ -121,6 +126,17 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             resp.resources.iter_mut().flat_map(|r| r.partitions.iter_mut()).for_each(|p| p.error = error);
             Response::CommitOffsets(resp)
         }
+        Then::DeleteGroups(resp) => {
+            let mut resp = resp.clone();
+            resp.results.iter_mut().filter(|g| g.error == ErrorCode::NONE).for_each(|g| g.error = error);
+            Response::DeleteGroups(resp)
+        }
+        Then::DeleteOffsets(resp) => {
+            let mut resp = resp.clone();
+            let partitions = resp.resources.iter_mut().flat_map(|r| r.partitions.iter_mut());
+            partitions.filter(|p| p.error == ErrorCode::NONE).for_each(|p| p.error = error);
+            Response::DeleteOffsets(resp)
+        }
         Then::Nothing => return None,
     })
 }
@@ -144,7 +160,9 @@ impl Clients {
         Ok((g, replica))
     }
 
-    /// Proposes a record setting `txn_id` to `meta`, answered by `then`.
+    /// Proposes a record setting `txn_id` to `meta`, answered by `then`. Only for a meta that fits a batch: a fresh
+    /// one, or one written before with fixed-size fields changed or its partitions and offsets dropped. The two
+    /// requests that grow a meta, `AddPartitionsToTxn` and `AddOffsetsToTxn`, check its record themselves.
     fn write<R: Runtime, S: StateMachine>(
         &mut self,
         replica: &mut Replica<R, S>,
@@ -154,7 +172,7 @@ impl Clients {
         reply: Option<(Arc<Outbox>, u32)>,
         then: Then,
     ) {
-        let record = crate::coordinator::record(txn_id, meta);
+        let record = crate::coordinator::record(txn_id, meta).expect("a meta no larger than one that fit");
         self.propose_record(replica, now, record, Busy::Txn(txn_id.into()), reply, then);
     }
 
@@ -319,7 +337,13 @@ impl Clients {
         }
         let offsets = if m.phase == Phase::Ongoing { m.offsets.clone() } else { Default::default() };
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
-        self.write(replica, view.now, &req.txn_id, &meta, Some((outbox, id)), Then::Add(resp));
+        // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
+        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
+            all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
+            return outbox.push(id, &Response::AddPartitionsToTxn(resp));
+        };
+        let key = Busy::Txn(req.txn_id.clone());
+        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Add(resp));
     }
 
     /// `VerifyTxn`: a partition's leader asks, before it takes a producer's
@@ -438,6 +462,8 @@ impl Clients {
                     }
                     Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
                     Then::Offsets(resp) => Response::CommitOffsets(resp),
+                    Then::DeleteGroups(resp) => Response::DeleteGroups(resp),
+                    Then::DeleteOffsets(resp) => Response::DeleteOffsets(resp),
                     Then::Nothing => continue,
                 }
             } else {

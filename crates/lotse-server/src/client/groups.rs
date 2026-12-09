@@ -1,6 +1,8 @@
 //! The consumer group coordinator's side of the protocol: `GroupHeartbeat`,
 //! `CommitOffsets`, `OffsetFetch` and `AddOffsetsToTxn` (state in
-//! [`crate::groups`]).
+//! [`crate::groups`]), the group admin requests `DeleteGroups` and
+//! `DeleteOffsets` (ADR 0154), and the check of a Kafka `OffsetCommit` by the
+//! group's kind ([`Clients::kafka_commit_check`], ADR 0154).
 //!
 //! Like the transaction coordinator it acts only once its leader has applied
 //! an entry of its own term, and changes one group at a time: a heartbeat
@@ -29,7 +31,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lotse_proto::{
-    AddOffsetsToTxnRequest, CommitOffsetsRequest, CommitOffsetsResponse, ErrorCode, GroupHeartbeatRequest,
+    AddOffsetsToTxnRequest, CommitOffsetsRequest, CommitOffsetsResponse, DeleteGroupResult, DeleteGroupsRequest,
+    DeleteGroupsResponse, DeleteOffsetsRequest, DeleteOffsetsResponse, ErrorCode, GroupHeartbeatRequest,
     GroupHeartbeatResponse, NO_OFFSET, OffsetCommitResource, OffsetFetchPartition, OffsetFetchRequest,
     OffsetFetchResource, OffsetFetchResponse, Response, TxnPartitionResult, TxnResource, TxnResourceResult,
 };
@@ -40,8 +43,12 @@ use super::coord::{Busy, Then};
 use super::{Clients, ClusterView, Outbox};
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
-use crate::groups::{Committed, GroupMeta, MemberMeta, Tp, group_change_record, offsets_record};
+use crate::groups::{
+    Committed, GroupKind, GroupMeta, GroupsState, MemberMeta, Tp, Unwritten, group_change_record, group_delete_record,
+    offsets_delete_record, offsets_record,
+};
 use crate::replica::{Replica, StateMachine};
+use crate::version::KAFKA_SINCE;
 use crate::wire::GroupId;
 use lotse_auth::roles::Operation;
 
@@ -52,8 +59,8 @@ type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
 pub(super) struct GroupTimers {
     /// When each member was last heard of: `(group, member)`.
     seen: BTreeMap<(String, String), Instant>,
-    /// Since when each member has had partitions to release.
-    revoking: BTreeMap<(String, String), Instant>,
+    /// Since when each member has had each of its revoked partitions to release ([`oldest_revocation`]).
+    revoking: BTreeMap<(String, String), BTreeMap<Tp, Instant>>,
     /// Member ids are `<term>-<n>`: unique across leaders.
     term: u64,
     next: u64,
@@ -101,6 +108,32 @@ fn matching(
         .collect())
 }
 
+/// The streams of `tenant` among `names` that `who` may read and Kafka can spell: a KIP-848 member's subscription by
+/// name, resolved with every heartbeat as a pattern is (ADR 0073), so a topic created later joins it, as Kafka's
+/// coordinator resolves the names it keeps.
+fn named(view: &ClusterView<'_>, who: &Principal, tenant: &str, names: &BTreeSet<String>) -> BTreeSet<u64> {
+    view.streams
+        .iter()
+        .filter(|s| {
+            view.access.resources.get(&s.resource_id).is_some_and(|(name, t)| {
+                t == tenant
+                    && names.contains(name)
+                    && super::kafka::kafka_name_ok(name)
+                    && view.access.may(who, Operation::Read, t, name)
+            })
+        })
+        .map(|s| s.resource_id)
+        .collect()
+}
+
+/// The refusal of a heartbeat whose group change has no record ([`group_change_record`]).
+fn unwritten(why: Unwritten) -> ErrorCode {
+    match why {
+        Unwritten::BeforeKafka => ErrorCode::UNSUPPORTED_VERSION,
+        Unwritten::TooLarge => ErrorCode::MESSAGE_TOO_LARGE,
+    }
+}
+
 fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
     let mut by: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for (r, p) in tps {
@@ -111,6 +144,12 @@ fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
 
 fn as_tps(resources: &[TxnResource]) -> BTreeSet<Tp> {
     resources.iter().flat_map(|r| r.partitions.iter().map(|p| (r.resource_id, *p))).collect()
+}
+
+/// Whether group records may take the form of cluster version 0.5 (ADR
+/// 0154), by the metadata state this node has applied.
+pub(super) fn writes_kafka<R: Runtime, S: StateMachine>(view: &ClusterView<'_>, groups: &Groups<R, S>) -> bool {
+    view.admin.metadata.and_then(|g| groups.get(&g)).is_some_and(|r| r.metadata().writes(KAFKA_SINCE))
 }
 
 fn partitions_of(view: &ClusterView<'_>) -> impl Fn(u64) -> u32 {
@@ -176,12 +215,146 @@ fn committed(resources: &[OffsetCommitResource]) -> Vec<(Tp, Committed)> {
         .collect()
 }
 
+/// Kafka's error numbers of a Kafka offset commit's check.
+mod kafka_code {
+    pub(super) const ILLEGAL_GENERATION: i16 = 22;
+    pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
+    pub(super) const UNSUPPORTED_VERSION: i16 = 35;
+    pub(super) const GROUP_ID_NOT_FOUND: i16 = 69;
+    pub(super) const STALE_MEMBER_EPOCH: i16 = 113;
+}
+
+/// What a KIP-848 member's `ConsumerGroupHeartbeat` carries that the native `GroupHeartbeat` has no room for (ADR
+/// 0154); nothing on the native wire changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct KafkaMember {
+    /// The member id it chose; empty at Kafka's version 0 when it leaves the choice to the coordinator.
+    pub(crate) member_id: String,
+    /// The client id of its requests' headers.
+    pub(crate) client_id: String,
+    /// Its address as the node saw it.
+    pub(crate) client_host: String,
+    /// The rack it names, `None` when the heartbeat names none (unchanged).
+    pub(crate) rack: Option<String>,
+    /// The server-side assignor it asks for, `None` when the heartbeat names none (unchanged).
+    pub(crate) server_assignor: Option<String>,
+    /// The topics it subscribes to by name as it named them, also those no stream has yet; `None` when the heartbeat
+    /// names none (unchanged).
+    pub(crate) topic_names: Option<BTreeSet<String>>,
+    /// The regular expression it subscribes by, as sent: `Some("")` subscribes by no regex and clears the one it had,
+    /// as Kafka reads it (librdkafka sends it beside its names); `None` when the heartbeat names none (unchanged).
+    pub(crate) topic_regex: Option<String>,
+}
+
+impl KafkaMember {
+    /// Sets what the member tells of itself on `m`; a rack or assignor not named stays as it was, as Kafka keeps it.
+    fn describe(&self, m: &mut MemberMeta) {
+        m.client_id.clone_from(&self.client_id);
+        m.client_host.clone_from(&self.client_host);
+        if self.rack.is_some() {
+            m.rack.clone_from(&self.rack);
+        }
+        if self.server_assignor.is_some() {
+            m.server_assignor.clone_from(&self.server_assignor);
+        }
+        if self.topic_names.is_some() {
+            m.topic_names.clone_from(&self.topic_names);
+        }
+    }
+}
+
+/// Kafka's check of an `OffsetFetch` of version 9 or later that names a member (`ConsumerGroup.validateOffsetFetch`):
+/// for a group of the native state (native or KIP-848 members), a member id and epoch must be a member's and its
+/// current epoch, else `UNKNOWN_MEMBER_ID` or `STALE_MEMBER_EPOCH`; no member id with a negative epoch is an admin's
+/// fetch and passes. A classic group and an id with no group are not checked, as Kafka checks neither.
+pub(crate) fn kafka_fetch_check(
+    state: &GroupsState,
+    key: &str,
+    member_id: Option<&str>,
+    epoch: i32,
+) -> Result<(), i16> {
+    let Some(g) = state.groups.get(key) else { return Ok(()) };
+    if member_id.is_none() && epoch < 0 {
+        return Ok(());
+    }
+    let m = member_id.and_then(|id| g.members.get(id)).ok_or(kafka_code::UNKNOWN_MEMBER_ID)?;
+    if m.epoch != epoch {
+        return Err(kafka_code::STALE_MEMBER_EPOCH);
+    }
+    Ok(())
+}
+
+/// Who a Kafka `OffsetCommit` says commits.
+pub(crate) struct KafkaCommitter {
+    pub(crate) member_id: String,
+    pub(crate) instance_id: Option<String>,
+    /// A classic group's generation or a KIP-848 member's epoch; −1, with no member id, for an admin's or a simple
+    /// consumer's commit.
+    pub(crate) generation: i32,
+    /// The request's version.
+    pub(crate) version: i16,
+}
+
 impl Clients {
+    /// Kafka's check of an offset commit of `tps` for the group under `key`, by its kind (ADR 0154): Kafka's error
+    /// code, or `Ok` for a commit to write. `state` is the coordinator's applied state; call only on the
+    /// coordinator's leader once its classic groups are loaded for its term.
+    ///
+    /// - A group of the native state (it has members: native or KIP-848): the member must be one of them, name its
+    ///   current epoch and hold every partition, else `UNKNOWN_MEMBER_ID` or `STALE_MEMBER_EPOCH`; a KIP-848
+    ///   member must use version 9 or later (`UNSUPPORTED_VERSION`), as Kafka's `ConsumerGroup` asks. A commit with
+    ///   no member id finds no member, so it is refused while the group has members, as Kafka refuses it.
+    /// - A classic group: [`crate::classic::group::ClassicGroup::commit_check`].
+    /// - No group: taken with generation −1 and creating none; otherwise `GROUP_ID_NOT_FOUND` from version 9 and
+    ///   `ILLEGAL_GENERATION` before, as Kafka answers.
+    ///
+    /// The native state comes first: a classic group left empty beside one that took native members since keeps
+    /// no claim to the id.
+    pub(super) fn kafka_commit_check(
+        &mut self,
+        key: &str,
+        by: &KafkaCommitter,
+        tps: &BTreeSet<Tp>,
+        state: &GroupsState,
+        now: u64,
+    ) -> Result<(), i16> {
+        if let Some(g) = state.groups.get(key) {
+            let m = g.members.get(&by.member_id).ok_or(kafka_code::UNKNOWN_MEMBER_ID)?;
+            if g.kind == GroupKind::Kafka && by.version < 9 {
+                return Err(kafka_code::UNSUPPORTED_VERSION);
+            }
+            if by.generation != m.epoch || !tps.iter().all(|tp| m.holds(tp)) {
+                return Err(kafka_code::STALE_MEMBER_EPOCH);
+            }
+            return Ok(());
+        }
+        let (member, instance) = (by.member_id.as_str(), by.instance_id.as_deref());
+        match self.classic.commit_check(key, now, member, instance, by.generation) {
+            Some(checked) => checked,
+            None if by.generation < 0 => Ok(()),
+            None if by.version >= 9 => Err(kafka_code::GROUP_ID_NOT_FOUND),
+            None => Err(kafka_code::ILLEGAL_GENERATION),
+        }
+    }
+
+    /// `GroupHeartbeat`, from a native member or, with `kafka`, from a KIP-848 member's `ConsumerGroupHeartbeat`
+    /// (ADR 0154). A group is native or Kafka at a time: a heartbeat of the other kind, or any while the id has
+    /// classic members, is refused with `INCONSISTENT_GROUP_PROTOCOL` and the members are left alone.
+    ///
+    /// A KIP-848 member differs from a native one where Kafka's coordinator does: it chooses its member id (empty
+    /// only at version 0, which leaves it to the coordinator); epoch 0 with an id the group knows is the same member
+    /// joining again, keeping its partitions and its epoch, which never goes back; an epoch below the member's is
+    /// fenced unless it is the one before, from a member whose answer was lost and that owns only what it may still
+    /// hold; −1 leaves even a static member, and −2 leaves keeping a static member's place (ADR 0072's rule, which
+    /// a native member gets with −1); and it names its client id, host, rack and server-side assignor, which the
+    /// group record keeps and the group's assignor follows ([`GroupMeta::assignor`]).
+    #[expect(clippy::too_many_arguments, reason = "the native handler's arguments and the Kafka member's details")]
     pub(super) fn group_heartbeat<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
         req: GroupHeartbeatRequest,
+        kafka: Option<KafkaMember>,
         who: &Principal,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
@@ -197,12 +370,21 @@ impl Clients {
                 assignment: None,
             })
         };
+        let writes_kafka = writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => return outbox.push(id, &refuse(code)),
         };
         let key = Busy::Group(req.group_id.clone());
+        let kind = if kafka.is_some() { GroupKind::Kafka } else { GroupKind::Native };
         let applied = replica.coordinator().groups().groups.get(&req.group_id);
+        // A group of another kind with members keeps them (ADR 0154): classic members in the state or, during
+        // their first rebalance, only in this coordinator's memory; native or KIP-848 members in the group itself.
+        let classic = replica.coordinator().groups().classic.get(&req.group_id).is_some_and(|g| !g.members.is_empty())
+            || self.classic.has_members(&req.group_id);
+        if classic || applied.is_some_and(|g| g.kind != kind && !g.members.is_empty()) {
+            return outbox.push(id, &refuse(ErrorCode::INCONSISTENT_GROUP_PROTOCOL));
+        }
         if req.member_epoch > 0 && applied.is_some_and(|g| g.members.contains_key(&req.member_id)) {
             // Heard of, even if nothing can change right now.
             self.group_timers.seen.insert((req.group_id.clone(), req.member_id.clone()), view.now);
@@ -217,14 +399,24 @@ impl Clients {
         // brings every replica to what this node computes.
         let before = replica.coordinator().groups().groups.get(&req.group_id).cloned();
         let mut g = before.clone().unwrap_or_default();
+        g.kind = kind;
         let tenant = super::ids::split(&req.group_id).0.to_string();
-        // The pattern this heartbeat subscribes by: the one it sends when
-        // joining, otherwise the member's own (ADR 0073).
-        let pattern = match (&req.subscribed_pattern, req.member_epoch) {
-            (Some(p), _) => Some(p.clone()),
-            (None, 0) => None,
-            (None, _) => g.members.get(&req.member_id).and_then(|m| m.pattern.clone()),
+        // The pattern this heartbeat subscribes by: the one it sends, otherwise
+        // none when joining and the member's own after (ADR 0073). A KIP-848
+        // member's regex as sent decides, "" meaning none (ADR 0154).
+        let sent_regex = kafka.as_ref().and_then(|k| k.topic_regex.as_ref());
+        let pattern = match (sent_regex, &req.subscribed_pattern, req.member_epoch) {
+            (Some(r), _, _) => Some(r.clone()).filter(|r| !r.is_empty()),
+            (None, Some(p), _) => Some(p.clone()),
+            (None, None, 0) => None,
+            (None, None, _) => g.members.get(&req.member_id).and_then(|m| m.pattern.clone()),
         };
+        // A KIP-848 member's names: those it sends, otherwise its own, kept as Kafka keeps them.
+        let names = kafka.as_ref().and_then(|k| {
+            k.topic_names.clone().or_else(|| {
+                (req.member_epoch != 0).then(|| g.members.get(&req.member_id).and_then(|m| m.topic_names.clone()))?
+            })
+        });
         let subscribed = match &pattern {
             Some(p) => match matching(&mut self.group_timers, view, who, &tenant, p) {
                 Ok(m) => Some(m),
@@ -237,8 +429,12 @@ impl Clients {
             // node learns of later must still reach the member. Retargeting
             // gives an unknown stream no partitions, and the next heartbeat
             // spreads them once the stream is known.
-            None => req.subscribed.as_ref().map(|s| s.iter().copied().collect()),
+            None => match &names {
+                Some(n) => Some(named(view, who, &tenant, n)),
+                None => req.subscribed.as_ref().map(|s| s.iter().copied().collect()),
+            },
         };
+        let owned = req.owned.as_deref().map(as_tps);
         let mut changed = false;
         // A stream that got more partitions (ADR 0074): spread them too.
         {
@@ -247,10 +443,11 @@ impl Clients {
             let streams: BTreeSet<u64> = g.members.values().flat_map(|m| m.subscribed.iter().copied()).collect();
             if streams.iter().any(|&r| (0..parts(r)).any(|p| !covered.contains(&(r, p)))) {
                 g.epoch += 1;
-                g.retarget(partitions_of(view));
+                g.retarget_by_assignor(partitions_of(view));
                 changed = true;
             }
         }
+        let assignor = g.assignor();
         // The member that holds this request's instance id now (ADR 0072).
         let holder = req.instance_id.as_ref().and_then(|i| {
             g.members.iter().find(|(_, m)| m.instance_id.as_ref() == Some(i)).map(|(mid, _)| mid.clone())
@@ -260,14 +457,45 @@ impl Clients {
             // which would take the place back.
             return outbox.push(id, &refuse(ErrorCode::FENCED_INSTANCE_ID));
         }
+        // The id a KIP-848 member chose; empty for a native member and at Kafka's version 0 when it chose none.
+        let chosen = kafka.as_ref().map(|k| k.member_id.clone()).filter(|m| !m.is_empty());
         let member_id = match req.member_epoch {
-            0 => {
-                if self.group_timers.term != term {
-                    self.group_timers.term = term;
-                    self.group_timers.next = 0;
+            // A KIP-848 member joining again under its id, as a fenced Kafka consumer does: the same member, so it
+            // keeps its partitions, still released only as it reports them, and its epoch, which never goes back.
+            0 if chosen.as_ref().is_some_and(|c| g.members.contains_key(c)) => {
+                let mid = chosen.expect("matched");
+                let m = g.members.get_mut(&mid).expect("matched");
+                let was = m.clone();
+                m.rebalance_timeout_ms = req.rebalance_timeout_ms;
+                if pattern.is_some() || req.subscribed.is_some() {
+                    m.pattern = pattern.clone();
                 }
-                self.group_timers.next += 1;
-                let mid = format!("{term}-{}", self.group_timers.next);
+                if let Some(k) = &kafka {
+                    k.describe(m);
+                }
+                let resubscribed = subscribed.clone().filter(|s| *s != m.subscribed);
+                if let Some(s) = resubscribed.clone() {
+                    m.subscribed = s;
+                }
+                changed |= *m != was;
+                if resubscribed.is_some() {
+                    g.epoch += 1;
+                    g.retarget_by_assignor(partitions_of(view));
+                }
+                mid
+            }
+            0 => {
+                let mid = match chosen {
+                    Some(c) => c,
+                    None => {
+                        if self.group_timers.term != term {
+                            self.group_timers.term = term;
+                            self.group_timers.next = 0;
+                        }
+                        self.group_timers.next += 1;
+                        format!("{term}-{}", self.group_timers.next)
+                    }
+                };
                 match holder {
                     // A restarted instance takes over its place: its
                     // partitions, under a new member id that fences the old
@@ -280,6 +508,9 @@ impl Clients {
                         if pattern.is_some() || req.subscribed.is_some() {
                             m.pattern = pattern.clone();
                         }
+                        if let Some(k) = &kafka {
+                            k.describe(&mut m);
+                        }
                         let resubscribed = subscribed.clone().filter(|s| *s != m.subscribed);
                         if let Some(s) = resubscribed.clone() {
                             m.subscribed = s;
@@ -289,14 +520,14 @@ impl Clients {
                         // moves anything.
                         if resubscribed.is_some() {
                             g.epoch += 1;
-                            g.retarget(partitions_of(view));
+                            g.retarget_by_assignor(partitions_of(view));
                         }
                     }
                     None => {
                         // Epoch 1 even with nothing to read yet: 0 means
                         // joining, so a member left at 0 would join again
                         // with every heartbeat.
-                        let m = MemberMeta {
+                        let mut m = MemberMeta {
                             subscribed: subscribed.clone().unwrap_or_default(),
                             rebalance_timeout_ms: req.rebalance_timeout_ms,
                             epoch: 1,
@@ -304,30 +535,48 @@ impl Clients {
                             pattern: pattern.clone(),
                             ..MemberMeta::default()
                         };
+                        if let Some(k) = &kafka {
+                            k.describe(&mut m);
+                        }
                         g.members.insert(mid.clone(), m);
                         g.epoch += 1;
-                        g.retarget(partitions_of(view));
+                        g.retarget_by_assignor(partitions_of(view));
                     }
                 }
                 changed = true;
                 mid
             }
-            -1 if g.members.get(&req.member_id).is_some_and(|m| m.instance_id.is_some()) => {
-                // A member with an instance id that leaves keeps its place
-                // and partitions until its session times out, so that it can
-                // come back without a rebalance (ADR 0072).
+            // A static KIP-848 member leaving for now keeps its place and partitions until its session times out,
+            // so that it can come back without a rebalance (ADR 0072); the translation saw its instance id.
+            -2 if kafka.is_some() => {
+                if holder.is_none() {
+                    return outbox.push(id, &refuse(ErrorCode::UNKNOWN_MEMBER_ID));
+                }
+                let resp = GroupHeartbeatResponse { member_epoch: -2, ..refuse_resp(&req, interval) };
+                return outbox.push(id, &Response::GroupHeartbeat(resp));
+            }
+            -1 if kafka.is_none() && g.members.get(&req.member_id).is_some_and(|m| m.instance_id.is_some()) => {
+                // A native member with an instance id that leaves keeps its
+                // place and partitions until its session times out, so that
+                // it can come back without a rebalance (ADR 0072).
                 let resp = GroupHeartbeatResponse { member_epoch: -1, ..refuse_resp(&req, interval) };
                 return outbox.push(id, &Response::GroupHeartbeat(resp));
             }
             -1 => {
                 if g.members.remove(&req.member_id).is_none() {
-                    return outbox.push(id, &refuse(ErrorCode::NONE));
+                    // Kafka's coordinator refuses a leave of a member it does not know; a native one has nothing to
+                    // leave and is told so without an error.
+                    let error = if kafka.is_some() { ErrorCode::UNKNOWN_MEMBER_ID } else { ErrorCode::NONE };
+                    return outbox.push(id, &refuse(error));
                 }
                 g.epoch += 1;
-                g.retarget(partitions_of(view));
+                g.retarget_by_assignor(partitions_of(view));
                 self.group_timers.forget(&req.group_id, &req.member_id);
                 let resp = GroupHeartbeatResponse { member_epoch: -1, ..refuse_resp(&req, interval) };
-                let record = group_change_record(&req.group_id, before.as_ref(), &g);
+                let record = match group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) {
+                    Ok(record) => record,
+                    Err(why) => return outbox.push(id, &refuse(unwritten(why))),
+                };
                 return self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
             }
             epoch => {
@@ -337,17 +586,41 @@ impl Clients {
                 if epoch > m.epoch {
                     return outbox.push(id, &refuse(ErrorCode::FENCED_MEMBER_EPOCH));
                 }
+                // Kafka's rule for an epoch behind: only the one before, whose answer may have been lost, from a
+                // member that owns nothing it may no longer hold. Epochs rise by one per change of what a member
+                // is assigned, so the one before is one less.
+                if kafka.is_some()
+                    && epoch < m.epoch
+                    && (epoch != m.epoch - 1 || !owned.as_ref().is_some_and(|o| o.iter().all(|tp| m.holds(tp))))
+                {
+                    return outbox.push(id, &refuse(ErrorCode::FENCED_MEMBER_EPOCH));
+                }
+                if let Some(k) = &kafka {
+                    let was = m.clone();
+                    k.describe(m);
+                    changed |= *m != was;
+                }
+                // A subscription changed after joining sticks: later heartbeats name none and fall back to it.
+                if m.pattern != pattern {
+                    m.pattern = pattern.clone();
+                    changed = true;
+                }
                 if let Some(s) = subscribed.filter(|s| *s != m.subscribed) {
                     m.subscribed = s;
                     g.epoch += 1;
-                    g.retarget(partitions_of(view));
+                    g.retarget_by_assignor(partitions_of(view));
                     changed = true;
                 }
                 req.member_id.clone()
             }
         };
+        // A member that changed the assignor most members name moves the targets (Kafka bumps the group epoch).
+        if g.assignor() != assignor {
+            g.epoch += 1;
+            g.retarget_by_assignor(partitions_of(view));
+            changed = true;
+        }
         self.group_timers.seen.insert((req.group_id.clone(), member_id.clone()), view.now);
-        let owned = req.owned.as_deref().map(as_tps);
         changed |= g.reconcile(&member_id, owned.as_ref());
         let m = &g.members[&member_id];
         let resp = GroupHeartbeatResponse {
@@ -361,7 +634,10 @@ impl Clients {
         if !changed {
             return outbox.push(id, &Response::GroupHeartbeat(resp));
         }
-        let record = group_change_record(&req.group_id, before.as_ref(), &g);
+        let record = match group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => return outbox.push(id, &refuse(unwritten(why))),
+        };
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
     }
 
@@ -386,7 +662,10 @@ impl Clients {
             // All or nothing: a commit that is refused in part is not written.
             return outbox.push(id, &Response::CommitOffsets(resp));
         }
-        let record = offsets_record(&req.group_id, &committed(&req.resources));
+        let Some(record) = offsets_record(&req.group_id, &committed(&req.resources)) else {
+            set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
+            return outbox.push(id, &Response::CommitOffsets(resp));
+        };
         self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), Then::Offsets(resp));
     }
 
@@ -510,7 +789,12 @@ impl Clients {
         }
         let partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
-        let record = crate::coordinator::record(&req.txn_id, &meta);
+        // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
+        // commit outside one is (`offsets_record`).
+        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
+            set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
+            return outbox.push(id, &Response::CommitOffsets(resp));
+        };
         let key = Busy::Txn(req.txn_id.clone());
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Offsets(resp));
     }
@@ -522,6 +806,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
+        let writes_kafka = writes_kafka(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else {
             self.group_timers.seen.clear();
             self.group_timers.revoking.clear();
@@ -543,7 +828,7 @@ impl Clients {
                 if m.revoking.is_empty() {
                     t.revoking.remove(&k);
                 } else {
-                    let since = *t.revoking.entry(k).or_insert(view.now);
+                    let since = oldest_revocation(t.revoking.entry(k).or_default(), &m.revoking, view.now);
                     let limit = Duration::from_millis(u64::from(m.rebalance_timeout_ms)).max(view.group_session);
                     gone |= view.now - since >= limit;
                 }
@@ -564,10 +849,292 @@ impl Clients {
                 self.group_timers.forget(&gid, mid);
             }
             g.epoch += 1;
-            g.retarget(partitions_of(view));
-            let record = group_change_record(&gid, Some(before), &g);
+            g.retarget_by_assignor(partitions_of(view));
+            let record = match group_change_record(&gid, Some(before), &g, writes_kafka) {
+                Ok(record) => record,
+                Err(why) => {
+                    tracing::warn!(group = %gid, ?why, "expired group members cannot be removed: their record is not made");
+                    continue;
+                }
+            };
             self.propose_record(replica, view.now, record, key, None, Then::Nothing);
         }
+    }
+}
+
+/// Since when a member has had a revoked partition to release: the time this leader first saw the oldest of
+/// `revoking` revoked, from `since`, the times it saw each one, which this brings up to date with `now`.
+///
+/// Each partition counts from its own revocation, because one record can release what was revoked before and revoke
+/// something else, so the member never has nothing to release: a timer for the member as a whole would then count
+/// from the first revocation and remove it before it had had the rebalance timeout for the latest one, and before its
+/// session ran out, while it still reads its partitions.
+fn oldest_revocation(since: &mut BTreeMap<Tp, Instant>, revoking: &BTreeSet<Tp>, now: Instant) -> Instant {
+    since.retain(|tp, _| revoking.contains(tp));
+    for tp in revoking {
+        since.entry(*tp).or_insert(now);
+    }
+    since.values().copied().min().unwrap_or(now)
+}
+
+/// What a group's members subscribe to, for `DeleteOffsets` (ADR 0154).
+enum Subscribed {
+    /// These streams.
+    Streams(BTreeSet<u64>),
+    /// Every stream: a classic group whose subscription cannot be told.
+    All,
+}
+
+impl Subscribed {
+    fn contains(&self, resource_id: u64) -> bool {
+        match self {
+            Subscribed::Streams(s) => s.contains(&resource_id),
+            Subscribed::All => true,
+        }
+    }
+}
+
+/// What the coordinator knows of the group under `key` for deleting it or its offsets (ADR 0154).
+enum Standing {
+    /// Neither members, nor a classic record, nor committed offsets.
+    Unknown,
+    /// Native, KIP-848 or classic members, in the state or, during a classic group's first rebalance, only in this
+    /// leader's machine.
+    Members,
+    /// No members, but a classic record or committed offsets.
+    Empty,
+}
+
+impl Clients {
+    /// Whether the group under `key` exists and has members, from the coordinator's applied state and this leader's
+    /// classic machines, which must be those of its term.
+    fn standing(&self, state: &GroupsState, key: &str) -> Standing {
+        let native = state.groups.get(key).is_some_and(|g| !g.members.is_empty());
+        let classic = state.classic.get(key).is_some_and(|g| !g.members.is_empty()) || self.classic.has_members(key);
+        if native || classic {
+            return Standing::Members;
+        }
+        let committed = state.offsets.range((key.to_string(), 0, 0)..).next().is_some_and(|((g, _, _), _)| g == key);
+        if state.groups.contains_key(key) || state.classic.contains_key(key) || committed {
+            Standing::Empty
+        } else {
+            Standing::Unknown
+        }
+    }
+
+    /// Whether a change to the group under `key` is on its way or waits: a native change, a classic record, a
+    /// deletion.
+    fn group_busy(&self, key: &str) -> bool {
+        self.busy.contains(&Busy::Group(key.to_string())) || self.classic.queued(key)
+    }
+
+    /// `DeleteGroups` (ADR 0154), on the coordinator's leader: each group without members is deleted with its
+    /// committed offsets by one record (`group_delete_record`, from cluster version 0.5), whatever its kind; a group
+    /// with members is `GROUP_NOT_EMPTY`, one with neither members nor a classic record nor offsets
+    /// `GROUP_NOT_FOUND`, one with a change on its way `CONCURRENT_GROUP_CHANGE`. The records are proposed in the
+    /// request's order and the answer goes out once the last is written, which commits after the others.
+    ///
+    /// A deletion makes the group busy until it is written, so no member joins, no classic record is written and no
+    /// native change is computed from the group as it was before. The group's classic machine goes with the
+    /// proposal: a classic member that joins later starts a new group, as in Kafka.
+    pub(super) fn delete_groups<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        req: DeleteGroupsRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let bare = |key: &str| super::ids::split(key).1.to_string();
+        let mut resp = DeleteGroupsResponse {
+            results: req
+                .group_ids
+                .iter()
+                .map(|key| DeleteGroupResult { group_id: bare(key), error: ErrorCode::NONE })
+                .collect(),
+        };
+        let refuse_all = |mut resp: DeleteGroupsResponse, error| {
+            resp.results.iter_mut().for_each(|g| g.error = error);
+            outbox.push(id, &Response::DeleteGroups(resp));
+        };
+        let writes_kafka = writes_kafka(view, groups);
+        if let Err((code, _)) = Self::coordinator(view, groups) {
+            return refuse_all(resp, code);
+        }
+        // The classic machines of this term, which hold a classic group's members during its first rebalance.
+        if self.classic_ready(view, groups).is_err() {
+            return refuse_all(resp, ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        }
+        if !writes_kafka {
+            return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION);
+        }
+        let (_, replica) = Self::coordinator(view, groups).expect("checked above");
+        let mut doomed: Vec<(usize, String)> = Vec::new();
+        for (i, key) in req.group_ids.iter().enumerate() {
+            let error = if doomed.iter().any(|(_, k)| k == key) {
+                // Named twice: gone with its first mention, as Kafka answers.
+                ErrorCode::GROUP_NOT_FOUND
+            } else if self.group_busy(key) {
+                ErrorCode::CONCURRENT_GROUP_CHANGE
+            } else {
+                match self.standing(replica.coordinator().groups(), key) {
+                    Standing::Members => ErrorCode::GROUP_NOT_EMPTY,
+                    Standing::Unknown => ErrorCode::GROUP_NOT_FOUND,
+                    Standing::Empty => {
+                        doomed.push((i, key.clone()));
+                        continue;
+                    }
+                }
+            };
+            resp.results[i].error = error;
+        }
+        // Every record is made before any is proposed: the builder writes nothing before cluster version 0.5, which
+        // refuses the request as a whole.
+        let mut records = Vec::with_capacity(doomed.len());
+        for (_, key) in doomed {
+            match group_delete_record(&key, writes_kafka) {
+                Some(record) => records.push((key, record)),
+                None => return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION),
+            }
+        }
+        let Some((last, last_record)) = records.pop() else {
+            return outbox.push(id, &Response::DeleteGroups(resp));
+        };
+        for (key, record) in records {
+            self.propose_delete(replica, view.now, &key, record, None, Then::Nothing);
+        }
+        self.propose_delete(replica, view.now, &last, last_record, Some((outbox, id)), Then::DeleteGroups(resp));
+    }
+
+    /// Proposes `record`, which deletes the group under `key`; once proposed the group is busy and its classic
+    /// machine forgotten.
+    fn propose_delete<R: Runtime, S: StateMachine>(
+        &mut self,
+        replica: &mut Replica<R, S>,
+        now: Instant,
+        key: &str,
+        record: bytes::Bytes,
+        reply: Option<(Arc<Outbox>, u32)>,
+        then: Then,
+    ) {
+        let busy = Busy::Group(key.to_string());
+        self.propose_record(replica, now, record, busy.clone(), reply, then);
+        if self.busy.contains(&busy) {
+            self.classic.forget(key);
+        }
+    }
+
+    /// `DeleteOffsets` (ADR 0154), on the coordinator's leader: the group's committed offsets of the partitions
+    /// named go, by one record (from cluster version 0.5), except those of streams a member subscribes to,
+    /// `GROUP_SUBSCRIBED_TO_TOPIC`; a group of neither members nor a classic record nor offsets is
+    /// `GROUP_NOT_FOUND`, and a classic group with members whose subscriptions are not the consumer protocol's
+    /// `GROUP_NOT_EMPTY`, as Kafka's coordinator answers. The group is busy until the record is written, so no member
+    /// subscribes to a stream between the check and the deletion.
+    pub(super) fn delete_offsets<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        req: DeleteOffsetsRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let mut resp = DeleteOffsetsResponse {
+            error: ErrorCode::NONE,
+            resources: req
+                .resources
+                .iter()
+                .map(|r| TxnResourceResult {
+                    resource_id: r.resource_id,
+                    partitions: r
+                        .partitions
+                        .iter()
+                        .map(|&partition| TxnPartitionResult { partition, error: ErrorCode::NONE })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let refuse = |mut resp: DeleteOffsetsResponse, error| {
+            resp.error = error;
+            outbox.push(id, &Response::DeleteOffsets(resp));
+        };
+        let writes_kafka = writes_kafka(view, groups);
+        if let Err((code, _)) = Self::coordinator(view, groups) {
+            return refuse(resp, code);
+        }
+        if self.classic_ready(view, groups).is_err() {
+            return refuse(resp, ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        }
+        if !writes_kafka {
+            return refuse(resp, ErrorCode::UNSUPPORTED_VERSION);
+        }
+        let key = req.group_id.clone();
+        if self.group_busy(&key) {
+            return refuse(resp, ErrorCode::CONCURRENT_GROUP_CHANGE);
+        }
+        let (_, replica) = Self::coordinator(view, groups).expect("checked above");
+        let state = replica.coordinator().groups();
+        let subscribed = match self.standing(state, &key) {
+            Standing::Unknown => return refuse(resp, ErrorCode::GROUP_NOT_FOUND),
+            Standing::Empty => Subscribed::Streams(BTreeSet::new()),
+            Standing::Members => match self.subscribed_streams(state, &key, view) {
+                Some(s) => s,
+                None => return refuse(resp, ErrorCode::GROUP_NOT_EMPTY),
+            },
+        };
+        let mut tps = Vec::new();
+        for r in &mut resp.resources {
+            for p in &mut r.partitions {
+                if subscribed.contains(r.resource_id) {
+                    p.error = ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC;
+                } else {
+                    tps.push((r.resource_id, p.partition));
+                }
+            }
+        }
+        if tps.is_empty() {
+            return outbox.push(id, &Response::DeleteOffsets(resp));
+        }
+        let record = match offsets_delete_record(&key, &tps, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => return refuse(resp, unwritten(why)),
+        };
+        self.propose_record(replica, view.now, record, Busy::Group(key), Some((outbox, id)), Then::DeleteOffsets(resp));
+    }
+
+    /// What the members of the group under `key` subscribe to: a native or KIP-848 member's streams as the group
+    /// holds them; a classic member's the topics of its consumer protocol subscription for the protocol the group
+    /// chose, in the group's tenant. Where a classic group's subscription cannot be told (no protocol chosen yet, a
+    /// member's metadata that is no subscription, a joining member without the chosen protocol), every stream counts
+    /// as subscribed, as Kafka's `ClassicGroup.isSubscribedToTopic` falls back to the group using the consumer
+    /// protocol: offsets the members may be reading are kept. `None` for a classic group with members whose protocol
+    /// type is not `consumer`, whose subscriptions Kafka does not read.
+    fn subscribed_streams(&self, state: &GroupsState, key: &str, view: &ClusterView<'_>) -> Option<Subscribed> {
+        if let Some(g) = state.groups.get(key) {
+            return Some(Subscribed::Streams(g.members.values().flat_map(|m| m.subscribed.iter().copied()).collect()));
+        }
+        let classic = self.classic.current(key).map(|(_, g)| g).or_else(|| state.classic.get(key))?;
+        if classic.protocol_type != "consumer" {
+            return None;
+        }
+        let Some(protocol) = &classic.protocol else { return Some(Subscribed::All) };
+        let mut topics = BTreeSet::new();
+        for m in classic.members.values() {
+            let metadata = m.protocols.iter().find(|(name, _)| name == protocol).map(|(_, b)| b.clone());
+            match metadata.map(|b| lotse_kafka::consumer::subscribed_topics(&b)) {
+                Some(Ok(t)) => topics.extend(t),
+                _ => return Some(Subscribed::All),
+            }
+        }
+        let tenant = super::ids::split(key).0;
+        Some(Subscribed::Streams(
+            view.streams
+                .iter()
+                .filter(|s| {
+                    view.access.resources.get(&s.resource_id).is_some_and(|(n, t)| t == tenant && topics.contains(n))
+                })
+                .map(|s| s.resource_id)
+                .collect(),
+        ))
     }
 }
 
@@ -589,3 +1156,6 @@ fn refuse_resp(req: &GroupHeartbeatRequest, interval: u32) -> GroupHeartbeatResp
         assignment: None,
     }
 }
+
+#[cfg(test)]
+mod tests;

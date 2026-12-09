@@ -210,6 +210,10 @@ impl ApiKey {
     /// advertised to clients: it is in [`ApiKey::INTERNAL`], not in
     /// [`ApiKey::SUPPORTED`].
     pub const FORWARD: ApiKey = ApiKey(76);
+    /// [`Request::DeleteGroups`] (ADR 0154).
+    pub const DELETE_GROUPS: ApiKey = ApiKey(77);
+    /// [`Request::DeleteOffsets`] (ADR 0154).
+    pub const DELETE_OFFSETS: ApiKey = ApiKey(78);
     /// Publishes messages through exchanges; the node routes (ADR 0079).
     pub const PUBLISH: ApiKey = ApiKey(9);
     /// Subscribes to a queue.
@@ -234,7 +238,7 @@ impl ApiKey {
     pub const WRITE_TXN_MARKERS: ApiKey = ApiKey(1000);
 
     /// The keys this crate encodes, with their version range.
-    pub const SUPPORTED: [ApiVersionRange; 75] = [
+    pub const SUPPORTED: [ApiVersionRange; 77] = [
         ApiVersionRange { api_key: ApiKey::API_VERSIONS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::METADATA, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::FIND_COORDINATOR, min: 0, max: 0 },
@@ -309,6 +313,8 @@ impl ApiKey {
         ApiVersionRange { api_key: ApiKey::DESCRIBE_LIMITS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::DESCRIBE_AUDIT, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::APPEND_AUDIT, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::DELETE_GROUPS, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::DELETE_OFFSETS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::PUBLISH, min: 0, max: 0 },
     ];
 }
@@ -441,10 +447,24 @@ impl ErrorCode {
     /// timeout (ADR 0150). Retriable: the same batch sent again is a
     /// duplicate, answered with its offset once enough voters hold it.
     pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: ErrorCode = ErrorCode(38);
+    /// The group is of another kind and has members: a native group joined
+    /// by a Kafka consumer, or a Kafka group by a native one (ADR 0154). A
+    /// group changes kind only once its members are gone; Kafka calls this
+    /// `INCONSISTENT_GROUP_PROTOCOL`.
+    pub const INCONSISTENT_GROUP_PROTOCOL: ErrorCode = ErrorCode(39);
+    /// The group has members (ADR 0154): a group is deleted only once they
+    /// are gone. Kafka calls this `NON_EMPTY_GROUP`.
+    pub const GROUP_NOT_EMPTY: ErrorCode = ErrorCode(40);
+    /// No such group: it has neither members nor committed offsets (ADR
+    /// 0154). Kafka calls this `GROUP_ID_NOT_FOUND`.
+    pub const GROUP_NOT_FOUND: ErrorCode = ErrorCode(41);
+    /// A member of the group subscribes to the partition's stream, so its
+    /// committed offset is in use and stays (ADR 0154).
+    pub const GROUP_SUBSCRIBED_TO_TOPIC: ErrorCode = ErrorCode(42);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 39] = [
+        const NAMES: [&str; 43] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -484,6 +504,10 @@ impl ErrorCode {
             "CONNECTION_LIMIT",
             "MESSAGE_TOO_LARGE",
             "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
+            "INCONSISTENT_GROUP_PROTOCOL",
+            "GROUP_NOT_EMPTY",
+            "GROUP_NOT_FOUND",
+            "GROUP_SUBSCRIBED_TO_TOPIC",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }
@@ -690,6 +714,10 @@ pub enum Request {
     AppendAudit(AppendAuditRequest),
     /// [`ApiKey::DESCRIBE_AUDIT`].
     DescribeAudit(DescribeAuditRequest),
+    /// [`ApiKey::DELETE_GROUPS`].
+    DeleteGroups(DeleteGroupsRequest),
+    /// [`ApiKey::DELETE_OFFSETS`].
+    DeleteOffsets(DeleteOffsetsRequest),
     /// [`ApiKey::PUBLISH`].
     Publish(PublishRequest),
     /// [`ApiKey::FORWARD`].
@@ -774,6 +802,8 @@ impl Request {
             Request::DescribeLimits(_) => ApiKey::DESCRIBE_LIMITS,
             Request::AppendAudit(_) => ApiKey::APPEND_AUDIT,
             Request::DescribeAudit(_) => ApiKey::DESCRIBE_AUDIT,
+            Request::DeleteGroups(_) => ApiKey::DELETE_GROUPS,
+            Request::DeleteOffsets(_) => ApiKey::DELETE_OFFSETS,
             Request::Publish(_) => ApiKey::PUBLISH,
             Request::Forward(_) => ApiKey::FORWARD,
         }
@@ -841,6 +871,10 @@ pub enum Response {
     DescribeLimits(DescribeLimitsResponse),
     /// [`ApiKey::DESCRIBE_AUDIT`].
     DescribeAudit(DescribeAuditResponse),
+    /// Answer to [`Request::DeleteGroups`].
+    DeleteGroups(DeleteGroupsResponse),
+    /// Answer to [`Request::DeleteOffsets`].
+    DeleteOffsets(DeleteOffsetsResponse),
     /// Answer to [`Request::Forward`].
     Forward(ForwardResponse),
     /// Answer to [`Request::RenewCertificate`].
@@ -1026,6 +1060,8 @@ pub fn encode_request_tagged(correlation_id: u32, tags: &FrameTags, request: &Re
         Request::DescribeLimits(r) => r.put(&mut w),
         Request::AppendAudit(r) => r.put(&mut w),
         Request::DescribeAudit(r) => r.put(&mut w),
+        Request::DeleteGroups(r) => r.put(&mut w),
+        Request::DeleteOffsets(r) => r.put(&mut w),
         Request::Publish(r) => r.put(&mut w),
         Request::Forward(r) => r.put(&mut w),
     }
@@ -1134,6 +1170,8 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
         ApiKey::DESCRIBE_LIMITS => Request::DescribeLimits(DescribeLimitsRequest::get(&mut r)?),
         ApiKey::APPEND_AUDIT => Request::AppendAudit(AppendAuditRequest::get(&mut r)?),
         ApiKey::DESCRIBE_AUDIT => Request::DescribeAudit(DescribeAuditRequest::get(&mut r)?),
+        ApiKey::DELETE_GROUPS => Request::DeleteGroups(DeleteGroupsRequest::get(&mut r)?),
+        ApiKey::DELETE_OFFSETS => Request::DeleteOffsets(DeleteOffsetsRequest::get(&mut r)?),
         ApiKey::PUBLISH => Request::Publish(PublishRequest::get(&mut r)?),
         ApiKey::FORWARD => Request::Forward(ForwardRequest::get(&mut r)?),
         _ => unreachable!("checked against SUPPORTED and INTERNAL"),
@@ -1182,6 +1220,8 @@ pub fn encode_response_tagged(correlation_id: u32, tags: &FrameTags, response: &
         Response::DescribeQuotas(r) => r.put(&mut w),
         Response::DescribeLimits(r) => r.put(&mut w),
         Response::DescribeAudit(r) => r.put(&mut w),
+        Response::DeleteGroups(r) => r.put(&mut w),
+        Response::DeleteOffsets(r) => r.put(&mut w),
         Response::Forward(r) => r.put(&mut w),
         Response::RenewCertificate(r) => r.put(&mut w),
         Response::DescribeCertificateRequests(r) => r.put(&mut w),
@@ -1330,6 +1370,8 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         ApiKey::DESCRIBE_QUOTAS => Response::DescribeQuotas(DescribeQuotasResponse::get(&mut r)?),
         ApiKey::DESCRIBE_LIMITS => Response::DescribeLimits(DescribeLimitsResponse::get(&mut r)?),
         ApiKey::DESCRIBE_AUDIT => Response::DescribeAudit(DescribeAuditResponse::get(&mut r)?),
+        ApiKey::DELETE_GROUPS => Response::DeleteGroups(DeleteGroupsResponse::get(&mut r)?),
+        ApiKey::DELETE_OFFSETS => Response::DeleteOffsets(DeleteOffsetsResponse::get(&mut r)?),
         ApiKey::RENEW_CERTIFICATE => Response::RenewCertificate(RenewCertificateResponse::get(&mut r)?),
         ApiKey::DESCRIBE_CERTIFICATE_REQUESTS => {
             Response::DescribeCertificateRequests(DescribeCertificateRequestsResponse::get(&mut r)?)

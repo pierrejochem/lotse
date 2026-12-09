@@ -36,10 +36,14 @@ use crate::kafka::{KafkaCall, KafkaListener};
 use crate::leaders::Leaders;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::wire::GroupId;
+use classic::ClassicCall;
 
 /// Kafka's error numbers the translations answer with, from Kafka's protocol.
 mod code {
     pub(super) const UNKNOWN_SERVER_ERROR: i16 = -1;
+    pub(super) const NON_EMPTY_GROUP: i16 = 68;
+    pub(super) const GROUP_ID_NOT_FOUND: i16 = 69;
+    pub(super) const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
     pub(super) const NONE: i16 = 0;
     pub(super) const OFFSET_OUT_OF_RANGE: i16 = 1;
     pub(super) const CORRUPT_MESSAGE: i16 = 2;
@@ -48,14 +52,20 @@ mod code {
     pub(super) const NOT_LEADER_OR_FOLLOWER: i16 = 6;
     pub(super) const REQUEST_TIMED_OUT: i16 = 7;
     pub(super) const MESSAGE_TOO_LARGE: i16 = 10;
+    pub(super) const OFFSET_METADATA_TOO_LARGE: i16 = 12;
     pub(super) const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
     pub(super) const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    pub(super) const NOT_COORDINATOR: i16 = 16;
     pub(super) const INVALID_TOPIC_EXCEPTION: i16 = 17;
     pub(super) const NOT_ENOUGH_REPLICAS: i16 = 19;
     pub(super) const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
     pub(super) const INVALID_REQUIRED_ACKS: i16 = 21;
+    pub(super) const INVALID_GROUP_ID: i16 = 24;
+    pub(super) const INCONSISTENT_GROUP_PROTOCOL: i16 = 23;
     pub(super) const UNKNOWN_MEMBER_ID: i16 = 25;
+    pub(super) const INVALID_COMMIT_OFFSET_SIZE: i16 = 28;
     pub(super) const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+    pub(super) const GROUP_AUTHORIZATION_FAILED: i16 = 30;
     pub(super) const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
     pub(super) const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
     pub(super) const UNSUPPORTED_VERSION: i16 = 35;
@@ -87,6 +97,7 @@ mod code {
     /// A session made by topic name continued by id, or the other way.
     pub(super) const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106;
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
+    pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
 }
 
@@ -153,6 +164,18 @@ pub(super) fn stream_by_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -
                 && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
         })
         .map(|s| s.name.clone())
+}
+
+/// The resource id of the stream of `tenant` whose topic id is `id`, if Kafka can spell its name.
+pub(super) fn stream_id_by_topic_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -> Option<u64> {
+    view.streams
+        .iter()
+        .find(|s| {
+            topic_id(s.resource_id) == id
+                && kafka_name_ok(&s.name)
+                && view.tenant_of(s.resource_id).as_deref() == Some(tenant)
+        })
+        .map(|s| s.resource_id)
 }
 
 /// Kafka's check of the leader epoch a client names (`current_leader_epoch`)
@@ -318,6 +341,14 @@ pub(crate) enum KafkaCtx {
     DescribeCluster(DescribeClusterCtx),
     /// `DescribeConfigs`.
     DescribeConfigs(topics::DescribeConfigsCtx),
+    /// `OffsetCommit`.
+    OffsetCommit(groups::OffsetCommitCtx),
+    /// `ConsumerGroupHeartbeat`.
+    ConsumerGroupHeartbeat(groups::ConsumerHeartbeatCtx),
+    /// `DeleteGroups`.
+    DeleteGroups(group_admin::DeleteGroupsCtx),
+    /// `OffsetDelete`.
+    OffsetDelete(group_admin::OffsetDeleteCtx),
 }
 
 impl KafkaCtx {
@@ -327,6 +358,10 @@ impl KafkaCtx {
             KafkaCtx::Produce(c) => return c.answer(response),
             KafkaCtx::Fetch(c) => return c.answer(response),
             KafkaCtx::ListOffsets(c) => return c.answer(response),
+            KafkaCtx::OffsetCommit(c) => return c.answer(response),
+            KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
+            KafkaCtx::OffsetDelete(c) => (c.header().clone(), KafkaResponse::OffsetDelete(c.answer(response))),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
@@ -362,6 +397,16 @@ enum Then {
     /// A native read served by this node's replica of a group once it has
     /// applied the indexes given, as a zone read is (ADR 0141).
     Read(Box<(Request, KafkaCtx)>, Vec<lotse_proto::GroupIndex>),
+    /// A classic group request for the coordinator ([`classic`]).
+    Classic(Box<classic::ClassicRequest>),
+    /// An offset commit for the coordinator ([`groups`]).
+    Commit(Box<groups::KafkaCommit>),
+    /// A KIP-848 member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the member
+    /// tells of itself ([`groups`]).
+    Member(Box<(Request, super::groups::KafkaMember, KafkaCtx)>),
+    /// `ListGroups`, `DescribeGroups` or `ConsumerGroupDescribe`, answered by the coordinator's leader from its
+    /// state and classic groups ([`group_admin`]).
+    GroupAdmin(Box<group_admin::GroupAdmin>),
 }
 
 /// What a translation reads.
@@ -406,6 +451,7 @@ impl Clients {
         let Dialect::Kafka(call) = dialect else { unreachable!("only Kafka requests come here") };
         let KafkaCall { header, request, listener } = *call;
         let id = header.correlation_id as u32;
+        let tenant = listener.tenant.clone();
         let creating = self.creating_in(&listener.tenant);
         let at = Translating {
             header,
@@ -422,6 +468,19 @@ impl Clients {
             KafkaRequest::Produce(p) => produce::produce(at, p),
             KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at.header, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
+            KafkaRequest::FindCoordinator(r) => groups::find_coordinator(at, r),
+            KafkaRequest::JoinGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Join(r)),
+            KafkaRequest::SyncGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Sync(r)),
+            KafkaRequest::Heartbeat(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Heartbeat(r)),
+            KafkaRequest::LeaveGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Leave(r)),
+            KafkaRequest::OffsetCommit(r) => groups::offset_commit(at, r),
+            KafkaRequest::OffsetFetch(r) => groups::offset_fetch(at, r),
+            KafkaRequest::ConsumerGroupHeartbeat(r) => groups::consumer_group_heartbeat(at, r),
+            KafkaRequest::ListGroups(r) => group_admin::list_groups(at, r),
+            KafkaRequest::DescribeGroups(r) => group_admin::describe_groups(at, r),
+            KafkaRequest::ConsumerGroupDescribe(r) => group_admin::consumer_group_describe(at, r),
+            KafkaRequest::DeleteGroups(r) => group_admin::delete_groups(at, r),
+            KafkaRequest::OffsetDelete(r) => group_admin::offset_delete(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
             KafkaRequest::Fetch(f) => fetch::fetch(at, f),
             KafkaRequest::ListOffsets(l) => offsets::list_offsets(at, l).await?,
@@ -439,7 +498,7 @@ impl Clients {
             }
         };
         for request in &plan.denied {
-            self.record_denied(&principal, mechanism, view, &outbox.peer, request);
+            self.record_denied(&principal, mechanism, view, &outbox.peer, request, Some(&tenant));
         }
         // Admin writes whose answers are not Kafka's: only the metadata
         // leader carries them out, so they are forwarded to it from any
@@ -454,7 +513,7 @@ impl Clients {
                 let acks_all = !matches!(&ctx, KafkaCtx::Produce(p) if !p.acks_all());
                 outbox.expect(id, ctx);
                 let mut req = native(outbox, id, request, &principal, mechanism);
-                req.dialect = Dialect::Translated { acks_all };
+                req.dialect = Dialect::Translated { acks_all, member: None };
                 self.handle_one(req, view, groups).await
             }
             Then::Read(native_request, read_at_least) => {
@@ -497,6 +556,27 @@ impl Clients {
             Then::Answer(reply) => {
                 outbox.kafka_fulfil(id, reply);
                 Ok(())
+            }
+            Then::Classic(request) => {
+                self.classic(outbox, *request, view, groups);
+                Ok(())
+            }
+            Then::Commit(commit) => {
+                self.kafka_commit(outbox, *commit, view, groups);
+                Ok(())
+            }
+            Then::GroupAdmin(call) => {
+                self.kafka_group_admin(outbox, *call, &principal, mechanism, view, groups);
+                Ok(())
+            }
+            Then::Member(heartbeat) => {
+                let (request, mut member, ctx) = *heartbeat;
+                // The host the node saw, without the port, as Kafka's coordinator keeps a member's.
+                member.client_host = outbox.peer.rsplit_once(':').map_or(outbox.peer.as_str(), |(h, _)| h).to_string();
+                outbox.expect(id, ctx);
+                let mut req = native(outbox, id, request, &principal, mechanism);
+                req.dialect = Dialect::Translated { acks_all: true, member: Some(Box::new(member)) };
+                self.handle_one(req, view, groups).await
             }
         }
     }
@@ -579,6 +659,10 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::AUTHENTICATION_FAILED => code::SASL_AUTHENTICATION_FAILED,
         ErrorCode::UNSUPPORTED_SASL_MECHANISM => code::UNSUPPORTED_SASL_MECHANISM,
         ErrorCode::FENCED_INSTANCE_ID => code::FENCED_INSTANCE_ID,
+        ErrorCode::INCONSISTENT_GROUP_PROTOCOL => code::INCONSISTENT_GROUP_PROTOCOL,
+        ErrorCode::GROUP_NOT_EMPTY => code::NON_EMPTY_GROUP,
+        ErrorCode::GROUP_NOT_FOUND => code::GROUP_ID_NOT_FOUND,
+        ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC => code::GROUP_SUBSCRIBED_TO_TOPIC,
         ErrorCode::PRODUCER_LIMIT | ErrorCode::CONNECTION_LIMIT => code::THROTTLING_QUOTA_EXCEEDED,
         _ => code::UNKNOWN_SERVER_ERROR,
     }
@@ -596,17 +680,23 @@ fn refusal(response: &Response) -> Option<(ErrorCode, Option<String>)> {
 /// The brokers of a native `Metadata` answer, each at the address the
 /// listener advertises for it: `(node, host, port, rack)`.
 fn advertised(listener: &KafkaListener, brokers: &[lotse_proto::Broker]) -> Vec<(i32, String, i32, Option<String>)> {
-    // At runtime a listener names its port (`KafkaConfig::ports`).
-    let port = listener.port.unwrap_or(0);
     brokers
         .iter()
         .filter_map(|b| {
-            let addr = listener.advertised(u64::from(b.node_id), &b.host, port);
-            let (host, port) = addr.rsplit_once(':')?;
+            let (host, port) = advertised_at(listener, u64::from(b.node_id), &b.host)?;
             let rack = (!b.rack.is_empty()).then(|| b.rack.clone());
-            Some((node_id(b.node_id), host.to_string(), port.parse().ok()?, rack))
+            Some((node_id(b.node_id), host, port, rack))
         })
         .collect()
+}
+
+/// The host and port the listener advertises for `node`, whose client address has host `host`.
+fn advertised_at(listener: &KafkaListener, node: u64, host: &str) -> Option<(String, i32)> {
+    // At runtime a listener names its port (`KafkaConfig::ports`).
+    let port = listener.port.unwrap_or(0);
+    let addr = listener.advertised(node, host, port);
+    let (host, port) = addr.rsplit_once(':')?;
+    Some((host.to_string(), port.parse().ok()?))
 }
 
 /// A topic of a `Metadata` request: what it asked for, and its answer when
@@ -1005,7 +1095,10 @@ impl DescribeClusterCtx {
     }
 }
 
+pub(super) mod classic;
 mod fetch;
+mod group_admin;
+mod groups;
 mod offsets;
 mod produce;
 mod producer_id;

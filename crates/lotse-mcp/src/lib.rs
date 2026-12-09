@@ -132,6 +132,8 @@ impl<R: Net + Clock + Spawn + Rng> Tools<R> {
             "delete_resource" => destroy::delete_resource(c, a).await,
             "purge_queue" => destroy::purge_queue(c, a).await,
             "requeue_dead_letters" => destroy::requeue_dead_letters(c, a).await,
+            "delete_consumer_group" => destroy::delete_consumer_group(c, a).await,
+            "delete_consumer_group_offsets" => destroy::delete_consumer_group_offsets(c, a).await,
             "list_tokens" => tokens::list_tokens(c, a).await,
             other => Err(ToolError::invalid(format!("there is no tool named {other:?}"))),
         }

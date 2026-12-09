@@ -85,6 +85,42 @@ fn a_batch_that_is_not_compacted_keeps_the_strict_rules() {
     assert!(matches!(Batch::parse(&forged.freeze()), Err(Error::Malformed(_))));
 }
 
+/// `bytes` with its record count (and the matching last offset delta, which
+/// `Batch::parse` checks) set to `count` and the checksum fixed: a header
+/// that claims other records than its block holds.
+fn claiming(bytes: &Bytes, count: u32) -> Bytes {
+    let mut b = BytesMut::from(&bytes[..]);
+    put_u32(&mut b, 61, count);
+    put_u32(&mut b, 27, count - 1);
+    let crc = crc32c::crc32c(&b[CRC_START..]);
+    put_u32(&mut b, 21, crc);
+    b.freeze()
+}
+
+fn three_records() -> Bytes {
+    build(BatchOptions::default(), &vec![(1, None, Some(b"x".to_vec()), vec![]); 3])
+}
+
+#[test]
+fn a_batch_claiming_more_records_than_it_holds_is_refused() {
+    let lying = claiming(&three_records(), 4);
+    let (batch, _) = Batch::parse(&lying).unwrap();
+    assert!(matches!(batch.validate_records(), Err(Error::Truncated)));
+}
+
+#[test]
+fn a_batch_claiming_fewer_records_than_it_holds_is_refused() {
+    let lying = claiming(&three_records(), 2);
+    let (batch, _) = Batch::parse(&lying).unwrap();
+    assert!(matches!(batch.validate_records(), Err(Error::Malformed(_))));
+}
+
+#[test]
+fn a_batch_whose_count_is_right_validates() {
+    let (batch, _) = Batch::parse(&three_records()).unwrap();
+    batch.validate_records().unwrap();
+}
+
 #[test]
 fn empty_batches_cannot_be_built() {
     assert!(BatchBuilder::new(BatchOptions::default()).finish().is_err());
@@ -434,6 +470,9 @@ fn control_batches_are_classified() {
     let (t, _) = Batch::parse(&txn).unwrap();
     assert_eq!(control(&t).unwrap(), Some(Control::Internal(InternalControl::TxnState, Bytes::from_static(b"state"))));
     assert_eq!(raft_control(&t).unwrap(), None, "a coordinator record is a normal Raft entry");
+    let classic = internal_control_batch(InternalControl::ClassicGroup, b"g").unwrap();
+    let (c, _) = Batch::parse(&classic).unwrap();
+    assert_eq!(control(&c).unwrap(), Some(Control::Internal(InternalControl::ClassicGroup, Bytes::from_static(b"g"))));
     let mut b = BatchBuilder::new(BatchOptions::default());
     b.push(0, None, Some(b"v"), &[]);
     let data = b.finish().unwrap();

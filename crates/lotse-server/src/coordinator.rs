@@ -16,6 +16,13 @@
 //! group's committed offsets when its `PrepareCommit` is applied: the
 //! decision is durable then, and offsets need no markers since they live in
 //! this same group. A `PrepareAbort` drops them.
+//!
+//! A snapshot of this state has had two forms. Version 2 (no mark: it
+//! begins with the count of transactional ids) holds native groups only;
+//! version 3 begins with [`SNAPSHOT_MARK`] and [`SNAPSHOT_KAFKA`] and holds
+//! every group with its kind and members' details, then classic groups (ADR
+//! 0154). Version 3 is written only when the state holds what records of
+//! cluster version 0.5 made, so never before 0.5 is in force; both are read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +32,13 @@ use lotse_record::{Batch, Control, InternalControl};
 use crate::groups::{Committed, GroupsState, OffsetKey, get_offset, put_offset};
 
 const VERSION: u8 = 2;
+
+/// Where a snapshot of version 2 begins with its count of transactional
+/// ids, a snapshot of version 3 begins with this, which no such count can
+/// be: so many ids would not fit a snapshot.
+const SNAPSHOT_MARK: u32 = u32::MAX;
+/// The snapshot version after [`SNAPSHOT_MARK`] (ADR 0154).
+const SNAPSHOT_KAFKA: u8 = 3;
 
 /// Where a transaction is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,12 +164,13 @@ fn get_meta(b: &mut &[u8]) -> Result<(String, TxnMeta), String> {
     Ok((txn_id, TxnMeta { producer_id, epoch, phase, timeout_ms, partitions, offsets }))
 }
 
-/// The record that sets `txn_id` to `meta`, as an internal control batch.
-pub(crate) fn record(txn_id: &str, meta: &TxnMeta) -> Bytes {
+/// The record that sets `txn_id` to `meta`, as an internal control batch; `None` when it would be longer than a
+/// batch, which a transaction's partitions and offsets, added up over its requests, can make it.
+pub(crate) fn record(txn_id: &str, meta: &TxnMeta) -> Option<Bytes> {
     let mut b = BytesMut::new();
     b.put_u8(VERSION);
     put_meta(&mut b, txn_id, meta);
-    lotse_record::internal_control_batch(InternalControl::TxnState, &b).expect("one record")
+    lotse_record::internal_control_batch(InternalControl::TxnState, &b).ok()
 }
 
 /// The record that forgets `keys` (ADR 0069): a tenant incarnation that
@@ -235,6 +250,9 @@ impl CoordinatorState {
             Ok(Some(Control::Internal(InternalControl::GroupOffsets, payload))) => {
                 return self.groups.apply_offsets(&payload);
             }
+            Ok(Some(Control::Internal(InternalControl::ClassicGroup, payload))) => {
+                return self.groups.apply_classic(&payload);
+            }
             Ok(Some(Control::Internal(InternalControl::Forget, payload))) => {
                 for key in decode_forget(&payload)? {
                     self.forget(&key);
@@ -262,10 +280,12 @@ impl CoordinatorState {
     }
 
     /// Drops everything under `key`: the transactional id or the group of
-    /// that key, and the group's committed offsets (ADR 0069).
+    /// that key, whatever its kind, and the group's committed offsets (ADR
+    /// 0069).
     fn forget(&mut self, key: &str) {
         self.txns.remove(key);
         self.groups.groups.remove(key);
+        self.groups.classic.remove(key);
         self.groups.offsets.retain(|(g, _, _), _| g != key);
     }
 
@@ -274,6 +294,7 @@ impl CoordinatorState {
     pub(crate) fn keys(&self) -> BTreeSet<&str> {
         let mut out: BTreeSet<&str> = self.txns.keys().map(String::as_str).collect();
         out.extend(self.groups.groups.keys().map(String::as_str));
+        out.extend(self.groups.classic.keys().map(String::as_str));
         out.extend(self.groups.offsets.keys().map(|(g, _, _)| g.as_str()));
         out
     }
@@ -281,31 +302,56 @@ impl CoordinatorState {
     /// The applied state, for a snapshot.
     pub(crate) fn encode(&self) -> Bytes {
         let mut b = BytesMut::new();
+        let kafka = self.groups.needs_kafka_form();
+        if kafka {
+            b.put_u32_le(SNAPSHOT_MARK);
+            b.put_u8(SNAPSHOT_KAFKA);
+        }
         b.put_u32_le(self.txns.len() as u32);
         for (id, m) in &self.txns {
             put_meta(&mut b, id, m);
         }
-        self.groups.encode(&mut b);
-        // Optional, at the end: a snapshot without instance ids reads as
-        // before them (ADR 0072).
-        self.groups.encode_instances(&mut b);
+        if kafka {
+            self.groups.encode_kafka(&mut b);
+        } else {
+            self.groups.encode(&mut b);
+            // Optional, at the end: a snapshot without instance ids reads
+            // as before them (ADR 0072).
+            self.groups.encode_instances(&mut b);
+        }
         b.freeze()
     }
 
     /// Replaces everything with a snapshot's state.
     pub(crate) fn restore(&mut self, mut b: &[u8]) -> Result<(), String> {
+        let short = || "coordinator state is truncated".to_string();
         if b.remaining() < 4 {
-            return Err("coordinator state is truncated".into());
+            return Err(short());
+        }
+        let kafka = b[..4] == SNAPSHOT_MARK.to_le_bytes();
+        if kafka {
+            b.advance(4);
+            if b.remaining() < 1 || b.get_u8() != SNAPSHOT_KAFKA {
+                return Err("coordinator state has an unknown version".into());
+            }
+            if b.remaining() < 4 {
+                return Err(short());
+            }
         }
         let mut txns = BTreeMap::new();
         for _ in 0..b.get_u32_le() {
             let (id, m) = get_meta(&mut b)?;
             txns.insert(id, m);
         }
-        let mut groups = GroupsState::decode(&mut b)?;
-        if b.has_remaining() {
-            groups.decode_instances(&mut b)?;
-        }
+        let groups = if kafka {
+            GroupsState::decode_kafka(&mut b)?
+        } else {
+            let mut groups = GroupsState::decode(&mut b)?;
+            if b.has_remaining() {
+                groups.decode_instances(&mut b)?;
+            }
+            groups
+        };
         if b.has_remaining() {
             return Err("coordinator state has trailing bytes".into());
         }
@@ -320,6 +366,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_transaction_record_past_a_batch_is_none() {
+        // 12 bytes a partition: 100,000 partitions are past any batch, as `AddPartitionsToTxn` could add them up.
+        let partitions: BTreeSet<(u64, u32)> = (0..100_000).map(|p| (7, p)).collect();
+        let meta = TxnMeta {
+            producer_id: 1,
+            epoch: 0,
+            phase: Phase::Ongoing,
+            timeout_ms: 60_000,
+            partitions,
+            offsets: BTreeMap::new(),
+        };
+        assert!(record("t", &meta).is_none());
+        let small = TxnMeta { partitions: BTreeSet::from([(7, 0)]), ..meta };
+        assert!(record("t", &small).is_some());
+    }
+
+    #[test]
     fn records_apply_and_the_state_round_trips() {
         let mut s = CoordinatorState::default();
         let m = TxnMeta {
@@ -330,7 +393,7 @@ mod tests {
             partitions: BTreeSet::new(),
             offsets: BTreeMap::new(),
         };
-        let r = record("payments", &m);
+        let r = record("payments", &m).unwrap();
         s.applied(17, &Batch::parse(&r).unwrap().0).unwrap();
         assert_eq!(s.get("payments").unwrap().producer_id, 17, "a new id is the record's index");
         let m2 = TxnMeta {
@@ -341,21 +404,21 @@ mod tests {
             partitions: [(7, 0), (7, 1)].into(),
             offsets: BTreeMap::new(),
         };
-        s.applied(20, &Batch::parse(&record("payments", &m2)).unwrap().0).unwrap();
+        s.applied(20, &Batch::parse(&record("payments", &m2).unwrap()).unwrap().0).unwrap();
         assert_eq!(s.get("payments"), Some(&m2));
         // Offsets in a transaction wait for its commit decision.
         let key = ("g".to_string(), 7, 0);
         let c = Committed { offset: 5, leader_term: 1, metadata: None };
         let ongoing = TxnMeta { phase: Phase::Ongoing, offsets: [(key.clone(), c.clone())].into(), ..m2.clone() };
-        s.applied(21, &Batch::parse(&record("payments", &ongoing)).unwrap().0).unwrap();
+        s.applied(21, &Batch::parse(&record("payments", &ongoing).unwrap()).unwrap().0).unwrap();
         assert!(s.offset_pending(&key) && !s.groups().offsets.contains_key(&key));
         let commit = TxnMeta { phase: Phase::PrepareCommit, ..ongoing.clone() };
-        s.applied(22, &Batch::parse(&record("payments", &commit)).unwrap().0).unwrap();
+        s.applied(22, &Batch::parse(&record("payments", &commit).unwrap()).unwrap().0).unwrap();
         assert!(!s.offset_pending(&key) && s.groups().offsets.get(&key) == Some(&c), "committed with the decision");
         let other = ("g".to_string(), 7, 1);
         let aborted =
             TxnMeta { phase: Phase::PrepareAbort, offsets: [(other.clone(), c.clone())].into(), ..m2.clone() };
-        s.applied(23, &Batch::parse(&record("payments", &aborted)).unwrap().0).unwrap();
+        s.applied(23, &Batch::parse(&record("payments", &aborted).unwrap()).unwrap().0).unwrap();
         assert!(!s.groups().offsets.contains_key(&other), "an abort drops them");
         // Forgetting a key drops its transaction, group and offsets, and
         // nothing else.
@@ -371,5 +434,125 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(CoordinatorState::default().restore(&bytes[..cut]).is_err(), "cut at {cut}");
         }
+    }
+
+    /// A coordinator state holding what only cluster version 0.5 writes: a
+    /// KIP-848 group with its members' details and a classic group.
+    fn with_kafka_groups() -> CoordinatorState {
+        use crate::classic::{ClassicMember, ClassicStable};
+        use crate::groups::{GroupKind, GroupMeta, MemberMeta};
+        let mut s = native_state();
+        let member = MemberMeta {
+            epoch: 3,
+            subscribed: [7].into(),
+            assigned: [(7, 0)].into(),
+            target: [(7, 0), (7, 1)].into(),
+            client_id: "rdkafka".into(),
+            client_host: "/10.0.0.7".into(),
+            rack: Some("eu-1a".into()),
+            server_assignor: Some("range".into()),
+            instance_id: Some("w1".into()),
+            ..MemberMeta::default()
+        };
+        let g = GroupMeta { epoch: 5, kind: GroupKind::Kafka, members: [("k1".to_string(), member)].into() };
+        s.groups.groups.insert("kip848".into(), g);
+        let classic = ClassicStable {
+            protocol_type: "consumer".into(),
+            protocol: Some("range".into()),
+            generation: 2,
+            leader: Some("c1".into()),
+            members: [(
+                "c1".to_string(),
+                ClassicMember {
+                    instance_id: None,
+                    client_id: "rdkafka".into(),
+                    client_host: "/10.0.0.8".into(),
+                    session_timeout_ms: 45_000,
+                    rebalance_timeout_ms: 300_000,
+                    protocols: vec![("range".into(), Bytes::from_static(b"meta"))],
+                    assignment: Bytes::from_static(b"assigned"),
+                },
+            )]
+            .into(),
+        };
+        s.groups.classic.insert("classic".into(), classic);
+        s.groups.classic.insert("empty".into(), ClassicStable { generation: 4, ..ClassicStable::default() });
+        s
+    }
+
+    /// A coordinator state with only what cluster version 0.4 writes.
+    fn native_state() -> CoordinatorState {
+        use crate::groups::{GroupMeta, MemberMeta};
+        let mut s = CoordinatorState::default();
+        let m = TxnMeta {
+            producer_id: 17,
+            epoch: 1,
+            phase: Phase::Ongoing,
+            timeout_ms: 1_000,
+            partitions: [(7, 0)].into(),
+            offsets: BTreeMap::new(),
+        };
+        s.txns.insert("payments".into(), m);
+        let member = MemberMeta {
+            epoch: 1,
+            subscribed: [7].into(),
+            instance_id: Some("w".into()),
+            pattern: Some("orders-.*".into()),
+            ..MemberMeta::default()
+        };
+        let g = GroupMeta { epoch: 2, members: [("n1".to_string(), member)].into(), ..GroupMeta::default() };
+        s.groups.groups.insert("native".into(), g);
+        s.groups.offsets.insert(("native".into(), 7, 0), Committed { offset: 3, leader_term: 1, metadata: None });
+        s
+    }
+
+    #[test]
+    fn coordinator_snapshot_version_3_round_trips_classic_groups() {
+        let s = with_kafka_groups();
+        let bytes = s.encode();
+        assert_eq!(bytes[..5], [0xff, 0xff, 0xff, 0xff, SNAPSHOT_KAFKA], "version 3");
+        let mut back = CoordinatorState::default();
+        back.restore(&bytes).unwrap();
+        assert_eq!(back, s);
+        for cut in 0..bytes.len() {
+            assert!(CoordinatorState::default().restore(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut longer = bytes.to_vec();
+        longer.push(0);
+        assert!(CoordinatorState::default().restore(&longer).is_err(), "trailing bytes");
+    }
+
+    #[test]
+    fn coordinator_snapshot_version_2_still_reads() {
+        // What 0.4 holds is written as before, so a node of 0.4 reads it;
+        // only state that 0.5's records made needs version 3.
+        let s = native_state();
+        let bytes = s.encode();
+        assert_eq!(bytes[..4], 1u32.to_le_bytes(), "begins with the count of transactional ids, as version 2");
+        let mut back = CoordinatorState::default();
+        back.restore(&bytes).unwrap();
+        assert_eq!(back, s);
+        assert!(back.groups().classic.is_empty());
+        // A version 2 snapshot written by hand, as 0.4 wrote it.
+        let mut b = BytesMut::new();
+        b.put_u32_le(1);
+        put_meta(&mut b, "payments", &s.txns["payments"]);
+        s.groups.encode(&mut b);
+        s.groups.encode_instances(&mut b);
+        let mut old = CoordinatorState::default();
+        old.restore(&b).unwrap();
+        assert_eq!(old, s);
+    }
+
+    #[test]
+    fn classic_records_apply_and_are_forgotten_with_their_key() {
+        let mut s = CoordinatorState::default();
+        let g = with_kafka_groups().groups.classic["classic"].clone();
+        let record = crate::classic::classic_record("classic", &g, true).unwrap();
+        s.applied(5, &Batch::parse(&record).unwrap().0).unwrap();
+        assert_eq!(s.groups().classic["classic"], g);
+        assert_eq!(s.keys(), BTreeSet::from(["classic"]));
+        s.applied(6, &Batch::parse(&forget_record(&["classic".into()])).unwrap().0).unwrap();
+        assert!(s.groups().classic.is_empty());
     }
 }

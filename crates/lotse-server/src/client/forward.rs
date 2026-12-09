@@ -185,7 +185,7 @@ impl Clients {
                     Resolved::Write(request) => request,
                     Resolved::Answer(response, denied) => {
                         if let Some(denied) = denied {
-                            self.record_denied(principal, mechanism, view, peer, &denied);
+                            self.record_denied(principal, mechanism, view, peer, &denied, None);
                         }
                         then(response);
                         return Ok(());
@@ -358,7 +358,7 @@ impl Clients {
                     Resolved::Write(inner) => inner,
                     Resolved::Answer(response, denied) => {
                         if let Some(denied) = denied {
-                            self.record_denied(&principal, req.mechanism, view, &req.peer, &denied);
+                            self.record_denied(&principal, req.mechanism, view, &req.peer, &denied, None);
                         }
                         answer.push(header.correlation_id, &response);
                         return Ok(());
