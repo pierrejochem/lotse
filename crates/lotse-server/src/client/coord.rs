@@ -106,20 +106,24 @@ impl TxnRefusal {
     }
 }
 
-/// The check of a request's producer id and epoch against the transactional
-/// id's applied state `meta`, `busy` while a change of it is being written.
-/// A change in flight or a decision being carried out comes first, as
-/// Kafka's `pendingTransitionInProgress`: the producer asks again and gets the
-/// answer of the settled state.
+/// The check of a request's producer id and epoch against the transactional id's applied state `meta`, `busy` while
+/// a change of it is being written, in the order of Kafka's `handleAddPartitionsToTransaction`, which the native
+/// coordinator always had: a change in flight first (Kafka's `pendingTransitionInProgress`), then an unknown id,
+/// another producer id and another epoch, and a decision being carried out (`PrepareCommit`, `PrepareAbort`) only
+/// after them. So a fenced producer is told it is fenced also while the transaction it lost is being decided, and
+/// only the current producer is told to ask again. Later requests keep this order (ADR 0155).
 pub(crate) fn txn_refusal(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, epoch: u16) -> Option<TxnRefusal> {
-    if busy || meta.is_some_and(|m| m.phase.preparing().is_some()) {
+    if busy {
         return Some(TxnRefusal::Concurrent);
     }
     let Some(m) = meta else { return Some(TxnRefusal::UnknownId) };
     if m.producer_id != producer_id {
         return Some(TxnRefusal::OtherProducer);
     }
-    (m.epoch != epoch).then_some(TxnRefusal::Fenced)
+    if m.epoch != epoch {
+        return Some(TxnRefusal::Fenced);
+    }
+    m.phase.preparing().is_some().then_some(TxnRefusal::Concurrent)
 }
 
 /// What an `InitProducer` with a transactional id comes to on the applied
@@ -197,29 +201,22 @@ pub(crate) fn init_step(current: Option<&TxnMeta>, busy: bool, timeout_ms: u32, 
                     producer_id: None,
                     epoch: 0,
                 },
-                // A new instance: the epoch raised, no last epoch, so the old instance's retry is fenced.
+                // A new instance: the epoch raised, no last epoch, so the old instance's retry is fenced. Like every
+                // write but a rotation it ends the previous id ([`txn_record`]).
                 None => InitStep::Write {
-                    meta: TxnMeta { prev_producer_id: m.prev_producer_id, ..fresh(m.producer_id, m.epoch + 1) },
+                    meta: fresh(m.producer_id, m.epoch + 1),
                     producer_id: Some(m.producer_id),
                     epoch: m.epoch + 1,
                 },
                 // The producer goes on after an error with the epoch it holds: raised, and recorded as the last.
                 Some((_, e)) if e == m.epoch && !exhausted => InitStep::Write {
-                    meta: TxnMeta {
-                        prev_producer_id: m.prev_producer_id,
-                        last_epoch: Some(m.epoch),
-                        ..fresh(m.producer_id, m.epoch + 1)
-                    },
+                    meta: TxnMeta { last_epoch: Some(m.epoch), ..fresh(m.producer_id, m.epoch + 1) },
                     producer_id: Some(m.producer_id),
                     epoch: m.epoch + 1,
                 },
                 // A retry of that, its answer lost: the same id and epoch again.
                 Some((_, e)) if Some(e) == m.last_epoch => InitStep::Write {
-                    meta: TxnMeta {
-                        prev_producer_id: m.prev_producer_id,
-                        last_epoch: m.last_epoch,
-                        ..fresh(m.producer_id, m.epoch)
-                    },
+                    meta: TxnMeta { last_epoch: m.last_epoch, ..fresh(m.producer_id, m.epoch) },
                     producer_id: Some(m.producer_id),
                     epoch: m.epoch,
                 },
@@ -867,6 +864,13 @@ pub(crate) fn verdict(meta: Option<&TxnMeta>, busy: bool, req: &VerifyTxnRequest
 /// written under 0.5, which never goes back, so its record may take that form too even while the view lags behind
 /// (ADR 0155). Without that, a coordinator whose metadata replica is behind its coordinator replica could not write
 /// the next state of such a transactional id at all.
+///
+/// It is also where the previous producer id moves on, as Kafka's `prepareTransitionTo` writes the current id as
+/// the previous one at every transition but a rotation: a meta with Kafka's fields is written with
+/// `prev_producer_id` set to its own producer id, unless it asks for a new id (producer id 0), which is the rotation
+/// that keeps the old id for a retry. So the id before a rotation counts for a retried `InitProducerId` only until the
+/// next write of the transactional id, whatever request makes it. A meta without Kafka's fields keeps 0, which
+/// validates the same: the current id is valid anyway.
 pub(super) fn txn_record<R: Runtime, S: StateMachine>(
     replica: &Replica<R, S>,
     txn_id: &str,
@@ -874,6 +878,11 @@ pub(super) fn txn_record<R: Runtime, S: StateMachine>(
     writes_kafka: bool,
 ) -> Result<bytes::Bytes, Unwritten> {
     let written_kafka = replica.coordinator().get(txn_id).is_some_and(TxnMeta::has_kafka_fields);
+    let meta = if meta.producer_id != 0 && meta.has_kafka_fields() {
+        &TxnMeta { prev_producer_id: meta.producer_id, ..meta.clone() }
+    } else {
+        meta
+    };
     crate::coordinator::record(txn_id, meta, writes_kafka || written_kafka)
 }
 

@@ -1116,7 +1116,7 @@ mod produce;
 mod producer_id;
 pub(crate) mod sessions;
 pub(super) mod topics;
-mod txn;
+pub(super) mod txn;
 
 /// A node's fetch sessions, shared by the main loop, which takes a fetch's
 /// session fields, and the answers, which judge what has news.

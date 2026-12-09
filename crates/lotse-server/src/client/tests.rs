@@ -5316,19 +5316,22 @@ fn kafka_init(expected: Option<(u64, u16)>) -> coord::KafkaInit {
     coord::KafkaInit { txn: KAFKA_INIT, expected }
 }
 
-/// A change in flight, or a decision being carried out, is refused as concurrent before anything else is looked at,
-/// as Kafka's `pendingTransitionInProgress`: the producer asks again and is answered from the settled state.
+/// The order of Kafka's `handleAddPartitionsToTransaction`, which the native coordinator always had: a change in
+/// flight first, then an unknown id, another producer id and another epoch, and a decision being carried out only
+/// after them, so a fenced producer is told it is fenced also while the transaction it lost is being decided.
 #[test]
-fn txn_refusal_orders_concurrent_before_unknown_and_fenced() {
+fn txn_refusal_checks_a_change_in_flight_first_and_a_decided_phase_after_id_and_epoch() {
     use crate::coordinator::Phase;
     use coord::{TxnRefusal, txn_refusal};
     let ongoing = meta_at(5, 2, Phase::Ongoing);
-    assert_eq!(txn_refusal(None, true, 5, 2), Some(TxnRefusal::Concurrent), "busy, before unknown");
-    assert_eq!(txn_refusal(Some(&ongoing), true, 6, 1), Some(TxnRefusal::Concurrent), "busy, before fenced");
+    assert_eq!(txn_refusal(None, true, 5, 2), Some(TxnRefusal::Concurrent), "in flight, before unknown");
+    assert_eq!(txn_refusal(Some(&ongoing), true, 6, 1), Some(TxnRefusal::Concurrent), "in flight, before fenced");
     for phase in [Phase::PrepareCommit, Phase::PrepareAbort] {
         let deciding = meta_at(5, 2, phase);
-        assert_eq!(txn_refusal(Some(&deciding), false, 6, 1), Some(TxnRefusal::Concurrent), "{phase:?}");
+        assert_eq!(txn_refusal(Some(&deciding), false, 6, 2), Some(TxnRefusal::OtherProducer), "{phase:?}");
+        assert_eq!(txn_refusal(Some(&deciding), false, 5, 1), Some(TxnRefusal::Fenced), "{phase:?}");
         assert_eq!(txn_refusal(Some(&deciding), false, 5, 2), Some(TxnRefusal::Concurrent), "{phase:?}");
+        assert_eq!(txn_refusal(Some(&deciding), true, 6, 1), Some(TxnRefusal::Concurrent), "{phase:?} in flight");
     }
     assert_eq!(txn_refusal(None, false, 5, 2), Some(TxnRefusal::UnknownId));
     assert_eq!(txn_refusal(Some(&ongoing), false, 6, 2), Some(TxnRefusal::OtherProducer));
@@ -5344,6 +5347,59 @@ fn txn_refusal_orders_concurrent_before_unknown_and_fenced() {
     assert_eq!(TxnRefusal::OtherProducer.native(), ErrorCode::PRODUCER_FENCED);
     assert_eq!(TxnRefusal::Fenced.native(), ErrorCode::PRODUCER_FENCED);
     assert_eq!(TxnRefusal::Concurrent.native(), ErrorCode::CONCURRENT_TRANSACTIONS);
+}
+
+/// A native zombie, fenced while the transaction it lost is being decided, is told `PRODUCER_FENCED` by
+/// `AddPartitionsToTxn` and `AddOffsetsToTxn`, as before; the current producer is told to wait.
+#[test]
+fn a_fenced_producer_is_fenced_while_a_decision_is_carried_out() {
+    use crate::coordinator::{Phase, TxnMeta};
+    Sim::new(40).run(|rt| async move {
+        for phase in [Phase::PrepareCommit, Phase::PrepareAbort] {
+            let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
+            // A partition to write markers to, which nobody writes here: the decision stays being carried out.
+            put_txn(&mut groups, &TxnMeta { partitions: BTreeSet::from([(7, 0)]), ..meta_at(42, 5, phase) }).await;
+            let mut d = CoordDriver::new(&rt);
+            let add = |producer_id, epoch| native_add(producer_id, epoch);
+            let offsets = |producer_id, producer_epoch| {
+                Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest {
+                    txn_id: "t".into(),
+                    tenant: lotse_proto::DEFAULT_TENANT.into(),
+                    producer_id,
+                    producer_epoch,
+                    group_id: "g".into(),
+                    member_id: "m".into(),
+                    member_epoch: 1,
+                    resources: vec![lotse_proto::OffsetCommitResource {
+                        resource_id: 7,
+                        partitions: vec![lotse_proto::OffsetCommitPartition {
+                            partition: 0,
+                            offset: 1,
+                            leader_term: 0,
+                            metadata: None,
+                        }],
+                    }],
+                })
+            };
+            for (producer_id, epoch, want) in [
+                (42, 4, ErrorCode::PRODUCER_FENCED),
+                (41, 5, ErrorCode::PRODUCER_FENCED),
+                (42, 5, ErrorCode::CONCURRENT_TRANSACTIONS),
+            ] {
+                let Some(Response::AddPartitionsToTxn(a)) = d.ask(&mut groups, Some(add(producer_id, epoch))).await
+                else {
+                    panic!()
+                };
+                assert_eq!(a.resources[0].partitions[0].error, want, "{phase:?} add {producer_id}/{epoch}");
+                let Some(Response::CommitOffsets(o)) = d.ask(&mut groups, Some(offsets(producer_id, epoch))).await
+                else {
+                    panic!()
+                };
+                assert_eq!(o.resources[0].partitions[0].error, want, "{phase:?} offsets {producer_id}/{epoch}");
+            }
+            assert_eq!(groups[&G].coordinator().get("t").map(|m| m.phase), Some(phase), "nothing changed");
+        }
+    });
 }
 
 /// Kafka's coordinator hands out a new producer id once an epoch reaches 32,766 (`isEpochExhausted`), so a Kafka
@@ -5684,5 +5740,84 @@ fn a_coordinator_record_just_over_the_batch_limit_below_0_5_is_message_too_large
         let Some(Response::GroupHeartbeat(r)) = d.ask(&mut groups, Some(subscribe)).await else { panic!() };
         assert_eq!(r.error, ErrorCode::MESSAGE_TOO_LARGE, "{r:?}");
         assert_eq!(groups[&G].coordinator().groups().groups["g"], g, "the group unchanged");
+    });
+}
+
+/// Kafka writes the current producer id as the previous one at every transition but a rotation
+/// (`prepareTransitionTo`), so the id before a rotation is honoured only until the next write: an old instance that
+/// asks with it and its exhausted epoch after the new instance opened a transaction is fenced, and the transaction
+/// stays as it was.
+#[test]
+fn the_id_before_a_rotation_counts_only_until_the_next_write() {
+    use crate::coordinator::{Phase, TxnMeta};
+    Sim::new(41).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_txn(&mut groups, &TxnMeta { epoch: 32_766, ..meta_at(42, 0, Phase::CompleteCommit) }).await;
+        let mut d = CoordDriver::new(&rt);
+        // Instance B starts without an id: a new producer id, the old one kept as the previous.
+        let b = d.kafka_init(&mut groups, kafka_init(None)).await;
+        assert_eq!((b.error, b.producer_epoch), (ErrorCode::NONE, 0), "{b:?}");
+        assert_eq!(groups[&G].coordinator().get("t").map(|m| m.prev_producer_id), Some(42));
+        // B opens a transaction.
+        let Some(Response::AddPartitionsToTxn(a)) = d.ask(&mut groups, Some(native_add(b.producer_id, 0))).await else {
+            panic!()
+        };
+        assert_eq!(a.resources[0].partitions[0].error, ErrorCode::NONE);
+        let open = groups[&G].coordinator().get("t").unwrap().clone();
+        assert_eq!(open.phase, Phase::Ongoing);
+        assert_ne!(open.prev_producer_id, 42, "the write moved the previous id on: {open:?}");
+        // Old instance A asks with the old id and its exhausted epoch (KIP-360): fenced, B's transaction untouched.
+        let a = d.kafka_init(&mut groups, kafka_init(Some((42, 32_766)))).await;
+        assert_eq!(a.error, ErrorCode::PRODUCER_FENCED, "{a:?}");
+        assert_eq!(groups[&G].coordinator().get("t"), Some(&open), "the transaction untouched");
+    });
+}
+
+/// After a new instance's init, the id before a rotation no longer counts: it was a write.
+#[test]
+fn a_new_instance_init_ends_the_previous_id() {
+    use crate::coordinator::{Phase, TxnMeta};
+    use coord::{InitStep, init_step};
+    let rotated = TxnMeta { prev_producer_id: 42, last_epoch: Some(32_766), ..meta_at(100, 0, Phase::Empty) };
+    let InitStep::Write { meta, .. } = init_step(Some(&rotated), false, 1000, Some(&kafka_init(None))) else {
+        panic!()
+    };
+    assert_ne!(meta.prev_producer_id, 42, "{meta:?}");
+    assert_eq!(
+        init_step(Some(&meta), false, 1000, Some(&kafka_init(Some((42, 32_766))))),
+        InitStep::Refuse(ErrorCode::PRODUCER_FENCED)
+    );
+    // A Kafka-fielded meta in Kafka's own form, its previous id the current one: the old id is fenced, also with a
+    // transaction open, which is not aborted.
+    let open = TxnMeta { prev_producer_id: 100, decisions: 1, ..meta_at(100, 32_766, Phase::Ongoing) };
+    assert_eq!(
+        init_step(Some(&open), false, 1000, Some(&kafka_init(Some((42, 32_766))))),
+        InitStep::Refuse(ErrorCode::PRODUCER_FENCED)
+    );
+}
+
+/// A Kafka transaction request on the coordinator group's leader before it applied an entry of its term is answered
+/// `COORDINATOR_LOAD_IN_PROGRESS`; once it has, it is served; on a node without the group, `NOT_COORDINATOR`.
+#[test]
+fn a_kafka_transaction_request_before_the_leader_applied_its_term_is_load_in_progress() {
+    Sim::new(42).run(|rt| async move {
+        let mut r = single(&rt).await;
+        // Ticked to leadership, but the entry of its term not yet persisted and applied.
+        for _ in 0..50 {
+            r.raft().tick();
+            if r.raft_ref().role() == Role::Leader {
+                break;
+            }
+        }
+        assert_eq!(r.raft_ref().role(), Role::Leader);
+        assert_ne!(r.raft_ref().log().term_at(r.applied()), Some(r.raft_ref().term()));
+        let mut groups: Groups = BTreeMap::from([(G, r)]);
+        let d = CoordDriver::new(&rt);
+        let view = d.view();
+        assert_eq!(kafka::txn::not_coordinating(&view, &groups), Some(14), "COORDINATOR_LOAD_IN_PROGRESS");
+        lead(groups.get_mut(&G).unwrap()).await;
+        assert_eq!(kafka::txn::not_coordinating(&view, &groups), None);
+        let elsewhere = ClusterView { coordinator: None, ..d.view() };
+        assert_eq!(kafka::txn::not_coordinating(&elsewhere, &groups), Some(16), "NOT_COORDINATOR");
     });
 }

@@ -192,7 +192,7 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
 
 /// Kafka's refusal when this node cannot coordinate: `NOT_COORDINATOR` on any node but the coordinator group's
 /// leader, `COORDINATOR_LOAD_IN_PROGRESS` on the leader before it applied an entry of its term.
-fn not_coordinating<R: Runtime, S: StateMachine>(
+pub(in crate::client) fn not_coordinating<R: Runtime, S: StateMachine>(
     view: &ClusterView<'_>,
     groups: &BTreeMap<GroupId, Replica<R, S>>,
 ) -> Option<i16> {
