@@ -12,6 +12,12 @@
 //! Ending a transaction raises the producer epoch: the `PrepareCommit` or
 //! `PrepareAbort` record carries the new epoch, the markers are written with
 //! it, and `EndTxn` returns it for the producer's next transaction.
+//!
+//! Kafka's transaction requests run here too (ADR 0155), each as the native
+//! request it maps to with a [`KafkaTxn`] beside it; what Kafka decides
+//! differently, its `InitProducerId` rules ([`KafkaInit`]), is decided here
+//! from the same applied state, and [`txn_refusal`] is the one check of a
+//! request's producer id and epoch both dialects share.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -26,6 +32,7 @@ use lotse_rt::{Instant, Runtime};
 
 use super::{Clients, ClusterView, Outbox, hint, ids, outcome, write_applied};
 use crate::coordinator::{Phase, TxnMeta};
+use crate::groups::Unwritten;
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
 use crate::signal::Signal;
 use crate::wire::GroupId;
@@ -33,6 +40,212 @@ use crate::wire::GroupId;
 /// How long a coordinator record may take to commit before the request is
 /// answered with `REQUEST_TIMED_OUT`.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The epoch at which Kafka's coordinator stops raising a producer's epoch and
+/// hands out a new producer id instead (`Short.MAX_VALUE - 1`, Kafka's
+/// `isEpochExhausted`), so a Kafka client never sees an epoch above 32,767.
+/// Native transactions keep their own rule: a new id after 65,535.
+pub(crate) const KAFKA_EPOCH_LIMIT: u16 = 32_766;
+
+/// Which Kafka request a transaction request came as: its API key and
+/// version, which decide Kafka's error codes and its transaction version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KafkaTxn {
+    pub(crate) api_key: i16,
+    pub(crate) version: i16,
+}
+
+impl KafkaTxn {
+    /// Whether the request speaks Kafka's transaction version 2 (KIP-890
+    /// part 2): `EndTxn` from version 5, `Produce` from 12 and
+    /// `TxnOffsetCommit` from 5. `AddPartitionsToTxn` up to version 3,
+    /// `AddOffsetsToTxn` and `InitProducerId` say nothing of it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by EndTxn, Produce and TxnOffsetCommit in later tasks"))]
+    pub(crate) fn tv2(&self) -> bool {
+        // Kafka's API keys: `Produce` 0, `EndTxn` 26, `TxnOffsetCommit` 28.
+        match self.api_key {
+            26 | 28 => self.version >= 5,
+            0 => self.version >= 12,
+            _ => false,
+        }
+    }
+}
+
+/// What a Kafka `InitProducerId` with a transactional id adds to the native
+/// request: the request it came as, and the producer id and epoch the client
+/// holds (KIP-360), `None` for a new producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KafkaInit {
+    pub(crate) txn: KafkaTxn,
+    pub(crate) expected: Option<(u64, u16)>,
+}
+
+/// Why a request naming a transactional id, a producer id and an epoch is
+/// refused before it changes anything ([`txn_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxnRefusal {
+    /// The coordinator knows no such transactional id.
+    UnknownId,
+    /// The transactional id belongs to another producer id.
+    OtherProducer,
+    /// Another epoch of the producer holds the transactional id.
+    Fenced,
+    /// A change of the transactional id is being written or a decision
+    /// carried out: ask again shortly.
+    Concurrent,
+}
+
+impl TxnRefusal {
+    /// The native code: what a native client has always been answered.
+    pub(crate) fn native(self) -> ErrorCode {
+        match self {
+            TxnRefusal::UnknownId => ErrorCode::INVALID_TXN_STATE,
+            TxnRefusal::OtherProducer | TxnRefusal::Fenced => ErrorCode::PRODUCER_FENCED,
+            TxnRefusal::Concurrent => ErrorCode::CONCURRENT_TRANSACTIONS,
+        }
+    }
+}
+
+/// The check of a request's producer id and epoch against the transactional
+/// id's applied state `meta`, `busy` while a change of it is being written.
+/// A change in flight or a decision being carried out comes first, as
+/// Kafka's `pendingTransitionInProgress`: the producer asks again and gets the
+/// answer of the settled state.
+pub(crate) fn txn_refusal(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, epoch: u16) -> Option<TxnRefusal> {
+    if busy || meta.is_some_and(|m| m.phase.preparing().is_some()) {
+        return Some(TxnRefusal::Concurrent);
+    }
+    let Some(m) = meta else { return Some(TxnRefusal::UnknownId) };
+    if m.producer_id != producer_id {
+        return Some(TxnRefusal::OtherProducer);
+    }
+    (m.epoch != epoch).then_some(TxnRefusal::Fenced)
+}
+
+/// What an `InitProducer` with a transactional id comes to on the applied
+/// state ([`init_step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InitStep {
+    /// Write `meta`, then answer the producer id (`None`: the record's own
+    /// index, a new id) and `epoch`.
+    Write { meta: TxnMeta, producer_id: Option<u64>, epoch: u16 },
+    /// Write `meta`, which aborts the transaction left open with a raised
+    /// epoch, and answer `CONCURRENT_TRANSACTIONS` at once: the client asks
+    /// again once the abort is done.
+    Abort(TxnMeta),
+    /// Answer this code; nothing is written.
+    Refuse(ErrorCode),
+}
+
+/// What an `InitProducer` for a transactional id whose applied state is
+/// `current` does, `busy` while a change of it is being written; `kafka` for
+/// a Kafka client's `InitProducerId`.
+///
+/// Natively a new instance raises the epoch, and past 65,535 gets a new
+/// producer id. A Kafka client gets Kafka's rules: a new producer id once the
+/// epoch reaches [`KAFKA_EPOCH_LIMIT`] (`prepareProducerIdRotation`), and the
+/// id and epoch it holds checked as `prepareInitProducerIdTransit` checks
+/// them: they must be the current id, or the previous id with an exhausted
+/// epoch (a retry after a rotation); the current epoch is raised and recorded
+/// as `last_epoch`, and a retry naming that epoch gets the current id and
+/// epoch again; anything else is `PRODUCER_FENCED`.
+pub(crate) fn init_step(current: Option<&TxnMeta>, busy: bool, timeout_ms: u32, kafka: Option<&KafkaInit>) -> InitStep {
+    if busy {
+        return InitStep::Refuse(ErrorCode::CONCURRENT_TRANSACTIONS);
+    }
+    // The count of same-epoch decisions goes on across instances: a
+    // partition keys the last one it applied by producer id alone, so a
+    // count that started over would make the next decision look old
+    // (ADR 0155).
+    let decisions = current.map_or(0, |m| m.decisions);
+    let fresh = |producer_id, epoch| TxnMeta {
+        producer_id,
+        epoch,
+        phase: Phase::Empty,
+        timeout_ms,
+        partitions: BTreeSet::new(),
+        offsets: Default::default(),
+        same_epoch: false,
+        decisions,
+        prev_producer_id: 0,
+        last_epoch: None,
+    };
+    let Some(m) = current else {
+        return InitStep::Write { meta: fresh(0, 0), producer_id: None, epoch: 0 };
+    };
+    let expected = kafka.and_then(|k| k.expected);
+    // Kafka's `isValidProducerId`: the current id, or the one before a rotation named with its exhausted epoch, a
+    // retry of the rotation whose answer was lost.
+    if let Some((id, epoch)) = expected
+        && id != m.producer_id
+        && !(id == m.prev_producer_id && m.prev_producer_id != 0 && epoch >= KAFKA_EPOCH_LIMIT)
+    {
+        return InitStep::Refuse(ErrorCode::PRODUCER_FENCED);
+    }
+    match m.phase {
+        Phase::Empty | Phase::CompleteCommit | Phase::CompleteAbort if kafka.is_some() => {
+            let exhausted = m.epoch >= KAFKA_EPOCH_LIMIT;
+            match expected {
+                // Kafka's `prepareProducerIdRotation`: a new id, the old one kept for a retry, and the exhausted
+                // epoch as the last one when the client named it.
+                _ if exhausted && expected.is_none_or(|(_, e)| e == m.epoch) => InitStep::Write {
+                    meta: TxnMeta {
+                        prev_producer_id: m.producer_id,
+                        last_epoch: expected.map(|(_, e)| e),
+                        ..fresh(0, 0)
+                    },
+                    producer_id: None,
+                    epoch: 0,
+                },
+                // A new instance: the epoch raised, no last epoch, so the old instance's retry is fenced.
+                None => InitStep::Write {
+                    meta: TxnMeta { prev_producer_id: m.prev_producer_id, ..fresh(m.producer_id, m.epoch + 1) },
+                    producer_id: Some(m.producer_id),
+                    epoch: m.epoch + 1,
+                },
+                // The producer goes on after an error with the epoch it holds: raised, and recorded as the last.
+                Some((_, e)) if e == m.epoch && !exhausted => InitStep::Write {
+                    meta: TxnMeta {
+                        prev_producer_id: m.prev_producer_id,
+                        last_epoch: Some(m.epoch),
+                        ..fresh(m.producer_id, m.epoch + 1)
+                    },
+                    producer_id: Some(m.producer_id),
+                    epoch: m.epoch + 1,
+                },
+                // A retry of that, its answer lost: the same id and epoch again.
+                Some((_, e)) if Some(e) == m.last_epoch => InitStep::Write {
+                    meta: TxnMeta {
+                        prev_producer_id: m.prev_producer_id,
+                        last_epoch: m.last_epoch,
+                        ..fresh(m.producer_id, m.epoch)
+                    },
+                    producer_id: Some(m.producer_id),
+                    epoch: m.epoch,
+                },
+                Some(_) => InitStep::Refuse(ErrorCode::PRODUCER_FENCED),
+            }
+        }
+        Phase::Empty | Phase::CompleteCommit | Phase::CompleteAbort => {
+            // A new instance fences the old one with a higher epoch; at the
+            // end of the epochs it gets a new producer id instead.
+            let (producer_id, epoch) = match m.epoch.checked_add(1) {
+                Some(e) => (Some(m.producer_id), e),
+                None => (None, 0),
+            };
+            InitStep::Write { meta: fresh(producer_id.unwrap_or(0), epoch), producer_id, epoch }
+        }
+        // The old instance left a transaction open: abort it with a higher
+        // epoch (fencing the old instance), then the client retries.
+        Phase::Ongoing => InitStep::Abort(TxnMeta {
+            epoch: m.epoch.saturating_add(1),
+            phase: Phase::PrepareAbort,
+            same_epoch: false,
+            ..m.clone()
+        }),
+        Phase::PrepareCommit | Phase::PrepareAbort => InitStep::Refuse(ErrorCode::CONCURRENT_TRANSACTIONS),
+    }
+}
 
 type Groups<R, S> = std::collections::BTreeMap<GroupId, Replica<R, S>>;
 
@@ -164,9 +377,10 @@ impl Clients {
     }
 
     /// Proposes a record setting `txn_id` to `meta`, answered by `then`; `at` is the round's time and whether cluster
-    /// version 0.5 is in force (`writes_kafka`). Only for a meta that fits a batch: a fresh
-    /// one, or one written before with fixed-size fields changed or its partitions and offsets dropped. The two
-    /// requests that grow a meta, `AddPartitionsToTxn` and `AddOffsetsToTxn`, check its record themselves.
+    /// version 0.5 is in force by this node's metadata view (`writes_kafka`). Only for a meta that fits a batch: a
+    /// fresh one, or one written before with fixed-size fields changed or its partitions and offsets dropped. The two
+    /// requests that grow a meta, `AddPartitionsToTxn` and `AddOffsetsToTxn`, make its record themselves
+    /// ([`txn_record`]). A record that cannot be made is answered as one that could not be written, never a panic.
     fn write<R: Runtime, S: StateMachine>(
         &mut self,
         replica: &mut Replica<R, S>,
@@ -177,9 +391,15 @@ impl Clients {
         then: Then,
     ) {
         let (now, writes_kafka) = at;
-        let record =
-            crate::coordinator::record(txn_id, meta, writes_kafka).expect("a meta no larger than one that fit");
-        self.propose_record(replica, now, record, Busy::Txn(txn_id.into()), reply, then);
+        match txn_record(replica, txn_id, meta, writes_kafka) {
+            Ok(record) => self.propose_record(replica, now, record, Busy::Txn(txn_id.into()), reply, then),
+            Err(why) => {
+                tracing::debug!(txn_id, ?why, "a coordinator record that cannot be written");
+                if let (Some((outbox, id)), Some(resp)) = (reply, error_response(&then, unwritten(why), None)) {
+                    outbox.push(id, &resp);
+                }
+            }
+        }
     }
 
     /// Proposes a coordinator record that changes `key`, answered by `then`
@@ -203,10 +423,12 @@ impl Clients {
             }
             Ok(_) => unreachable!("a coordinator record is never a duplicate"),
             Err(e) => {
-                let code = if matches!(e, ProposeError::NotLeader(_)) {
-                    ErrorCode::NOT_LEADER
-                } else {
-                    ErrorCode::COORDINATOR_NOT_AVAILABLE
+                let code = match e {
+                    ProposeError::NotLeader(_) => ErrorCode::NOT_LEADER,
+                    // Longer than the group takes, which below cluster version 0.5 is shorter than a batch may be
+                    // built (ADR 0150): the same refusal as one too long to build, and the state unchanged.
+                    ProposeError::TooLarge { .. } => ErrorCode::MESSAGE_TOO_LARGE,
+                    _ => ErrorCode::COORDINATOR_NOT_AVAILABLE,
                 };
                 if let (Some((outbox, id)), Some(resp)) = (reply, error_response(&then, code, hint(replica.raft_ref())))
                 {
@@ -216,6 +438,9 @@ impl Clients {
         }
     }
 
+    /// `InitProducer` with a transactional id, natively or as a Kafka client's `InitProducerId` (`kafka`):
+    /// [`init_step`] on the applied state, then its record.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn init_transactional<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -224,6 +449,7 @@ impl Clients {
         txn_id: String,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
+        kafka: Option<KafkaInit>,
     ) {
         let fail = |error, leader_hint| {
             Response::InitProducer(InitProducerResponse { error, producer_id: 0, producer_epoch: 0, leader_hint })
@@ -233,59 +459,18 @@ impl Clients {
             Ok(c) => c,
             Err((code, h)) => return outbox.push(id, &fail(code, h)),
         };
-        if self.busy.contains(&Busy::Txn(txn_id.clone())) {
-            return outbox.push(id, &fail(ErrorCode::CONCURRENT_TRANSACTIONS, None));
-        }
+        let busy = self.busy.contains(&Busy::Txn(txn_id.clone()));
         let current = replica.coordinator().get(&txn_id).cloned();
-        let timeout_ms = req.txn_timeout_ms;
-        // The count of same-epoch decisions goes on across instances: a
-        // partition keys the last one it applied by producer id alone, so a
-        // count that started over would make the next decision look old
-        // (ADR 0155).
-        let decisions = current.as_ref().map_or(0, |m| m.decisions);
-        let fresh = |producer_id, epoch| TxnMeta {
-            producer_id,
-            epoch,
-            phase: Phase::Empty,
-            timeout_ms,
-            partitions: BTreeSet::new(),
-            offsets: Default::default(),
-            same_epoch: false,
-            decisions,
-            prev_producer_id: 0,
-            last_epoch: None,
-        };
-        match current {
-            None => {
-                let then = Then::Init { producer_id: None, epoch: 0 };
-                self.write(replica, (view.now, writes_kafka), &txn_id, &fresh(0, 0), Some((outbox, id)), then);
+        let at = (view.now, writes_kafka);
+        match init_step(current.as_ref(), busy, req.txn_timeout_ms, kafka.as_ref()) {
+            InitStep::Write { meta, producer_id, epoch } => {
+                self.write(replica, at, &txn_id, &meta, Some((outbox, id)), Then::Init { producer_id, epoch })
             }
-            Some(m) if matches!(m.phase, Phase::Empty | Phase::CompleteCommit | Phase::CompleteAbort) => {
-                // A new instance fences the old one with a higher epoch; at the
-                // end of the epochs it gets a new producer id instead.
-                let (producer_id, epoch) = match m.epoch.checked_add(1) {
-                    Some(e) => (Some(m.producer_id), e),
-                    None => (None, 0),
-                };
-                let meta = fresh(producer_id.unwrap_or(0), epoch);
-                self.write(
-                    replica,
-                    (view.now, writes_kafka),
-                    &txn_id,
-                    &meta,
-                    Some((outbox, id)),
-                    Then::Init { producer_id, epoch },
-                );
-            }
-            Some(m) if m.phase == Phase::Ongoing => {
-                // The old instance left a transaction open: abort it with a
-                // higher epoch (fencing the old instance), then the client retries.
-                let meta =
-                    TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, same_epoch: false, ..m };
-                self.write(replica, (view.now, writes_kafka), &txn_id, &meta, None, Then::Nothing);
+            InitStep::Abort(meta) => {
+                self.write(replica, at, &txn_id, &meta, None, Then::Nothing);
                 outbox.push(id, &fail(ErrorCode::CONCURRENT_TRANSACTIONS, None));
             }
-            Some(_) => outbox.push(id, &fail(ErrorCode::CONCURRENT_TRANSACTIONS, None)),
+            InitStep::Refuse(code) => outbox.push(id, &fail(code, None)),
         }
     }
 
@@ -338,17 +523,9 @@ impl Clients {
             }
         };
         let current = replica.coordinator().get(&req.txn_id).cloned();
-        let error = match &current {
-            _ if self.busy.contains(&Busy::Txn(req.txn_id.clone())) => Some(ErrorCode::CONCURRENT_TRANSACTIONS),
-            None => Some(ErrorCode::INVALID_TXN_STATE),
-            Some(m) if m.producer_id != req.producer_id || m.epoch != req.producer_epoch => {
-                Some(ErrorCode::PRODUCER_FENCED)
-            }
-            Some(m) if m.phase.preparing().is_some() => Some(ErrorCode::CONCURRENT_TRANSACTIONS),
-            Some(_) => None,
-        };
-        if let Some(e) = error {
-            all(&mut resp, e);
+        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+        if let Some(refusal) = txn_refusal(current.as_ref(), busy, req.producer_id, req.producer_epoch) {
+            all(&mut resp, refusal.native());
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         }
         let m = current.expect("checked");
@@ -364,9 +541,12 @@ impl Clients {
         // A new transaction: the last decision's flag stays with it.
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
         // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
-        let Some(record) = crate::coordinator::record(&req.txn_id, &meta, writes_kafka) else {
-            all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
-            return outbox.push(id, &Response::AddPartitionsToTxn(resp));
+        let record = match txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => {
+                all(&mut resp, unwritten(why));
+                return outbox.push(id, &Response::AddPartitionsToTxn(resp));
+            }
         };
         let key = Busy::Txn(req.txn_id.clone());
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Add(resp));
@@ -413,11 +593,13 @@ impl Clients {
         if self.busy.contains(&Busy::Txn(req.txn_id.clone())) {
             return outbox.push(id, &answer(ErrorCode::CONCURRENT_TRANSACTIONS, 0, 0));
         }
+        // The refusals of `txn_refusal`, in the order a retry of the decision needs: one that finds the decision being
+        // carried out, its epoch raised by one, is answered as done.
         let Some(m) = replica.coordinator().get(&req.txn_id).cloned() else {
-            return outbox.push(id, &answer(ErrorCode::INVALID_TXN_STATE, 0, 0));
+            return outbox.push(id, &answer(TxnRefusal::UnknownId.native(), 0, 0));
         };
         if m.producer_id != req.producer_id {
-            return outbox.push(id, &answer(ErrorCode::PRODUCER_FENCED, 0, 0));
+            return outbox.push(id, &answer(TxnRefusal::OtherProducer.native(), 0, 0));
         }
         let decided = match m.phase {
             Phase::PrepareCommit | Phase::CompleteCommit => Some(true),
@@ -429,7 +611,7 @@ impl Clients {
             return outbox.push(id, &answer(ErrorCode::NONE, m.producer_id, m.epoch));
         }
         if req.producer_epoch != m.epoch {
-            return outbox.push(id, &answer(ErrorCode::PRODUCER_FENCED, 0, 0));
+            return outbox.push(id, &answer(TxnRefusal::Fenced.native(), 0, 0));
         }
         match m.phase {
             // Nothing was added: nothing to commit or abort.
@@ -678,4 +860,29 @@ pub(crate) fn verdict(meta: Option<&TxnMeta>, busy: bool, req: &VerifyTxnRequest
         return ErrorCode::INVALID_TXN_STATE;
     }
     ErrorCode::NONE
+}
+
+/// The record setting `txn_id` to `meta` in the coordinator group led by `replica`. `writes_kafka` is whether this
+/// node's metadata view has cluster version 0.5 in force; a meta whose applied state already holds Kafka's fields was
+/// written under 0.5, which never goes back, so its record may take that form too even while the view lags behind
+/// (ADR 0155). Without that, a coordinator whose metadata replica is behind its coordinator replica could not write
+/// the next state of such a transactional id at all.
+pub(super) fn txn_record<R: Runtime, S: StateMachine>(
+    replica: &Replica<R, S>,
+    txn_id: &str,
+    meta: &TxnMeta,
+    writes_kafka: bool,
+) -> Result<bytes::Bytes, Unwritten> {
+    let written_kafka = replica.coordinator().get(txn_id).is_some_and(TxnMeta::has_kafka_fields);
+    crate::coordinator::record(txn_id, meta, writes_kafka || written_kafka)
+}
+
+/// The native refusal of a coordinator record that cannot be made: one longer than a batch may be is
+/// `MESSAGE_TOO_LARGE`, as one the group refuses for its length ([`Clients::propose_record`]); a form the cluster
+/// version does not have yet is retriable, since the version only rises.
+pub(super) fn unwritten(why: Unwritten) -> ErrorCode {
+    match why {
+        Unwritten::BeforeKafka => ErrorCode::COORDINATOR_NOT_AVAILABLE,
+        Unwritten::TooLarge => ErrorCode::MESSAGE_TOO_LARGE,
+    }
 }

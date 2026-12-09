@@ -242,18 +242,19 @@ fn get_meta(b: &mut &[u8], kafka: bool) -> Result<(String, TxnMeta), String> {
 }
 
 /// The record that sets `txn_id` to `meta`, as an internal control batch: version 3 when `meta` has Kafka's fields,
-/// version 2 otherwise. `None` when it would be longer than a batch, which a transaction's partitions and offsets,
-/// added up over its requests, can make it, and for a meta with Kafka's fields unless `writes_kafka` (cluster
+/// version 2 otherwise. [`Unwritten::TooLarge`](crate::groups::Unwritten) when it would be longer than a batch, which
+/// a transaction's partitions and offsets, added up over its requests, can make it, and
+/// [`Unwritten::BeforeKafka`](crate::groups::Unwritten) for a meta with Kafka's fields unless `writes_kafka` (cluster
 /// version 0.5 in force): nothing may write what a node of 0.4 cannot read.
-pub(crate) fn record(txn_id: &str, meta: &TxnMeta, writes_kafka: bool) -> Option<Bytes> {
+pub(crate) fn record(txn_id: &str, meta: &TxnMeta, writes_kafka: bool) -> Result<Bytes, crate::groups::Unwritten> {
     let kafka = meta.has_kafka_fields();
     if kafka && !writes_kafka {
-        return None;
+        return Err(crate::groups::Unwritten::BeforeKafka);
     }
     let mut b = BytesMut::new();
     b.put_u8(if kafka { VERSION_KAFKA } else { VERSION });
     put_meta(&mut b, txn_id, meta, kafka);
-    lotse_record::internal_control_batch(InternalControl::TxnState, &b).ok()
+    lotse_record::internal_control_batch(InternalControl::TxnState, &b).map_err(|_| crate::groups::Unwritten::TooLarge)
 }
 
 /// The record that forgets `keys` (ADR 0069): a tenant incarnation that
@@ -503,9 +504,9 @@ mod tests {
             offsets: BTreeMap::new(),
             ..plain()
         };
-        assert!(record("t", &meta, true).is_none());
+        assert_eq!(record("t", &meta, true), Err(crate::groups::Unwritten::TooLarge));
         let small = TxnMeta { partitions: BTreeSet::from([(7, 0)]), ..meta };
-        assert!(record("t", &small, false).is_some());
+        assert!(record("t", &small, false).is_ok());
     }
 
     #[test]
@@ -742,9 +743,9 @@ mod tests {
 
     #[test]
     fn a_meta_with_kafka_fields_is_not_written_while_0_4_is_in_force() {
-        assert!(record("t", &kafka_meta(), false).is_none());
-        assert!(record("t", &TxnMeta { last_epoch: Some(0), ..plain() }, false).is_none());
-        assert!(record("t", &kafka_meta(), true).is_some());
+        assert_eq!(record("t", &kafka_meta(), false), Err(crate::groups::Unwritten::BeforeKafka));
+        assert!(record("t", &TxnMeta { last_epoch: Some(0), ..plain() }, false).is_err());
+        assert!(record("t", &kafka_meta(), true).is_ok());
     }
 
     #[test]

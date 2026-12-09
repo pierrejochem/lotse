@@ -1707,23 +1707,6 @@ fn any_node_hands_out_producer_ids() {
 }
 
 #[test]
-fn a_transactional_init_producer_id_waits_for_transactions() {
-    lotse_sim::check_few_seeds(2, |seed| {
-        Sim::new(seed).run(|rt| async move {
-            let (node, _root) = with_orders(&rt).await;
-            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
-            let init = init_producer_id(&conn, 4, Some("payments-tx"), (-1, -1)).await;
-            assert_eq!(init.error_code, COORDINATOR_NOT_AVAILABLE, "retriable until transactions arrive: {init:?}");
-            assert_eq!((init.producer_id, init.producer_epoch), (-1, -1));
-            // The connection goes on.
-            let m = metadata(&conn, 5, 12, Some(&["orders"]), false).await;
-            assert_eq!(topic(&m, "orders").error_code, 0);
-            stop(node).await;
-        })
-    });
-}
-
-#[test]
 fn producer_id_zero_is_refused() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
@@ -9209,4 +9192,336 @@ mod groups_simulation {
     fn kafka_groups_keep_kafka_s_guarantees_under_faults() {
         check_seeds(10, |seed| Sim::new(seed).run(run));
     }
+}
+
+// Kafka transactions, part 3 (ADR 0155): `InitProducerId` with a transactional id, served by the native transaction
+// coordinator on the coordinator group's leader.
+
+const INVALID_PRODUCER_EPOCH: i16 = 47;
+const INVALID_TRANSACTION_TIMEOUT: i16 = 50;
+const CONCURRENT_TRANSACTIONS: i16 = 51;
+const PRODUCER_FENCED: i16 = 90;
+
+/// Kafka's `InitProducerId` at `version` for `transactional_id`, with `timeout_ms` and the id and epoch the client
+/// holds (-1 for none), as the client of that version writes it.
+async fn init_txn(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    transactional_id: &str,
+    timeout_ms: i32,
+    held: (i64, i16),
+) -> InitProducerIdResponse {
+    let req = InitProducerIdRequest {
+        transactional_id: Some(transactional_id.to_string()),
+        transaction_timeout_ms: timeout_ms,
+        producer_id: held.0,
+        producer_epoch: held.1,
+        ..Default::default()
+    };
+    send(conn, 22, version, correlation_id, 2, &req).await;
+    answer(conn, correlation_id, version, version >= 2).await
+}
+
+/// One node for the default tenant with stream `orders`, at cluster version 0.5, and a native client as alice.
+async fn with_orders_at_0_5(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>) {
+    let (node, root) = with_orders(rt).await;
+    kafka_groups_on(rt, &root).await;
+    (node, root)
+}
+
+#[test]
+fn init_producer_id_with_a_transactional_id_answers_an_id_and_epoch_0() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut ids = Vec::new();
+            for version in 0..=5 {
+                let r =
+                    init_txn(&conn, 10 + i32::from(version), version, &format!("tx-{version}"), 60_000, (-1, -1)).await;
+                assert_eq!(r.error_code, 0, "version {version}: {r:?}");
+                assert!(r.producer_id > 0, "version {version}: {r:?}");
+                assert_eq!(r.producer_epoch, 0, "version {version}");
+                ids.push(r.producer_id);
+            }
+            ids.dedup();
+            assert_eq!(ids.len(), 6, "a producer id per transactional id: {ids:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_second_init_bumps_the_epoch() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let first = init_txn(&conn, 1, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!(first.error_code, 0, "{first:?}");
+            // A new instance with the same transactional id fences the first one.
+            let second = init_txn(&conn, 2, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!((second.error_code, second.producer_id, second.producer_epoch), (0, first.producer_id, 1));
+            // The same producer going on after an error (KIP-360): raised again; asked again because the answer was
+            // lost: the same answer.
+            let bumped = init_txn(&conn, 3, 4, "tx", 60_000, (first.producer_id, 1)).await;
+            assert_eq!((bumped.error_code, bumped.producer_id, bumped.producer_epoch), (0, first.producer_id, 2));
+            let again = init_txn(&conn, 4, 4, "tx", 60_000, (first.producer_id, 1)).await;
+            assert_eq!((again.error_code, again.producer_id, again.producer_epoch), (0, first.producer_id, 2));
+            // The first instance's epoch is fenced: PRODUCER_FENCED from version 4, INVALID_PRODUCER_EPOCH before.
+            let fenced = init_txn(&conn, 5, 4, "tx", 60_000, (first.producer_id, 0)).await;
+            assert_eq!(fenced.error_code, PRODUCER_FENCED, "{fenced:?}");
+            let fenced = init_txn(&conn, 6, 3, "tx", 60_000, (first.producer_id, 0)).await;
+            assert_eq!(fenced.error_code, INVALID_PRODUCER_EPOCH, "{fenced:?}");
+            assert_eq!((fenced.producer_id, fenced.producer_epoch), (-1, -1));
+            // Another producer id altogether.
+            let other = init_txn(&conn, 7, 5, "tx", 60_000, (first.producer_id + 1000, 2)).await;
+            assert_eq!(other.error_code, PRODUCER_FENCED, "{other:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// Whether the audit log holds a denial of `action` on `resource` in the default tenant by `who`, waiting for it.
+async fn denied_in_audit(rt: &SimRuntime, root: &Client<SimRuntime>, who: &str, action: &str, resource: &str) -> bool {
+    for _ in 0..300 {
+        let log = audit_log(root).await;
+        if log.iter().any(|r| {
+            r.kind == "denied"
+                && r.principal == who
+                && r.action == action
+                && r.resource == resource
+                && r.tenant == lotse_server::DEFAULT_TENANT
+        }) {
+            return true;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    false
+}
+
+#[test]
+fn init_producer_id_needs_write_on_the_transactional_id() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw").await;
+            // A viewer may find the coordinator of the id, which asks only for DESCRIBE (ADR 0154) ...
+            let found = find_coordinator(&bob, 1, 4, 1, &["tx"]).await;
+            assert_eq!(found[0].1, 0, "{found:?}");
+            // ... but initialising needs WRITE on it, which only the producer role grants.
+            let r = init_txn(&bob, 2, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED, "{r:?}");
+            assert_eq!((r.producer_id, r.producer_epoch), (-1, -1));
+            assert!(denied_in_audit(&rt, &root, "user:bob", "InitProducer", "tx").await, "the refusal is audited");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_producer_binding_on_a_prefix_covers_transactional_ids_under_it() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let bind = |who: &str, role: u8| RoleBindingData {
+                prefix: "orders".into(),
+                ..user_binding(who, role, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![bind("carol", role::PRODUCER), bind("dave", role::CONSUMER)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let carol = kafka_as(&rt, "c1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let r = init_txn(&carol, 1, 4, "orders-tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, 0, "the producer role on prefix orders covers orders-tx: {r:?}");
+            let r = init_txn(&carol, 2, 4, "other-tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED, "outside the prefix: {r:?}");
+            let dave = kafka_as(&rt, "c2", KAFKA_ADDR, "dave", "dave-pw").await;
+            let r = init_txn(&dave, 1, 4, "orders-tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED, "a consumer may not write: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_empty_transactional_id_is_invalid_request() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let alice = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = init_txn(&alice, 1, 4, "", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, INVALID_REQUEST, "{r:?}");
+            // The id and epoch held: both -1, or neither.
+            for (i, held) in [(5, -1), (-1, 0)].into_iter().enumerate() {
+                let r = init_txn(&alice, 2 + i as i32, 4, "tx", 60_000, held).await;
+                assert_eq!(r.error_code, INVALID_REQUEST, "{held:?}: {r:?}");
+            }
+            // The right is checked first, as Kafka's broker authorizes before its coordinator looks at the id.
+            let dave = kafka_as(&rt, "c2", KAFKA_ADDR, "dave", "dave-pw").await;
+            let r = init_txn(&dave, 1, 4, "", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED, "{r:?}");
+            rt.sleep(TICK * 20).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!(after.commit, before.commit, "nothing was written");
+            drop(root);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_transaction_timeout_above_900000_ms_is_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for (i, timeout) in [900_001, i32::MAX, 0, -1].into_iter().enumerate() {
+                let r = init_txn(&conn, 1 + i as i32, 4, "tx", timeout, (-1, -1)).await;
+                assert_eq!(r.error_code, INVALID_TRANSACTION_TIMEOUT, "{timeout} ms: {r:?}");
+            }
+            let r = init_txn(&conn, 10, 4, "tx", 900_000, (-1, -1)).await;
+            assert_eq!(r.error_code, 0, "Kafka's transaction.max.timeout.ms itself: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn init_on_a_node_that_is_not_the_coordinator_answers_not_coordinator() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            kafka_groups_on(&rt, &root).await;
+            let all: Vec<NodeId> = (1..=NODES).collect();
+            let (leader, _) = loop {
+                if let Some(l) = leader_of(&nodes, &all, COORDINATOR_GROUP) {
+                    break l;
+                }
+                rt.sleep(TICK * 10).await;
+            };
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let conn = kafka_as(&rt, "c1", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            let r = init_txn(&conn, 1, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, NOT_COORDINATOR, "node {other}, coordinator {leader}: {r:?}");
+            let conn = kafka_as(&rt, "c2", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let r = init_txn(&conn, 1, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, 0, "the coordinator answers: {r:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn init_with_an_open_transaction_aborts_it_and_answers_concurrent_transactions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            // A native producer leaves a transaction open.
+            let txn_client = Client::new(
+                rt.node("txn"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    transactional_id: Some("tx".into()),
+                    ..ClientConfig::new(vec!["n1:9000".into()])
+                },
+            );
+            let mut txn = txn_client.begin_transaction().await.unwrap();
+            txn.produce("orders", 0, native_batch(&[(1000, None, b"zombie")])).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = init_txn(&conn, 1, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, CONCURRENT_TRANSACTIONS, "the open transaction is aborted first: {r:?}");
+            // The client asks again once the abort is done, and gets the epoch raised a second time.
+            let mut got = None;
+            for i in 0..100 {
+                let r = init_txn(&conn, 10 + i, 4, "tx", 60_000, (-1, -1)).await;
+                if r.error_code == 0 {
+                    got = Some(r);
+                    break;
+                }
+                assert_eq!(r.error_code, CONCURRENT_TRANSACTIONS, "{r:?}");
+                rt.sleep(TICK * 5).await;
+            }
+            let got = got.expect("the abort completes");
+            assert_eq!(got.producer_epoch, 2, "raised by the abort and by the init: {got:?}");
+            // The old instance is fenced and its record never becomes readable.
+            assert!(txn.commit().await.is_err(), "the native producer was fenced");
+            let (committed, _) = consume(&conn, 200..260, 12, "orders", 1, 1 << 20).await;
+            assert!(committed.is_empty(), "{:?}", values(&committed));
+            drop(root);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn kafka_transactions_while_0_4_is_in_force_are_refused_and_nothing_is_written() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for version in 0..=5 {
+                let r = init_txn(&conn, 1 + i32::from(version), version, "tx", 60_000, (-1, -1)).await;
+                assert_eq!(r.error_code, UNSUPPORTED_VERSION, "version {version}: {r:?}");
+            }
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_epoch_never_exceeds_32767() {
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::{ApiKey, ErrorCode, InitProducerRequest, Request, Response};
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            // A native producer of transactional id tx, started again until its epoch is 40,000.
+            let client = rt.node("c0").with_identity(Some(PeerIdentity::Principal("alice".into())));
+            let native_conn = client.connect("n1:9000", Link::Client).await.unwrap();
+            let init = Request::InitProducer(InitProducerRequest {
+                txn_id: Some("tx".into()),
+                tenant: lotse_server::DEFAULT_TENANT.into(),
+                txn_timeout_ms: 60_000,
+            });
+            let mut held = (0, 0);
+            for i in 0..=40_000u32 {
+                native_conn.send(lotse_proto::encode_request(i, &init)).await.unwrap();
+                let frame = native_conn.recv().await.unwrap().unwrap();
+                let Response::InitProducer(r) = lotse_proto::decode_response(frame, ApiKey::INIT_PRODUCER).unwrap().1
+                else {
+                    panic!()
+                };
+                assert_eq!(r.error, ErrorCode::NONE, "{r:?}");
+                held = (r.producer_id, r.producer_epoch);
+            }
+            assert_eq!(held.1, 40_000);
+            // A Kafka producer of the same transactional id gets a new id at epoch 0, never an epoch Kafka cannot
+            // write.
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = init_txn(&conn, 1, 4, "tx", 60_000, (-1, -1)).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_ne!(r.producer_id as u64, held.0, "a new producer id");
+            assert_eq!(r.producer_epoch, 0);
+            stop(node).await;
+        })
+    });
 }

@@ -644,6 +644,7 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         // Only a Kafka client's is ever denied; the listener names the tenant.
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
+        Request::InitProducer(r) => (r.txn_id.clone().unwrap_or_default(), r.tenant.clone()),
         // A Kafka client's classic group request is denied as the native request of the same meaning.
         Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
         // The topic a commit or fetch names, or the group when it names none: a Kafka client's is denied with one
@@ -998,7 +999,7 @@ impl Clients {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
             Request::InitProducer(req) => match req.txn_id.clone() {
-                Some(txn_id) => self.init_transactional(outbox, id, req, txn_id, view, groups),
+                Some(txn_id) => self.init_transactional(outbox, id, req, txn_id, view, groups, None),
                 None => self.init_producer(outbox, id, view, groups),
             },
             Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),

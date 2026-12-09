@@ -763,17 +763,9 @@ impl Clients {
             }
         };
         let current = replica.coordinator().get(&req.txn_id).cloned();
-        let error = match &current {
-            _ if self.busy.contains(&Busy::Txn(req.txn_id.clone())) => Some(ErrorCode::CONCURRENT_TRANSACTIONS),
-            None => Some(ErrorCode::INVALID_TXN_STATE),
-            Some(m) if m.producer_id != req.producer_id || m.epoch != req.producer_epoch => {
-                Some(ErrorCode::PRODUCER_FENCED)
-            }
-            Some(m) if m.phase.preparing().is_some() => Some(ErrorCode::CONCURRENT_TRANSACTIONS),
-            Some(_) => None,
-        };
-        if let Some(e) = error {
-            set_all(&mut resp, e);
+        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+        if let Some(refusal) = super::coord::txn_refusal(current.as_ref(), busy, req.producer_id, req.producer_epoch) {
+            set_all(&mut resp, refusal.native());
             return outbox.push(id, &Response::CommitOffsets(resp));
         }
         // A member that no longer holds a partition is fenced: its
@@ -793,9 +785,12 @@ impl Clients {
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
         // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
         // commit outside one is (`offsets_record`).
-        let Some(record) = crate::coordinator::record(&req.txn_id, &meta, writes_kafka) else {
-            set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
-            return outbox.push(id, &Response::CommitOffsets(resp));
+        let record = match super::coord::txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => {
+                set_all(&mut resp, super::coord::unwritten(why));
+                return outbox.push(id, &Response::CommitOffsets(resp));
+            }
         };
         let key = Busy::Txn(req.txn_id.clone());
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Offsets(resp));

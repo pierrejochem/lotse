@@ -5082,12 +5082,13 @@ impl CoordDriver {
         }
     }
 
-    async fn ask(&mut self, groups: &mut Groups, request: Option<Request>) -> Option<Response> {
+    /// The view of a node that leads `G`, which is both the metadata and the coordinator group, at the driver's time.
+    fn view(&self) -> ClusterView<'static> {
         static STREAMS: std::sync::LazyLock<[StreamConfig; 1]> =
             std::sync::LazyLock::new(|| [StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G] }]);
         static ADDRS: BTreeMap<NodeId, String> = BTreeMap::new();
         static VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
-        let view = ClusterView {
+        ClusterView {
             streams: &STREAMS[..],
             queues: &[],
             exchanges: &[],
@@ -5111,7 +5112,33 @@ impl CoordDriver {
             lagging: &NOT_LAGGING,
             current_voters: &NO_CURRENT,
             metadata_behind: false,
-        };
+        }
+    }
+
+    /// Runs three rounds of `G` and the coordinator.
+    async fn rounds(&mut self, groups: &mut Groups) {
+        let view = self.view();
+        for _ in 0..3 {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+            self.jobs.extend(self.clients.after_round(&view, groups).await.unwrap());
+        }
+    }
+
+    /// A Kafka client's `InitProducerId` for `t` as the coordinator serves it (`init_transactional` with `kafka`),
+    /// and its native answer once the rounds after it ran.
+    async fn kafka_init(&mut self, groups: &mut Groups, kafka: coord::KafkaInit) -> lotse_proto::InitProducerResponse {
+        let view = self.view();
+        let lotse_proto::Request::InitProducer(req) = native_init() else { unreachable!() };
+        self.clients.init_transactional(self.outbox.clone(), 1, req, "t".into(), &view, groups, Some(kafka));
+        self.rounds(groups).await;
+        match &drain(&self.outbox, ApiKey::INIT_PRODUCER).0[..] {
+            [Response::InitProducer(r)] => r.clone(),
+            other => panic!("expected one answer, got {other:?}"),
+        }
+    }
+
+    async fn ask(&mut self, groups: &mut Groups, request: Option<Request>) -> Option<Response> {
+        let view = self.view();
         let key = request.as_ref().map(Request::api_key);
         if let Some(request) = request {
             let header = RequestHeader { api_key: request.api_key(), api_version: 0, correlation_id: 1, flags: 0 };
@@ -5173,7 +5200,10 @@ fn native_end(producer_id: u64, producer_epoch: u16, commit: bool) -> Request {
 fn a_marker_job_carries_no_decision_while_0_4_is_in_force() {
     Sim::new(32).run(|rt| async move {
         let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
-        assert_eq!(crate::coordinator::record("t", &txn_meta(crate::coordinator::Phase::PrepareCommit), false), None);
+        assert_eq!(
+            crate::coordinator::record("t", &txn_meta(crate::coordinator::Phase::PrepareCommit), false),
+            Err(crate::groups::Unwritten::BeforeKafka)
+        );
         let mut d = CoordDriver::new(&rt);
         let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
         assert_eq!(p.error, ErrorCode::NONE);
@@ -5262,5 +5292,397 @@ fn a_phase_that_moves_on_clears_same_epoch() {
             assert_eq!((m.same_epoch, m.decisions, m.epoch), (false, 3, 6), "by_init {by_init}");
             assert_eq!(d.jobs.last().map(|j| j.decision), Some(None), "by_init {by_init}");
         }
+    });
+}
+
+fn meta_at(producer_id: u64, epoch: u16, phase: crate::coordinator::Phase) -> crate::coordinator::TxnMeta {
+    crate::coordinator::TxnMeta {
+        producer_id,
+        epoch,
+        phase,
+        timeout_ms: 60_000,
+        partitions: BTreeSet::new(),
+        offsets: Default::default(),
+        same_epoch: false,
+        decisions: 0,
+        prev_producer_id: 0,
+        last_epoch: None,
+    }
+}
+
+const KAFKA_INIT: coord::KafkaTxn = coord::KafkaTxn { api_key: 22, version: 4 };
+
+fn kafka_init(expected: Option<(u64, u16)>) -> coord::KafkaInit {
+    coord::KafkaInit { txn: KAFKA_INIT, expected }
+}
+
+/// A change in flight, or a decision being carried out, is refused as concurrent before anything else is looked at,
+/// as Kafka's `pendingTransitionInProgress`: the producer asks again and is answered from the settled state.
+#[test]
+fn txn_refusal_orders_concurrent_before_unknown_and_fenced() {
+    use crate::coordinator::Phase;
+    use coord::{TxnRefusal, txn_refusal};
+    let ongoing = meta_at(5, 2, Phase::Ongoing);
+    assert_eq!(txn_refusal(None, true, 5, 2), Some(TxnRefusal::Concurrent), "busy, before unknown");
+    assert_eq!(txn_refusal(Some(&ongoing), true, 6, 1), Some(TxnRefusal::Concurrent), "busy, before fenced");
+    for phase in [Phase::PrepareCommit, Phase::PrepareAbort] {
+        let deciding = meta_at(5, 2, phase);
+        assert_eq!(txn_refusal(Some(&deciding), false, 6, 1), Some(TxnRefusal::Concurrent), "{phase:?}");
+        assert_eq!(txn_refusal(Some(&deciding), false, 5, 2), Some(TxnRefusal::Concurrent), "{phase:?}");
+    }
+    assert_eq!(txn_refusal(None, false, 5, 2), Some(TxnRefusal::UnknownId));
+    assert_eq!(txn_refusal(Some(&ongoing), false, 6, 2), Some(TxnRefusal::OtherProducer));
+    assert_eq!(txn_refusal(Some(&ongoing), false, 6, 1), Some(TxnRefusal::OtherProducer), "the id before the epoch");
+    assert_eq!(txn_refusal(Some(&ongoing), false, 5, 1), Some(TxnRefusal::Fenced), "an older epoch");
+    assert_eq!(txn_refusal(Some(&ongoing), false, 5, 3), Some(TxnRefusal::Fenced), "a newer one too");
+    assert_eq!(txn_refusal(Some(&ongoing), false, 5, 2), None);
+    for phase in [Phase::Empty, Phase::CompleteCommit, Phase::CompleteAbort] {
+        assert_eq!(txn_refusal(Some(&meta_at(5, 2, phase)), false, 5, 2), None, "{phase:?}");
+    }
+    // What a native client has always been answered.
+    assert_eq!(TxnRefusal::UnknownId.native(), ErrorCode::INVALID_TXN_STATE);
+    assert_eq!(TxnRefusal::OtherProducer.native(), ErrorCode::PRODUCER_FENCED);
+    assert_eq!(TxnRefusal::Fenced.native(), ErrorCode::PRODUCER_FENCED);
+    assert_eq!(TxnRefusal::Concurrent.native(), ErrorCode::CONCURRENT_TRANSACTIONS);
+}
+
+/// Kafka's coordinator hands out a new producer id once an epoch reaches 32,766 (`isEpochExhausted`), so a Kafka
+/// client never sees an epoch above 32,767: producer id 0 in the record (its index the new id), epoch 0, the old id as
+/// `prev_producer_id`, and the exhausted epoch as `last_epoch` when the client named it.
+#[test]
+fn kafka_init_rotates_the_producer_id_at_epoch_32766() {
+    use crate::coordinator::{Phase, TxnMeta};
+    use coord::{InitStep, KAFKA_EPOCH_LIMIT, init_step};
+    assert_eq!(KAFKA_EPOCH_LIMIT, 32_766);
+    for phase in [Phase::Empty, Phase::CompleteCommit, Phase::CompleteAbort] {
+        // One below: raised to the limit, the same id.
+        let below = meta_at(42, 32_765, phase);
+        let InitStep::Write { meta, producer_id, epoch } =
+            init_step(Some(&below), false, 1000, Some(&kafka_init(None)))
+        else {
+            panic!("{phase:?}")
+        };
+        assert_eq!((producer_id, epoch, meta.producer_id, meta.epoch), (Some(42), 32_766, 42, 32_766), "{phase:?}");
+        for exhausted in [32_766, 32_767, 40_000, u16::MAX] {
+            let m = TxnMeta { decisions: 3, ..meta_at(42, exhausted, phase) };
+            // A new instance.
+            let got = init_step(Some(&m), false, 1000, Some(&kafka_init(None)));
+            let want = TxnMeta {
+                producer_id: 0,
+                epoch: 0,
+                timeout_ms: 1000,
+                prev_producer_id: 42,
+                last_epoch: None,
+                decisions: 3,
+                ..meta_at(0, 0, Phase::Empty)
+            };
+            assert_eq!(got, InitStep::Write { meta: want.clone(), producer_id: None, epoch: 0 }, "{exhausted}");
+            // The same producer going on after an error (KIP-360).
+            let got = init_step(Some(&m), false, 1000, Some(&kafka_init(Some((42, exhausted)))));
+            let want = TxnMeta { last_epoch: Some(exhausted), ..want };
+            assert_eq!(got, InitStep::Write { meta: want, producer_id: None, epoch: 0 }, "{exhausted}");
+        }
+    }
+}
+
+/// A producer that names the id and epoch it holds (KIP-360) gets the epoch raised and the old one recorded; asking
+/// again with the same id and epoch, because the answer was lost, gets the same answer; and a retry of a rotation, the
+/// old id with its exhausted epoch, gets the new id.
+#[test]
+fn kafka_init_with_the_expected_epoch_bumps_and_a_retry_gets_the_same_answer() {
+    use crate::coordinator::{Phase, TxnMeta};
+    use coord::{InitStep, init_step};
+    let held = meta_at(42, 5, Phase::CompleteCommit);
+    let InitStep::Write { meta, producer_id, epoch } =
+        init_step(Some(&held), false, 1000, Some(&kafka_init(Some((42, 5)))))
+    else {
+        panic!()
+    };
+    assert_eq!((producer_id, epoch), (Some(42), 6));
+    assert_eq!((meta.producer_id, meta.epoch, meta.last_epoch, meta.phase), (42, 6, Some(5), Phase::Empty));
+    // The answer was lost: the same request again.
+    let InitStep::Write { meta: again, producer_id, epoch } =
+        init_step(Some(&meta), false, 1000, Some(&kafka_init(Some((42, 5)))))
+    else {
+        panic!()
+    };
+    assert_eq!((producer_id, epoch), (Some(42), 6), "the same id and epoch");
+    assert_eq!((again.epoch, again.last_epoch), (6, Some(5)), "nothing raised");
+    // The epoch it got: raised again.
+    let InitStep::Write { meta: next, producer_id, epoch } =
+        init_step(Some(&meta), false, 1000, Some(&kafka_init(Some((42, 6)))))
+    else {
+        panic!()
+    };
+    assert_eq!((producer_id, epoch, next.last_epoch), (Some(42), 7, Some(6)));
+    // A new instance with no id raises it and records no last epoch: a retry of the old one is fenced then.
+    let InitStep::Write { meta: fresh, producer_id, epoch } =
+        init_step(Some(&meta), false, 1000, Some(&kafka_init(None)))
+    else {
+        panic!()
+    };
+    assert_eq!((producer_id, epoch, fresh.last_epoch), (Some(42), 7, None));
+    assert_eq!(
+        init_step(Some(&fresh), false, 1000, Some(&kafka_init(Some((42, 5))))),
+        InitStep::Refuse(ErrorCode::PRODUCER_FENCED)
+    );
+    // An epoch that is neither the current nor the last.
+    assert_eq!(
+        init_step(Some(&meta), false, 1000, Some(&kafka_init(Some((42, 3))))),
+        InitStep::Refuse(ErrorCode::PRODUCER_FENCED)
+    );
+    // A rotation's retry: the old id and its exhausted epoch get the new id, applied as 100, and epoch 0.
+    let rotated = TxnMeta { prev_producer_id: 42, last_epoch: Some(32_766), ..meta_at(100, 0, Phase::Empty) };
+    let InitStep::Write { meta: r, producer_id, epoch } =
+        init_step(Some(&rotated), false, 1000, Some(&kafka_init(Some((42, 32_766)))))
+    else {
+        panic!()
+    };
+    assert_eq!((producer_id, epoch, r.producer_id, r.epoch), (Some(100), 0, 100, 0));
+}
+
+/// The id a client holds must be the current one, or the one before a rotation with an exhausted epoch; another is
+/// fenced, also with a transaction open (which a new instance would abort), and nothing is written.
+#[test]
+fn kafka_init_with_another_producer_id_is_fenced() {
+    use crate::coordinator::{Phase, TxnMeta};
+    use coord::{InitStep, init_step};
+    let fenced = InitStep::Refuse(ErrorCode::PRODUCER_FENCED);
+    for phase in [Phase::Empty, Phase::CompleteCommit, Phase::CompleteAbort, Phase::Ongoing] {
+        let m = TxnMeta { prev_producer_id: 41, ..meta_at(42, 5, phase) };
+        assert_eq!(init_step(Some(&m), false, 1000, Some(&kafka_init(Some((7, 5))))), fenced, "{phase:?}");
+        // The previous id, but its epoch is not exhausted: no rotation it could be retrying.
+        assert_eq!(init_step(Some(&m), false, 1000, Some(&kafka_init(Some((41, 5))))), fenced, "{phase:?}");
+        assert_eq!(init_step(Some(&m), false, 1000, Some(&kafka_init(Some((41, 32_765))))), fenced, "{phase:?}");
+    }
+    // An open transaction of the current id: aborted with a raised epoch, as natively.
+    let open = meta_at(42, 5, Phase::Ongoing);
+    let InitStep::Abort(aborted) = init_step(Some(&open), false, 1000, Some(&kafka_init(Some((42, 5))))) else {
+        panic!()
+    };
+    assert_eq!((aborted.epoch, aborted.phase), (6, Phase::PrepareAbort));
+    // A change in flight comes first.
+    assert_eq!(
+        init_step(Some(&open), true, 1000, Some(&kafka_init(Some((7, 5))))),
+        InitStep::Refuse(ErrorCode::CONCURRENT_TRANSACTIONS)
+    );
+    // An id the coordinator does not know: a new one whatever the client holds, as Kafka creates the transactional id.
+    assert_eq!(
+        init_step(None, false, 1000, Some(&kafka_init(Some((7, 5))))),
+        InitStep::Write {
+            meta: TxnMeta { timeout_ms: 1000, ..meta_at(0, 0, Phase::Empty) },
+            producer_id: None,
+            epoch: 0
+        }
+    );
+}
+
+/// Native transactions keep ADR 0029's rule: the epoch rises to 65,535 and only then a new id; a native init records
+/// no Kafka field.
+#[test]
+fn native_init_still_rotates_only_at_65535() {
+    use crate::coordinator::Phase;
+    use coord::{InitStep, init_step};
+    for epoch in [5, 32_765, 32_766, 32_767, 65_534] {
+        let InitStep::Write { meta, producer_id, epoch: got } =
+            init_step(Some(&meta_at(42, epoch, Phase::CompleteAbort)), false, 1000, None)
+        else {
+            panic!("{epoch}")
+        };
+        assert_eq!((producer_id, got, meta.producer_id), (Some(42), epoch + 1, 42), "{epoch}");
+        assert!(!meta.has_kafka_fields(), "{epoch}");
+    }
+    let InitStep::Write { meta, producer_id, epoch } =
+        init_step(Some(&meta_at(42, u16::MAX, Phase::Empty)), false, 1000, None)
+    else {
+        panic!()
+    };
+    assert_eq!((producer_id, epoch, meta.producer_id, meta.epoch), (None, 0, 0, 0));
+    assert!(!meta.has_kafka_fields(), "no previous id recorded natively");
+}
+
+/// A coordinator whose metadata replica is behind (0.4 by its view) while its coordinator replica has applied a meta
+/// with Kafka's fields, written under 0.5: such a meta's next state is written in the same form, never a panic, and
+/// the transaction goes on.
+#[test]
+fn a_coordinator_whose_view_is_behind_still_writes_a_meta_with_kafka_fields() {
+    use crate::coordinator::Phase;
+    Sim::new(36).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
+        put_txn(&mut groups, &txn_meta(Phase::CompleteCommit)).await;
+        let mut d = CoordDriver::new(&rt);
+        let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
+        assert_eq!((p.error, p.producer_id, p.producer_epoch), (ErrorCode::NONE, 42, 6));
+        let m = groups[&G].coordinator().get("t").unwrap().clone();
+        assert_eq!((m.epoch, m.decisions, m.phase), (6, 3, Phase::Empty), "written");
+        let Some(Response::AddPartitionsToTxn(a)) = d.ask(&mut groups, Some(native_add(42, 6))).await else { panic!() };
+        assert_eq!(a.resources[0].partitions[0].error, ErrorCode::NONE);
+        let Some(Response::EndTxn(e)) = d.ask(&mut groups, Some(native_end(42, 6, false))).await else { panic!() };
+        assert_eq!(e.error, ErrorCode::NONE);
+        assert_eq!(groups[&G].coordinator().get("t").map(|m| m.decisions), Some(3));
+    });
+}
+
+/// A Kafka init the view says cannot be written yet (0.4 in force, a field only 0.5 has) is refused with a retriable
+/// code, never a panic, and nothing is written.
+#[test]
+fn a_kafka_init_that_cannot_be_written_is_refused_and_nothing_is_written() {
+    use crate::coordinator::Phase;
+    Sim::new(37).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
+        put_txn(
+            &mut groups,
+            &crate::coordinator::TxnMeta { decisions: 0, same_epoch: false, ..txn_meta(Phase::CompleteAbort) },
+        )
+        .await;
+        let before = groups[&G].raft_ref().last_index();
+        let mut d = CoordDriver::new(&rt);
+        let r = d.kafka_init(&mut groups, kafka_init(Some((42, 5)))).await;
+        assert_eq!(r.error, ErrorCode::COORDINATOR_NOT_AVAILABLE, "{r:?}");
+        assert_eq!(groups[&G].raft_ref().last_index(), before, "nothing written");
+    });
+}
+
+/// Through the coordinator: a Kafka init at an exhausted epoch writes a new id, the record's index.
+#[test]
+fn a_kafka_init_at_an_exhausted_epoch_gets_a_new_producer_id() {
+    use crate::coordinator::{Phase, TxnMeta};
+    Sim::new(38).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_txn(&mut groups, &TxnMeta { epoch: 40_000, ..meta_at(42, 0, Phase::CompleteCommit) }).await;
+        let mut d = CoordDriver::new(&rt);
+        let r = d.kafka_init(&mut groups, kafka_init(None)).await;
+        assert_eq!(r.error, ErrorCode::NONE, "{r:?}");
+        assert!(r.producer_id != 42 && r.producer_id > 0, "{r:?}");
+        assert_eq!(r.producer_epoch, 0);
+        let m = groups[&G].coordinator().get("t").unwrap().clone();
+        assert_eq!((m.producer_id, m.epoch, m.prev_producer_id), (r.producer_id, 0, 42));
+    });
+}
+
+/// The bytes a record of `meta` for `t` takes.
+fn txn_record_len(meta: &crate::coordinator::TxnMeta) -> usize {
+    crate::coordinator::record("t", meta, false).expect("built").len()
+}
+
+/// Below cluster version 0.5 a group takes batches of 1,048,576 bytes, 16 fewer than a batch may be built (ADR 0150):
+/// a coordinator record in between is refused as too large (m1), never as the coordinator being away, and the
+/// transaction, or the group, stays as it was.
+#[test]
+fn a_coordinator_record_just_over_the_batch_limit_below_0_5_is_message_too_large() {
+    use crate::coordinator::{Phase, TxnMeta};
+    const LIMIT: usize = lotse_record::LEGACY_MAX_BATCH_LEN;
+    const BUILT: usize = lotse_record::DEFAULT_MAX_BATCH_LEN;
+    Sim::new(39).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        // Member m of group g holds (7, 0).
+        let join = Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+            tenant: lotse_proto::DEFAULT_TENANT.into(),
+            group_id: "g".into(),
+            member_id: String::new(),
+            member_epoch: 0,
+            rebalance_timeout_ms: 60_000,
+            subscribed: Some(vec![7]),
+            owned: None,
+            instance_id: None,
+            subscribed_pattern: None,
+        });
+        let Some(Response::GroupHeartbeat(h)) = d.ask(&mut groups, Some(join)).await else { panic!() };
+        assert_eq!(h.error, ErrorCode::NONE, "{h:?}");
+        let member = h.member_id.clone();
+        let Some(Response::GroupHeartbeat(h)) = d
+            .ask(
+                &mut groups,
+                Some(Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+                    tenant: lotse_proto::DEFAULT_TENANT.into(),
+                    group_id: "g".into(),
+                    member_id: member.clone(),
+                    member_epoch: h.member_epoch,
+                    rebalance_timeout_ms: 60_000,
+                    subscribed: None,
+                    owned: Some(vec![lotse_proto::TxnResource { resource_id: 7, partitions: vec![0] }]),
+                    instance_id: None,
+                    subscribed_pattern: None,
+                })),
+            )
+            .await
+        else {
+            panic!()
+        };
+        assert_eq!(h.error, ErrorCode::NONE, "{h:?}");
+        let g = groups[&G].coordinator().groups().groups["g"].clone();
+        assert!(g.members[&member].holds(&(7, 0)), "{g:?}");
+
+        // A transaction whose offsets of other groups fill all but a little of what the group takes.
+        let mut seeded = TxnMeta { offsets: BTreeMap::new(), ..meta_at(42, 5, Phase::Ongoing) };
+        let mut i = 0u32;
+        while txn_record_len(&seeded) < LIMIT - 70_000 {
+            let committed = crate::groups::Committed { offset: 1, leader_term: 0, metadata: Some("x".repeat(60_000)) };
+            seeded.offsets.insert(("other".to_string(), 9, i), committed);
+            i += 1;
+        }
+        let pad = LIMIT - 1_000 - txn_record_len(&seeded);
+        seeded.offsets.insert(
+            ("other".to_string(), 9, i),
+            crate::groups::Committed { offset: 1, leader_term: 0, metadata: Some("x".repeat(pad)) },
+        );
+        assert!(txn_record_len(&seeded) <= LIMIT);
+        put_txn(&mut groups, &seeded).await;
+        // The offset of g that takes the record into the window between what the group takes and what is built.
+        let with = |n: usize| {
+            let mut m = seeded.clone();
+            let c = crate::groups::Committed { offset: 3, leader_term: 0, metadata: Some("y".repeat(n)) };
+            m.offsets.insert(("g".to_string(), 7, 0), c);
+            m
+        };
+        let n = (0..2_000).find(|&n| txn_record_len(&with(n)) == LIMIT + 8).expect("a length in the window");
+        assert!((LIMIT + 1..=BUILT).contains(&txn_record_len(&with(n))));
+        let add = Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest {
+            txn_id: "t".into(),
+            tenant: lotse_proto::DEFAULT_TENANT.into(),
+            producer_id: 42,
+            producer_epoch: 5,
+            group_id: "g".into(),
+            member_id: member.clone(),
+            member_epoch: h.member_epoch,
+            resources: vec![lotse_proto::OffsetCommitResource {
+                resource_id: 7,
+                partitions: vec![lotse_proto::OffsetCommitPartition {
+                    partition: 0,
+                    offset: 3,
+                    leader_term: 0,
+                    metadata: Some("y".repeat(n)),
+                }],
+            }],
+        });
+        let Some(Response::CommitOffsets(r)) = d.ask(&mut groups, Some(add)).await else { panic!() };
+        assert_eq!(r.resources[0].partitions[0].error, ErrorCode::MESSAGE_TOO_LARGE, "{r:?}");
+        assert_eq!(groups[&G].coordinator().get("t"), Some(&seeded), "the transaction unchanged");
+
+        // A group change of the same length: member m subscribing to many streams.
+        let g = groups[&G].coordinator().groups().groups["g"].clone();
+        let change = |n: u64| {
+            let mut after = g.clone();
+            after.epoch += 1;
+            after.members.get_mut(&member).unwrap().subscribed = (7..8).chain(1_000..1_000 + n).collect();
+            crate::groups::group_change_record("g", Some(&g), &after, false).map(|r| r.len())
+        };
+        let n = (130_000..132_000).find(|&n| change(n).is_ok_and(|len| (LIMIT + 1..=BUILT).contains(&len)));
+        let n = n.expect("a subscription whose record is in the window");
+        let subscribe = Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+            tenant: lotse_proto::DEFAULT_TENANT.into(),
+            group_id: "g".into(),
+            member_id: member.clone(),
+            member_epoch: h.member_epoch,
+            rebalance_timeout_ms: 60_000,
+            subscribed: Some((7..8).chain(1_000..1_000 + n).collect()),
+            owned: Some(vec![lotse_proto::TxnResource { resource_id: 7, partitions: vec![0] }]),
+            instance_id: None,
+            subscribed_pattern: None,
+        });
+        let Some(Response::GroupHeartbeat(r)) = d.ask(&mut groups, Some(subscribe)).await else { panic!() };
+        assert_eq!(r.error, ErrorCode::MESSAGE_TOO_LARGE, "{r:?}");
+        assert_eq!(groups[&G].coordinator().groups().groups["g"], g, "the group unchanged");
     });
 }
