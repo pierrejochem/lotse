@@ -130,8 +130,13 @@ pub struct KafkaRecord {
 pub struct Fetched {
     /// The offset after the last committed record.
     pub high_watermark: i64,
+    /// The offset below which every transaction is decided; -1 when the broker did not say.
+    pub last_stable_offset: i64,
     /// The first offset the partition holds.
     pub log_start_offset: i64,
+    /// The aborted transactions the answer lists, `(producer id, first offset)`; `None` when the broker sent none,
+    /// as it does to read_uncommitted.
+    pub aborted_transactions: Option<Vec<(i64, i64)>>,
     /// The batches as the broker wrote them, Kafka's v2 format.
     pub records: Bytes,
 }
@@ -379,6 +384,17 @@ impl<R: Runtime> Client<R> {
     /// One fetch of `partition` of `topic` from `offset` at its leader, read_uncommitted, retried until a leader
     /// answers.
     pub async fn fetch_raw(&mut self, topic: &str, partition: i32, offset: i64) -> Result<Fetched, KafkaError> {
+        self.fetch_isolated(topic, partition, offset, 0).await
+    }
+
+    /// One fetch at `isolation_level` (0 read_uncommitted, 1 read_committed), as [`Client::fetch_raw`].
+    async fn fetch_isolated(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+        isolation_level: i8,
+    ) -> Result<Fetched, KafkaError> {
         let deadline = self.rt.now() + self.config.retry_for;
         self.know(topic);
         let key = (topic.to_string(), partition);
@@ -393,6 +409,7 @@ impl<R: Runtime> Client<R> {
                 max_wait_ms: 0,
                 min_bytes: 1,
                 max_bytes: 50 << 20,
+                isolation_level,
                 topics: vec![FetchTopic {
                     topic: topic.into(),
                     partitions: vec![FetchPartition {
@@ -426,7 +443,12 @@ impl<R: Runtime> Client<R> {
                 code::NONE => {
                     return Ok(Fetched {
                         high_watermark: p.high_watermark,
+                        last_stable_offset: p.last_stable_offset,
                         log_start_offset: p.log_start_offset,
+                        aborted_transactions: p
+                            .aborted_transactions
+                            .as_ref()
+                            .map(|a| a.iter().map(|a| (a.producer_id, a.first_offset)).collect()),
                         records: p.records.clone().unwrap_or_default(),
                     });
                 }
@@ -449,6 +471,19 @@ impl<R: Runtime> Client<R> {
     pub async fn fetch(&mut self, topic: &str, partition: i32, offset: i64) -> Result<Vec<KafkaRecord>, KafkaError> {
         let f = self.fetch_raw(topic, partition, offset).await?;
         records_of(&f.records)
+    }
+
+    /// The records of one read_committed fetch of `partition` of `topic` from `offset`, as Kafka's consumer reads
+    /// them: a producer's transactional batches from an aborted transaction's first offset up to that producer's
+    /// abort marker are dropped, and every control batch; the batches must be uncompressed.
+    pub async fn fetch_committed(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<Vec<KafkaRecord>, KafkaError> {
+        let f = self.fetch_isolated(topic, partition, offset, 1).await?;
+        committed_records_of(&f.records, f.aborted_transactions.as_deref().unwrap_or_default())
     }
 
     fn know(&mut self, topic: &str) {
@@ -803,13 +838,62 @@ fn get_bytes(b: &mut &[u8]) -> Result<Option<Vec<u8>>, KafkaError> {
 }
 
 /// The data records of uncompressed Kafka v2 batches, control batches left out.
-pub fn records_of(mut b: &[u8]) -> Result<Vec<KafkaRecord>, KafkaError> {
+pub fn records_of(b: &[u8]) -> Result<Vec<KafkaRecord>, KafkaError> {
+    let mut out = Vec::new();
+    for batch in batches_of(b)? {
+        if !batch.control {
+            out.extend(batch.records);
+        }
+    }
+    Ok(out)
+}
+
+/// The data records of uncompressed Kafka v2 batches as a read_committed consumer keeps them, given the answer's
+/// `aborted` transactions `(producer id, first offset)`: Kafka's `CompletedFetch` takes a producer into the aborting
+/// set once a batch reaches an aborted transaction's first offset, drops its transactional batches while it is
+/// there, takes it out at its abort marker, and skips every control batch.
+pub fn committed_records_of(b: &[u8], aborted: &[(i64, i64)]) -> Result<Vec<KafkaRecord>, KafkaError> {
+    let mut pending: Vec<(i64, i64)> = aborted.iter().map(|(producer, first)| (*first, *producer)).collect();
+    pending.sort();
+    let mut pending = std::collections::VecDeque::from(pending);
+    let mut aborting = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for batch in batches_of(b)? {
+        if batch.producer_id != -1 {
+            while pending.front().is_some_and(|(first, _)| *first <= batch.last_offset) {
+                aborting.insert(pending.pop_front().expect("a front").1);
+            }
+            let abort_marker =
+                batch.control && batch.records.first().and_then(|r| r.key.as_deref()) == Some(&[0, 0, 0, 0]);
+            if abort_marker {
+                aborting.remove(&batch.producer_id);
+            } else if batch.transactional && aborting.contains(&batch.producer_id) {
+                continue;
+            }
+        }
+        if !batch.control {
+            out.extend(batch.records);
+        }
+    }
+    Ok(out)
+}
+
+/// One uncompressed Kafka v2 batch, read.
+struct ReadBatch {
+    last_offset: i64,
+    producer_id: i64,
+    transactional: bool,
+    control: bool,
+    records: Vec<KafkaRecord>,
+}
+
+/// The whole batches of `b`; a fetch may end in a partial batch, as Kafka's do, which is left out.
+fn batches_of(mut b: &[u8]) -> Result<Vec<ReadBatch>, KafkaError> {
     let short = || KafkaError::Wire("a batch cut short".into());
     let mut out = Vec::new();
     while b.len() >= 61 {
         let len = 12 + i32::from_be_bytes(b[8..12].try_into().expect("four bytes")) as usize;
         if len > b.len() {
-            // A fetch may end in a partial batch, as Kafka's do.
             break;
         }
         let (batch, rest) = b.split_at(len);
@@ -818,12 +902,12 @@ pub fn records_of(mut b: &[u8]) -> Result<Vec<KafkaRecord>, KafkaError> {
         if attributes & 0b111 != 0 {
             return Err(KafkaError::Wire("a compressed batch".into()));
         }
-        if attributes & (1 << 5) != 0 {
-            continue;
-        }
         let base_offset = i64::from_be_bytes(batch[..8].try_into().expect("eight bytes"));
+        let last_offset_delta = i32::from_be_bytes(batch[23..27].try_into().expect("four bytes"));
         let base_ts = i64::from_be_bytes(batch[27..35].try_into().expect("eight bytes"));
+        let producer_id = i64::from_be_bytes(batch[43..51].try_into().expect("eight bytes"));
         let count = i32::from_be_bytes(batch[57..61].try_into().expect("four bytes"));
+        let mut records = Vec::new();
         let mut r = &batch[61..];
         for _ in 0..count {
             let n = get_varint(&mut r)? as usize;
@@ -837,8 +921,15 @@ pub fn records_of(mut b: &[u8]) -> Result<Vec<KafkaRecord>, KafkaError> {
             let offset = base_offset + get_varint(&mut rec)?;
             let key = get_bytes(&mut rec)?;
             let value = get_bytes(&mut rec)?;
-            out.push(KafkaRecord { offset, timestamp, key, value });
+            records.push(KafkaRecord { offset, timestamp, key, value });
         }
+        out.push(ReadBatch {
+            last_offset: base_offset + i64::from(last_offset_delta),
+            producer_id,
+            transactional: attributes & (1 << 4) != 0,
+            control: attributes & (1 << 5) != 0,
+            records,
+        });
     }
     Ok(out)
 }

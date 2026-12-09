@@ -10836,3 +10836,229 @@ fn add_offsets_and_txn_offset_commit_while_0_4_is_in_force_are_refused_and_nothi
         })
     });
 }
+
+/// A Kafka client signed in as alice on node 1's listener, from `host`.
+fn kafka_client(rt: &SimRuntime, host: &str) -> testing::Client<SimRuntime> {
+    let mut config = testing::Config::new(vec![KAFKA_ADDR.to_string()], "alice", "alice-pw");
+    config.retry_for = Duration::from_secs(10);
+    testing::Client::connect(rt.node(host), config)
+}
+
+/// One read_committed fetch of partition 0 of `topic` from `offset`, as Kafka's consumer sends it.
+async fn committed_fetch(conn: &SimConn, correlation_id: i32, topic: &str, offset: i64) -> PartitionData {
+    let mut req = fetch_of(topic, 0, offset, 1 << 20);
+    req.isolation_level = 1;
+    fetched(&kafka_fetch(conn, correlation_id, 12, &req).await).clone()
+}
+
+/// The values of `records`.
+fn kafka_values(records: &[testing::KafkaRecord]) -> Vec<String> {
+    records.iter().map(|r| String::from_utf8(r.value.clone().unwrap_or_default()).unwrap()).collect()
+}
+
+/// The most segment files any group of `node` but the fixed ones (metadata, coordinator, audit) has on `disk`, its
+/// host.
+async fn stream_segments(node: &Node<SimRuntime>, disk: &SimRuntime) -> usize {
+    use lotse_rt::Disk;
+    let mut most = 0;
+    for g in node.handle().statuses().into_keys().filter(|g| *g > AUDIT) {
+        let dir = std::path::PathBuf::from("groups").join(g.to_string()).join("log");
+        let files = disk.list(&dir).await.unwrap_or_default();
+        most = most.max(files.iter().filter(|p| p.extension().is_some_and(|e| e == "log")).count());
+    }
+    most
+}
+
+#[test]
+fn a_read_committed_fetch_stops_at_an_open_transaction_and_reads_on_after_its_commit() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"before")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let first = p.produce("orders", 0, &[Bytes::from_static(b"in-txn")]).await.unwrap();
+            let after = plain.produce("orders", 0, &[Bytes::from_static(b"after")]).await.unwrap();
+            assert!(after > first);
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let o = committed_fetch(&conn, 1, "orders", 0).await;
+            assert_eq!((o.last_stable_offset, o.high_watermark), (first, after + 1), "{o:?}");
+            let batches = kafka_batches(o.records.as_deref().unwrap_or_default());
+            assert!(batches.iter().all(|b| b.next_offset() <= first), "nothing at or past the open transaction");
+            let mut reader = kafka_client(&rt, "c3");
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, 0).await.unwrap()), ["before"]);
+            assert!(reader.fetch_committed("orders", 0, first).await.unwrap().is_empty(), "it waits at {first}");
+            p.commit().await.unwrap();
+            let mut seen = Vec::new();
+            for _ in 0..100 {
+                seen = kafka_values(&reader.fetch_committed("orders", 0, 0).await.unwrap());
+                if seen.len() == 3 {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, ["before", "in-txn", "after"]);
+            let o = committed_fetch(&conn, 2, "orders", 0).await;
+            assert_eq!(o.last_stable_offset, o.high_watermark, "everything is decided");
+            assert_eq!(o.aborted_transactions, Some(Vec::new()), "nothing aborted");
+            stop(node).await;
+        })
+    });
+}
+
+/// Review Focus 5: a transaction its producer abandons holds a read_committed consumer back only until its
+/// timeout, also when its first batch lies in a segment that rolled since.
+#[test]
+fn a_hanging_kafka_transaction_holds_the_lso_only_until_its_timeout() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // Node 1 on a host kept here, so the test sees its segment files.
+            rt.net().verify_peers(true);
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node =
+                Node::start(host.clone(), config_with(vec![listener(lotse_server::DEFAULT_TENANT)]), |_| Nothing);
+            let node = node.await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            kafka_groups_on(&rt, &root).await;
+            // The shortest segment age a stream takes is a minute, counted from the segment's first batch: a
+            // record written now makes the segment roll a few seconds into the transaction.
+            root.alter_configs("orders", &[("segment.ms", "60000")], &[]).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"before")]).await.unwrap();
+            let segments = stream_segments(&node, &host).await;
+            rt.sleep(Duration::from_secs(57)).await;
+            let mut config = testing::Config::new(vec![KAFKA_ADDR.to_string()], "alice", "alice-pw");
+            config.retry_for = Duration::from_secs(10);
+            let client = testing::Client::connect(rt.node("p1"), config);
+            let mut p = testing::TxnProducer::init(client, "tx", 5_000, testing::TxnVersion::V1).await.unwrap();
+            let producer_id = p.producer().0;
+            let first = p.produce("orders", 0, &[Bytes::from_static(b"hanging")]).await.unwrap();
+            let started = rt.now();
+            // The producer goes away without a word.
+            drop(p);
+            while stream_segments(&node, &host).await <= segments {
+                assert!(rt.now() - started < Duration::from_secs(4), "the segment of {first} never rolled");
+                rt.sleep(TICK * 10).await;
+            }
+            let after = plain.produce("orders", 0, &[Bytes::from_static(b"after")]).await.unwrap();
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let o = committed_fetch(&conn, 1, "orders", 0).await;
+            assert_eq!(o.last_stable_offset, first, "the open transaction holds the reader: {o:?}");
+            let mut reader = kafka_client(&rt, "c3");
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, 0).await.unwrap()), ["before"]);
+            assert!(reader.fetch_committed("orders", 0, first).await.unwrap().is_empty());
+            assert!(rt.now() - started < Duration::from_secs(5), "checked within the timeout");
+            // The coordinator aborts it once the timeout passed.
+            let mut o = o;
+            for i in 0..300 {
+                o = committed_fetch(&conn, 10 + i, "orders", first).await;
+                if o.last_stable_offset > after {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(o.last_stable_offset > after, "the reader moves past the abandoned transaction: {o:?}");
+            assert!(rt.now() - started >= Duration::from_secs(5), "not before the timeout");
+            let listed: Vec<(i64, i64)> =
+                o.aborted_transactions.iter().flatten().map(|a| (a.producer_id, a.first_offset)).collect();
+            assert_eq!(listed, [(producer_id, first)], "the abandoned transaction is listed as aborted");
+            let mut seen = Vec::new();
+            let mut position = 0;
+            while position < o.last_stable_offset {
+                let got = reader.fetch_committed("orders", 0, position).await.unwrap();
+                let raw = committed_fetch(&conn, 1000 + position as i32, "orders", position).await;
+                let next = kafka_batches(raw.records.as_deref().unwrap_or_default()).last().map(|b| b.next_offset());
+                seen.extend(kafka_values(&got));
+                position = next.expect("a fetch below the stable offset returns a batch");
+            }
+            assert_eq!(seen, ["before", "after"], "the aborted record is dropped");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn aborted_ranges_and_markers_of_both_versions_reach_a_kafka_reader() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut v1 = txn_producer(&rt, "p1", "tx1", 1).await;
+            let mut v2 = txn_producer_of(&rt, "p2", "tx2", 1, testing::TxnVersion::V2).await;
+            let first1 = v1.produce("orders", 0, &[Bytes::from_static(b"v1-aborted")]).await.unwrap();
+            let first2 = v2.produce("orders", 0, &[Bytes::from_static(b"v2-aborted")]).await.unwrap();
+            v1.abort().await.unwrap();
+            v2.abort().await.unwrap();
+            v1.produce("orders", 0, &[Bytes::from_static(b"committed")]).await.unwrap();
+            v1.commit().await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut o = committed_fetch(&conn, 1, "orders", 0).await;
+            for i in 0..100 {
+                if o.last_stable_offset == o.high_watermark
+                    && kafka_batches(o.records.as_deref().unwrap_or_default()).iter().filter(|b| b.control()).count()
+                        == 3
+                {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+                o = committed_fetch(&conn, 2 + i, "orders", 0).await;
+            }
+            let markers: Vec<(i64, Vec<u8>)> = kafka_batches(o.records.as_deref().unwrap_or_default())
+                .into_iter()
+                .filter(|b| b.control())
+                .map(|b| (b.producer_id, b.records[0].key.clone().unwrap_or_default()))
+                .collect();
+            let (abort, commit) = (vec![0, 0, 0, 0], vec![0, 0, 0, 1]);
+            let mut expected =
+                vec![(v1.producer().0, abort.clone()), (v2.producer().0, abort), (v1.producer().0, commit)];
+            // The two aborts may be decided in either order.
+            if markers.first().is_some_and(|m| m.0 == v2.producer().0) {
+                expected.swap(0, 1);
+            }
+            assert_eq!(markers, expected, "every marker is Kafka's control batch");
+            let mut listed: Vec<(i64, i64)> =
+                o.aborted_transactions.iter().flatten().map(|a| (a.producer_id, a.first_offset)).collect();
+            listed.sort_by_key(|a| a.1);
+            assert_eq!(listed, [(v1.producer().0, first1), (v2.producer().0, first2)]);
+            let mut reader = kafka_client(&rt, "c2");
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, 0).await.unwrap()), ["committed"]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn read_uncommitted_answers_no_aborted_transactions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let first = p.produce("orders", 0, &[Bytes::from_static(b"aborted")]).await.unwrap();
+            p.abort().await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut committed = committed_fetch(&conn, 1, "orders", 0).await;
+            for i in 0..100 {
+                if committed.last_stable_offset == committed.high_watermark {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+                committed = committed_fetch(&conn, 2 + i, "orders", 0).await;
+            }
+            let listed: Vec<(i64, i64)> =
+                committed.aborted_transactions.iter().flatten().map(|a| (a.producer_id, a.first_offset)).collect();
+            assert_eq!(listed, [(p.producer().0, first)], "read_committed lists it");
+            let o = fetched(&kafka_fetch(&conn, 500, 12, &fetch_of("orders", 0, 0, 1 << 20)).await).clone();
+            assert_eq!(o.aborted_transactions, None, "read_uncommitted answers null: {o:?}");
+            assert_eq!(
+                kafka_values(&testing::records_of(o.records.as_deref().unwrap_or_default()).unwrap()),
+                ["aborted"]
+            );
+            let mut reader = kafka_client(&rt, "c2");
+            assert_eq!(reader.fetch_raw("orders", 0, 0).await.unwrap().aborted_transactions, None);
+            stop(node).await;
+        })
+    });
+}
