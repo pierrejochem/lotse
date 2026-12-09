@@ -1121,9 +1121,17 @@ pub struct TxnMarker {
     pub commit: bool,
     /// The coordinator's epoch (its group's Raft term).
     pub coordinator_epoch: u32,
+    /// Tag 0: the decision's number when the decision kept the epoch (a
+    /// version-1 Kafka `EndTxn`, ADR 0155); absent otherwise. The marker
+    /// closes a transaction of its own epoch only with a decision newer than
+    /// the last one the partition applied for the producer.
+    pub decision: Option<u64>,
     /// Where.
     pub resources: Vec<TxnResource>,
 }
+
+/// `TxnMarker`: the decision of a same-epoch transaction end.
+const TAG_DECISION: u64 = 0;
 
 /// Internal: writes transaction markers into partitions led by this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1140,20 +1148,35 @@ impl WriteTxnMarkersRequest {
             w.u8(u8::from(m.commit));
             w.u32(m.coordinator_epoch);
             put_txn_resources(w, &m.resources);
-            w.no_tags();
+            match m.decision {
+                Some(d) => {
+                    let mut v = Writer::new();
+                    v.u64(d);
+                    w.tags(&[(TAG_DECISION, v.finish())]);
+                }
+                None => w.no_tags(),
+            }
         });
         w.no_tags();
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let markers = r.array(17, |r| {
-            let m = TxnMarker {
+            let mut m = TxnMarker {
                 producer_id: r.u64()?,
                 producer_epoch: r.u16()?,
                 commit: r.u8()? != 0,
                 coordinator_epoch: r.u32()?,
+                decision: None,
                 resources: get_txn_resources(r)?,
             };
-            r.tags()?;
+            for (tag, value) in r.tags()? {
+                if tag == TAG_DECISION {
+                    let mut v = Reader::new(value);
+                    m.decision = Some(v.u64()?);
+                    v.finish()?;
+                }
+                // Unknown tags come from newer versions: skipped.
+            }
             Ok(m)
         })?;
         r.tags()?;

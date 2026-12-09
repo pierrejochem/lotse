@@ -1268,8 +1268,13 @@ impl Clients {
                     let error = match group.and_then(|g| groups.get_mut(&g).map(|x| (g, x))) {
                         None => view.absent(r.resource_id, group),
                         Some((g, replica)) => {
-                            match replica.propose_marker(m.producer_id, m.producer_epoch, m.commit, m.coordinator_epoch)
-                            {
+                            match replica.propose_marker(
+                                m.producer_id,
+                                m.producer_epoch,
+                                m.commit,
+                                m.coordinator_epoch,
+                                m.decision,
+                            ) {
                                 Ok(MarkerOutcome::Proposed { last, term }) => {
                                     waiting.push((mi, ri, pi, g, last, term));
                                     ErrorCode::NONE

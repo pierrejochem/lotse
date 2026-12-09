@@ -1474,6 +1474,7 @@ async fn write_markers<R: Runtime>(
                 producer_epoch: job.epoch,
                 commit: job.commit,
                 coordinator_epoch: job.term as u32,
+                decision: job.decision,
                 resources: Vec::new(),
             };
             match race(client.write_txn_marker(resource_id, partition, marker), &stop).await {

@@ -275,6 +275,16 @@ public class BatchConformanceTests
         }
     }
 
+    /// <summary>Marker record version 1: the broker's decision number follows the coordinator epoch; clients skip it.</summary>
+    [Fact]
+    public void ReadsAVersion1Marker()
+    {
+        Batch m = ParseOne(Batches()["control-commit-decision"]);
+        Assert.Equal(new ControlMarker(ControlType.Commit, 9), ControlBatches.ReadMarker(m));
+        Assert.Equal(ControlKind.CommitMarker, ControlBatches.Kind(m));
+        Assert.Equal(19UL, m.ProducerId);
+    }
+
     [Fact]
     public void ControlMarkersAreRead()
     {

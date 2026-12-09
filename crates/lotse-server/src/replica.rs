@@ -865,18 +865,21 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             .then(|| (pid, parsed.producer_epoch()))
     }
 
-    /// Proposes the marker the coordinator asks for, if it is still needed.
+    /// Proposes the marker the coordinator asks for, if it is still needed;
+    /// `decision` is a same-epoch decision's number (ADR 0155), written as
+    /// marker record version 1.
     pub(crate) fn propose_marker(
         &mut self,
         producer_id: u64,
         epoch: u16,
         commit: bool,
         coordinator_epoch: u32,
+        decision: Option<u64>,
     ) -> Result<MarkerOutcome, ProposeError> {
         if self.raft.role() != lotse_raft::Role::Leader {
             return Err(ProposeError::NotLeader(NotLeader { leader: self.raft.leader() }));
         }
-        match self.state.txns.check_marker(producer_id, epoch, coordinator_epoch) {
+        match self.state.txns.check_marker(producer_id, epoch, coordinator_epoch, decision) {
             MarkerCheck::Append => {}
             MarkerCheck::Done => return Ok(MarkerOutcome::Done),
             // Delivered once the log up to here commits: an entry of an
@@ -889,7 +892,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             MarkerCheck::StaleCoordinator => return Ok(MarkerOutcome::StaleCoordinator),
         }
         let ty = if commit { lotse_record::ControlType::Commit } else { lotse_record::ControlType::Abort };
-        let batch = lotse_record::control_batch(producer_id, epoch, ty, coordinator_epoch, 0)?;
+        let batch = lotse_record::control_batch(producer_id, epoch, ty, coordinator_epoch, decision, 0)?;
         let parsed = Batch::parse(&batch)?.0;
         // One entry covers a batch's records: the broker's records hold one,
         // a batch of dead letters many.

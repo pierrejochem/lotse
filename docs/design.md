@@ -98,10 +98,11 @@ Genau ein Record pro Marker:
 
 ```
 key:   version u16 | type u16  (0 = ABORT, 1 = COMMIT)
-value: coordinator_epoch u32
+value: coordinator_epoch u32                 (Version 0)
+       coordinator_epoch u32 | decision u64  (Version 1, ab Cluster-Version 0.5)
 ```
 
-Ein Marker schließt alle offenen Batches derselben `producer_id` in dieser Partition ab.
+Ein Marker schließt alle offenen Batches derselben `producer_id` in dieser Partition ab. Version 1 trägt die Nummer einer Entscheidung, die die Epoch behielt (Kafkas Transaktionsversion 1, ADR 0155); ein Schlüssel der Version 0 mit 12 Bytes, einer der Version 1 mit 4 oder eine höhere Version ist beschädigt.
 
 ### Producer-State und Idempotenz
 
@@ -148,7 +149,7 @@ Der Koordinator führt die interne Partition `__txn_state` als eigene Raft-Grupp
 
 Fällt der Koordinator nach `PREPARE_COMMIT` aus, schreibt der neue Leader die Marker zu Ende. Ein Timeout ohne `EndTxn` führt zu ABORT.
 
-Kafka-Clients sprechen zwei Transaktionsversionen (ADR 0155), beide bedient der Koordinator. In Version 2 (KIP-890 Teil 2) hebt jedes `EndTxn` die Epoch, wie nativ; hinzu kommen Kafkas Tabelle für wiederholte `EndTxn`, die Epoch-Grenze 32.766 und der Wechsel der Producer-ID an ihr (`prev_producer_id` für ein wiederholtes `EndTxn`). In Version 1 behält `EndTxn` die Epoch (`same_epoch`) und zählt die Entscheidungen der Transaktions-ID (`decisions`); die Marker tragen die Nummer, und eine Partition schließt eine Transaktion derselben Epoch nur mit einer Entscheidung, die neuer ist als die letzte, die sie für den Producer angewendet hat. `last_epoch` hält die Epoch vor dem letzten Anheben durch `InitProducerId` für ein wiederholtes KIP-360-`InitProducerId`. Der Transaktions-Datensatz hat dafür die Version 3 und der Snapshot des Koordinators die Version 4, beide ab Cluster-Version 0.5 geschrieben und immer gelesen; ein Datensatz ohne Kafka-Felder bleibt Version 2.
+Kafka-Clients sprechen zwei Transaktionsversionen (ADR 0155), beide bedient der Koordinator. In Version 2 (KIP-890 Teil 2) hebt jedes `EndTxn` die Epoch, wie nativ; hinzu kommen Kafkas Tabelle für wiederholte `EndTxn`, die Epoch-Grenze 32.766 und der Wechsel der Producer-ID an ihr (`prev_producer_id` für ein wiederholtes `EndTxn`). In Version 1 behält `EndTxn` die Epoch (`same_epoch`) und zählt die Entscheidungen der Transaktions-ID (`decisions`); die Marker tragen die Nummer (Marker-Datensatz Version 1, `WriteTxnMarkers` Tag 0 `decision`), und eine Partition schließt eine Transaktion derselben Epoch nur mit einer Entscheidung, die neuer ist als die letzte, die sie für den Producer angewendet hat. Diese letzte Entscheidung je Producer hält der Transaktionszustand der Replica, in seinem Snapshot als Abschnitt nach den abgebrochenen Bereichen, nur geschrieben, wenn er nicht leer ist. Ein Leader hängt einen Marker mit neuer Entscheidung auch ohne offene Transaktion an, damit eine spätere Kopie sie verzeichnet findet. Die Zahl der Entscheidungen beginnt nie neu, auch nicht bei einem neuen `InitProducerId`: Die Partition kennt die Entscheidung nur nach Producer-ID. `last_epoch` hält die Epoch vor dem letzten Anheben durch `InitProducerId` für ein wiederholtes KIP-360-`InitProducerId`. Der Transaktions-Datensatz hat dafür die Version 3 und der Snapshot des Koordinators die Version 4, beide ab Cluster-Version 0.5 geschrieben und immer gelesen; ein Datensatz ohne Kafka-Felder bleibt Version 2.
 
 `__txn_state` ist die Koordinator-Gruppe aus ADR 0028. Jede Änderung einer transaktionalen ID ist ein Record mit ihrem ganzen neuen Zustand (Producer-ID, Epoch, Phase, Timeout, Partitionen), gespeichert als interner Control-Batch. Der Koordinator handelt erst, wenn sein Leader einen Entry seines eigenen Terms angewendet hat, und ändert pro transaktionaler ID immer nur eins; eine zweite Anfrage bekommt so lange `CONCURRENT_TRANSACTIONS`. Ist bei `InitProducer` noch eine Transaktion offen, bricht der Koordinator sie mit erhöhter Epoch ab und antwortet `CONCURRENT_TRANSACTIONS`; der Client versucht es erneut. Der Timeout läuft auf der Uhr des Koordinator-Leaders und beginnt bei einem Leaderwechsel neu.
 
@@ -511,7 +512,8 @@ EndTxn             <- txn_id string, producer_id u64, producer_epoch u16, commit
 
 WriteTxnMarkers    <- markers: array{producer_id u64, producer_epoch u16, commit u8,       // intern, Key 1000
                                      coordinator_epoch u32,
-                                     resources: array{resource_id u64, partitions array<u32>}}
+                                     resources: array{resource_id u64, partitions array<u32>},
+                                     tag 0 decision u64}                                   // ADR 0155
                    -> markers: array{producer_id u64,
                                      resources: array{resource_id u64, partitions: array{partition u32, error u16}}}
 

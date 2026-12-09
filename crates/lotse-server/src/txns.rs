@@ -9,6 +9,15 @@
 //! marker also carries the coordinator's epoch (its Raft term); markers from
 //! an older coordinator than one already seen for the producer are refused.
 //!
+//! Version 1 of Kafka's transactions keeps the epoch (ADR 0155). Its markers
+//! carry the decision's number (marker record version 1), and the invariant
+//! is: **a marker closes a producer's open transaction only if its epoch is
+//! above the transaction's, or it carries a decision `d`, its epoch equals
+//! the transaction's, and `d` is above the last decision applied here for the
+//! producer.** A marker with a new decision is appended even with nothing
+//! open, so its later copies find the decision recorded. The last decision
+//! per producer is part of the applied state and its snapshot.
+//!
 //! From the applied state:
 //!
 //! - the **last stable offset**: below it every transaction is decided. It
@@ -49,8 +58,8 @@ enum Item {
     /// Transactional data, or with `data: false` a queue's transactional
     /// ack.
     Data { epoch: u16, data: bool },
-    /// A marker.
-    Marker { epoch: u16, coordinator_epoch: u32 },
+    /// A marker, with its decision when it has one (record version 1).
+    Marker { epoch: u16, coordinator_epoch: u32, decision: Option<u64> },
 }
 
 /// What a leader may do with a marker.
@@ -77,6 +86,29 @@ struct View {
     open: Option<Open>,
     epoch: Option<u16>,
     coordinator_epoch: Option<u32>,
+    /// The last decision of a same-epoch end applied.
+    decision: Option<u64>,
+}
+
+/// What a marker of `epoch` with `decision` does to a producer's `view`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Effect {
+    /// It closes the open transaction.
+    closes: bool,
+    /// Its decision is newer than the last one, at the producer's epoch or
+    /// above: it is recorded.
+    records: bool,
+}
+
+impl View {
+    /// The invariant of the module docs, the same for the leader's check
+    /// and every replica's apply. A stale coordinator is decided before.
+    fn effect(&self, epoch: u16, decision: Option<u64>) -> Effect {
+        let records = decision.is_some_and(|d| self.decision.is_none_or(|last| d > last))
+            && self.epoch.is_none_or(|e| epoch >= e);
+        let closes = self.open.is_some_and(|o| o.epoch < epoch || (o.epoch == epoch && records));
+        Effect { closes, records }
+    }
 }
 
 /// See the module docs.
@@ -86,6 +118,8 @@ pub(crate) struct TxnState {
     /// Highest epoch seen per producer, from data and markers.
     epochs: BTreeMap<u64, u16>,
     coordinator_epochs: BTreeMap<u64, u32>,
+    /// The last decision applied per producer (ADR 0155).
+    decisions: BTreeMap<u64, u64>,
     /// In the order their markers were applied.
     aborted: Vec<Aborted>,
     tail: BTreeMap<u64, (u64, Item)>,
@@ -104,7 +138,8 @@ fn item_of(batch: &Batch) -> Option<(u64, Item)> {
     }
     match lotse_record::control(batch) {
         Ok(Some(Control::Marker(_, coordinator_epoch))) => {
-            Some((producer_id, Item::Marker { epoch: batch.producer_epoch(), coordinator_epoch }))
+            let decision = lotse_record::marker_decision(batch).ok().flatten();
+            Some((producer_id, Item::Marker { epoch: batch.producer_epoch(), coordinator_epoch, decision }))
         }
         _ => None,
     }
@@ -120,12 +155,16 @@ impl View {
                 }
                 self.epoch = self.epoch.max(Some(epoch));
             }
-            Item::Marker { epoch, coordinator_epoch } => {
+            Item::Marker { epoch, coordinator_epoch, decision } => {
                 if self.coordinator_epoch.is_some_and(|c| coordinator_epoch < c) {
                     return;
                 }
-                if self.open.is_some_and(|o| o.epoch < epoch) {
+                let effect = self.effect(epoch, decision);
+                if effect.closes {
                     self.open = None;
+                }
+                if effect.records {
+                    self.decision = decision;
                 }
                 self.epoch = self.epoch.max(Some(epoch));
                 self.coordinator_epoch = self.coordinator_epoch.max(Some(coordinator_epoch));
@@ -141,6 +180,7 @@ impl TxnState {
             open: self.open.get(&producer_id).copied(),
             epoch: self.epochs.get(&producer_id).copied(),
             coordinator_epoch: self.coordinator_epochs.get(&producer_id).copied(),
+            decision: self.decisions.get(&producer_id).copied(),
         }
     }
 
@@ -154,18 +194,26 @@ impl TxnState {
         v
     }
 
-    /// Whether a leader may append this marker for `producer_id`.
-    pub(crate) fn check_marker(&self, producer_id: u64, epoch: u16, coordinator_epoch: u32) -> MarkerCheck {
+    /// Whether a leader may append this marker for `producer_id`;
+    /// `decision` is the number of a same-epoch decision (ADR 0155).
+    pub(crate) fn check_marker(
+        &self,
+        producer_id: u64,
+        epoch: u16,
+        coordinator_epoch: u32,
+        decision: Option<u64>,
+    ) -> MarkerCheck {
         let check = |v: View| {
             if v.coordinator_epoch.is_some_and(|c| coordinator_epoch < c) {
                 return MarkerCheck::StaleCoordinator;
             }
-            // Needed if it closes an open transaction of an older epoch, or
-            // raises the producer's epoch (which also fences a zombie's late
-            // data here).
-            let closes = v.open.is_some_and(|o| o.epoch < epoch);
+            // Needed if it closes the open transaction, raises the
+            // producer's epoch (which also fences a zombie's late data
+            // here), or records a new decision, so that a copy of it that
+            // comes after the producer's next transaction closes nothing.
+            let effect = v.effect(epoch, decision);
             let raises = v.epoch.is_none_or(|e| epoch > e);
-            if closes || raises { MarkerCheck::Append } else { MarkerCheck::Done }
+            if effect.closes || effect.records || raises { MarkerCheck::Append } else { MarkerCheck::Done }
         };
         match check(self.view(producer_id)) {
             // The tail decided it: what it holds is not committed yet.
@@ -217,13 +265,17 @@ impl TxnState {
                 let e = self.epochs.entry(producer_id).or_insert(epoch);
                 *e = (*e).max(epoch);
             }
-            Item::Marker { epoch, coordinator_epoch } => {
+            Item::Marker { epoch, coordinator_epoch, decision } => {
                 // A leader never appends a stale marker; every replica skips
                 // one the same way, should one be in the log.
                 if self.coordinator_epochs.get(&producer_id).is_some_and(|c| coordinator_epoch < *c) {
                     return;
                 }
-                if let Some(open) = self.open.get(&producer_id).copied().filter(|o| o.epoch < epoch) {
+                let effect = self.applied_view(producer_id).effect(epoch, decision);
+                if let (true, Some(d)) = (effect.records, decision) {
+                    self.decisions.insert(producer_id, d);
+                }
+                if let Some(open) = self.open.get(&producer_id).copied().filter(|_| effect.closes) {
                     self.open.remove(&producer_id);
                     let aborted =
                         matches!(lotse_record::control(batch), Ok(Some(Control::Marker(ControlType::Abort, _))));
@@ -302,6 +354,16 @@ impl TxnState {
             b.put_u64_le(a.first);
             b.put_u64_le(a.last);
         }
+        // Only same-epoch decisions fill it, which only marker record
+        // version 1 carries, written from cluster version 0.5: before, the
+        // state is written as an earlier release reads it.
+        if !self.decisions.is_empty() {
+            b.put_u32_le(self.decisions.len() as u32);
+            for (p, d) in &self.decisions {
+                b.put_u64_le(*p);
+                b.put_u64_le(*d);
+            }
+        }
         b.freeze()
     }
 
@@ -330,6 +392,11 @@ impl TxnState {
         }
         for _ in 0..count(&mut b, 24)? {
             s.aborted.push(Aborted { producer_id: b.get_u64_le(), first: b.get_u64_le(), last: b.get_u64_le() });
+        }
+        if b.has_remaining() {
+            for _ in 0..count(&mut b, 16)? {
+                s.decisions.insert(b.get_u64_le(), b.get_u64_le());
+            }
         }
         if b.has_remaining() {
             return Err("transaction state has trailing bytes".into());

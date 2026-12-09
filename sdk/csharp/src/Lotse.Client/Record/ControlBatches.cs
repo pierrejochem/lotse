@@ -49,16 +49,29 @@ public static class ControlBatches
         var kind = (ControlKind)code;
         if (kind is ControlKind.AbortMarker or ControlKind.CommitMarker)
         {
-            ByteString value = rec.Value ?? ByteString.Empty;
-            if (value.Size != 4)
-            {
-                throw RecordFormatException.MalformedBatch("marker value has the wrong size");
-            }
+            CheckMarkerValue(key, rec.Value ?? ByteString.Empty);
         }
         return kind;
     }
 
-    /// <summary>Reads a transaction marker.</summary>
+    /// <summary>
+    /// Checks a marker's value against its key's version: version 0 holds the coordinator epoch (4 bytes), version 1
+    /// also the broker's decision number (12 bytes), which a client does not need.
+    /// </summary>
+    private static void CheckMarkerValue(ByteString key, ByteString value)
+    {
+        int version = key.At(0) | key.At(1) << 8;
+        if (version > 1)
+        {
+            throw RecordFormatException.MalformedBatch("unknown marker version");
+        }
+        if (value.Size != (version == 0 ? 4 : 12))
+        {
+            throw RecordFormatException.MalformedBatch("marker value has the wrong size");
+        }
+    }
+
+    /// <summary>Reads a transaction marker, of marker record version 0 or 1.</summary>
     /// <exception cref="RecordFormatException">The batch is not a transaction marker.</exception>
     public static ControlMarker ReadMarker(Batch batch)
     {
@@ -77,7 +90,7 @@ public static class ControlBatches
         {
             throw RecordFormatException.MalformedBatch("control record without value");
         }
-        if (key.Size != 4 || value.Size != 4)
+        if (key.Size != 4)
         {
             throw RecordFormatException.MalformedBatch("control record has the wrong size");
         }
@@ -87,6 +100,7 @@ public static class ControlBatches
             1 => ControlType.Commit,
             _ => throw RecordFormatException.MalformedBatch("unknown control type"),
         };
+        CheckMarkerValue(key, value);
         return new ControlMarker(type, Batch.GetU32(value.ToByteArray(), 0));
     }
 

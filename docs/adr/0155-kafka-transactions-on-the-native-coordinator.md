@@ -23,7 +23,7 @@ Version 2 needs nothing new in the coordinator: every `EndTxn` raises the epoch,
 
 ### Version 1
 
-A version-1 `EndTxn` keeps the epoch (`same_epoch`) and raises the transactional id's count of decisions (`decisions`), which its markers carry (marker record version 1, a later task). The invariant: **a marker closes a transaction of its own epoch only with a decision newer than the last one the partition applied for the producer.** A partition keeps that last decision per producer in its transaction state, so a marker delivered twice, by a retried `WriteTxnMarkers` on a new connection or from a log a new leader holds, never closes the next transaction at the same epoch. `last_epoch` keeps the epoch before the last `InitProducerId` bump, for a retried KIP-360 `InitProducerId`.
+A version-1 `EndTxn` keeps the epoch (`same_epoch`) and raises the transactional id's count of decisions (`decisions`), which its markers carry (marker record version 1). The count never starts over, not at a new `InitProducerId` either, since a partition knows the last decision by producer id alone; `same_epoch` belongs to one decision and is cleared when the transaction moves on (added to again, aborted with a raised epoch, ended natively). The invariant: **a marker closes a transaction of its own epoch only with a decision newer than the last one the partition applied for the producer.** The leader checks it before it appends a marker and every replica when it applies one, the same way. A marker with a new decision is appended even when nothing is open, so a later copy finds the decision recorded; one of an older epoch than the producer's records nothing. A partition keeps that last decision per producer in its transaction state, so a marker delivered twice, by a retried `WriteTxnMarkers` on a new connection or from a log a new leader holds, never closes the next transaction at the same epoch. `last_epoch` keeps the epoch before the last `InitProducerId` bump, for a retried KIP-360 `InitProducerId`.
 
 ### Implicit adding
 
@@ -40,12 +40,14 @@ A version-2 produce adds its partition by itself. The partition's leader asks th
 
 ### Formats
 
-Both are written only from cluster version 0.5 ([ADR 0127](0127-rolling-upgrades-with-a-cluster-version-and-restart-turns.md)) and read either way; a test runs each with 0.4 in force.
+These are written only from cluster version 0.5 ([ADR 0127](0127-rolling-upgrades-with-a-cluster-version-and-restart-turns.md)) and read either way; a test runs each with 0.4 in force.
 
 - **Transaction record version 3** (`TxnState`): version 2's fields followed by `same_epoch` (one byte), `decisions` (`u64`), `prev_producer_id` (`u64`) and `last_epoch` (a flag byte, then a `u16` when set), all little-endian. A meta with none of the four set is written as version 2, so a node of 0.4 reads it; a meta with one set is not written at all before 0.5 (`coordinator::record` answers `None`). Versions 2 and 3 are read; version 2 reads with the defaults.
 - **Coordinator snapshot version 4**: begins with the mark of version 3 and the version 4, then version 3's layout with every transaction in record version 3's fields. It is written only when some transaction has a Kafka field, otherwise as before (version 3 when the state holds Kafka groups, version 2 else); 2, 3 and 4 are read.
+- **Marker record version 1**: key version 1; the value the coordinator epoch (`u32`) followed by the decision (`u64`), both little-endian, 12 bytes. Version 0 keeps its 4 bytes; a version-0 key with 12 bytes, a version-1 key with 4 or a higher version is malformed. `WriteTxnMarkers` carries the decision in tag 0 `decision` of each marker, absent for none. Kafka's control record (`to_kafka`) is the same for both versions. The SDKs read both.
+- **The partition transaction state's decisions section**: after the aborted ranges, a count (`u32`) and per producer its id and last decision (two `u64`), written only when not empty, so a state without same-epoch decisions is written as before; read when present.
 
-The part's further formats (marker record version 1, the partition state's decisions section, `VerifyTxn`'s tag `add`) are described with their tasks and follow the same rule.
+The last two exist only once a coordinator has decided with `same_epoch`, which record version 3 alone carries, so they follow the cluster version through it. `VerifyTxn`'s tag `add` is described with its task and follows the same rule.
 
 ## Consequences
 
@@ -53,5 +55,5 @@ The part's further formats (marker record version 1, the partition state's decis
 - A version-1 producer keeps Kafka's version-1 guarantee for data: a late batch of a finished transaction can join the next one at the same epoch, where its sequence still fits and the sequence checks do not refuse it, as in Kafka. Verification (ADR 0057) keeps it from opening a transaction the coordinator does not hold.
 - Deviations from Kafka, each named with its cost in the plan's rulings and listed in the status: unknown transactional ids and other producer ids met while verifying a produce are answered `INVALID_TXN_STATE` (48) or `TRANSACTION_ABORTABLE` (120) rather than 49, since the native `VerifyTxn` answer carries one code for both (clients abort either way); `AddPartitionsToTxn` versions 4 and 5, which only brokers send, are refused with 31; `AddOffsetsToTxn` makes the transaction ongoing with no partitions, which the coordinator completes without markers as it does natively; the finalized feature `transaction.version` = 2 is advertised with epoch 1.
 - Native clients see no change of behaviour: ADR 0029's rules stay, and no native error code is added.
-- MCP: no tool and no SDK call, since nothing native is added; the SDKs only learn to read marker record version 1 (a later task). A tool to list transactions comes with `DescribeTransactions` in part 4.
+- MCP: no tool and no SDK call, since nothing native is added; the SDKs only learn to read marker record version 1. A tool to list transactions comes with `DescribeTransactions` in part 4.
 - Task 9 of the part completes this record with what verification against librdkafka found, including which `EndTxn` version it sends.

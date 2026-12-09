@@ -2666,6 +2666,7 @@ fn a_transactional_ack_is_verified_fenced_and_checked_against_the_log() {
                 producer_epoch: 1,
                 commit: false,
                 coordinator_epoch: 1,
+                decision: None,
                 resources: vec![lotse_proto::TxnResource { resource_id: 7, partitions: vec![0] }],
             }],
         });
@@ -3276,7 +3277,7 @@ fn a_queue_leader_checks_out_appended_plain_data_and_stops_at_what_may_not_be_de
         pushed(&outbox);
         // Give the transaction's data its end, so nothing is held back below.
         // (A marker comes at a raised epoch.)
-        groups.get_mut(&G).unwrap().propose_marker(9, 1, false, 0).unwrap();
+        groups.get_mut(&G).unwrap().propose_marker(9, 1, false, 0, None).unwrap();
         pump(&mut groups, &mut follower, &mut mail, 5).await;
         clients.after_round(&view, &mut groups).await.unwrap();
         mail.extend(groups.get_mut(&G).unwrap().process_unfilled().await.unwrap().messages);
@@ -4884,6 +4885,382 @@ fn a_metadata_leader_behind_refuses_a_forward() {
                 .iter()
                 .any(|r| matches!(r, Response::Refused { code, .. } if *code == ErrorCode::NOT_LEADER));
             assert_eq!(refused_not_leader, behind, "behind: {behind}");
+        }
+    });
+}
+
+/// A read_committed fetch of stream 7, partition 0, from offset 0.
+fn committed_fetch() -> Request {
+    Request::Fetch(lotse_proto::FetchRequest {
+        max_wait_ms: 0,
+        min_bytes: 1,
+        max_bytes: 1 << 20,
+        isolation: lotse_proto::isolation::COMMITTED,
+        resources: vec![lotse_proto::FetchResource {
+            resource_id: 7,
+            partitions: vec![lotse_proto::FetchPartition {
+                partition: 0,
+                fetch_offset: 0,
+                leader_term: 0,
+                max_bytes: 1 << 20,
+            }],
+        }],
+        allow_follower: false,
+        zone: None,
+    })
+}
+
+/// The marker of producer 9's decision `decision` at epoch 5 for stream 7.
+fn decision_marker(decision: Option<u64>, coordinator_epoch: u32) -> Request {
+    Request::WriteTxnMarkers(lotse_proto::WriteTxnMarkersRequest {
+        markers: vec![lotse_proto::TxnMarker {
+            producer_id: 9,
+            producer_epoch: 5,
+            commit: true,
+            coordinator_epoch,
+            decision,
+            resources: vec![lotse_proto::TxnResource { resource_id: 7, partitions: vec![0] }],
+        }],
+    })
+}
+
+/// Review Focus 1 (ADR 0155): leader 1 appends the marker of a version-1
+/// decision and the producer's next transaction at the same epoch; node 2
+/// takes over and gets the same marker again, as a retried
+/// `WriteTxnMarkers` brings it. It is done, nothing is appended, and the
+/// next transaction stays open.
+#[test]
+fn a_retried_same_epoch_marker_on_a_new_leader_closes_nothing() {
+    Sim::new(31).run(|rt| async move {
+        let mut five = Five::new(&rt).await;
+        let all = [1, 2, 3, 4, 5];
+        five.campaign(1);
+        five.run(6, &all, Some(1), |_, _| true).await;
+        assert_eq!(five.get(1).role(), Role::Leader);
+        let a = five.nodes.get_mut(&1).unwrap().get_mut(&G).unwrap();
+        a.propose(transactional_batch(9, 5, 0)).unwrap(); // transaction N
+        let marked = a.propose_marker(9, 5, true, 1, Some(1)).unwrap();
+        assert!(matches!(marked, crate::replica::MarkerOutcome::Proposed { .. }), "{marked:?}");
+        let next = a.propose(transactional_batch(9, 5, 1)).unwrap(); // transaction N+1
+        let next_offset = next.first - 1;
+        five.run(8, &all, Some(1), |_, _| true).await;
+        for n in all {
+            assert_eq!(five.nodes[&n][&G].applied(), next.last, "node {n} applied everything");
+        }
+
+        five.campaign(2);
+        five.run(8, &all, Some(2), |_, _| true).await;
+        assert_eq!(five.get(2).role(), Role::Leader);
+        let mut groups = five.nodes.remove(&2).unwrap();
+        let streams = [StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G] }];
+        let addrs = BTreeMap::new();
+        let view = ClusterView {
+            streams: &streams,
+            queues: &[],
+            exchanges: &[],
+            deleted: &NOTHING_DELETED,
+            group_session: Duration::from_secs(45),
+            group_heartbeat: Duration::from_secs(5),
+            admin: AdminView::default(),
+            client_addrs: &addrs,
+            zones: &NO_ZONES,
+            coordinator: None,
+            node: NodeView::default(),
+            now: rt.now(),
+            unix_ms: 0,
+            access: &OPEN,
+            lagging: &NOT_LAGGING,
+            current_voters: &NO_CURRENT,
+            metadata_behind: false,
+        };
+        let mut clients = Clients::default();
+        let outbox = Arc::new(Outbox::default());
+        let ask = async |clients: &mut Clients, groups: &mut Groups, request: Request| {
+            let key = request.api_key();
+            let header = RequestHeader { api_key: key, api_version: 0, correlation_id: 1, flags: 0 };
+            let req = ClientRequest {
+                outbox: outbox.clone(),
+                header,
+                request,
+                principal: Principal::Anonymous,
+                mechanism: 0,
+                read_at_least: Vec::new(),
+                dialect: Dialect::Native,
+            };
+            clients.handle(req, &view, groups).await.unwrap();
+            for _ in 0..3 {
+                groups.get_mut(&G).unwrap().process().await.unwrap();
+                clients.after_round(&view, groups).await.unwrap();
+            }
+            match &drain(&outbox, key).0[..] {
+                [r] => r.clone(),
+                other => panic!("expected one answer, got {other:?}"),
+            }
+        };
+        let before = groups[&G].raft_ref().last_index();
+        let Response::WriteTxnMarkers(w) = ask(&mut clients, &mut groups, decision_marker(Some(1), 1)).await else {
+            panic!()
+        };
+        assert_eq!(w.markers[0].resources[0].partitions[0].error, ErrorCode::NONE, "answered as done");
+        assert_eq!(groups[&G].raft_ref().last_index(), before, "nothing appended");
+        let Response::Fetch(f) = ask(&mut clients, &mut groups, committed_fetch()).await else { panic!() };
+        let p = &f.resources[0].partitions[0];
+        assert_eq!(p.error, ErrorCode::NONE);
+        assert_eq!(p.last_stable_offset, next_offset, "the read stops at the open transaction");
+        assert!(p.aborted_txns.is_empty(), "nothing aborted");
+        // Decision 2 closes it: appended, and answered once the others hear
+        // it, which they do not here.
+        let header = RequestHeader { api_key: ApiKey::WRITE_TXN_MARKERS, api_version: 0, correlation_id: 2, flags: 0 };
+        let req = ClientRequest {
+            outbox: outbox.clone(),
+            header,
+            request: decision_marker(Some(2), 1),
+            principal: Principal::Anonymous,
+            mechanism: 0,
+            read_at_least: Vec::new(),
+            dialect: Dialect::Native,
+        };
+        clients.handle(req, &view, &mut groups).await.unwrap();
+        assert_eq!(groups[&G].raft_ref().last_index(), before + 1, "decision 2's marker appended");
+    });
+}
+
+/// One replica of group `G` that leads and is both the metadata and the
+/// coordinator group, at cluster version `version`.
+async fn coordinator_at(rt: &SimRuntime, version: u32) -> Groups {
+    let mut r = single(rt).await;
+    lead(&mut r).await;
+    r.propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version })).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+    assert_eq!(r.metadata().writes(crate::version::KAFKA_SINCE), version >= crate::version::KAFKA_SINCE);
+    BTreeMap::from([(G, r)])
+}
+
+/// Writes `meta` for transactional id `t` straight into the coordinator.
+async fn put_txn(groups: &mut Groups, meta: &crate::coordinator::TxnMeta) {
+    let r = groups.get_mut(&G).unwrap();
+    r.propose_internal(crate::coordinator::record("t", meta, true).unwrap()).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+    assert_eq!(r.coordinator().get("t"), Some(meta));
+}
+
+fn txn_meta(phase: crate::coordinator::Phase) -> crate::coordinator::TxnMeta {
+    crate::coordinator::TxnMeta {
+        producer_id: 42,
+        epoch: 5,
+        phase,
+        timeout_ms: 60_000,
+        partitions: BTreeSet::from([(7, 0)]),
+        offsets: Default::default(),
+        same_epoch: true,
+        decisions: 3,
+        prev_producer_id: 0,
+        last_epoch: None,
+    }
+}
+
+/// Drives the coordinator of `groups` through native requests at times the
+/// test chooses; the marker jobs of each round are kept.
+struct CoordDriver {
+    clients: Clients,
+    outbox: Arc<Outbox>,
+    jobs: Vec<MarkerJob>,
+    now: Instant,
+}
+
+impl CoordDriver {
+    fn new(rt: &SimRuntime) -> CoordDriver {
+        CoordDriver {
+            clients: Clients::default(),
+            outbox: Arc::new(Outbox::default()),
+            jobs: Vec::new(),
+            now: rt.now(),
+        }
+    }
+
+    async fn ask(&mut self, groups: &mut Groups, request: Option<Request>) -> Option<Response> {
+        static STREAMS: std::sync::LazyLock<[StreamConfig; 1]> =
+            std::sync::LazyLock::new(|| [StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G] }]);
+        static ADDRS: BTreeMap<NodeId, String> = BTreeMap::new();
+        static VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
+        let view = ClusterView {
+            streams: &STREAMS[..],
+            queues: &[],
+            exchanges: &[],
+            deleted: &NOTHING_DELETED,
+            group_session: Duration::from_secs(45),
+            group_heartbeat: Duration::from_secs(5),
+            admin: AdminView {
+                metadata: Some(G),
+                nodes: &[1],
+                configured_groups: 1,
+                voters: &VOTERS,
+                ..AdminView::default()
+            },
+            client_addrs: &ADDRS,
+            zones: &NO_ZONES,
+            coordinator: Some(G),
+            node: NodeView::default(),
+            now: self.now,
+            unix_ms: 0,
+            access: &OPEN,
+            lagging: &NOT_LAGGING,
+            current_voters: &NO_CURRENT,
+            metadata_behind: false,
+        };
+        let key = request.as_ref().map(Request::api_key);
+        if let Some(request) = request {
+            let header = RequestHeader { api_key: request.api_key(), api_version: 0, correlation_id: 1, flags: 0 };
+            let req = ClientRequest {
+                outbox: self.outbox.clone(),
+                header,
+                request,
+                principal: Principal::Anonymous,
+                mechanism: 0,
+                read_at_least: Vec::new(),
+                dialect: Dialect::Native,
+            };
+            self.clients.handle(req, &view, groups).await.unwrap();
+        }
+        for _ in 0..3 {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+            self.jobs.extend(self.clients.after_round(&view, groups).await.unwrap());
+        }
+        let key = key?;
+        match &drain(&self.outbox, key).0[..] {
+            [r] => Some(r.clone()),
+            other => panic!("expected one answer, got {other:?}"),
+        }
+    }
+}
+
+fn native_init() -> Request {
+    Request::InitProducer(lotse_proto::InitProducerRequest {
+        tenant: lotse_proto::DEFAULT_TENANT.into(),
+        txn_id: Some("t".into()),
+        txn_timeout_ms: 100,
+    })
+}
+
+fn native_add(producer_id: u64, producer_epoch: u16) -> Request {
+    Request::AddPartitionsToTxn(lotse_proto::AddPartitionsToTxnRequest {
+        tenant: lotse_proto::DEFAULT_TENANT.into(),
+        txn_id: "t".into(),
+        producer_id,
+        producer_epoch,
+        resources: vec![lotse_proto::TxnResource { resource_id: 7, partitions: vec![0] }],
+    })
+}
+
+fn native_end(producer_id: u64, producer_epoch: u16, commit: bool) -> Request {
+    Request::EndTxn(lotse_proto::EndTxnRequest {
+        tenant: lotse_proto::DEFAULT_TENANT.into(),
+        txn_id: "t".into(),
+        producer_id,
+        producer_epoch,
+        commit,
+    })
+}
+
+/// While 0.4 is in force no meta can keep the epoch (`coordinator::record`
+/// refuses one, ADR 0155), and the marker job reads the decision from the
+/// meta alone: native transactions write version-0 markers.
+#[test]
+fn a_marker_job_carries_no_decision_while_0_4_is_in_force() {
+    Sim::new(32).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::AUDIT_SINCE).await;
+        assert_eq!(crate::coordinator::record("t", &txn_meta(crate::coordinator::Phase::PrepareCommit), false), None);
+        let mut d = CoordDriver::new(&rt);
+        let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
+        assert_eq!(p.error, ErrorCode::NONE);
+        let Some(Response::AddPartitionsToTxn(_)) =
+            d.ask(&mut groups, Some(native_add(p.producer_id, p.producer_epoch))).await
+        else {
+            panic!()
+        };
+        let Some(Response::EndTxn(e)) =
+            d.ask(&mut groups, Some(native_end(p.producer_id, p.producer_epoch, true))).await
+        else {
+            panic!()
+        };
+        assert_eq!(e.error, ErrorCode::NONE);
+        assert_eq!(d.jobs.len(), 1, "one marker job");
+        assert_eq!(d.jobs[0].decision, None);
+        assert_eq!(d.jobs[0].epoch, p.producer_epoch + 1, "the epoch was raised instead");
+    });
+}
+
+/// A same-epoch decision's marker job carries the decision count; a
+/// decision that raises the epoch carries none.
+#[test]
+fn a_marker_job_carries_the_decision_of_a_same_epoch_meta() {
+    Sim::new(33).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_txn(&mut groups, &txn_meta(crate::coordinator::Phase::PrepareCommit)).await;
+        let mut d = CoordDriver::new(&rt);
+        d.ask(&mut groups, None).await;
+        assert_eq!(d.jobs.len(), 1);
+        assert_eq!((d.jobs[0].decision, d.jobs[0].epoch, d.jobs[0].commit), (Some(3), 5, true));
+    });
+}
+
+/// The partition keys its last decision by producer id alone (ADR 0155), so
+/// the count never starts over: an `InitProducer` that raises the epoch
+/// keeps it, and only clears `same_epoch`.
+#[test]
+fn a_reinit_keeps_the_decision_count() {
+    Sim::new(34).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_txn(&mut groups, &txn_meta(crate::coordinator::Phase::CompleteCommit)).await;
+        let mut d = CoordDriver::new(&rt);
+        let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
+        assert_eq!((p.error, p.producer_id, p.producer_epoch), (ErrorCode::NONE, 42, 6));
+        let m = groups[&G].coordinator().get("t").unwrap().clone();
+        assert_eq!((m.decisions, m.same_epoch, m.epoch), (3, false, 6));
+    });
+}
+
+/// `same_epoch` describes one decision: a transaction that moves on (added
+/// to again, aborted by its timeout or by a new instance, ended natively)
+/// drops it, so no marker of a raised epoch carries a stale decision.
+#[test]
+fn a_phase_that_moves_on_clears_same_epoch() {
+    use crate::coordinator::Phase;
+    Sim::new(35).run(|rt| async move {
+        // Added to again after a same-epoch commit, then ended natively.
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_txn(&mut groups, &txn_meta(Phase::CompleteCommit)).await;
+        let mut d = CoordDriver::new(&rt);
+        let Some(Response::AddPartitionsToTxn(a)) = d.ask(&mut groups, Some(native_add(42, 5))).await else { panic!() };
+        assert_eq!(a.resources[0].partitions[0].error, ErrorCode::NONE);
+        let m = groups[&G].coordinator().get("t").unwrap().clone();
+        assert_eq!((m.phase, m.same_epoch, m.decisions), (Phase::Ongoing, false, 3));
+        let Some(Response::EndTxn(e)) = d.ask(&mut groups, Some(native_end(42, 5, true))).await else { panic!() };
+        assert_eq!(e.error, ErrorCode::NONE);
+        assert_eq!(d.jobs.last().map(|j| (j.decision, j.epoch)), Some((None, 6)));
+
+        // An ongoing transaction left with the flag: its timeout's abort,
+        // and a new instance's, raise the epoch without a decision.
+        for by_init in [false, true] {
+            let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+            put_txn(&mut groups, &crate::coordinator::TxnMeta { timeout_ms: 100, ..txn_meta(Phase::Ongoing) }).await;
+            let mut d = CoordDriver::new(&rt);
+            if by_init {
+                let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
+                assert_eq!(p.error, ErrorCode::CONCURRENT_TRANSACTIONS);
+            } else {
+                d.ask(&mut groups, None).await;
+                d.now = d.now + Duration::from_secs(1);
+                d.ask(&mut groups, None).await;
+            }
+            let m = groups[&G].coordinator().get("t").unwrap().clone();
+            assert!(matches!(m.phase, Phase::PrepareAbort | Phase::CompleteAbort), "by_init {by_init}: {m:?}");
+            assert_eq!((m.same_epoch, m.decisions, m.epoch), (false, 3, 6), "by_init {by_init}");
+            assert_eq!(d.jobs.last().map(|j| j.decision), Some(None), "by_init {by_init}");
         }
     });
 }

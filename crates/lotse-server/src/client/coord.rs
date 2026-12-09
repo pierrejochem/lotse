@@ -100,6 +100,9 @@ pub(crate) struct MarkerJob {
     /// The coordinator group's term, as the markers' coordinator epoch.
     pub(crate) term: u64,
     pub(crate) partitions: BTreeSet<(u64, u32)>,
+    /// The decision's number when it kept the epoch (`TxnMeta::same_epoch`,
+    /// a version-1 Kafka `EndTxn`): the markers carry it (ADR 0155).
+    pub(crate) decision: Option<u64>,
     /// Set when this node stops coordinating in `term`.
     pub(crate) cancel: Signal,
 }
@@ -235,6 +238,11 @@ impl Clients {
         }
         let current = replica.coordinator().get(&txn_id).cloned();
         let timeout_ms = req.txn_timeout_ms;
+        // The count of same-epoch decisions goes on across instances: a
+        // partition keys the last one it applied by producer id alone, so a
+        // count that started over would make the next decision look old
+        // (ADR 0155).
+        let decisions = current.as_ref().map_or(0, |m| m.decisions);
         let fresh = |producer_id, epoch| TxnMeta {
             producer_id,
             epoch,
@@ -243,7 +251,7 @@ impl Clients {
             partitions: BTreeSet::new(),
             offsets: Default::default(),
             same_epoch: false,
-            decisions: 0,
+            decisions,
             prev_producer_id: 0,
             last_epoch: None,
         };
@@ -272,7 +280,8 @@ impl Clients {
             Some(m) if m.phase == Phase::Ongoing => {
                 // The old instance left a transaction open: abort it with a
                 // higher epoch (fencing the old instance), then the client retries.
-                let meta = TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, ..m };
+                let meta =
+                    TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, same_epoch: false, ..m };
                 self.write(replica, (view.now, writes_kafka), &txn_id, &meta, None, Then::Nothing);
                 outbox.push(id, &fail(ErrorCode::CONCURRENT_TRANSACTIONS, None));
             }
@@ -352,7 +361,8 @@ impl Clients {
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         }
         let offsets = if m.phase == Phase::Ongoing { m.offsets.clone() } else { Default::default() };
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
+        // A new transaction: the last decision's flag stays with it.
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
         // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
         let Some(record) = crate::coordinator::record(&req.txn_id, &meta, writes_kafka) else {
             all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
@@ -432,7 +442,7 @@ impl Clients {
                     return outbox.push(id, &answer(ErrorCode::PRODUCER_FENCED, 0, 0));
                 };
                 let phase = if req.commit { Phase::PrepareCommit } else { Phase::PrepareAbort };
-                let meta = TxnMeta { epoch, phase, ..m };
+                let meta = TxnMeta { epoch, phase, same_epoch: false, ..m };
                 let then = Then::End { producer_id: meta.producer_id, epoch };
                 self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
             }
@@ -553,6 +563,7 @@ impl Clients {
                         epoch: m.epoch,
                         commit,
                         term,
+                        decision: m.same_epoch.then_some(m.decisions),
                         partitions: m.partitions,
                         cancel,
                     });
@@ -565,7 +576,7 @@ impl Clients {
         for (txn_id, m) in timed_out {
             // Abort with a higher epoch: the producer is fenced everywhere the
             // markers land.
-            let meta = TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, ..m };
+            let meta = TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, same_epoch: false, ..m };
             self.ongoing_since.remove(&txn_id);
             self.write(replica, (view.now, writes_kafka), &txn_id, &meta, None, Then::Nothing);
         }

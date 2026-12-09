@@ -789,7 +789,8 @@ impl Clients {
             offsets.insert((req.group_id.clone(), r, p), c);
         }
         let partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
+        // A new transaction, if it was not ongoing: the last decision's flag stays with that one (ADR 0155).
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
         // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
         // commit outside one is (`offsets_record`).
         let Some(record) = crate::coordinator::record(&req.txn_id, &meta, writes_kafka) else {
