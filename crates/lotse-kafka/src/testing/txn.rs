@@ -139,7 +139,8 @@ impl<R: Runtime> TxnProducer<R> {
         self.client.know(topic);
         let deadline = self.client.rt.now() + self.client.config.retry_for;
         let sequence = self.sequences.get(&key).copied().unwrap_or(0);
-        let batch = Batch { producer: self.producer, sequence, txn: Some(&self.transactional_id) };
+        let version = if self.version == TxnVersion::V1 { 11 } else { 12 };
+        let batch = Batch { producer: self.producer, sequence, txn: Some((&self.transactional_id, version)) };
         let offset = self.client.send_batch(deadline, topic, partition, values, batch).await?;
         self.sequences.insert(key, sequence.wrapping_add(values.len() as i32));
         Ok(offset)

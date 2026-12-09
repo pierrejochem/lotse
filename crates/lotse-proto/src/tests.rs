@@ -55,6 +55,33 @@ fn a_txn_marker_s_decision_is_tag_0_and_absent_without_one() {
     assert_eq!(decode_request(decided).unwrap().1, marker(Some(5)));
 }
 
+/// `VerifyTxn`'s tag 2 `add` (ADR 0155): absent, the question is written
+/// exactly as before, so a node of an earlier release reads it; with the
+/// tenant's tag beside it, both are read.
+#[test]
+fn a_verify_txn_s_add_is_tag_2_and_absent_without_it() {
+    let verify = |tenant: &str, add| {
+        Request::VerifyTxn(VerifyTxnRequest {
+            txn_id: "t".into(),
+            tenant: tenant.into(),
+            producer_id: 4,
+            producer_epoch: 1,
+            resource_id: 7,
+            partition: 0,
+            add,
+        })
+    };
+    let plain = encode_request(1, &verify(DEFAULT_TENANT, false));
+    assert_eq!(plain.last(), Some(&0), "no tags without it");
+    let adding = encode_request(1, &verify(DEFAULT_TENANT, true));
+    // One tag: count 1 and tag 2 as zigzag varints, its length (u32) 1, the byte 1.
+    assert_eq!(&adding[adding.len() - 7..], &[2, 4, 1, 0, 0, 0, 1]);
+    assert_eq!(adding[..adding.len() - 7], plain[..plain.len() - 1], "the rest is as before");
+    for req in [verify(DEFAULT_TENANT, false), verify(DEFAULT_TENANT, true), verify("acme", true)] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
 #[test]
 fn every_response_round_trips() {
     for (i, (key, resp)) in responses().into_iter().enumerate() {

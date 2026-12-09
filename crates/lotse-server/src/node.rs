@@ -1526,17 +1526,27 @@ async fn forward_dead_letters<R: Runtime>(
 /// failure to ask counts as a refusal the producer may retry: nothing was
 /// written.
 async fn verify_txn<R: Runtime>(
+    rt: R,
     client: Arc<lotse_client::Client<R>>,
     job: crate::client::VerifyJob,
     shared: Arc<Shared>,
 ) {
     let stop = [&shared.stop];
+    if !job.delay.is_zero() && race(rt.sleep(job.delay), &stop).await.is_none() {
+        return;
+    }
+    let adds = job.request.add;
     let Some(result) = race(client.verify_txn(job.request), &stop).await else { return };
-    let error = match result {
-        Ok(()) => lotse_proto::ErrorCode::NONE,
-        Err(lotse_client::ClientError::Broker { code, .. }) if !code.retriable() => code,
-        Err(_) => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
-    };
+    let error =
+        match result {
+            Ok(()) => lotse_proto::ErrorCode::NONE,
+            Err(lotse_client::ClientError::Broker { code, .. }) if !code.retriable() => code,
+            // A question that adds is asked again by the main loop, at its own pace (ADR 0155).
+            Err(lotse_client::ClientError::Broker {
+                code: lotse_proto::ErrorCode::CONCURRENT_TRANSACTIONS, ..
+            }) if adds => lotse_proto::ErrorCode::CONCURRENT_TRANSACTIONS,
+            Err(_) => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
+        };
     shared.commands.lock().expect("commands lock").push_back(Command::Verified { key: job.key, error });
     shared.work.set();
 }
@@ -2082,7 +2092,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             jobs.spawn(rt, forward_dead_letters(marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_verify_jobs() {
-            jobs.spawn(rt, verify_txn(marker_client.clone(), job, shared.clone()));
+            jobs.spawn(rt, verify_txn(rt.clone(), marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_producer_id_jobs() {
             jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));

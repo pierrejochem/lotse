@@ -233,6 +233,12 @@ impl TxnState {
         self.view(producer_id).open.is_some()
     }
 
+    /// The epoch of `producer_id`'s transaction open in the whole log, if
+    /// one is.
+    pub(crate) fn open_epoch(&self, producer_id: u64) -> Option<u16> {
+        self.view(producer_id).open.map(|o| o.epoch)
+    }
+
     /// The producer's newest epoch here, data and markers of the whole log
     /// counted, if it is newer than `epoch`: a batch at `epoch` comes from
     /// an instance or transaction that is over.

@@ -244,6 +244,11 @@ pub(crate) enum Dialect {
         /// A `GroupHeartbeat` made from a KIP-848 `ConsumerGroupHeartbeat`:
         /// the member id it chose and what it tells of itself (ADR 0154).
         member: Option<Box<groups::KafkaMember>>,
+        /// The Kafka `Produce` version of a produce with a transactional id:
+        /// from 12 its client speaks transaction version 2, and the
+        /// partition's leader adds the partition to the transaction (ADR
+        /// 0155).
+        txn_version: Option<i16>,
     },
 }
 
@@ -950,9 +955,9 @@ impl Clients {
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
         // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150); a KIP-848 member's
         // heartbeat carries what the native request has no room for (ADR 0154).
-        let (acks_all, kafka_member) = match dialect {
-            Dialect::Translated { acks_all, member } => (acks_all, member.map(|m| *m)),
-            _ => (true, None),
+        let (acks_all, kafka_member, txn_version) = match dialect {
+            Dialect::Translated { acks_all, member, txn_version } => (acks_all, member.map(|m| *m), txn_version),
+            _ => (true, None, None),
         };
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
@@ -1001,7 +1006,7 @@ impl Clients {
                 }),
             ),
             Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
-            Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all), view, groups),
+            Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all, txn_version), view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
@@ -1153,12 +1158,16 @@ impl Clients {
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: ProduceRequest,
-        (principal, acks_all): (&Principal, bool),
+        (principal, acks_all, txn_version): (&Principal, bool, Option<i16>),
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let mut response = ProduceResponse { throttle_ms: 0, resources: Vec::new() };
         let cluster_version = cluster_version(view, groups);
+        // A Kafka client of transaction version 2 adds no partitions itself: the leader asks the coordinator to add
+        // them, a question nodes of the previous release do not know, so only while 0.5 is in force (ADR 0155).
+        let adds =
+            txn_version.is_some_and(|v| v >= 12) && cluster_version.is_some_and(|v| v >= crate::version::KAFKA_SINCE);
         // The batches this leader takes, per tenant, for the byte rates
         // (ADR 0148).
         let mut charges: Vec<(String, u64)> = Vec::new();
@@ -1203,6 +1212,7 @@ impl Clients {
                                         producer_epoch: epoch,
                                         resource_id: res.resource_id,
                                         partition: p.partition,
+                                        add: adds,
                                     },
                                 );
                                 let bytes = p.batch.len() as u64;

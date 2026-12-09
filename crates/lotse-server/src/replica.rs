@@ -852,17 +852,22 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
 
     /// The producer id and epoch of `batch` if this leader must ask the
     /// transaction coordinator before it takes it (ADR 0057): a
-    /// transactional batch whose producer has no transaction open here yet.
-    /// `None` for anything [`Replica::propose`] decides alone, refusals
-    /// included.
+    /// transactional batch whose producer has no transaction open here yet,
+    /// or one open at an older epoch. That is a decision whose markers have
+    /// not reached this partition yet, and a batch of the producer's next
+    /// transaction, at the epoch the decision raised (ADR 0155), would join
+    /// the transaction being decided; the coordinator answers only once the
+    /// markers are written. `None` for anything [`Replica::propose`] decides
+    /// alone, refusals included.
     pub(crate) fn opens_txn(&self, batch: &Bytes) -> Option<(u64, u16)> {
         if self.raft.role() != lotse_raft::Role::Leader {
             return None;
         }
         let (parsed, _) = Batch::parse(batch).ok()?;
         let pid = parsed.producer_id();
-        (parsed.attributes().transactional && pid != 0 && !self.state.txns.has_open(pid))
-            .then(|| (pid, parsed.producer_epoch()))
+        let epoch = parsed.producer_epoch();
+        let open = self.state.txns.open_epoch(pid);
+        (parsed.attributes().transactional && pid != 0 && open.is_none_or(|e| e < epoch)).then_some((pid, epoch))
     }
 
     /// Proposes the marker the coordinator asks for, if it is still needed;

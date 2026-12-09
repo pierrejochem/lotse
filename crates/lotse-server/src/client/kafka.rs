@@ -103,6 +103,7 @@ mod code {
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
     pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+    pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
 }
 
 /// Kafka's `DescribeCluster` endpoint type of brokers; 2 asks for KRaft
@@ -522,9 +523,13 @@ impl Clients {
             Then::Native(native_request) => {
                 let (request, ctx) = *native_request;
                 let acks_all = !matches!(&ctx, KafkaCtx::Produce(p) if !p.acks_all());
+                let txn_version = match &ctx {
+                    KafkaCtx::Produce(p) => p.txn_version(),
+                    _ => None,
+                };
                 outbox.expect(id, ctx);
                 let mut req = native(outbox, id, request, &principal, mechanism);
-                req.dialect = Dialect::Translated { acks_all, member: None };
+                req.dialect = Dialect::Translated { acks_all, member: None, txn_version };
                 self.handle_one(req, view, groups).await
             }
             Then::Read(native_request, read_at_least) => {
@@ -590,7 +595,7 @@ impl Clients {
                 member.client_host = outbox.peer.rsplit_once(':').map_or(outbox.peer.as_str(), |(h, _)| h).to_string();
                 outbox.expect(id, ctx);
                 let mut req = native(outbox, id, request, &principal, mechanism);
-                req.dialect = Dialect::Translated { acks_all: true, member: Some(Box::new(member)) };
+                req.dialect = Dialect::Translated { acks_all: true, member: Some(Box::new(member)), txn_version: None };
                 self.handle_one(req, view, groups).await
             }
         }

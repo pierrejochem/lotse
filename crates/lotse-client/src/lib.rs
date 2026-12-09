@@ -1091,7 +1091,10 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// first transactional batch of an epoch (ADR 0057): asks the
     /// transaction coordinator whether `req` names an open transaction that
     /// holds the partition. `Ok(())` if so; otherwise the coordinator's
-    /// answer, such as `INVALID_TXN_STATE` or `PRODUCER_FENCED`.
+    /// answer, such as `INVALID_TXN_STATE` or `PRODUCER_FENCED`. With
+    /// `req.add` (ADR 0155) the coordinator adds the partition, and
+    /// `CONCURRENT_TRANSACTIONS` is returned at once rather than retried:
+    /// the partition's leader asks again at its own pace.
     pub async fn verify_txn(&self, req: lotse_proto::VerifyTxnRequest) -> Result<(), ClientError> {
         self.retrying(|| self.verify_txn_once(&req)).await
     }
@@ -1103,6 +1106,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         };
         match r.error {
             ErrorCode::NONE => Ok(()),
+            ErrorCode::CONCURRENT_TRANSACTIONS if req.add => {
+                Err(Attempt::Fail(ClientError::Broker { code: ErrorCode::CONCURRENT_TRANSACTIONS, message: None }))
+            }
             code if code.retriable() => {
                 self.forget_coordinator();
                 Err(Attempt::Retry(code.to_string()))

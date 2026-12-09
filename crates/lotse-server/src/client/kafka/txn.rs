@@ -11,10 +11,13 @@
 //!
 //! So far it answers `InitProducerId` with a transactional id, which the native coordinator decides with Kafka's rules
 //! (`init_step`): a new producer id once the epoch reaches 32,766, and the id and epoch a client holds checked as
-//! KIP-360 says; and Kafka's transaction version 1: `AddPartitionsToTxn` versions 0 to 3 (each topic's `WRITE`
+//! KIP-360 says; Kafka's transaction version 1: `AddPartitionsToTxn` versions 0 to 3 (each topic's `WRITE`
 //! checked first, and nothing added when one fails) and `EndTxn` versions 0 to 4, decided at the same epoch
-//! (`end_step_v1`). An unknown transactional id or another producer id is Kafka's `INVALID_PRODUCER_ID_MAPPING`, which
-//! the native answer has no code for: [`Clients::kafka_txn`] answers it before the native handler runs.
+//! (`end_step_v1`); and version 2: `EndTxn` version 5, which raises the epoch at every decision and names the producer
+//! id and epoch of the next transaction (`end_step_v2`), its partitions added by their leaders as they take the
+//! producer's first batch (`VerifyTxn` with `add`). An unknown transactional id or another producer id is Kafka's
+//! `INVALID_PRODUCER_ID_MAPPING`, which the native answer has no code for: [`Clients::kafka_txn`] answers it before
+//! the native handler runs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -32,7 +35,7 @@ use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error};
-use crate::client::coord::{Busy, EndStep, KafkaInit, KafkaTxn, TxnRefusal, end_step_v1, txn_refusal};
+use crate::client::coord::{Busy, EndStep, KafkaInit, KafkaTxn, TxnRefusal, end_step_v1, end_step_v2, txn_refusal};
 use crate::client::{Clients, ClusterView, Outbox};
 use crate::replica::{Replica, StateMachine};
 use crate::wire::GroupId;
@@ -102,6 +105,9 @@ pub(crate) struct KafkaTxnCall {
     pub(crate) txn: KafkaTxn,
     /// `InitProducerId`: the producer id and epoch the client holds.
     pub(crate) expected: Option<(u64, u16)>,
+    /// The request named a negative producer epoch, which no producer holds: fenced once the producer id is checked,
+    /// as Kafka's coordinator checks the id first. The native request carries epoch 0 in its place.
+    pub(crate) negative_epoch: bool,
     /// How the native answer becomes Kafka's.
     pub(crate) ctx: TxnCtx,
 }
@@ -131,7 +137,7 @@ impl TxnCtx {
                 let results = topics.iter().map(|(name, _, ps)| (name.clone(), ps.iter().map(|p| (*p, error_code))));
                 add_answer(header, results.map(|(n, ps)| (n, ps.collect())).collect())
             }
-            TxnCtx::End(header) => end_answer(header, error_code),
+            TxnCtx::End(header) => end_answer(header, error_code, None),
         }
     }
 
@@ -161,7 +167,10 @@ impl TxnCtx {
                     .collect();
                 add_answer(header, results)
             }
-            (TxnCtx::End(header), Response::EndTxn(r)) => end_answer(header, txn_code(r.error, api_key, version)),
+            (TxnCtx::End(header), Response::EndTxn(r)) if r.error == ErrorCode::NONE => {
+                end_answer(header, code::NONE, Some((r.producer_id, r.producer_epoch)))
+            }
+            (TxnCtx::End(header), Response::EndTxn(r)) => end_answer(header, txn_code(r.error, api_key, version), None),
             (_, other) => match super::refusal(other) {
                 Some((native, _)) => self.refused(txn_code(native, api_key, version)),
                 None => self.refused(code::UNKNOWN_SERVER_ERROR),
@@ -209,10 +218,18 @@ fn add_answer(header: &RequestHeader, topics: Vec<(String, Vec<(i32, i16)>)>) ->
     Reply::Frame(frame::encode_response(header, &KafkaResponse::AddPartitionsToTxn(response)))
 }
 
-/// Kafka's `EndTxn` answer: the code, and no producer id or epoch (−1 both, as Kafka's coordinator writes them for
-/// transaction version 1; versions below 5 do not carry them).
-fn end_answer(header: &RequestHeader, error_code: i16) -> Reply {
-    let response = EndTxnResponse { error_code, producer_id: -1, producer_epoch: -1, ..Default::default() };
+/// Kafka's `EndTxn` answer: the code and, from version 5 when it is `NONE`, the producer id and epoch of the next
+/// transaction (`producer`); otherwise −1 for both, as Kafka's coordinator writes them for a refusal and for
+/// transaction version 1, and versions below 5 do not carry them.
+fn end_answer(header: &RequestHeader, error_code: i16, producer: Option<(u64, u16)>) -> Reply {
+    let (producer_id, producer_epoch) = match producer {
+        Some((id, epoch)) if header.api_version >= 5 => {
+            // Kafka's rule keeps the epoch at or below 32,767 (`KAFKA_EPOCH_LIMIT`).
+            (i64::try_from(id).unwrap_or(i64::MAX), i16::try_from(epoch).unwrap_or(i16::MAX))
+        }
+        _ => (-1, -1),
+    };
+    let response = EndTxnResponse { error_code, producer_id, producer_epoch, ..Default::default() };
     Reply::Frame(frame::encode_response(header, &KafkaResponse::EndTxn(response)))
 }
 
@@ -255,17 +272,17 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
         return refuse(code::UNSUPPORTED_VERSION, Vec::new());
     }
     let txn = KafkaTxn { api_key: at.header.api_key, version: at.header.api_version };
-    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected, ctx };
+    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected, negative_epoch: false, ctx };
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
 }
 
-/// The producer id and epoch a Kafka transaction request names, or Kafka's code when no transactional id can hold
-/// them: a negative id is held by none (`INVALID_PRODUCER_ID_MAPPING`, as Kafka's coordinator finds no such id), a
-/// negative epoch is never the current one (fenced, by version).
-fn producer_of(producer_id: i64, epoch: i16, api_key: i16, version: i16) -> Result<(u64, u16), i16> {
+/// The producer id and epoch a Kafka transaction request names, or `INVALID_PRODUCER_ID_MAPPING` for a negative id,
+/// which no transactional id holds, as Kafka's coordinator finds none. A negative epoch is never the current one, but
+/// Kafka's coordinator checks the producer id first, so it is `None` here and refused as fenced only after the id
+/// ([`Clients::kafka_txn`]).
+fn producer_of(producer_id: i64, epoch: i16) -> Result<(u64, Option<u16>), i16> {
     let id = u64::try_from(producer_id).map_err(|_| code::INVALID_PRODUCER_ID_MAPPING)?;
-    let epoch = u16::try_from(epoch).map_err(|_| refusal_code(TxnRefusal::Fenced, api_key, version))?;
-    Ok((id, epoch))
+    Ok((id, u16::try_from(epoch).ok()))
 }
 
 /// A topic of `AddPartitionsToTxn` as checked: its name, its resource id, and its partitions, each with the code it
@@ -369,7 +386,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
     if !crate::client::groups::writes_kafka(at.view, at.groups) {
         return refuse_all(code::UNSUPPORTED_VERSION, Vec::new());
     }
-    let producer = match producer_of(r.v3_and_below_producer_id, r.v3_and_below_producer_epoch, api_key, version) {
+    let (producer_id, epoch) = match producer_of(r.v3_and_below_producer_id, r.v3_and_below_producer_epoch) {
         Ok(p) => p,
         Err(error_code) => return refuse_all(error_code, Vec::new()),
     };
@@ -385,24 +402,21 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
     let topics = checked.into_iter().map(|(n, id, ps)| (n, id, ps.into_iter().map(|(p, _)| p).collect())).collect();
     let ctx = TxnCtx::Add(at.header.clone(), topics);
     let txn = KafkaTxn { api_key, version };
-    let request = native(&txn_id, producer, resources);
-    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, ctx };
+    let request = native(&txn_id, (producer_id, epoch.unwrap_or(0)), resources);
+    let negative_epoch = epoch.is_none();
+    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, negative_epoch, ctx };
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied }
 }
 
-/// `EndTxn`. Version 5 (transaction version 2) is answered `UNSUPPORTED_VERSION` until Lotse advertises the
-/// finalized feature `transaction.version`, which no client picks before. Versions 0 to 4 are checked in Kafka's
-/// order: `WRITE` on the transactional id (`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`, audited), an empty id
-/// `INVALID_REQUEST`, `UNSUPPORTED_VERSION` while 0.4 is in force, the producer id and epoch; then the coordinator
-/// decides it at the same epoch ([`end_step_v1`]).
+/// `EndTxn`, checked in Kafka's order: `WRITE` on the transactional id (`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`,
+/// audited), an empty id `INVALID_REQUEST`, `UNSUPPORTED_VERSION` while 0.4 is in force, the producer id; then the
+/// coordinator decides versions 0 to 4 at the same epoch ([`end_step_v1`]) and version 5, transaction version 2, with
+/// a raised epoch ([`end_step_v2`]), which Lotse advertises with the finalized feature `transaction.version` 2.
 pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: EndTxnRequest) -> Plan {
     let tenant = at.listener.tenant.clone();
     let (api_key, version) = (at.header.api_key, at.header.api_version);
     let ctx = TxnCtx::End(at.header.clone());
     let refuse = |error_code, denied| Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied };
-    if version >= 5 {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
-    }
     let native = |producer: (u64, u16)| {
         Request::EndTxn(lotse_proto::EndTxnRequest {
             tenant: tenant.clone(),
@@ -422,13 +436,14 @@ pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r:
     if !crate::client::groups::writes_kafka(at.view, at.groups) {
         return refuse(code::UNSUPPORTED_VERSION, Vec::new());
     }
-    let producer = match producer_of(r.producer_id, r.producer_epoch, api_key, version) {
+    let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,
         Err(error_code) => return refuse(error_code, Vec::new()),
     };
     let txn = KafkaTxn { api_key, version };
-    let request = native(producer);
-    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, ctx };
+    let request = native((producer_id, epoch.unwrap_or(0)));
+    let negative_epoch = epoch.is_none();
+    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, negative_epoch, ctx };
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
 }
 
@@ -456,7 +471,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
-        let KafkaTxnCall { header, tenant, request, txn, expected, ctx } = call;
+        let KafkaTxnCall { header, tenant, request, txn, expected, negative_epoch, ctx } = call;
         let id = header.correlation_id as u32;
         if let Some(error_code) = not_coordinating(view, groups) {
             return outbox.kafka_fulfil(id, ctx.refused(error_code));
@@ -478,6 +493,16 @@ impl Clients {
                     return outbox.kafka_fulfil(id, ctx.refused(code::NOT_COORDINATOR));
                 };
                 let state = replica.coordinator();
+                // A negative epoch is checked as one that is not the current one: in place of the 0 the native request
+                // carries, the epoch above the current one, which no check takes for the current epoch or a retry.
+                if negative_epoch {
+                    let (txn_id, epoch) = match &mut request {
+                        Request::AddPartitionsToTxn(r) => (r.txn_id.clone(), &mut r.producer_epoch),
+                        Request::EndTxn(r) => (r.txn_id.clone(), &mut r.producer_epoch),
+                        _ => unreachable!("matched above"),
+                    };
+                    *epoch = state.get(&txn_id).map_or(0, |m| crate::client::coord::kafka_view(m).1.wrapping_add(1));
+                }
                 // Kafka's refusals of the producer id and epoch, which the native answer cannot say in Kafka's codes
                 // (`INVALID_PRODUCER_ID_MAPPING`), from the state the native handler then reads the same.
                 let refusal = match &request {
@@ -487,8 +512,8 @@ impl Clients {
                     }
                     Request::EndTxn(req) => {
                         let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
-                        match end_step_v1(state.get(&req.txn_id), busy, req.producer_id, req.producer_epoch, req.commit)
-                        {
+                        let step = if txn.tv2() { end_step_v2 } else { end_step_v1 };
+                        match step(state.get(&req.txn_id), busy, req.producer_id, req.producer_epoch, req.commit) {
                             EndStep::Refuse(r @ (TxnRefusal::UnknownId | TxnRefusal::OtherProducer)) => Some(r),
                             _ => None,
                         }

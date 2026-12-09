@@ -44,6 +44,8 @@ pub(crate) struct ProduceCtx {
     header: RequestHeader,
     listener: Arc<KafkaListener>,
     acks: i16,
+    /// The produce named a transactional id.
+    transactional: bool,
     topics: Vec<TopicOut>,
     /// The nodes and their client addresses, for the endpoints of leaders
     /// a refusal names (KIP-951).
@@ -198,7 +200,15 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
         topics.push(out);
     }
 
-    let ctx = ProduceCtx { header: at.header, listener: at.listener, acks: p.acks, topics, brokers: known.brokers };
+    let transactional = p.transactional_id.is_some();
+    let ctx = ProduceCtx {
+        header: at.header,
+        listener: at.listener,
+        acks: p.acks,
+        transactional,
+        topics,
+        brokers: known.brokers,
+    };
     let then = if resources.is_empty() {
         // Nothing to write: the answer is known.
         let none = Response::Produce(lotse_proto::ProduceResponse { throttle_ms: 0, resources: Vec::new() });
@@ -294,12 +304,36 @@ fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Byt
     Ok(lotse)
 }
 
+/// Kafka's code for a transactional produce's partition that the transaction coordinator refused when its leader
+/// asked (ADR 0057, 0155), as Kafka's `ReplicaManager` turns a coordinator's answer into a produce error, by the
+/// `Produce` `version`: a partition the transaction does not hold is `TRANSACTION_ABORTABLE` from version 11 (KIP-890's
+/// generic error, which the client aborts on) and `INVALID_TXN_STATE` before; a transaction being decided is
+/// `CONCURRENT_TRANSACTIONS` from version 12 and `NOT_ENOUGH_REPLICAS` before, which older clients retry without
+/// asking for metadata, as is a coordinator that could not be asked; a fenced producer is `INVALID_PRODUCER_EPOCH`.
+pub(super) fn produce_txn_code(native: ErrorCode, version: i16) -> i16 {
+    match native {
+        ErrorCode::INVALID_TXN_STATE if version >= 11 => code::TRANSACTION_ABORTABLE,
+        ErrorCode::INVALID_TXN_STATE => code::INVALID_TXN_STATE,
+        ErrorCode::CONCURRENT_TRANSACTIONS if version >= 12 => code::CONCURRENT_TRANSACTIONS,
+        ErrorCode::CONCURRENT_TRANSACTIONS | ErrorCode::COORDINATOR_NOT_AVAILABLE => code::NOT_ENOUGH_REPLICAS,
+        ErrorCode::PRODUCER_FENCED => code::INVALID_PRODUCER_EPOCH,
+        other => kafka_error(other, code::TOPIC_AUTHORIZATION_FAILED),
+    }
+}
+
 impl ProduceCtx {
     /// Whether the produce asked for `acks=all` (−1): only then does a
     /// stream's `min.insync.replicas` refuse it or hold its answer, as in
     /// Kafka (ADR 0150). `acks=1` is still answered at a Raft majority.
     pub(super) fn acks_all(&self) -> bool {
         self.acks == -1
+    }
+
+    /// The `Produce` version when the produce has a transactional id: it says which of Kafka's transaction versions
+    /// the client speaks (from 12, version 2: the leader adds the partition, ADR 0155) and which codes a refusal of
+    /// verification takes ([`produce_txn_code`]).
+    pub(super) fn txn_version(&self) -> Option<i16> {
+        self.transactional.then_some(self.header.api_version)
     }
 
     /// Kafka's answer. With `acks=0` none: nothing at all when every
@@ -342,7 +376,19 @@ impl ProduceCtx {
                         let answered = native.and_then(|r| r.resources.get(resource)?.partitions.get(partition));
                         match (answered, &refused) {
                             (Some(np), _) => {
-                                o.error_code = kafka_error(np.error, code::TOPIC_AUTHORIZATION_FAILED);
+                                o.error_code = match np.error {
+                                    // What the transaction's verification refused (ADR 0057, 0155), in the codes
+                                    // of the client's version.
+                                    ErrorCode::INVALID_TXN_STATE
+                                    | ErrorCode::CONCURRENT_TRANSACTIONS
+                                    | ErrorCode::COORDINATOR_NOT_AVAILABLE
+                                    | ErrorCode::PRODUCER_FENCED
+                                        if self.transactional =>
+                                    {
+                                        produce_txn_code(np.error, version)
+                                    }
+                                    e => kafka_error(e, code::TOPIC_AUTHORIZATION_FAILED),
+                                };
                                 o.error_message = match (np.error, p.sizes) {
                                     // Kafka's terms: its batch, its limit.
                                     (ErrorCode::MESSAGE_TOO_LARGE, Some((len, max))) => Some(format!(

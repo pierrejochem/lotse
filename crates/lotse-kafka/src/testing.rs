@@ -56,6 +56,8 @@ pub mod code {
     pub const NOT_ENOUGH_REPLICAS: i16 = 19;
     /// Written, but held by fewer replicas than `min.insync.replicas` when the timeout ran out.
     pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
+    /// The producer's previous transaction is still being decided (transaction version 2): ask again.
+    pub const CONCURRENT_TRANSACTIONS: i16 = 51;
     /// The broker's storage refuses new data for now.
     pub const KAFKA_STORAGE_ERROR: i16 = 56;
     /// The client's leader epoch is older than the broker's.
@@ -186,7 +188,9 @@ pub struct Stats {
 struct Batch<'a> {
     producer: (i64, i16),
     sequence: i32,
-    txn: Option<&'a str>,
+    /// The transactional id and the `Produce` version that says the client's transaction version: 11 for version 1,
+    /// 12 for version 2.
+    txn: Option<(&'a str, i16)>,
 }
 
 /// Why one request got no answer.
@@ -292,8 +296,9 @@ impl<R: Runtime> Client<R> {
 
     /// Sends `values` as one batch of `batch`'s producer, sequence and transaction to `partition` of `topic` with
     /// `acks=all`, the same batch again after a lost answer or a retriable refusal until it is answered or
-    /// `deadline` passes: `Produce` v9, or v11 for a transactional batch (a transaction of Kafka's version 1). The
-    /// offset of its first record.
+    /// `deadline` passes: `Produce` v9, or for a transactional batch the version its transaction names (11 for Kafka's
+    /// transaction version 1, 12 for version 2, where `CONCURRENT_TRANSACTIONS` is asked again as Kafka's producer
+    /// does). The offset of its first record.
     async fn send_batch(
         &mut self,
         deadline: lotse_rt::Instant,
@@ -308,9 +313,9 @@ impl<R: Runtime> Client<R> {
         let records: Vec<NewRecord<'_>> = values.iter().map(|v| (now, None, Some(v.as_ref()))).collect();
         let attributes = if txn.is_some() { TRANSACTIONAL } else { 0 };
         let batch = record_batch_with(&records, (id, epoch, sequence), attributes);
-        let version = if txn.is_some() { 11 } else { 9 };
+        let version = txn.map_or(9, |(_, v)| v);
         let req = ProduceRequest {
-            transactional_id: txn.map(str::to_string),
+            transactional_id: txn.map(|(id, _)| id.to_string()),
             acks: -1,
             timeout_ms: self.config.produce_timeout.as_millis() as i32,
             topic_data: vec![TopicProduceData {
@@ -357,6 +362,7 @@ impl<R: Runtime> Client<R> {
                     self.leaders.remove(&key);
                 }
                 code::NOT_ENOUGH_REPLICAS | code::KAFKA_STORAGE_ERROR | code::THROTTLING_QUOTA_EXCEEDED => {}
+                code::CONCURRENT_TRANSACTIONS if version >= 12 => {}
                 // Both may have written the batch: sent again, it is the duplicate, answered with its offset.
                 code::REQUEST_TIMED_OUT => maybe_written = true,
                 code::NOT_ENOUGH_REPLICAS_AFTER_APPEND => {

@@ -169,6 +169,79 @@ pub(crate) fn end_step_v1(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, 
     }
 }
 
+/// The producer id and epoch of a meta as Kafka's coordinator holds them, and its previous producer id.
+///
+/// Lotse writes a version-2 rotation ([`end_step_v2`]) as one `Prepare` record that already asks for the new id
+/// (producer id 0, so the record's index), keeping the old id as `prev_producer_id` and the old epoch as `last_epoch`;
+/// Kafka keeps the old id and the epoch above the old one until the completion. So a meta in a `Prepare` phase whose
+/// previous id is neither 0 nor its own id is such a rotation, and Kafka sees the old id at the old epoch + 1, which is
+/// also what its markers carry. Every other meta is seen as it is, with a previous id of 0 read as its own id: Kafka
+/// writes the current id as the previous one at every transition, and Lotse leaves it 0 in a meta without Kafka's
+/// fields ([`txn_record`]).
+pub(crate) fn kafka_view(m: &TxnMeta) -> (u64, u16, u64) {
+    if m.phase.preparing().is_some()
+        && m.prev_producer_id != 0
+        && m.prev_producer_id != m.producer_id
+        && let Some(last) = m.last_epoch
+    {
+        return (m.prev_producer_id, last.saturating_add(1), m.prev_producer_id);
+    }
+    let prev = if m.prev_producer_id == 0 { m.producer_id } else { m.prev_producer_id };
+    (m.producer_id, m.epoch, prev)
+}
+
+/// Kafka's `endTransaction` for transaction version 2 (KIP-890, `TransactionCoordinator.scala`) on the applied state
+/// `meta`, `busy` while a change of it is being written, in Kafka's order: an unknown id, a change in flight
+/// ([`TxnRefusal::Concurrent`]), another producer id unless the request retries a rotation, and the epoch, which must
+/// be the current one, or for a retry one below it (the decision raised it) or the exhausted epoch of the id before a
+/// rotation. Every decision raises the epoch and records the one before as `last_epoch`; at an exhausted epoch
+/// ([`KAFKA_EPOCH_LIMIT`]) it rotates the producer id instead ([`kafka_view`]). An ongoing transaction is decided;
+/// `Empty` and a completed transaction take an abort, which only raises the epoch (no partitions, so no markers), and
+/// refuse a commit with `INVALID_TXN_STATE`; a retry of the decision just completed is `NONE`, of the one being
+/// carried out `CONCURRENT_TRANSACTIONS`.
+pub(crate) fn end_step_v2(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, epoch: u16, commit: bool) -> EndStep {
+    let Some(m) = meta else { return EndStep::Refuse(TxnRefusal::UnknownId) };
+    if busy {
+        return EndStep::Refuse(TxnRefusal::Concurrent);
+    }
+    let (id, current, prev) = kafka_view(m);
+    let retry_on_overflow = prev == producer_id && epoch == KAFKA_EPOCH_LIMIT && current == 0;
+    let retry_on_bump = u32::from(current) == u32::from(epoch) + 1;
+    if id != producer_id && !retry_on_overflow {
+        return EndStep::Refuse(TxnRefusal::OtherProducer);
+    }
+    let valid = match m.phase {
+        Phase::Ongoing | Phase::Empty => epoch == current,
+        Phase::PrepareCommit | Phase::PrepareAbort => retry_on_bump,
+        Phase::CompleteCommit | Phase::CompleteAbort => retry_on_bump || retry_on_overflow || epoch == current,
+    };
+    if !valid {
+        return EndStep::Refuse(TxnRefusal::Fenced);
+    }
+    let retry = retry_on_bump || retry_on_overflow;
+    let decide = |commit: bool| {
+        let phase = if commit { Phase::PrepareCommit } else { Phase::PrepareAbort };
+        let decided = TxnMeta { phase, same_epoch: false, last_epoch: Some(current), ..m.clone() };
+        EndStep::Write(if current >= KAFKA_EPOCH_LIMIT {
+            // Kafka's rotation: a new producer id at epoch 0, the old one kept for a retry and for the markers.
+            TxnMeta { producer_id: 0, epoch: 0, prev_producer_id: id, ..decided }
+        } else {
+            TxnMeta { epoch: current + 1, ..decided }
+        })
+    };
+    let invalid = EndStep::Answer(ErrorCode::INVALID_TXN_STATE);
+    match (m.phase, commit) {
+        (Phase::Ongoing, _) => decide(commit),
+        (Phase::CompleteCommit, true) | (Phase::CompleteAbort, false) if retry => EndStep::Answer(ErrorCode::NONE),
+        (Phase::CompleteCommit, true) | (Phase::CompleteAbort, true) => invalid,
+        (Phase::CompleteCommit, false) if retry => invalid,
+        (Phase::CompleteCommit | Phase::CompleteAbort | Phase::Empty, false) => decide(false),
+        (Phase::Empty, true) => invalid,
+        (Phase::PrepareCommit, true) | (Phase::PrepareAbort, false) => EndStep::Refuse(TxnRefusal::Concurrent),
+        (Phase::PrepareCommit | Phase::PrepareAbort, _) => invalid,
+    }
+}
+
 /// What an `InitProducer` with a transactional id comes to on the applied
 /// state ([`init_step`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,8 +371,10 @@ pub(super) enum Then {
     Init { producer_id: Option<u64>, epoch: u16 },
     /// `AddPartitionsToTxn`: the answer, all `NONE` once written.
     Add(AddPartitionsToTxnResponse),
-    /// `EndTxn`: the producer's id and new epoch.
-    End { producer_id: u64, epoch: u16 },
+    /// `EndTxn`: the producer's id (`None`: the record's own index, a version-2 rotation) and new epoch.
+    End { producer_id: Option<u64>, epoch: u16 },
+    /// `VerifyTxn` with `add`: `NONE` once the partition is written into the transaction.
+    Verified,
     /// `GroupHeartbeat`: the answer once the group's record is written.
     Heartbeat(GroupHeartbeatResponse),
     /// `CommitOffsets` or `AddOffsetsToTxn`: the answer, `NONE` once written.
@@ -371,6 +446,7 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             Response::AddPartitionsToTxn(resp)
         }
         Then::End { .. } => Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 }),
+        Then::Verified => Response::Outcome(OutcomeResponse { error, leader_hint }),
         Then::Heartbeat(resp) => Response::GroupHeartbeat(GroupHeartbeatResponse {
             error,
             assignment: None,
@@ -594,7 +670,9 @@ impl Clients {
 
     /// `VerifyTxn`: a partition's leader asks, before it takes a producer's
     /// first transactional batch of an epoch, whether the transaction is
-    /// open and holds that partition (ADR 0057).
+    /// open and holds that partition (ADR 0057); with `add`, for a Kafka
+    /// client of transaction version 2, the coordinator adds the partition
+    /// and answers once that is written (ADR 0155).
     pub(super) fn verify_txn<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -603,6 +681,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
+        let writes_kafka = super::groups::writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((error, leader_hint)) => {
@@ -610,12 +689,39 @@ impl Clients {
             }
         };
         let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
-        let error = verdict(replica.coordinator().get(&req.txn_id), busy, &req);
-        outbox.push(id, &Response::Outcome(OutcomeResponse { error, leader_hint: None }));
+        if !req.add {
+            let error = verdict(replica.coordinator().get(&req.txn_id), busy, &req);
+            return outbox.push(id, &Response::Outcome(OutcomeResponse { error, leader_hint: None }));
+        }
+        // Kafka's transaction version 2: the partition's leader asks the coordinator to add the partition, as
+        // `handleAddPartitionsToTransaction` does for a broker's `AddPartitionsToTxn` from version 4 (ADR 0155).
+        let refuse = |error| Response::Outcome(OutcomeResponse { error, leader_hint: None });
+        let current = replica.coordinator().get(&req.txn_id).cloned();
+        if let Some(r) = txn_refusal(current.as_ref(), busy, req.producer_id, req.producer_epoch) {
+            return outbox.push(id, &refuse(r.native()));
+        }
+        let m = current.expect("checked");
+        let partition = (req.resource_id, req.partition);
+        let ongoing = m.phase == Phase::Ongoing;
+        if ongoing && m.partitions.contains(&partition) {
+            return outbox.push(id, &refuse(ErrorCode::NONE));
+        }
+        // `Empty`, a completed transaction or one that does not hold the partition yet (a decision being carried out
+        // was refused above): one record adds it, and a new transaction starts its timeout from then.
+        let mut partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
+        partitions.insert(partition);
+        let offsets = if ongoing { m.offsets.clone() } else { Default::default() };
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
+        let record = match txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => return outbox.push(id, &refuse(unwritten(why))),
+        };
+        let key = Busy::Txn(req.txn_id.clone());
+        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Verified);
     }
 
     /// `EndTxn`, natively or as a Kafka client's (`kafka`). Natively the decision raises the epoch (ADR 0029); a Kafka
-    /// client of transaction version 1 gets [`end_step_v1`], which keeps it. Kafka's version 2 is not answered yet.
+    /// client of transaction version 1 gets [`end_step_v1`], which keeps it, and one of version 2 [`end_step_v2`].
     pub(super) fn end_txn<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -671,17 +777,17 @@ impl Clients {
                 };
                 let phase = if req.commit { Phase::PrepareCommit } else { Phase::PrepareAbort };
                 let meta = TxnMeta { epoch, phase, same_epoch: false, ..m };
-                let then = Then::End { producer_id: meta.producer_id, epoch };
+                let then = Then::End { producer_id: Some(meta.producer_id), epoch };
                 self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
             }
             Phase::PrepareCommit | Phase::PrepareAbort => outbox.push(id, &answer(ErrorCode::INVALID_TXN_STATE, 0, 0)),
         }
     }
 
-    /// A Kafka client's `EndTxn`: version 1 by [`end_step_v1`], refused with `UNSUPPORTED_VERSION` while cluster
-    /// version 0.4 is in force, since its record keeps the epoch, which only 0.5 can write (ADR 0155), and for version
-    /// 2, which is not answered yet. The answer carries no producer id or epoch: below `EndTxn` version 5 Kafka's has
-    /// none.
+    /// A Kafka client's `EndTxn`: transaction version 1 by [`end_step_v1`], version 2 by [`end_step_v2`]; both refused
+    /// with `UNSUPPORTED_VERSION` while cluster version 0.4 is in force, as every Kafka transaction request is (ADR
+    /// 0155). A `NONE` answered without a record names the current producer id and epoch, which `EndTxn` version 5
+    /// carries.
     fn end_txn_kafka<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -691,24 +797,30 @@ impl Clients {
         groups: &mut Groups<R, S>,
         kafka: KafkaTxn,
     ) {
-        let answer = |error| Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 });
+        let answer = |error, (producer_id, producer_epoch)| {
+            Response::EndTxn(EndTxnResponse { error, producer_id, producer_epoch })
+        };
         let writes_kafka = super::groups::writes_kafka(view, groups);
-        if !writes_kafka || kafka.tv2() {
-            return outbox.push(id, &answer(ErrorCode::UNSUPPORTED_VERSION));
+        if !writes_kafka {
+            return outbox.push(id, &answer(ErrorCode::UNSUPPORTED_VERSION, (0, 0)));
         }
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
-            Err((code, _)) => return outbox.push(id, &answer(code)),
+            Err((code, _)) => return outbox.push(id, &answer(code, (0, 0))),
         };
         let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
         let current = replica.coordinator().get(&req.txn_id);
-        match end_step_v1(current, busy, req.producer_id, req.producer_epoch, req.commit) {
+        let held = current.map_or((0, 0), |m| (m.producer_id, m.epoch));
+        let step = if kafka.tv2() { end_step_v2 } else { end_step_v1 };
+        match step(current, busy, req.producer_id, req.producer_epoch, req.commit) {
             EndStep::Write(meta) => {
-                let then = Then::End { producer_id: meta.producer_id, epoch: meta.epoch };
+                let producer_id = (meta.producer_id != 0).then_some(meta.producer_id);
+                let then = Then::End { producer_id, epoch: meta.epoch };
                 self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
             }
-            EndStep::Answer(code) => outbox.push(id, &answer(code)),
-            EndStep::Refuse(r) => outbox.push(id, &answer(r.native())),
+            EndStep::Answer(code) if code == ErrorCode::NONE => outbox.push(id, &answer(code, held)),
+            EndStep::Answer(code) => outbox.push(id, &answer(code, (0, 0))),
+            EndStep::Refuse(r) => outbox.push(id, &answer(r.native(), (0, 0))),
         }
     }
 
@@ -746,9 +858,12 @@ impl Clients {
                         leader_hint: None,
                     }),
                     Then::Add(resp) => Response::AddPartitionsToTxn(resp),
-                    Then::End { producer_id, epoch } => {
-                        Response::EndTxn(EndTxnResponse { error: ErrorCode::NONE, producer_id, producer_epoch: epoch })
-                    }
+                    Then::End { producer_id, epoch } => Response::EndTxn(EndTxnResponse {
+                        error: ErrorCode::NONE,
+                        producer_id: producer_id.unwrap_or(w.last),
+                        producer_epoch: epoch,
+                    }),
+                    Then::Verified => Response::Outcome(OutcomeResponse { error: ErrorCode::NONE, leader_hint: None }),
                     Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
                     Then::Offsets(resp) => Response::CommitOffsets(resp),
                     Then::DeleteGroups(resp) => Response::DeleteGroups(resp),
@@ -819,10 +934,12 @@ impl Clients {
                     }
                     let cancel = Signal::default();
                     self.jobs.insert(txn_id.clone(), (term, cancel.clone()));
+                    // A version-2 rotation's markers close the old producer id's transaction (`kafka_view`).
+                    let (producer_id, epoch, _) = kafka_view(&m);
                     jobs.push(MarkerJob {
                         txn_id,
-                        producer_id: m.producer_id,
-                        epoch: m.epoch,
+                        producer_id,
+                        epoch,
                         commit,
                         term,
                         decision: m.same_epoch.then_some(m.decisions),
@@ -953,7 +1070,9 @@ pub(crate) fn verdict(meta: Option<&TxnMeta>, busy: bool, req: &VerifyTxnRequest
 /// `prev_producer_id` set to its own producer id, unless it asks for a new id (producer id 0), which is the rotation
 /// that keeps the old id for a retry. So the id before a rotation counts for a retried `InitProducerId` only until the
 /// next write of the transactional id, whatever request makes it. A meta without Kafka's fields keeps 0, which
-/// validates the same: the current id is valid anyway.
+/// validates the same: the current id is valid anyway. The completion of a decision keeps the decision's previous id,
+/// as Kafka's completion names the id that was current while the decision was carried out: after a version-2
+/// rotation ([`end_step_v2`]) that is the old id, which a retried `EndTxn` names, and otherwise it is the id itself.
 pub(super) fn txn_record<R: Runtime, S: StateMachine>(
     replica: &Replica<R, S>,
     txn_id: &str,
@@ -961,7 +1080,8 @@ pub(super) fn txn_record<R: Runtime, S: StateMachine>(
     writes_kafka: bool,
 ) -> Result<bytes::Bytes, Unwritten> {
     let written_kafka = replica.coordinator().get(txn_id).is_some_and(TxnMeta::has_kafka_fields);
-    let meta = if meta.producer_id != 0 && meta.has_kafka_fields() {
+    let completes = matches!(meta.phase, Phase::CompleteCommit | Phase::CompleteAbort);
+    let meta = if meta.producer_id != 0 && meta.has_kafka_fields() && !completes {
         &TxnMeta { prev_producer_id: meta.producer_id, ..meta.clone() }
     } else {
         meta
