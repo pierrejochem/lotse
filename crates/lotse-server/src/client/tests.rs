@@ -2009,6 +2009,10 @@ fn the_coordinator_confirms_only_an_open_transaction_with_the_partition() {
         timeout_ms: 60_000,
         partitions: BTreeSet::from([(7, 0)]),
         offsets: BTreeMap::new(),
+        same_epoch: false,
+        decisions: 0,
+        prev_producer_id: 0,
+        last_epoch: None,
     };
     let ask = |producer_id, producer_epoch, partition| lotse_proto::VerifyTxnRequest {
         tenant: lotse_proto::DEFAULT_TENANT.into(),

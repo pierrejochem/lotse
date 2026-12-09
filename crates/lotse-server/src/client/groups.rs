@@ -754,6 +754,7 @@ impl Clients {
         groups: &mut Groups<R, S>,
     ) {
         let mut resp = commit_answer(&req.resources);
+        let writes_kafka = writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => {
@@ -791,7 +792,7 @@ impl Clients {
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
         // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
         // commit outside one is (`offsets_record`).
-        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
+        let Some(record) = crate::coordinator::record(&req.txn_id, &meta, writes_kafka) else {
             set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
             return outbox.push(id, &Response::CommitOffsets(resp));
         };

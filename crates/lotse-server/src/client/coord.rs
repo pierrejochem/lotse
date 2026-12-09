@@ -160,19 +160,22 @@ impl Clients {
         Ok((g, replica))
     }
 
-    /// Proposes a record setting `txn_id` to `meta`, answered by `then`. Only for a meta that fits a batch: a fresh
+    /// Proposes a record setting `txn_id` to `meta`, answered by `then`; `at` is the round's time and whether cluster
+    /// version 0.5 is in force (`writes_kafka`). Only for a meta that fits a batch: a fresh
     /// one, or one written before with fixed-size fields changed or its partitions and offsets dropped. The two
     /// requests that grow a meta, `AddPartitionsToTxn` and `AddOffsetsToTxn`, check its record themselves.
     fn write<R: Runtime, S: StateMachine>(
         &mut self,
         replica: &mut Replica<R, S>,
-        now: Instant,
+        at: (Instant, bool),
         txn_id: &str,
         meta: &TxnMeta,
         reply: Option<(Arc<Outbox>, u32)>,
         then: Then,
     ) {
-        let record = crate::coordinator::record(txn_id, meta).expect("a meta no larger than one that fit");
+        let (now, writes_kafka) = at;
+        let record =
+            crate::coordinator::record(txn_id, meta, writes_kafka).expect("a meta no larger than one that fit");
         self.propose_record(replica, now, record, Busy::Txn(txn_id.into()), reply, then);
     }
 
@@ -222,6 +225,7 @@ impl Clients {
         let fail = |error, leader_hint| {
             Response::InitProducer(InitProducerResponse { error, producer_id: 0, producer_epoch: 0, leader_hint })
         };
+        let writes_kafka = super::groups::writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, h)) => return outbox.push(id, &fail(code, h)),
@@ -238,11 +242,15 @@ impl Clients {
             timeout_ms,
             partitions: BTreeSet::new(),
             offsets: Default::default(),
+            same_epoch: false,
+            decisions: 0,
+            prev_producer_id: 0,
+            last_epoch: None,
         };
         match current {
             None => {
                 let then = Then::Init { producer_id: None, epoch: 0 };
-                self.write(replica, view.now, &txn_id, &fresh(0, 0), Some((outbox, id)), then);
+                self.write(replica, (view.now, writes_kafka), &txn_id, &fresh(0, 0), Some((outbox, id)), then);
             }
             Some(m) if matches!(m.phase, Phase::Empty | Phase::CompleteCommit | Phase::CompleteAbort) => {
                 // A new instance fences the old one with a higher epoch; at the
@@ -252,13 +260,20 @@ impl Clients {
                     None => (None, 0),
                 };
                 let meta = fresh(producer_id.unwrap_or(0), epoch);
-                self.write(replica, view.now, &txn_id, &meta, Some((outbox, id)), Then::Init { producer_id, epoch });
+                self.write(
+                    replica,
+                    (view.now, writes_kafka),
+                    &txn_id,
+                    &meta,
+                    Some((outbox, id)),
+                    Then::Init { producer_id, epoch },
+                );
             }
             Some(m) if m.phase == Phase::Ongoing => {
                 // The old instance left a transaction open: abort it with a
                 // higher epoch (fencing the old instance), then the client retries.
                 let meta = TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, ..m };
-                self.write(replica, view.now, &txn_id, &meta, None, Then::Nothing);
+                self.write(replica, (view.now, writes_kafka), &txn_id, &meta, None, Then::Nothing);
                 outbox.push(id, &fail(ErrorCode::CONCURRENT_TRANSACTIONS, None));
             }
             Some(_) => outbox.push(id, &fail(ErrorCode::CONCURRENT_TRANSACTIONS, None)),
@@ -305,6 +320,7 @@ impl Clients {
         if unknown {
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         }
+        let writes_kafka = super::groups::writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => {
@@ -338,7 +354,7 @@ impl Clients {
         let offsets = if m.phase == Phase::Ongoing { m.offsets.clone() } else { Default::default() };
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
         // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
-        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
+        let Some(record) = crate::coordinator::record(&req.txn_id, &meta, writes_kafka) else {
             all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         };
@@ -379,6 +395,7 @@ impl Clients {
         let answer = |error, producer_id, producer_epoch| {
             Response::EndTxn(EndTxnResponse { error, producer_id, producer_epoch })
         };
+        let writes_kafka = super::groups::writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => return outbox.push(id, &answer(code, 0, 0)),
@@ -417,7 +434,7 @@ impl Clients {
                 let phase = if req.commit { Phase::PrepareCommit } else { Phase::PrepareAbort };
                 let meta = TxnMeta { epoch, phase, ..m };
                 let then = Then::End { producer_id: meta.producer_id, epoch };
-                self.write(replica, view.now, &req.txn_id, &meta, Some((outbox, id)), then);
+                self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
             }
             Phase::PrepareCommit | Phase::PrepareAbort => outbox.push(id, &answer(ErrorCode::INVALID_TXN_STATE, 0, 0)),
         }
@@ -480,6 +497,7 @@ impl Clients {
             outbox.push_applied(id, &resp, &write_applied(group, replica, written));
         }
 
+        let writes_kafka = super::groups::writes_kafka(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else {
             // Not coordinating (any more): stop the jobs, forget the timers.
             for (_, (_, cancel)) in std::mem::take(&mut self.jobs) {
@@ -542,14 +560,14 @@ impl Clients {
             }
         }
         for (txn_id, m) in completions {
-            self.complete(replica, view.now, &txn_id, m);
+            self.complete(replica, view.now, &txn_id, m, writes_kafka);
         }
         for (txn_id, m) in timed_out {
             // Abort with a higher epoch: the producer is fenced everywhere the
             // markers land.
             let meta = TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, ..m };
             self.ongoing_since.remove(&txn_id);
-            self.write(replica, view.now, &txn_id, &meta, None, Then::Nothing);
+            self.write(replica, (view.now, writes_kafka), &txn_id, &meta, None, Then::Nothing);
         }
         if view.now >= self.next_forget && !self.busy.contains(&Busy::Forget) {
             self.next_forget = view.now + FORGET_EVERY;
@@ -601,12 +619,13 @@ impl Clients {
         if self.jobs.get(txn_id).is_some_and(|(t, _)| *t == term) {
             self.jobs.remove(txn_id);
         }
+        let writes_kafka = super::groups::writes_kafka(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else { return };
         if replica.raft_ref().term() != term || self.busy.contains(&Busy::Txn(txn_id.into())) {
             return;
         }
         let Some(m) = replica.coordinator().get(txn_id).cloned() else { return };
-        self.complete(replica, view.now, txn_id, m);
+        self.complete(replica, view.now, txn_id, m, writes_kafka);
     }
 
     /// Writes the completion of a decided transaction whose markers are all
@@ -617,6 +636,7 @@ impl Clients {
         now: Instant,
         txn_id: &str,
         m: TxnMeta,
+        writes_kafka: bool,
     ) {
         let phase = match m.phase {
             Phase::PrepareCommit => Phase::CompleteCommit,
@@ -624,7 +644,7 @@ impl Clients {
             _ => return,
         };
         let meta = TxnMeta { phase, partitions: BTreeSet::new(), offsets: Default::default(), ..m };
-        self.write(replica, now, txn_id, &meta, None, Then::Nothing);
+        self.write(replica, (now, writes_kafka), txn_id, &meta, None, Then::Nothing);
     }
 }
 
