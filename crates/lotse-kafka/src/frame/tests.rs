@@ -66,7 +66,7 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 18] = [
+    let cases: [(i16, (i16, i16), Body); 20] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
         (1, (4, 18), |v| body_of(&FetchRequest::default(), v)),
         (2, (1, 11), |v| body_of(&crate::messages::ListOffsetsRequest::default(), v)),
@@ -74,6 +74,8 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         (22, (0, 5), |v| body_of(&crate::messages::InitProducerIdRequest::default(), v)),
         (24, (0, 5), |v| body_of(&crate::messages::AddPartitionsToTxnRequest::default(), v)),
         (26, (0, 5), |v| body_of(&crate::messages::EndTxnRequest::default(), v)),
+        (25, (0, 4), |v| body_of(&crate::messages::AddOffsetsToTxnRequest::default(), v)),
+        (28, (0, 6), |v| body_of(&crate::messages::TxnOffsetCommitRequest::default(), v)),
         (18, (0, 5), |v| body_of(&crate::messages::ApiVersionsRequest::default(), v)),
         (17, (1, 1), |v| body_of(&SaslHandshakeRequest::default(), v)),
         (36, (0, 2), |v| body_of(&SaslAuthenticateRequest::default(), v)),
@@ -94,7 +96,7 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
                 2 => version >= 6,
                 23 => version >= 4,
                 22 => version >= 2,
-                24 | 26 => version >= 3,
+                24 | 25 | 26 | 28 => version >= 3,
                 18 => version >= 3,
                 17 => false,
                 36 => version >= 2,
@@ -192,6 +194,8 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(22), Some((0, 5)), "InitProducerId");
     assert_eq!(range(24), Some((0, 5)), "AddPartitionsToTxn");
     assert_eq!(range(26), Some((0, 5)), "EndTxn");
+    assert_eq!(range(25), Some((0, 4)), "AddOffsetsToTxn");
+    assert_eq!(range(28), Some((0, 6)), "TxnOffsetCommit");
     assert_eq!(range(1), Some((4, 18)), "Fetch");
     assert_eq!(range(10), Some(crate::messages::FindCoordinatorRequest::VERSIONS), "FindCoordinator");
     assert_eq!(range(11), Some((0, 9)), "JoinGroup");
@@ -218,8 +222,8 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(
         keys,
         [
-            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 26, 32, 33, 36, 37, 42, 44, 47,
-            60, 68, 69
+            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 32, 33, 36, 37, 42,
+            44, 47, 60, 68, 69
         ],
         "only what is answered, in key order"
     );

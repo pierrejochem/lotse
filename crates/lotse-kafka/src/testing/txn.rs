@@ -6,6 +6,11 @@
 //! next. In version 2 (KIP-890) it adds nothing itself, writes with `Produce` 12 and ends with `EndTxn` 5, whose
 //! answer carries the epoch of its next transaction.
 //!
+//! It commits a consumer's offsets in its transaction as Kafka's `sendOffsetsToTransaction` does: in version 1 with
+//! `AddOffsetsToTxn` (version 4) and then `TxnOffsetCommit` (version 4), in version 2 with `TxnOffsetCommit`
+//! (version 5) alone. Lotse's coordinator of groups and transactional ids is one node, so it sends `TxnOffsetCommit`
+//! to the coordinator it found for its transactional id, where Kafka's producer looks up the group's.
+//!
 //! The coordinator's retriable answers (`CONCURRENT_TRANSACTIONS`, `COORDINATOR_LOAD_IN_PROGRESS`,
 //! `COORDINATOR_NOT_AVAILABLE`) are asked again after Kafka's `retry.backoff.ms` of 20 ms, `NOT_COORDINATOR` after
 //! looking for the coordinator again, until `retry_for` runs out; any other code ends the call with it, so a test
@@ -19,9 +24,11 @@ use lotse_rt::Runtime;
 
 use super::{Batch, Client, KafkaError};
 use crate::messages::add_partitions_to_txn_request::AddPartitionsToTxnTopic;
+use crate::messages::txn_offset_commit_request::{TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic};
 use crate::messages::{
-    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, EndTxnRequest, EndTxnResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, InitProducerIdRequest, InitProducerIdResponse,
+    AddOffsetsToTxnRequest, AddOffsetsToTxnResponse, AddPartitionsToTxnRequest, AddPartitionsToTxnResponse,
+    EndTxnRequest, EndTxnResponse, FindCoordinatorRequest, FindCoordinatorResponse, InitProducerIdRequest,
+    InitProducerIdResponse, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
 };
 
 /// Kafka's error numbers a transactional producer retries.
@@ -146,6 +153,66 @@ impl<R: Runtime> TxnProducer<R> {
         Ok(offset)
     }
 
+    /// Commits `offsets` of `group_id`, each `(topic, partition, offset)`, in the open transaction, as Kafka's
+    /// `sendOffsetsToTransaction`: in version 1 `AddOffsetsToTxn` first. `member` is the consumer's member id and
+    /// generation (a classic group) or epoch (KIP-848), `None` for none (no member id, −1), as a consumer outside
+    /// group management sends. A partition's code that is not 0 ends the call with it.
+    pub async fn send_offsets(
+        &mut self,
+        group_id: &str,
+        member: Option<(&str, i32)>,
+        offsets: &[(&str, i32, i64)],
+    ) -> Result<(), KafkaError> {
+        let (producer_id, producer_epoch) = self.producer;
+        if self.version == TxnVersion::V1 {
+            let req = AddOffsetsToTxnRequest {
+                transactional_id: self.transactional_id.clone(),
+                producer_id,
+                producer_epoch,
+                group_id: group_id.into(),
+                ..Default::default()
+            };
+            self.coordinated(AddOffsetsToTxnRequest::API_KEY, 4, &req, |r: &AddOffsetsToTxnResponse| r.error_code)
+                .await?;
+        }
+        let mut topics: Vec<TxnOffsetCommitRequestTopic> = Vec::new();
+        for &(topic, partition_index, committed_offset) in offsets {
+            let partition = TxnOffsetCommitRequestPartition {
+                partition_index,
+                committed_offset,
+                committed_leader_epoch: -1,
+                committed_metadata: Some(String::new()),
+                ..Default::default()
+            };
+            match topics.iter_mut().find(|t| t.name == topic) {
+                Some(t) => t.partitions.push(partition),
+                None => topics.push(TxnOffsetCommitRequestTopic {
+                    name: topic.into(),
+                    partitions: vec![partition],
+                    ..Default::default()
+                }),
+            }
+        }
+        let (member_id, generation_id_or_member_epoch) = member.map_or((String::new(), -1), |(m, g)| (m.into(), g));
+        let req = TxnOffsetCommitRequest {
+            transactional_id: self.transactional_id.clone(),
+            group_id: group_id.into(),
+            producer_id,
+            producer_epoch,
+            generation_id_or_member_epoch,
+            member_id,
+            group_instance_id: None,
+            topics,
+            ..Default::default()
+        };
+        let version = if self.version == TxnVersion::V1 { 4 } else { 5 };
+        let first = |r: &TxnOffsetCommitResponse| {
+            r.topics.iter().flat_map(|t| t.partitions.iter()).map(|p| p.error_code).find(|c| *c != 0).unwrap_or(0)
+        };
+        self.coordinated::<_, TxnOffsetCommitResponse>(TxnOffsetCommitRequest::API_KEY, version, &req, first).await?;
+        Ok(())
+    }
+
     /// Commits the open transaction.
     pub async fn commit(&mut self) -> Result<(), KafkaError> {
         self.end(true).await
@@ -193,7 +260,8 @@ impl<R: Runtime> TxnProducer<R> {
                 self.client.rt.sleep(BACKOFF).await;
                 continue;
             };
-            // Flexible from version 2 (`InitProducerId`) or 3 (`AddPartitionsToTxn`, `EndTxn`).
+            // Flexible from version 2 (`InitProducerId`) or 3 (`AddPartitionsToTxn`, `AddOffsetsToTxn`, `EndTxn`,
+            // `TxnOffsetCommit`).
             let flexible = version >= if api_key == InitProducerIdRequest::API_KEY { 2 } else { 3 };
             let answer = self.client.call::<_, A>(&addr, api_key, version, flexible, body).await;
             let Ok(a) = answer else {

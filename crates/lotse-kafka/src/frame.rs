@@ -177,6 +177,9 @@ apis! {
     SyncGroup(SyncGroupRequest, SyncGroupResponse),
     InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
     AddPartitionsToTxn(AddPartitionsToTxnRequest, AddPartitionsToTxnResponse),
+    AddOffsetsToTxn(AddOffsetsToTxnRequest, AddOffsetsToTxnResponse),
+    // Versions 5 and 6 are transaction version 2, which `features` advertises.
+    TxnOffsetCommit(TxnOffsetCommitRequest, TxnOffsetCommitResponse),
     // Version 5 is transaction version 2, which `features` advertises.
     EndTxn(EndTxnRequest, EndTxnResponse),
     OffsetForLeaderEpoch(OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse),

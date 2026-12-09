@@ -10251,3 +10251,588 @@ fn a_v1_and_a_v2_producer_of_one_transactional_id_in_turn_both_commit() {
         })
     });
 }
+
+// Kafka transactions, part 3 (ADR 0155): a consumer's offsets committed in a transaction, with `AddOffsetsToTxn` and
+// `TxnOffsetCommit`, over the native transactional offsets (ADR 0033).
+
+use lotse_kafka::messages::txn_offset_commit_request::{TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic};
+use lotse_kafka::messages::{
+    AddOffsetsToTxnRequest, AddOffsetsToTxnResponse, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
+};
+
+/// Kafka's `AddOffsetsToTxn` at `version`.
+async fn add_offsets(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    transactional_id: &str,
+    producer: (i64, i16),
+    group: &str,
+) -> AddOffsetsToTxnResponse {
+    let req = AddOffsetsToTxnRequest {
+        transactional_id: transactional_id.into(),
+        producer_id: producer.0,
+        producer_epoch: producer.1,
+        group_id: group.into(),
+        ..Default::default()
+    };
+    send(conn, AddOffsetsToTxnRequest::API_KEY, version, correlation_id, AddOffsetsToTxnRequest::FLEXIBLE_FROM, &req)
+        .await;
+    answer(conn, correlation_id, version, version >= AddOffsetsToTxnRequest::FLEXIBLE_FROM).await
+}
+
+/// A topic of a `TxnOffsetCommit`: `name` below version 6, `id` from it, with `(partition, offset)` each.
+fn txn_topic(name: &str, id: [u8; 16], partitions: &[(i32, i64)]) -> TxnOffsetCommitRequestTopic {
+    TxnOffsetCommitRequestTopic {
+        name: name.into(),
+        topic_id: id,
+        partitions: partitions
+            .iter()
+            .map(|&(partition_index, committed_offset)| TxnOffsetCommitRequestPartition {
+                partition_index,
+                committed_offset,
+                committed_leader_epoch: -1,
+                committed_metadata: Some(String::new()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Kafka's `TxnOffsetCommit` at `version` for `group`, as the member `(member id, generation or epoch)`; version 3
+/// and later carry the member's fields, which are left at none before.
+#[allow(clippy::too_many_arguments)]
+async fn txn_offset_commit(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    transactional_id: &str,
+    producer: (i64, i16),
+    group: &str,
+    member: (&str, i32),
+    topics: Vec<TxnOffsetCommitRequestTopic>,
+) -> TxnOffsetCommitResponse {
+    let (member_id, generation_id_or_member_epoch) =
+        if version >= 3 { (member.0.to_string(), member.1) } else { (String::new(), -1) };
+    let req = TxnOffsetCommitRequest {
+        transactional_id: transactional_id.into(),
+        group_id: group.into(),
+        producer_id: producer.0,
+        producer_epoch: producer.1,
+        generation_id_or_member_epoch,
+        member_id,
+        group_instance_id: None,
+        topics,
+        ..Default::default()
+    };
+    send(conn, TxnOffsetCommitRequest::API_KEY, version, correlation_id, TxnOffsetCommitRequest::FLEXIBLE_FROM, &req)
+        .await;
+    answer(conn, correlation_id, version, version >= TxnOffsetCommitRequest::FLEXIBLE_FROM).await
+}
+
+/// Every partition's code of a `TxnOffsetCommit` answer, in order.
+fn txn_commit_codes(r: &TxnOffsetCommitResponse) -> Vec<i16> {
+    r.topics.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect()
+}
+
+/// The offset of partition `p` of `orders` committed for `group`, as an admin's `OffsetFetch` reads it.
+async fn offset_of(rt: &SimRuntime, group: &str, p: i32) -> i64 {
+    let mut s = simple(rt, "s9", group);
+    let c = s.committed(Some(&[("orders", &[p])])).await.expect("the fetch is answered");
+    orders_at(&c, p).offset
+}
+
+/// The committed offset of partition `p` of `orders` for `group`, waiting until it is `want`: the last one read.
+async fn offset_settles(rt: &SimRuntime, group: &str, p: i32, want: i64) -> i64 {
+    let mut seen = offset_of(rt, group, p).await;
+    for _ in 0..200 {
+        if seen == want {
+            break;
+        }
+        rt.sleep(TICK * 5).await;
+        seen = offset_of(rt, group, p).await;
+    }
+    seen
+}
+
+/// A classic member of `group` on one node, joined and synced: its member id and generation.
+async fn joined_classic(m: &mut ClassicMember<SimRuntime>) -> (String, i32) {
+    let j = m.join().await.expect("the join is answered");
+    assert_eq!(j.error_code, 0, "{j:?}");
+    let s = m.sync().await.expect("the sync is answered");
+    assert_eq!(s.error_code, 0, "{s:?}");
+    (m.member_id.clone(), m.generation)
+}
+
+/// Whether `r` is the refusal `code` from the coordinator.
+fn refused(r: Result<(), testing::KafkaError>, code: i16) -> bool {
+    matches!(r, Err(testing::KafkaError::Refused { code: c, .. }) if c == code)
+}
+
+#[test]
+fn consume_transform_produce_commits_output_and_offsets_together() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("totals", 1, 1).await.unwrap();
+            for i in 0..4 {
+                root.produce("orders", 0, native_batch(&[(1000 + i, None, b"order")])).await.unwrap();
+            }
+            rt.sleep(TICK * 20).await;
+            // A classic member reads the input ...
+            let mut member = classic_member(&rt, "c1", "readers", 1);
+            let (member_id, generation) = joined_classic(&mut member).await;
+            assert_eq!(member.assignment()["orders"], [0]);
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(consume(&conn, 10..20, 12, "orders", 0, 1 << 20).await.0.len(), 4);
+            // ... and a transaction writes the output and the input's position together.
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            p.produce("totals", 0, &[Bytes::from_static(b"total-1")]).await.unwrap();
+            p.send_offsets("readers", Some((&member_id, generation)), &[("orders", 0, 2)]).await.unwrap();
+            assert!(committed_values(&conn, 20..30, "totals").await.is_empty(), "no output before the commit");
+            assert_eq!(offset_of(&rt, "readers", 0).await, -1, "no offset before the commit");
+            p.commit().await.unwrap();
+            assert_eq!(offset_settles(&rt, "readers", 0, 2).await, 2, "the offset once committed");
+            let mut seen = Vec::new();
+            for i in 0..100 {
+                seen = committed_values(&conn, 100 + i * 20..120 + i * 20, "totals").await;
+                if !seen.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, ["total-1"]);
+            // An aborted transaction moves neither.
+            p.produce("totals", 0, &[Bytes::from_static(b"total-2")]).await.unwrap();
+            p.send_offsets("readers", Some((&member_id, generation)), &[("orders", 0, 4)]).await.unwrap();
+            p.abort().await.unwrap();
+            // A later commit of other output shows the abort's marker was passed.
+            p.produce("totals", 0, &[Bytes::from_static(b"total-3")]).await.unwrap();
+            p.commit().await.unwrap();
+            for i in 0..100 {
+                seen = committed_values(&conn, 3000 + i * 20..3020 + i * 20, "totals").await;
+                if seen.len() == 2 {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(seen, ["total-1", "total-3"]);
+            assert_eq!(offset_of(&rt, "readers", 0).await, 2, "the aborted offset was dropped");
+            stop(node).await;
+        })
+    });
+}
+
+/// Review Focus 4: a zombie of a classic generation that is gone commits offsets in its transaction.
+#[test]
+fn txn_offset_commit_from_an_old_generation_is_illegal_generation() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut member = classic_member(&rt, "c1", "readers", 1);
+            let (member_id, old) = joined_classic(&mut member).await;
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            p.send_offsets("readers", Some((&member_id, old)), &[("orders", 0, 5)]).await.unwrap();
+            p.commit().await.unwrap();
+            assert_eq!(offset_settles(&rt, "readers", 0, 5).await, 5);
+            // The member joins again: a new generation.
+            let (again, current) = joined_classic(&mut member).await;
+            assert_eq!(again, member_id);
+            assert!(current > old, "{old} -> {current}");
+            // As the old generation: refused, and the transaction must abort.
+            let r = p.send_offsets("readers", Some((&member_id, old)), &[("orders", 0, 9)]).await;
+            assert!(refused(r, ILLEGAL_GENERATION), "a zombie is refused");
+            // At every version that carries the member's fields; the transaction is open, so version 3 and 4 too.
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut s = simple(&rt, "s", "readers");
+            let id = s.topic_ids(["orders"].into_iter()).await.unwrap()["orders"];
+            for version in 3..=6 {
+                let topic =
+                    if version >= 6 { txn_topic("", id, &[(0, 9)]) } else { txn_topic("orders", [0; 16], &[(0, 9)]) };
+                let r = txn_offset_commit(
+                    &conn,
+                    10 + i32::from(version),
+                    version,
+                    "tx",
+                    p.producer(),
+                    "readers",
+                    (&member_id, old),
+                    vec![topic],
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [ILLEGAL_GENERATION], "v{version}: {r:?}");
+            }
+            // The current generation is taken, then dropped with the abort.
+            let r = txn_offset_commit(
+                &conn,
+                20,
+                4,
+                "tx",
+                p.producer(),
+                "readers",
+                (&member_id, current),
+                vec![txn_topic("orders", [0; 16], &[(0, 8)])],
+            )
+            .await;
+            assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
+            p.abort().await.unwrap();
+            rt.sleep(TICK * 20).await;
+            assert_eq!(offset_of(&rt, "readers", 0).await, 5, "the committed offset stays");
+            stop(node).await;
+        })
+    });
+}
+
+/// Review Focus 4: a zombie of a KIP-848 epoch that is gone; `STALE_MEMBER_EPOCH` from version 6,
+/// `ILLEGAL_GENERATION` before.
+#[test]
+fn txn_offset_commit_v6_from_a_stale_kip_848_epoch_is_stale_member_epoch() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = kip848(&rt, "c1", "readers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut a], 6).await;
+            let (member_id, epoch) = (a.member_id.clone(), a.member_epoch);
+            let topic = *a.assignment_by_id().keys().next().unwrap();
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let r = txn_offset_commit(
+                &conn,
+                300,
+                6,
+                "tx",
+                producer,
+                "readers",
+                (&member_id, epoch),
+                vec![txn_topic("", topic, &[(0, 5)])],
+            )
+            .await;
+            assert_eq!(txn_commit_codes(&r), [0], "the member's epoch: {r:?}");
+            let r = end_txn(&conn, 301, 4, "tx", producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 5).await, 5);
+            for (i, stale) in [epoch - 1, epoch + 1].into_iter().enumerate() {
+                let r = txn_offset_commit(
+                    &conn,
+                    310 + i as i32,
+                    6,
+                    "tx",
+                    producer,
+                    "readers",
+                    (&member_id, stale),
+                    vec![txn_topic("", topic, &[(0, 9)])],
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [STALE_MEMBER_EPOCH], "epoch {stale}: {r:?}");
+            }
+            let r = add_offsets(&conn, 320, 4, "tx", producer, "readers").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            for version in 3..=5 {
+                let r = txn_offset_commit(
+                    &conn,
+                    330 + i32::from(version),
+                    version,
+                    "tx",
+                    producer,
+                    "readers",
+                    (&member_id, epoch - 1),
+                    vec![txn_topic("orders", [0; 16], &[(0, 9)])],
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [ILLEGAL_GENERATION], "v{version}: {r:?}");
+            }
+            let r = end_txn(&conn, 340, 4, "tx", producer, false).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(offset_of(&rt, "readers", 0).await, 5, "the committed offset stays");
+            stop(node).await;
+        })
+    });
+}
+
+/// Review Focus 4: `TxnOffsetCommit` needs no member fields, also while the group has members, as Kafka's
+/// `validateTransactionalOffsetCommit` takes it; fields that are given are checked.
+#[test]
+fn txn_offset_commit_without_member_fields_is_taken_while_the_group_has_members() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut classic = classic_member(&rt, "c1", "classic", 1);
+            joined_classic(&mut classic).await;
+            let mut consumer = kip848(&rt, "c2", "consumer", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut consumer], 6).await;
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            p.send_offsets("classic", None, &[("orders", 0, 3)]).await.unwrap();
+            p.send_offsets("consumer", None, &[("orders", 1, 4)]).await.unwrap();
+            p.commit().await.unwrap();
+            assert_eq!(offset_settles(&rt, "classic", 0, 3).await, 3);
+            assert_eq!(offset_settles(&rt, "consumer", 1, 4).await, 4);
+            // A member id the group does not know is checked.
+            let r = p.send_offsets("classic", Some(("nobody", -1)), &[("orders", 0, 9)]).await;
+            assert!(refused(r, UNKNOWN_MEMBER_ID), "an unknown member");
+            let r = p.send_offsets("consumer", Some(("nobody", -1)), &[("orders", 1, 9)]).await;
+            assert!(refused(r, UNKNOWN_MEMBER_ID), "an unknown member");
+            p.abort().await.unwrap();
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn txn_offset_commit_v5_needs_no_add_offsets_to_txn() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let orders = || vec![txn_topic("orders", [0; 16], &[(0, 6)])];
+            // Without `AddOffsetsToTxn` first at any version: the coordinator holds the offsets itself (ADR 0155).
+            for version in [0, 3, 4] {
+                let r = txn_offset_commit(
+                    &conn,
+                    300 + i32::from(version),
+                    version,
+                    "tx",
+                    producer,
+                    "readers",
+                    ("", -1),
+                    orders(),
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [0], "v{version}: {r:?}");
+            }
+            // Version 5 adds them itself (transaction version 2).
+            let r = txn_offset_commit(&conn, 310, 5, "tx", producer, "readers", ("", -1), orders()).await;
+            assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
+            let r = end_txn_v5_settled(&rt, &conn, 320, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 6).await, 6);
+            // A producer of transaction version 2 sends `TxnOffsetCommit` 5 alone.
+            let mut p = txn_producer_of(&rt, "p1", "tx-2", 1, testing::TxnVersion::V2).await;
+            p.send_offsets("readers", None, &[("orders", 0, 8)]).await.unwrap();
+            p.commit().await.unwrap();
+            assert_eq!(offset_settles(&rt, "readers", 0, 8).await, 8);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_offsets_and_txn_offset_commit_check_the_producer_id_and_epoch() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let first = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let second = init_txn_settled(&rt, &conn, 300, "tx").await;
+            assert_eq!(second, (first.0, first.1 + 1));
+            let orders = || vec![txn_topic("orders", [0; 16], &[(0, 6)])];
+            // Another producer id, and a transactional id nobody initialised.
+            let r = add_offsets(&conn, 600, 3, "tx", (first.0 + 1000, second.1), "readers").await;
+            assert_eq!(r.error_code, INVALID_PRODUCER_ID_MAPPING, "{r:?}");
+            let r = add_offsets(&conn, 601, 3, "unknown-tx", second, "readers").await;
+            assert_eq!(r.error_code, INVALID_PRODUCER_ID_MAPPING, "{r:?}");
+            let r =
+                txn_offset_commit(&conn, 602, 5, "tx", (first.0 + 1000, second.1), "readers", ("", -1), orders()).await;
+            assert_eq!(txn_commit_codes(&r), [INVALID_PRODUCER_ID_MAPPING], "{r:?}");
+            // The fenced instance: PRODUCER_FENCED from AddOffsetsToTxn 2, INVALID_PRODUCER_EPOCH before and always
+            // for TxnOffsetCommit.
+            for (version, code) in
+                [(0, INVALID_PRODUCER_EPOCH), (1, INVALID_PRODUCER_EPOCH), (2, PRODUCER_FENCED), (4, PRODUCER_FENCED)]
+            {
+                let r = add_offsets(&conn, 610 + i32::from(version), version, "tx", first, "readers").await;
+                assert_eq!(r.error_code, code, "v{version}: {r:?}");
+            }
+            for version in [0, 5] {
+                let r = txn_offset_commit(
+                    &conn,
+                    620 + i32::from(version),
+                    version,
+                    "tx",
+                    first,
+                    "readers",
+                    ("", -1),
+                    orders(),
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [INVALID_PRODUCER_EPOCH], "v{version}: {r:?}");
+            }
+            // The current one: an ongoing transaction answers at once.
+            for i in 0..2 {
+                let r = add_offsets(&conn, 630 + i, 4, "tx", second, "readers").await;
+                assert_eq!(r.error_code, 0, "{r:?}");
+            }
+            let r = txn_offset_commit(&conn, 640, 4, "tx", second, "readers", ("", -1), orders()).await;
+            assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn offset_fetch_with_require_stable_answers_unstable_while_a_transaction_holds_offsets() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut s = simple(&rt, "s", "readers");
+            let ids = s.topic_ids(["orders"].into_iter()).await.unwrap();
+            let names: BTreeMap<[u8; 16], String> = ids.iter().map(|(n, id)| (*id, n.clone())).collect();
+            let listed: &[(&str, &[i32])] = &[("orders", &[0])];
+            let ask = async |s: &mut ClassicMember<SimRuntime>, version: i16, stable: bool| {
+                s.versions.fetch = version;
+                let r = s.fetch_offsets(&[("readers", Some(listed))], stable, &ids).await.unwrap();
+                let got = testing::committed_offsets(&r, version, &names);
+                let p = orders_at(&got[0].1, 0).clone();
+                (p.error_code, p.offset)
+            };
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            p.send_offsets("readers", None, &[("orders", 0, 3)]).await.unwrap();
+            for version in [7, 8, 10] {
+                assert_eq!(ask(&mut s, version, true).await.0, UNSTABLE_OFFSET_COMMIT, "v{version}");
+            }
+            assert_eq!(ask(&mut s, 8, false).await, (0, -1), "without the flag: nothing committed yet");
+            p.commit().await.unwrap();
+            let mut stable = (UNSTABLE_OFFSET_COMMIT, -1);
+            for _ in 0..200 {
+                stable = ask(&mut s, 8, true).await;
+                if stable.0 != UNSTABLE_OFFSET_COMMIT {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(stable, (0, 3), "the transaction's offset once it committed");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_offsets_and_txn_offset_commit_need_write_on_the_transactional_id_and_read_on_the_group() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("app-in", 1, 1).await.unwrap();
+            let tenant = lotse_server::DEFAULT_TENANT;
+            let app = |who: &str, role| RoleBindingData { prefix: "app-".into(), ..user_binding(who, role, tenant) };
+            let bindings = vec![
+                // Bob reads, but may not write the transactional id.
+                user_binding("bob", role::CONSUMER, tenant),
+                // Carol writes it, but may not read the group.
+                user_binding("carol", role::PRODUCER, tenant),
+                user_binding("carol", role::VIEWER, tenant),
+                // Dave writes it and reads groups and topics under `app-`, and sees `orders`.
+                user_binding("dave", role::PRODUCER, tenant),
+                user_binding("dave", role::VIEWER, tenant),
+                app("dave", role::CONSUMER),
+            ];
+            root.alter_role_bindings(bindings, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let orders = || vec![txn_topic("orders", [0; 16], &[(0, 6)])];
+            let bob = kafka_as(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let r = add_offsets(&bob, 1, 4, "tx", (1, 0), "readers").await;
+            assert_eq!(r.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED, "{r:?}");
+            let r = txn_offset_commit(&bob, 2, 5, "tx", (1, 0), "readers", ("", -1), orders()).await;
+            assert_eq!(txn_commit_codes(&r), [TRANSACTIONAL_ID_AUTHORIZATION_FAILED], "{r:?}");
+            assert!(denied_in_audit(&rt, &root, "user:bob", "AddOffsetsToTxn", "tx").await, "audited");
+            let carol = kafka_as(&rt, "c2", KAFKA_ADDR, "carol", "carol-pw").await;
+            let r = add_offsets(&carol, 1, 4, "tx", (1, 0), "readers").await;
+            assert_eq!(r.error_code, GROUP_AUTHORIZATION_FAILED, "{r:?}");
+            let r = txn_offset_commit(&carol, 2, 5, "tx", (1, 0), "readers", ("", -1), orders()).await;
+            assert_eq!(txn_commit_codes(&r), [GROUP_AUTHORIZATION_FAILED], "{r:?}");
+            assert!(denied_in_audit(&rt, &root, "user:carol", "AddOffsetsToTxn", "readers").await, "audited");
+            // Each topic on its own: read, seen but not readable, and not seen at all.
+            let dave = kafka_as(&rt, "c3", KAFKA_ADDR, "dave", "dave-pw").await;
+            let producer = init_txn_settled(&rt, &dave, 10, "tx").await;
+            let topics = vec![
+                txn_topic("app-in", [0; 16], &[(0, 1)]),
+                txn_topic("orders", [0; 16], &[(0, 1)]),
+                txn_topic("nope", [0; 16], &[(0, 1)]),
+            ];
+            let r = txn_offset_commit(&dave, 300, 5, "tx", producer, "app-g", ("", -1), topics).await;
+            assert_eq!(txn_commit_codes(&r), [0, TOPIC_AUTHORIZATION_FAILED, UNKNOWN_TOPIC_OR_PARTITION], "{r:?}");
+            assert!(denied_in_audit(&rt, &root, "user:dave", "AddOffsetsToTxn", "orders").await, "audited");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn txn_offset_commit_v6_names_topics_by_id() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut s = simple(&rt, "s", "readers");
+            let id = s.topic_ids(["orders"].into_iter()).await.unwrap()["orders"];
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let topics = vec![txn_topic("", id, &[(0, 7)]), txn_topic("", [7; 16], &[(0, 1)])];
+            let r = txn_offset_commit(&conn, 300, 6, "tx", producer, "readers", ("", -1), topics).await;
+            assert_eq!(txn_commit_codes(&r), [0, UNKNOWN_TOPIC_ID], "{r:?}");
+            assert_eq!(r.topics[0].topic_id, id, "{r:?}");
+            assert_eq!(r.topics[1].topic_id, [7; 16], "{r:?}");
+            // Below version 6 an unknown name is `UNKNOWN_TOPIC_OR_PARTITION`.
+            let r = txn_offset_commit(
+                &conn,
+                301,
+                5,
+                "tx",
+                producer,
+                "readers",
+                ("", -1),
+                vec![txn_topic("nope", [0; 16], &[(0, 1)])],
+            )
+            .await;
+            assert_eq!(txn_commit_codes(&r), [UNKNOWN_TOPIC_OR_PARTITION], "{r:?}");
+            assert_eq!(r.topics[0].name, "nope");
+            let r = end_txn_v5_settled(&rt, &conn, 310, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 7).await, 7);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn add_offsets_and_txn_offset_commit_while_0_4_is_in_force_are_refused_and_nothing_is_written() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream("orders", 1, 1).await.unwrap();
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            rt.sleep(TICK * 20).await;
+            let mut s = simple(&rt, "s", "readers");
+            let id = s.topic_ids(["orders"].into_iter()).await.unwrap()["orders"];
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for version in 0..=4 {
+                let r = add_offsets(&conn, 1 + i32::from(version), version, "tx", (1, 0), "readers").await;
+                assert_eq!(r.error_code, UNSUPPORTED_VERSION, "version {version}: {r:?}");
+            }
+            for version in 0..=6 {
+                let topic =
+                    if version >= 6 { txn_topic("", id, &[(0, 1)]) } else { txn_topic("orders", [0; 16], &[(0, 1)]) };
+                let r = txn_offset_commit(
+                    &conn,
+                    10 + i32::from(version),
+                    version,
+                    "tx",
+                    (1, 0),
+                    "readers",
+                    ("", -1),
+                    vec![topic],
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [UNSUPPORTED_VERSION], "version {version}: {r:?}");
+            }
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}

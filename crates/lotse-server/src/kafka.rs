@@ -397,6 +397,8 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::InitProducerId(_)
         | KafkaRequest::AddPartitionsToTxn(_)
         | KafkaRequest::EndTxn(_)
+        | KafkaRequest::AddOffsetsToTxn(_)
+        | KafkaRequest::TxnOffsetCommit(_)
         | KafkaRequest::ApiVersions(_)
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)

@@ -751,34 +751,60 @@ fn a_repeated_leader_sync_takes_effect_with_its_own_record() {
 #[test]
 fn a_commit_needs_the_current_generation_and_a_member_and_is_taken_until_the_generation_awaits_its_assignment() {
     let mut g = Group::loaded(generation_7(), 0);
-    assert_eq!(g.commit_check(100, "a", Some("worker-a"), 7), Ok(()));
-    assert_eq!(g.commit_check(100, "b", None, 7), Ok(()));
-    assert_eq!(g.commit_check(100, "b", None, 6), Err(ILLEGAL_GENERATION), "an old generation");
-    assert_eq!(g.commit_check(100, "b", None, 8), Err(ILLEGAL_GENERATION), "a generation to come");
-    assert_eq!(g.commit_check(100, "c", None, 7), Err(UNKNOWN_MEMBER_ID));
-    assert_eq!(g.commit_check(100, "b", Some("worker-a"), 7), Err(FENCED_INSTANCE_ID));
-    assert_eq!(g.commit_check(100, "", None, -1), Err(UNKNOWN_MEMBER_ID), "no member id while the group has members");
+    assert_eq!(g.commit_check(100, "a", Some("worker-a"), 7, false), Ok(()));
+    assert_eq!(g.commit_check(100, "b", None, 7, false), Ok(()));
+    assert_eq!(g.commit_check(100, "b", None, 6, false), Err(ILLEGAL_GENERATION), "an old generation");
+    assert_eq!(g.commit_check(100, "b", None, 8, false), Err(ILLEGAL_GENERATION), "a generation to come");
+    assert_eq!(g.commit_check(100, "c", None, 7, false), Err(UNKNOWN_MEMBER_ID));
+    assert_eq!(g.commit_check(100, "b", Some("worker-a"), 7, false), Err(FENCED_INSTANCE_ID));
+    assert_eq!(
+        g.commit_check(100, "", None, -1, false),
+        Err(UNKNOWN_MEMBER_ID),
+        "no member id while the group has members"
+    );
     // A new member starts a rebalance: the generation's members still commit, as Kafka's consumers do before they
     // rejoin.
     let mut ids = Ids(0);
     assert!(g.join(1_000, args("", RANGE_FIRST), 1, ids.next()).is_empty());
     assert_eq!(g.state, ClassicState::PreparingRebalance);
-    assert_eq!(g.commit_check(1_100, "b", None, 7), Ok(()));
+    assert_eq!(g.commit_check(1_100, "b", None, 7, false), Ok(()));
     let a = JoinArgs { instance_id: Some("worker-a".into()), ..args("a", RANGE_FIRST) };
     assert!(g.join(1_200, a, 2, no_id).is_empty());
     g.join(1_300, args("b", RANGE_FIRST), 3, no_id);
     assert_eq!(g.state, ClassicState::CompletingRebalance);
-    assert_eq!(g.commit_check(1_400, "b", None, 8), Err(REBALANCE_IN_PROGRESS));
-    assert_eq!(g.commit_check(1_400, "b", None, 7), Err(ILLEGAL_GENERATION));
+    assert_eq!(g.commit_check(1_400, "b", None, 8, false), Err(REBALANCE_IN_PROGRESS));
+    assert_eq!(g.commit_check(1_400, "b", None, 7, false), Err(ILLEGAL_GENERATION));
+}
+
+/// A `TxnOffsetCommit` (Kafka's `validateTransactionalOffsetCommit`): no member fields are taken whatever the group
+/// holds, fields that are given are checked as for a plain commit, and the generation awaiting its assignment does not
+/// refuse it.
+#[test]
+fn a_transactional_commit_needs_no_member_fields_and_checks_the_ones_given() {
+    let mut g = Group::loaded(generation_7(), 0);
+    assert_eq!(g.commit_check(100, "", None, -1, true), Ok(()), "no member fields while the group has members");
+    assert_eq!(g.commit_check(100, "b", None, 7, true), Ok(()));
+    assert_eq!(g.commit_check(100, "b", None, 6, true), Err(ILLEGAL_GENERATION), "an old generation");
+    assert_eq!(g.commit_check(100, "c", None, 7, true), Err(UNKNOWN_MEMBER_ID));
+    assert_eq!(g.commit_check(100, "b", Some("worker-a"), 7, true), Err(FENCED_INSTANCE_ID));
+    assert_eq!(g.commit_check(100, "", None, 0, true), Err(UNKNOWN_MEMBER_ID), "a generation without a member");
+    let mut ids = Ids(0);
+    assert!(g.join(1_000, args("", RANGE_FIRST), 1, ids.next()).is_empty());
+    let a = JoinArgs { instance_id: Some("worker-a".into()), ..args("a", RANGE_FIRST) };
+    assert!(g.join(1_200, a, 2, no_id).is_empty());
+    g.join(1_300, args("b", RANGE_FIRST), 3, no_id);
+    assert_eq!(g.state, ClassicState::CompletingRebalance);
+    assert_eq!(g.commit_check(1_400, "b", None, 8, true), Ok(()), "taken while the generation awaits its assignment");
+    assert_eq!(g.commit_check(1_400, "b", None, 7, true), Err(ILLEGAL_GENERATION));
 }
 
 #[test]
 fn a_commit_without_a_member_id_is_taken_only_while_the_group_is_empty() {
     let mut g = new_group();
-    assert_eq!(g.commit_check(0, "", None, -1), Ok(()));
+    assert_eq!(g.commit_check(0, "", None, -1, false), Ok(()));
     // Generation −1 is enough while the group is empty, whatever member id comes with it, as in Kafka.
-    assert_eq!(g.commit_check(0, "x", None, -1), Ok(()));
-    assert_eq!(g.commit_check(0, "", None, 0), Err(UNKNOWN_MEMBER_ID));
+    assert_eq!(g.commit_check(0, "x", None, -1, false), Ok(()));
+    assert_eq!(g.commit_check(0, "", None, 0, false), Err(UNKNOWN_MEMBER_ID));
 }
 
 #[test]
@@ -787,7 +813,7 @@ fn a_commit_renews_the_member_s_session() {
     // Sessions of 45 s from 0; commits alone keep b in the group past that.
     for now in [30_000, 60_000, 90_000] {
         g.tick(now);
-        assert_eq!(g.commit_check(now, "b", None, 7), Ok(()), "at {now}");
+        assert_eq!(g.commit_check(now, "b", None, 7, false), Ok(()), "at {now}");
         g.heartbeat(now, "a", Some("worker-a"), 7);
     }
     g.tick(100_000);

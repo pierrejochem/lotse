@@ -26,18 +26,30 @@ use lotse_kafka::frame::{self, KafkaResponse, RequestHeader};
 use lotse_kafka::messages::add_partitions_to_txn_response::{
     AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult,
 };
-use lotse_kafka::messages::{
-    AddPartitionsToTxnRequest, AddPartitionsToTxnResponse, EndTxnRequest, EndTxnResponse, InitProducerIdRequest,
-    InitProducerIdResponse,
+use lotse_kafka::messages::txn_offset_commit_response::{
+    TxnOffsetCommitResponsePartition, TxnOffsetCommitResponseTopic,
 };
-use lotse_proto::{ErrorCode, InitProducerRequest, MetadataRequest, Request, Response, TxnResource, kind};
+use lotse_kafka::messages::{
+    AddOffsetsToTxnRequest, AddOffsetsToTxnResponse, AddPartitionsToTxnRequest, AddPartitionsToTxnResponse,
+    EndTxnRequest, EndTxnResponse, InitProducerIdRequest, InitProducerIdResponse, TxnOffsetCommitRequest,
+    TxnOffsetCommitResponse,
+};
+use lotse_proto::{
+    ErrorCode, InitProducerRequest, MetadataRequest, NO_OFFSET, OffsetCommitPartition, OffsetCommitResource, Request,
+    Response, TxnResource, kind,
+};
 use lotse_raft::Role;
 use lotse_rt::Runtime;
 
+use super::groups::{MAX_METADATA_BYTES, Named, group_refusal, known_of, resolve};
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error};
 use crate::client::coord::{Busy, EndStep, KafkaInit, KafkaTxn, TxnRefusal, end_step_v1, end_step_v2, txn_refusal};
+use crate::client::groups::KafkaCommitter;
 use crate::client::{Clients, ClusterView, Outbox};
+use crate::coordinator::Phase;
+use crate::groups::Tp;
 use crate::replica::{Replica, StateMachine};
+use crate::throttle::millis;
 use crate::wire::GroupId;
 
 /// Kafka's API keys of the transaction requests.
@@ -108,6 +120,8 @@ pub(crate) struct KafkaTxnCall {
     /// The request named a negative producer epoch, which no producer holds: fenced once the producer id is checked,
     /// as Kafka's coordinator checks the id first. The native request carries epoch 0 in its place.
     pub(crate) negative_epoch: bool,
+    /// `TxnOffsetCommit`: who commits, checked against the group on the coordinator's leader.
+    pub(crate) committer: Option<KafkaCommitter>,
     /// How the native answer becomes Kafka's.
     pub(crate) ctx: TxnCtx,
 }
@@ -120,12 +134,20 @@ pub(crate) enum TxnCtx {
     Add(RequestHeader, Vec<(String, u64, Vec<i32>)>),
     /// `EndTxn`.
     End(RequestHeader),
+    /// `AddOffsetsToTxn`.
+    AddOffsets(RequestHeader),
+    /// `TxnOffsetCommit`: each topic as asked, with its native resource id, and its partitions.
+    Commit(RequestHeader, Vec<CommitTopic>),
 }
+
+/// A topic of a `TxnOffsetCommit` as checked: its name and id as asked, its native resource id (0 for one refused),
+/// and each partition with the code the translation decided, `None` for one the coordinator writes.
+pub(crate) type CommitTopic = (String, [u8; 16], u64, Vec<(i32, Option<i16>)>);
 
 impl TxnCtx {
     fn header(&self) -> &RequestHeader {
         match self {
-            TxnCtx::Init(h) | TxnCtx::Add(h, _) | TxnCtx::End(h) => h,
+            TxnCtx::Init(h) | TxnCtx::Add(h, _) | TxnCtx::End(h) | TxnCtx::AddOffsets(h) | TxnCtx::Commit(h, _) => h,
         }
     }
 
@@ -138,6 +160,8 @@ impl TxnCtx {
                 add_answer(header, results.map(|(n, ps)| (n, ps.collect())).collect())
             }
             TxnCtx::End(header) => end_answer(header, error_code, None),
+            TxnCtx::AddOffsets(header) => add_offsets_answer(header, error_code),
+            TxnCtx::Commit(header, topics) => commit_answer(header, topics, |_, _| error_code),
         }
     }
 
@@ -171,6 +195,22 @@ impl TxnCtx {
                 end_answer(header, code::NONE, Some((r.producer_id, r.producer_epoch)))
             }
             (TxnCtx::End(header), Response::EndTxn(r)) => end_answer(header, txn_code(r.error, api_key, version), None),
+            (TxnCtx::AddOffsets(header), Response::Outcome(r)) => {
+                add_offsets_answer(header, txn_code(r.error, api_key, version))
+            }
+            (TxnCtx::Commit(header, topics), Response::CommitOffsets(r)) => {
+                let code_of = |resource_id: u64, partition: i32| {
+                    let native = r
+                        .resources
+                        .iter()
+                        .filter(|x| x.resource_id == resource_id)
+                        .flat_map(|x| x.partitions.iter())
+                        .find(|p| i64::from(p.partition) == i64::from(partition))
+                        .map_or(ErrorCode::NONE, |p| p.error);
+                    txn_code(native, api_key, version)
+                };
+                commit_answer(header, topics, code_of)
+            }
             (_, other) => match super::refusal(other) {
                 Some((native, _)) => self.refused(txn_code(native, api_key, version)),
                 None => self.refused(code::UNKNOWN_SERVER_ERROR),
@@ -216,6 +256,36 @@ fn add_answer(header: &RequestHeader, topics: Vec<(String, Vec<(i32, i16)>)>) ->
         ..Default::default()
     };
     Reply::Frame(frame::encode_response(header, &KafkaResponse::AddPartitionsToTxn(response)))
+}
+
+/// Kafka's `AddOffsetsToTxn` answer.
+fn add_offsets_answer(header: &RequestHeader, error_code: i16) -> Reply {
+    let response = AddOffsetsToTxnResponse { error_code, ..Default::default() };
+    Reply::Frame(frame::encode_response(header, &KafkaResponse::AddOffsetsToTxn(response)))
+}
+
+/// Kafka's `TxnOffsetCommit` answer: every partition as asked, with the code the translation decided or, for one
+/// the coordinator was to write, `code` of its resource id and index. Topics by name below version 6 and by id
+/// from it, as the encoder writes the field of the version.
+fn commit_answer(header: &RequestHeader, topics: &[CommitTopic], code: impl Fn(u64, i32) -> i16) -> Reply {
+    let topics = topics
+        .iter()
+        .map(|(name, topic_id, resource_id, partitions)| TxnOffsetCommitResponseTopic {
+            name: name.clone(),
+            topic_id: *topic_id,
+            partitions: partitions
+                .iter()
+                .map(|&(partition_index, decided)| TxnOffsetCommitResponsePartition {
+                    partition_index,
+                    error_code: decided.unwrap_or_else(|| code(*resource_id, partition_index)),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let response = TxnOffsetCommitResponse { throttle_time_ms: 0, topics, ..Default::default() };
+    Reply::Frame(frame::encode_response(header, &KafkaResponse::TxnOffsetCommit(response)))
 }
 
 /// Kafka's `EndTxn` answer: the code and, from version 5 when it is `NONE`, the producer id and epoch of the next
@@ -272,7 +342,16 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
         return refuse(code::UNSUPPORTED_VERSION, Vec::new());
     }
     let txn = KafkaTxn { api_key: at.header.api_key, version: at.header.api_version };
-    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected, negative_epoch: false, ctx };
+    let call = KafkaTxnCall {
+        header: at.header.clone(),
+        tenant,
+        request,
+        txn,
+        expected,
+        negative_epoch: false,
+        committer: None,
+        ctx,
+    };
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
 }
 
@@ -404,7 +483,16 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
     let txn = KafkaTxn { api_key, version };
     let request = native(&txn_id, (producer_id, epoch.unwrap_or(0)), resources);
     let negative_epoch = epoch.is_none();
-    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, negative_epoch, ctx };
+    let call = KafkaTxnCall {
+        header: at.header.clone(),
+        tenant,
+        request,
+        txn,
+        expected: None,
+        negative_epoch,
+        committer: None,
+        ctx,
+    };
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied }
 }
 
@@ -443,8 +531,208 @@ pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r:
     let txn = KafkaTxn { api_key, version };
     let request = native((producer_id, epoch.unwrap_or(0)));
     let negative_epoch = epoch.is_none();
-    let call = KafkaTxnCall { header: at.header.clone(), tenant, request, txn, expected: None, negative_epoch, ctx };
+    let call = KafkaTxnCall {
+        header: at.header.clone(),
+        tenant,
+        request,
+        txn,
+        expected: None,
+        negative_epoch,
+        committer: None,
+        ctx,
+    };
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
+}
+
+/// Whether `principal` may write the transactional id `txn_id` of the listener's tenant (Kafka's `WRITE` on it, the
+/// producer role with the binding's prefix, ADR 0062): the access check of an `EndTxn`, which asks exactly that.
+fn writes_txn_id<R: Runtime, S: StateMachine>(at: &Translating<'_, R, S>, txn_id: &str) -> bool {
+    let probe = Request::EndTxn(lotse_proto::EndTxnRequest {
+        tenant: at.listener.tenant.clone(),
+        txn_id: txn_id.to_string(),
+        producer_id: 0,
+        producer_epoch: 0,
+        commit: false,
+    });
+    at.view.access.check(at.principal, &probe).is_ok()
+}
+
+/// `AddOffsetsToTxn`, versions 0 to 4, checked in `KafkaApis`' order: `WRITE` on the transactional id
+/// (`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`), `READ` on the group (`GROUP_AUTHORIZATION_FAILED`, and
+/// `INVALID_GROUP_ID` for an id no group can have), each refusal audited; then an empty transactional id
+/// `INVALID_REQUEST`, `UNSUPPORTED_VERSION` while 0.4 is in force, and the producer id and epoch on the coordinator
+/// ([`Clients::kafka_txn`]), which turns an `Empty` or completed transaction into an ongoing one with no partitions, as
+/// Kafka's adding of the group's offsets partition does, and answers an ongoing one at once.
+pub(super) fn add_offsets_to_txn<R: Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    r: AddOffsetsToTxnRequest,
+) -> Plan {
+    let tenant = at.listener.tenant.clone();
+    let (api_key, version) = (at.header.api_key, at.header.api_version);
+    let ctx = TxnCtx::AddOffsets(at.header.clone());
+    let native = |producer: (u64, u16)| {
+        Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest {
+            txn_id: r.transactional_id.clone(),
+            tenant: tenant.clone(),
+            producer_id: producer.0,
+            producer_epoch: producer.1,
+            group_id: r.group_id.clone(),
+            member_id: String::new(),
+            member_epoch: -1,
+            resources: Vec::new(),
+        })
+    };
+    let refuse = |error_code, denied| Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied };
+    if !writes_txn_id(&at, &r.transactional_id) {
+        return refuse(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![native((0, 0))]);
+    }
+    let mut denied = Vec::new();
+    if let Some(error_code) = group_refusal(&at, &r.group_id, || native((0, 0)), &mut denied) {
+        return refuse(error_code, denied);
+    }
+    if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
+        return refuse(code::INVALID_REQUEST, Vec::new());
+    }
+    if !crate::client::groups::writes_kafka(at.view, at.groups) {
+        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    }
+    let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
+        Ok(p) => p,
+        Err(error_code) => return refuse(error_code, Vec::new()),
+    };
+    let txn = KafkaTxn { api_key, version };
+    let request = native((producer_id, epoch.unwrap_or(0)));
+    let negative_epoch = epoch.is_none();
+    let call = KafkaTxnCall {
+        header: at.header.clone(),
+        tenant,
+        request,
+        txn,
+        expected: None,
+        negative_epoch,
+        committer: None,
+        ctx,
+    };
+    Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied: Vec::new() }
+}
+
+/// `TxnOffsetCommit`, versions 0 to 6, topics by name below version 6 and by id from it, checked in `KafkaApis`'
+/// order: `WRITE` on the transactional id (`TRANSACTIONAL_ID_AUTHORIZATION_FAILED` for every partition), `READ` on
+/// the group (`GROUP_AUTHORIZATION_FAILED`, `INVALID_GROUP_ID`), then each topic on its own: one the principal may
+/// see but not read `TOPIC_AUTHORIZATION_FAILED`, one it may not see or that does not exist
+/// `UNKNOWN_TOPIC_OR_PARTITION` (`UNKNOWN_TOPIC_ID` from version 6), a partition the topic does not have
+/// `UNKNOWN_TOPIC_OR_PARTITION` and metadata over 4,096 bytes `OFFSET_METADATA_TOO_LARGE`, as part 2's
+/// `OffsetCommit` (ADR 0154); every refusal of access audited. The rest goes to the coordinator: an empty
+/// transactional id `INVALID_REQUEST`, `UNSUPPORTED_VERSION` while 0.4 is in force, then the producer id and epoch,
+/// the transaction's state and the group ([`Clients::kafka_txn`]).
+pub(super) fn txn_offset_commit<R: Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    r: TxnOffsetCommitRequest,
+) -> Plan {
+    let tenant = at.listener.tenant.clone();
+    let (api_key, version) = (at.header.api_key, at.header.api_version);
+    let by_id = version >= 6;
+    let native = |producer: (u64, u16), resources: Vec<OffsetCommitResource>| {
+        Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest {
+            txn_id: r.transactional_id.clone(),
+            tenant: tenant.clone(),
+            producer_id: producer.0,
+            producer_epoch: producer.1,
+            group_id: r.group_id.clone(),
+            member_id: r.member_id.clone(),
+            member_epoch: r.generation_id_or_member_epoch,
+            resources,
+        })
+    };
+    let mut denied = Vec::new();
+    let refused = if writes_txn_id(&at, &r.transactional_id) {
+        group_refusal(&at, &r.group_id, || native((0, 0), Vec::new()), &mut denied)
+    } else {
+        denied.push(native((0, 0), Vec::new()));
+        Some(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED)
+    };
+    let named: Vec<Named> = r.topics.iter().map(|t| Named { name: t.name.clone(), id: t.topic_id }).collect();
+    let probe = |resource_id| native((0, 0), vec![OffsetCommitResource { resource_id, partitions: Vec::new() }]);
+    // Refused as a whole: no topic looked up.
+    let known = refused.is_none().then(|| known_of(&at, &named, by_id));
+    let found = match &known {
+        Some(known) => resolve(&at, &named, by_id, known, probe, &mut denied),
+        None => Vec::new(),
+    };
+    let mut resources: BTreeMap<u64, Vec<OffsetCommitPartition>> = BTreeMap::new();
+    let mut topics: Vec<CommitTopic> = Vec::new();
+    for (i, t) in r.topics.iter().enumerate() {
+        let topic = refused.map_or_else(|| found[i], Err);
+        let resource_id = topic.map_or(0, |res| res.resource_id);
+        let partitions = t
+            .partitions
+            .iter()
+            .map(|p| {
+                let decided = match topic {
+                    Err(c) => Some(c),
+                    Ok(res) => {
+                        match u32::try_from(p.partition_index).ok().filter(|&i| (i as usize) < res.partitions.len()) {
+                            None => Some(code::UNKNOWN_TOPIC_OR_PARTITION),
+                            Some(_) if p.committed_metadata.as_ref().is_some_and(|m| m.len() > MAX_METADATA_BYTES) => {
+                                Some(code::OFFSET_METADATA_TOO_LARGE)
+                            }
+                            Some(partition) => {
+                                // As part 2's `OffsetCommit`: no offset below 0, −1 kept as none.
+                                resources.entry(res.resource_id).or_default().push(OffsetCommitPartition {
+                                    partition,
+                                    offset: u64::try_from(p.committed_offset).unwrap_or(NO_OFFSET),
+                                    leader_term: u64::try_from(p.committed_leader_epoch).unwrap_or(0),
+                                    metadata: p.committed_metadata.clone(),
+                                });
+                                None
+                            }
+                        }
+                    }
+                };
+                (p.partition_index, decided)
+            })
+            .collect();
+        topics.push((t.name.clone(), t.topic_id, resource_id, partitions));
+    }
+    let ctx = TxnCtx::Commit(at.header.clone(), topics);
+    if resources.is_empty() {
+        let reply = ctx.refused(code::NONE);
+        return Plan { side: Vec::new(), then: Then::Answer(reply), denied };
+    }
+    let refuse = |error_code, denied| Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied };
+    if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
+        return refuse(code::INVALID_REQUEST, denied);
+    }
+    if !crate::client::groups::writes_kafka(at.view, at.groups) {
+        return refuse(code::UNSUPPORTED_VERSION, denied);
+    }
+    let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
+        Ok(p) => p,
+        Err(error_code) => return refuse(error_code, denied),
+    };
+    let resources = resources
+        .into_iter()
+        .map(|(resource_id, partitions)| OffsetCommitResource { resource_id, partitions })
+        .collect();
+    let request = native((producer_id, epoch.unwrap_or(0)), resources);
+    let committer = KafkaCommitter {
+        member_id: r.member_id.clone(),
+        instance_id: r.group_instance_id.clone(),
+        generation: r.generation_id_or_member_epoch,
+        version,
+        transactional: true,
+    };
+    let call = KafkaTxnCall {
+        header: at.header.clone(),
+        tenant,
+        request,
+        txn: KafkaTxn { api_key, version },
+        expected: None,
+        negative_epoch: epoch.is_none(),
+        committer: Some(committer),
+        ctx,
+    };
+    Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied }
 }
 
 /// Kafka's refusal when this node cannot coordinate: `NOT_COORDINATOR` on any node but the coordinator group's
@@ -462,6 +750,31 @@ pub(in crate::client) fn not_coordinating<R: Runtime, S: StateMachine>(
 }
 
 impl Clients {
+    /// What a Kafka `AddOffsetsToTxn` or `TxnOffsetCommit` (`committer`) for the transaction `req` names comes to
+    /// once the producer id and epoch passed, `ongoing` while the transaction is: `Some(NONE)` for an
+    /// `AddOffsetsToTxn` of an ongoing transaction, which Kafka answers without a write; for a `TxnOffsetCommit` the
+    /// group's check ([`Clients::kafka_commit_check`] as a transactional commit). `None`: write. A `TxnOffsetCommit`
+    /// needs no `AddOffsetsToTxn` before it at any version (ADR 0155): the coordinator holds the offsets itself.
+    fn kafka_offsets_check<R: Runtime, S: StateMachine>(
+        &mut self,
+        req: &lotse_proto::AddOffsetsToTxnRequest,
+        committer: Option<&KafkaCommitter>,
+        ongoing: bool,
+        view: &ClusterView<'_>,
+        groups: &BTreeMap<GroupId, Replica<R, S>>,
+    ) -> Option<i16> {
+        let Some(by) = committer else { return ongoing.then_some(code::NONE) };
+        // The classic groups of this term, which the check reads.
+        if let Err(error_code) = self.classic_ready(view, groups) {
+            return Some(error_code);
+        }
+        let replica = view.coordinator.and_then(|g| groups.get(&g))?;
+        let tps: BTreeSet<Tp> =
+            req.resources.iter().flat_map(|r| r.partitions.iter().map(move |p| (r.resource_id, p.partition))).collect();
+        let state = replica.coordinator().groups();
+        self.kafka_commit_check(&req.group_id, by, &tps, state, millis(view.now)).err()
+    }
+
     /// Runs a Kafka transaction request on the coordinator's leader: the native handler with its [`KafkaTxn`], its
     /// native answer turned into Kafka's by the call's context.
     pub(super) fn kafka_txn<R: Runtime, S: StateMachine>(
@@ -471,7 +784,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
-        let KafkaTxnCall { header, tenant, request, txn, expected, negative_epoch, ctx } = call;
+        let KafkaTxnCall { header, tenant, request, txn, expected, negative_epoch, committer, ctx } = call;
         let id = header.correlation_id as u32;
         if let Some(error_code) = not_coordinating(view, groups) {
             return outbox.kafka_fulfil(id, ctx.refused(error_code));
@@ -484,7 +797,7 @@ impl Clients {
                 let kafka = Some(KafkaInit { txn, expected });
                 self.init_transactional(outbox, id, req, txn_key, view, groups, kafka);
             }
-            mut request @ (Request::AddPartitionsToTxn(_) | Request::EndTxn(_)) => {
+            mut request @ (Request::AddPartitionsToTxn(_) | Request::EndTxn(_) | Request::AddOffsetsToTxn(_)) => {
                 if crate::client::ids::scope(&mut request, view.access).is_err() {
                     return outbox.kafka_fulfil(id, ctx.refused(code::INVALID_REQUEST));
                 }
@@ -499,6 +812,7 @@ impl Clients {
                     let (txn_id, epoch) = match &mut request {
                         Request::AddPartitionsToTxn(r) => (r.txn_id.clone(), &mut r.producer_epoch),
                         Request::EndTxn(r) => (r.txn_id.clone(), &mut r.producer_epoch),
+                        Request::AddOffsetsToTxn(r) => (r.txn_id.clone(), &mut r.producer_epoch),
                         _ => unreachable!("matched above"),
                     };
                     *epoch = state.get(&txn_id).map_or(0, |m| crate::client::coord::kafka_view(m).1.wrapping_add(1));
@@ -518,15 +832,28 @@ impl Clients {
                             _ => None,
                         }
                     }
+                    // Every refusal in Kafka's codes, before the group is checked, as Kafka verifies the transaction
+                    // before it looks at the group (`AddPartitionsToTxnManager`).
+                    Request::AddOffsetsToTxn(req) => {
+                        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+                        txn_refusal(state.get(&req.txn_id), busy, req.producer_id, req.producer_epoch)
+                    }
                     _ => None,
                 };
                 if let Some(r) = refusal {
                     return outbox.kafka_fulfil(id, ctx.refused(refusal_code(r, txn.api_key, txn.version)));
                 }
+                if let Request::AddOffsetsToTxn(req) = &request {
+                    let ongoing = state.get(&req.txn_id).is_some_and(|m| m.phase == Phase::Ongoing);
+                    if let Some(error_code) = self.kafka_offsets_check(req, committer.as_ref(), ongoing, view, groups) {
+                        return outbox.kafka_fulfil(id, ctx.refused(error_code));
+                    }
+                }
                 outbox.expect(id, KafkaCtx::Txn(ctx));
                 match request {
                     Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
                     Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, Some(txn)),
+                    Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups, true),
                     _ => unreachable!("matched above"),
                 }
             }

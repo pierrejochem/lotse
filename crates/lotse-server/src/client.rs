@@ -657,6 +657,10 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
             None => (r.txn_id.clone(), r.tenant.clone()),
         },
         Request::EndTxn(r) => (r.txn_id.clone(), r.tenant.clone()),
+        Request::AddOffsetsToTxn(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.txn_id.clone(), r.tenant.clone()),
+        },
         // A Kafka client's classic group request is denied as the native request of the same meaning.
         Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
         // The topic a commit or fetch names, or the group when it names none: a Kafka client's is denied with one
@@ -1030,7 +1034,7 @@ impl Clients {
             Request::Publish(req) => self.publish(outbox, id, req, &principal, view),
             Request::CommitOffsets(req) => self.commit_offsets(outbox, id, req, view, groups),
             Request::OffsetFetch(req) => self.offset_fetch(outbox, id, req, offsets_at_least, view, groups),
-            Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups),
+            Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups, false),
             Request::DeleteGroups(req) => self.delete_groups(outbox, id, req, view, groups),
             Request::DeleteOffsets(req) => self.delete_offsets(outbox, id, req, view, groups),
             Request::CreateStream(req) => self.create_stream(outbox, id, req, view, groups),
@@ -1137,6 +1141,27 @@ impl Clients {
             };
             if view.access.check(principal, &probe(Vec::new())).is_err() {
                 (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
+            } else if let Some(one) =
+                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            {
+                (e.resource, e.tenant) = request_resource(&one, view.access);
+            }
+        }
+        // `AddOffsetsToTxn` is refused for its transactional id, its group or a resource: it names the one refused.
+        if let Request::AddOffsetsToTxn(r) = request {
+            let txn = Request::EndTxn(lotse_proto::EndTxnRequest {
+                tenant: r.tenant.clone(),
+                txn_id: r.txn_id.clone(),
+                producer_id: 0,
+                producer_epoch: 0,
+                commit: false,
+            });
+            let probe =
+                |resources| Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest { resources, ..r.clone() });
+            if view.access.check(principal, &txn).is_err() {
+                (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
+            } else if view.access.check_group_id(principal, &r.tenant, &r.group_id).is_err() {
+                (e.resource, e.tenant) = (r.group_id.clone(), r.tenant.clone());
             } else if let Some(one) =
                 r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
             {

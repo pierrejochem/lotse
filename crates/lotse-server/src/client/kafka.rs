@@ -479,6 +479,8 @@ impl Clients {
             KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at, r),
             KafkaRequest::AddPartitionsToTxn(r) => txn::add_partitions_to_txn(at, r),
             KafkaRequest::EndTxn(r) => txn::end_txn(at, r),
+            KafkaRequest::AddOffsetsToTxn(r) => txn::add_offsets_to_txn(at, r),
+            KafkaRequest::TxnOffsetCommit(r) => txn::txn_offset_commit(at, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::FindCoordinator(r) => groups::find_coordinator(at, r),
             KafkaRequest::JoinGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Join(r)),
