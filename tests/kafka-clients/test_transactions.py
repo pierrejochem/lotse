@@ -11,6 +11,7 @@ answers otherwise, the broker is fixed, never the test.
 import os
 import time
 import unittest
+from collections import Counter
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient
@@ -18,6 +19,9 @@ from confluent_kafka.admin import AdminClient
 from test_basic import WAIT, config, create_topic, unique, wait_for_leaders
 
 PARTITIONS = 3
+
+# How long a test waits for what it reads to arrive, s.
+READ_WAIT = 30
 
 
 def debug(settings):
@@ -49,18 +53,28 @@ def reader(isolation, **extra):
     )
 
 
-def read_to_end(topic, isolation, partitions=PARTITIONS):
-    """Every message a consumer with `isolation` reads from `topic`, each partition from its start until the end it
-    sees (the last stable offset for read_committed), as values in partition and offset order."""
+def read_until(topic, isolation, expected, partitions=PARTITIONS):
+    """What a consumer with `isolation` reads from `topic`, each partition from its start, once it holds every value
+    of `expected` (a list; repeats count) and then every partition has reported its end; values in partition and
+    offset order. Fails after READ_WAIT s with what it read.
+
+    A read_committed consumer sees a transaction only once its markers are written, which follows the `EndTxn`
+    answer, and reports the end of a partition at its last stable offset: a reader that stopped at the first ends it
+    saw could stop before the markers and read nothing. So the test names what must arrive, and an exclusion is only
+    proven by values committed after what must not be seen, on every partition."""
     consumer = reader(isolation)
     try:
         consumer.assign([TopicPartition(topic, p, 0) for p in range(partitions)])
         got = []
         at_end = set()
-        deadline = time.monotonic() + WAIT
-        while len(at_end) < partitions:
+        deadline = time.monotonic() + READ_WAIT
+        want = Counter(expected)
+        while not (Counter(v for (_, _, v) in got) >= want and len(at_end) == partitions):
             if time.monotonic() > deadline:
-                raise AssertionError(f"{topic}: only partitions {sorted(at_end)} reached their end within {WAIT} s")
+                values = [v for (_, _, v) in sorted(got)]
+                raise AssertionError(
+                    f"{topic} ({isolation}): after {READ_WAIT} s read {values}, waiting for {sorted(expected)}"
+                )
             msg = consumer.poll(0.5)
             if msg is None:
                 continue
@@ -74,6 +88,12 @@ def read_to_end(topic, isolation, partitions=PARTITIONS):
         return [v for (_, _, v) in sorted(got)]
     finally:
         consumer.close()
+
+
+def one_per_partition(name, partitions=PARTITIONS):
+    """Values produce_values puts one on each partition: committed after what a test must not see, they prove a
+    read_committed reader is past that transaction's markers everywhere."""
+    return [f"{name} {p}" for p in range(partitions)]
 
 
 def produce_values(producer, topic, values, partitions=PARTITIONS):
@@ -112,7 +132,7 @@ class TransactionTest(unittest.TestCase):
         produce_values(producer, topic, values)
         producer.commit_transaction(WAIT)
 
-        self.assertEqual(sorted(read_to_end(topic, "read_committed")), sorted(values))
+        self.assertEqual(sorted(read_until(topic, "read_committed", values)), sorted(values))
 
     def test_abort_is_never_seen(self):
         topic = self.topic("txn-abort")
@@ -128,9 +148,12 @@ class TransactionTest(unittest.TestCase):
         produce_values(producer, topic, committed)
         producer.commit_transaction(WAIT)
 
-        self.assertEqual(sorted(read_to_end(topic, "read_committed")), sorted(committed))
+        # The committed transaction lies behind the aborted one on every partition, so once it is read the aborted
+        # one's markers are too.
+        self.assertEqual(sorted(read_until(topic, "read_committed", committed)), sorted(committed))
         # read_uncommitted reads the aborted records too, but never the markers.
-        self.assertEqual(sorted(read_to_end(topic, "read_uncommitted")), sorted(aborted + committed))
+        both = aborted + committed
+        self.assertEqual(sorted(read_until(topic, "read_uncommitted", both)), sorted(both))
 
     def test_consume_transform_produce_exactly_once(self):
         source = self.topic("txn-in")
@@ -195,8 +218,8 @@ class TransactionTest(unittest.TestCase):
             consumer.close()
         self.assertEqual(done, count, "the second run read only what the first did not commit")
 
-        out = read_to_end(sink, "read_committed")
-        self.assertEqual(sorted(out), sorted(f"out {i}" for i in range(count)))
+        expected = [f"out {i}" for i in range(count)]
+        self.assertEqual(sorted(read_until(sink, "read_committed", expected)), sorted(expected))
 
     def test_older_producer_is_fenced(self):
         topic = self.topic("txn-fence")
@@ -212,12 +235,13 @@ class TransactionTest(unittest.TestCase):
             first.commit_transaction(WAIT)
         error = raised.exception.args[0]
         self.assertTrue(error.fatal(), f"not fatal: {error}")
-        self.assertIn(error.code(), (KafkaError._FENCED, KafkaError.PRODUCER_FENCED, KafkaError.INVALID_PRODUCER_EPOCH))
+        self.assertIn(error.code(), (KafkaError._FENCED, KafkaError.PRODUCER_FENCED))
 
         second.begin_transaction()
-        produce_values(second, topic, ["from the second"])
+        sentinel = one_per_partition("from the second")
+        produce_values(second, topic, sentinel)
         second.commit_transaction(WAIT)
-        self.assertEqual(read_to_end(topic, "read_committed"), ["from the second"])
+        self.assertEqual(sorted(read_until(topic, "read_committed", sentinel)), sorted(sentinel))
 
     def test_transaction_timeout_aborts(self):
         topic = self.topic("txn-timeout")
@@ -230,13 +254,15 @@ class TransactionTest(unittest.TestCase):
         time.sleep(8)
         with self.assertRaises(KafkaException):
             producer.commit_transaction(WAIT)
-        self.assertEqual(read_to_end(topic, "read_committed"), [])
 
+        # read_committed never sees the late records: proven behind a transaction committed after them on every
+        # partition.
         again = transactional(txn_id)
         again.begin_transaction()
-        produce_values(again, topic, ["on time"])
+        sentinel = one_per_partition("on time")
+        produce_values(again, topic, sentinel)
         again.commit_transaction(WAIT)
-        self.assertEqual(read_to_end(topic, "read_committed"), ["on time"])
+        self.assertEqual(sorted(read_until(topic, "read_committed", sentinel)), sorted(sentinel))
 
 
 if __name__ == "__main__":
