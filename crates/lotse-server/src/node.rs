@@ -938,6 +938,9 @@ struct Shared {
     leader_reports: Mutex<BTreeMap<NodeId, Led>>,
     /// How many such reports this node took, for tests.
     leader_reports_heard: std::sync::atomic::AtomicU64,
+    /// How many same-epoch markers reached a partition this node leads
+    /// again, after a copy was written (ADR 0155), for tests.
+    markers_again: std::sync::atomic::AtomicU64,
     work: Signal,
     stop: Signal,
 }
@@ -1024,6 +1027,14 @@ impl NodeHandle {
     /// taken (ADR 0151): none while the cluster version is below 0.5.
     pub fn leader_reports_heard(&self) -> u64 {
         self.shared.leader_reports_heard.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many same-epoch transaction markers (Kafka's transaction version
+    /// 1, ADR 0155) reached a partition this node leads once more, after a
+    /// copy was written: a marker job sent again after a lost answer or
+    /// started again by a new coordinator. Counted since the node started.
+    pub fn markers_again(&self) -> u64 {
+        self.shared.markers_again.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Asks the node to stop; its task finishes once everything is closed.
@@ -1474,6 +1485,7 @@ async fn write_markers<R: Runtime>(
                 producer_epoch: job.epoch,
                 commit: job.commit,
                 coordinator_epoch: job.term as u32,
+                decision: job.decision,
                 resources: Vec::new(),
             };
             match race(client.write_txn_marker(resource_id, partition, marker), &stop).await {
@@ -1525,17 +1537,27 @@ async fn forward_dead_letters<R: Runtime>(
 /// failure to ask counts as a refusal the producer may retry: nothing was
 /// written.
 async fn verify_txn<R: Runtime>(
+    rt: R,
     client: Arc<lotse_client::Client<R>>,
     job: crate::client::VerifyJob,
     shared: Arc<Shared>,
 ) {
     let stop = [&shared.stop];
+    if !job.delay.is_zero() && race(rt.sleep(job.delay), &stop).await.is_none() {
+        return;
+    }
+    let adds = job.request.add;
     let Some(result) = race(client.verify_txn(job.request), &stop).await else { return };
-    let error = match result {
-        Ok(()) => lotse_proto::ErrorCode::NONE,
-        Err(lotse_client::ClientError::Broker { code, .. }) if !code.retriable() => code,
-        Err(_) => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
-    };
+    let error =
+        match result {
+            Ok(()) => lotse_proto::ErrorCode::NONE,
+            Err(lotse_client::ClientError::Broker { code, .. }) if !code.retriable() => code,
+            // A question that adds is asked again by the main loop, at its own pace (ADR 0155).
+            Err(lotse_client::ClientError::Broker {
+                code: lotse_proto::ErrorCode::CONCURRENT_TRANSACTIONS, ..
+            }) if adds => lotse_proto::ErrorCode::CONCURRENT_TRANSACTIONS,
+            Err(_) => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
+        };
     shared.commands.lock().expect("commands lock").push_back(Command::Verified { key: job.key, error });
     shared.work.set();
 }
@@ -2058,6 +2080,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             sends.entry(g).or_default().extend(out?.messages);
         }
         let marker_jobs = clients.after_round(&view, groups).await?;
+        shared.markers_again.store(clients.markers_again, std::sync::atomic::Ordering::Relaxed);
         let again = groups.iter_mut().filter(|(_, group)| group.raft_ref().has_ready());
         for (g, out) in
             crate::join::all(again.map(|(&g, group)| async move { (g, group.process_unfilled().await) })).await
@@ -2081,7 +2104,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
             jobs.spawn(rt, forward_dead_letters(marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_verify_jobs() {
-            jobs.spawn(rt, verify_txn(marker_client.clone(), job, shared.clone()));
+            jobs.spawn(rt, verify_txn(rt.clone(), marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_producer_id_jobs() {
             jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));

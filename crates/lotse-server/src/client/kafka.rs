@@ -78,9 +78,12 @@ mod code {
     pub(super) const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
     pub(super) const INVALID_PRODUCER_EPOCH: i16 = 47;
     pub(super) const INVALID_TXN_STATE: i16 = 48;
+    pub(super) const INVALID_PRODUCER_ID_MAPPING: i16 = 49;
+    pub(super) const INVALID_TRANSACTION_TIMEOUT: i16 = 50;
     pub(super) const CONCURRENT_TRANSACTIONS: i16 = 51;
     pub(super) const TRANSACTION_COORDINATOR_FENCED: i16 = 52;
     pub(super) const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
+    pub(super) const OPERATION_NOT_ATTEMPTED: i16 = 55;
     pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
@@ -93,12 +96,14 @@ mod code {
     pub(super) const INVALID_RECORD: i16 = 87;
     pub(super) const UNSTABLE_OFFSET_COMMIT: i16 = 88;
     pub(super) const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
+    pub(super) const PRODUCER_FENCED: i16 = 90;
     pub(super) const UNKNOWN_TOPIC_ID: i16 = 100;
     /// A session made by topic name continued by id, or the other way.
     pub(super) const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106;
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
     pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+    pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
 }
 
 /// Kafka's `DescribeCluster` endpoint type of brokers; 2 asks for KRaft
@@ -349,6 +354,8 @@ pub(crate) enum KafkaCtx {
     DeleteGroups(group_admin::DeleteGroupsCtx),
     /// `OffsetDelete`.
     OffsetDelete(group_admin::OffsetDeleteCtx),
+    /// A transaction request ([`txn`]).
+    Txn(txn::TxnCtx),
 }
 
 impl KafkaCtx {
@@ -360,6 +367,7 @@ impl KafkaCtx {
             KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::Txn(c) => return c.answer(response),
             KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
             KafkaCtx::OffsetDelete(c) => (c.header().clone(), KafkaResponse::OffsetDelete(c.answer(response))),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
@@ -407,6 +415,8 @@ enum Then {
     /// `ListGroups`, `DescribeGroups` or `ConsumerGroupDescribe`, answered by the coordinator's leader from its
     /// state and classic groups ([`group_admin`]).
     GroupAdmin(Box<group_admin::GroupAdmin>),
+    /// A transaction request for the coordinator's leader ([`txn`]).
+    Txn(Box<txn::KafkaTxnCall>),
 }
 
 /// What a translation reads.
@@ -466,7 +476,11 @@ impl Clients {
         };
         let plan = match request {
             KafkaRequest::Produce(p) => produce::produce(at, p),
-            KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at.header, r),
+            KafkaRequest::InitProducerId(r) => producer_id::init_producer_id(at, r),
+            KafkaRequest::AddPartitionsToTxn(r) => txn::add_partitions_to_txn(at, r),
+            KafkaRequest::EndTxn(r) => txn::end_txn(at, r),
+            KafkaRequest::AddOffsetsToTxn(r) => txn::add_offsets_to_txn(at, r),
+            KafkaRequest::TxnOffsetCommit(r) => txn::txn_offset_commit(at, r),
             KafkaRequest::Metadata(m) => metadata(at, m),
             KafkaRequest::FindCoordinator(r) => groups::find_coordinator(at, r),
             KafkaRequest::JoinGroup(r) => groups::classic(at, r.group_id.clone(), ClassicCall::Join(r)),
@@ -511,9 +525,13 @@ impl Clients {
             Then::Native(native_request) => {
                 let (request, ctx) = *native_request;
                 let acks_all = !matches!(&ctx, KafkaCtx::Produce(p) if !p.acks_all());
+                let txn_version = match &ctx {
+                    KafkaCtx::Produce(p) => p.txn_version(),
+                    _ => None,
+                };
                 outbox.expect(id, ctx);
                 let mut req = native(outbox, id, request, &principal, mechanism);
-                req.dialect = Dialect::Translated { acks_all, member: None };
+                req.dialect = Dialect::Translated { acks_all, member: None, txn_version };
                 self.handle_one(req, view, groups).await
             }
             Then::Read(native_request, read_at_least) => {
@@ -565,6 +583,10 @@ impl Clients {
                 self.kafka_commit(outbox, *commit, view, groups);
                 Ok(())
             }
+            Then::Txn(call) => {
+                self.kafka_txn(outbox, *call, view, groups);
+                Ok(())
+            }
             Then::GroupAdmin(call) => {
                 self.kafka_group_admin(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
@@ -575,7 +597,7 @@ impl Clients {
                 member.client_host = outbox.peer.rsplit_once(':').map_or(outbox.peer.as_str(), |(h, _)| h).to_string();
                 outbox.expect(id, ctx);
                 let mut req = native(outbox, id, request, &principal, mechanism);
-                req.dialect = Dialect::Translated { acks_all: true, member: Some(Box::new(member)) };
+                req.dialect = Dialect::Translated { acks_all: true, member: Some(Box::new(member)), txn_version: None };
                 self.handle_one(req, view, groups).await
             }
         }
@@ -1104,6 +1126,7 @@ mod produce;
 mod producer_id;
 pub(crate) mod sessions;
 pub(super) mod topics;
+pub(super) mod txn;
 
 /// A node's fetch sessions, shared by the main loop, which takes a fetch's
 /// session fields, and the answers, which judge what has news.

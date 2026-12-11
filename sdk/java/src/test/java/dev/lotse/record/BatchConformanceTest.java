@@ -244,6 +244,15 @@ class BatchConformanceTest {
         assertFalse(data.attributes().control());
     }
 
+    /** Marker record version 1: the broker's decision number follows the coordinator epoch; clients skip it. */
+    @Test
+    void readsAVersion1Marker() {
+        Batch m = Batch.parse(ByteString.copyOf(batches().get("control-commit-decision"))).batch();
+        assertEquals(new ControlMarker(ControlType.COMMIT, 9), ControlBatches.readMarker(m));
+        assertEquals(ControlKind.COMMIT_MARKER, ControlBatches.kind(m));
+        assertEquals(19, m.producerId());
+    }
+
     @Test
     void theBatchKindsOfTheQueueLog() {
         assertEquals(BatchKind.ACK, Batch.parse(ByteString.copyOf(batches().get("ack"))).batch().attributes().kind());

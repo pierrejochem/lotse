@@ -12,7 +12,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::messages::api_versions_response::ApiVersion;
+use crate::messages::api_versions_response::{ApiVersion, FinalizedFeatureKey, SupportedFeatureKey};
 use crate::messages::*;
 use crate::wire::{self, Decode, Encode, WireError};
 
@@ -44,6 +44,31 @@ pub enum Decoded {
     /// A request read before sign-in that only a signed-in client may send; its body is not read. Kafka closes
     /// the connection.
     SignInFirst(RequestHeader),
+}
+
+/// The highest of Kafka's transaction versions Lotse serves, which it advertises as the finalized level of the feature
+/// `transaction.version`: from 2 (KIP-890 part 2) a client adds no partitions itself, writes with `Produce` 12 and
+/// ends with `EndTxn` 5, which raises the epoch.
+pub const TRANSACTION_VERSION: i16 = 2;
+
+/// The features an `ApiVersions` answer from version 3 names: the supported ones, the epoch of the finalized ones
+/// (constant until a level changes: 1), and the finalized ones. Only `transaction.version`, supported from 0 to
+/// [`TRANSACTION_VERSION`] and finalized at it, which Kafka's clients read to choose their transaction version.
+pub fn features() -> (Vec<SupportedFeatureKey>, i64, Vec<FinalizedFeatureKey>) {
+    let name = "transaction.version".to_string();
+    let supported = SupportedFeatureKey {
+        name: name.clone(),
+        min_version: 0,
+        max_version: TRANSACTION_VERSION,
+        ..Default::default()
+    };
+    let finalized = FinalizedFeatureKey {
+        name,
+        min_version_level: TRANSACTION_VERSION,
+        max_version_level: TRANSACTION_VERSION,
+        ..Default::default()
+    };
+    (vec![supported], 1, vec![finalized])
 }
 
 /// The longest frame read before sign-in, as Kafka's `sasl.server.max.receive.size`: 512 KiB. A SASL message is
@@ -151,6 +176,12 @@ apis! {
     LeaveGroup(LeaveGroupRequest, LeaveGroupResponse),
     SyncGroup(SyncGroupRequest, SyncGroupResponse),
     InitProducerId(InitProducerIdRequest, InitProducerIdResponse),
+    AddPartitionsToTxn(AddPartitionsToTxnRequest, AddPartitionsToTxnResponse),
+    AddOffsetsToTxn(AddOffsetsToTxnRequest, AddOffsetsToTxnResponse),
+    // Versions 5 and 6 are transaction version 2, which `features` advertises.
+    TxnOffsetCommit(TxnOffsetCommitRequest, TxnOffsetCommitResponse),
+    // Version 5 is transaction version 2, which `features` advertises.
+    EndTxn(EndTxnRequest, EndTxnResponse),
     OffsetForLeaderEpoch(OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse),
     DescribeCluster(DescribeClusterRequest, DescribeClusterResponse),
     CreateTopics(CreateTopicsRequest, CreateTopicsResponse),

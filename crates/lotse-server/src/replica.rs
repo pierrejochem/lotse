@@ -170,6 +170,9 @@ pub fn enough_in_sync(in_sync: usize, min: usize) -> Result<(), ProposeError> {
 pub(crate) enum MarkerOutcome {
     /// Proposed at `last` in `term`; written once that commits.
     Proposed { last: u64, term: u64 },
+    /// Already in the log's uncommitted tail: delivered once the log up to
+    /// `last`, of `term`, commits.
+    Covered { last: u64, term: u64 },
     /// Nothing to write: closed already, or superseded by a newer epoch.
     Done,
     /// A newer coordinator already wrote markers for this producer.
@@ -852,31 +855,39 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
 
     /// The producer id and epoch of `batch` if this leader must ask the
     /// transaction coordinator before it takes it (ADR 0057): a
-    /// transactional batch whose producer has no transaction open here yet.
-    /// `None` for anything [`Replica::propose`] decides alone, refusals
-    /// included.
+    /// transactional batch whose producer has no transaction open here yet,
+    /// or one open at an older epoch. That is a decision whose markers have
+    /// not reached this partition yet, and a batch of the producer's next
+    /// transaction, at the epoch the decision raised (ADR 0155), would join
+    /// the transaction being decided; the coordinator answers only once the
+    /// markers are written. `None` for anything [`Replica::propose`] decides
+    /// alone, refusals included.
     pub(crate) fn opens_txn(&self, batch: &Bytes) -> Option<(u64, u16)> {
         if self.raft.role() != lotse_raft::Role::Leader {
             return None;
         }
         let (parsed, _) = Batch::parse(batch).ok()?;
         let pid = parsed.producer_id();
-        (parsed.attributes().transactional && pid != 0 && !self.state.txns.has_open(pid))
-            .then(|| (pid, parsed.producer_epoch()))
+        let epoch = parsed.producer_epoch();
+        let open = self.state.txns.open_epoch(pid);
+        (parsed.attributes().transactional && pid != 0 && open.is_none_or(|e| e < epoch)).then_some((pid, epoch))
     }
 
-    /// Proposes the marker the coordinator asks for, if it is still needed.
+    /// Proposes the marker the coordinator asks for, if it is still needed;
+    /// `decision` is a same-epoch decision's number (ADR 0155), written as
+    /// marker record version 1.
     pub(crate) fn propose_marker(
         &mut self,
         producer_id: u64,
         epoch: u16,
         commit: bool,
         coordinator_epoch: u32,
+        decision: Option<u64>,
     ) -> Result<MarkerOutcome, ProposeError> {
         if self.raft.role() != lotse_raft::Role::Leader {
             return Err(ProposeError::NotLeader(NotLeader { leader: self.raft.leader() }));
         }
-        match self.state.txns.check_marker(producer_id, epoch, coordinator_epoch) {
+        match self.state.txns.check_marker(producer_id, epoch, coordinator_epoch, decision) {
             MarkerCheck::Append => {}
             MarkerCheck::Done => return Ok(MarkerOutcome::Done),
             // Delivered once the log up to here commits: an entry of an
@@ -884,12 +895,12 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             MarkerCheck::Covered => {
                 let last = self.raft.last_index();
                 let term = self.raft.log().term_at(last).expect("the last index is in the log");
-                return Ok(MarkerOutcome::Proposed { last, term });
+                return Ok(MarkerOutcome::Covered { last, term });
             }
             MarkerCheck::StaleCoordinator => return Ok(MarkerOutcome::StaleCoordinator),
         }
         let ty = if commit { lotse_record::ControlType::Commit } else { lotse_record::ControlType::Abort };
-        let batch = lotse_record::control_batch(producer_id, epoch, ty, coordinator_epoch, 0)?;
+        let batch = lotse_record::control_batch(producer_id, epoch, ty, coordinator_epoch, decision, 0)?;
         let parsed = Batch::parse(&batch)?.0;
         // One entry covers a batch's records: the broker's records hold one,
         // a batch of dead letters many.

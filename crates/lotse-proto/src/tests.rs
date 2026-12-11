@@ -24,6 +24,64 @@ fn a_node_says_how_much_metadata_it_has_applied_and_clients_say_nothing() {
     assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
 }
 
+/// `TxnMarker`'s tag 0 `decision` (ADR 0155): absent, the marker is
+/// written exactly as before, so a node of an earlier release reads it.
+#[test]
+fn a_txn_marker_s_decision_is_tag_0_and_absent_without_one() {
+    let marker = |decision| {
+        Request::WriteTxnMarkers(WriteTxnMarkersRequest {
+            markers: vec![TxnMarker {
+                producer_id: 17,
+                producer_epoch: 3,
+                commit: true,
+                coordinator_epoch: 9,
+                decision,
+                resources: vec![TxnResource { resource_id: 7, partitions: vec![1] }],
+            }],
+        })
+    };
+    let plain = encode_request(1, &marker(None));
+    let decided = encode_request(1, &marker(Some(5)));
+    // The marker's tag block and the request's: two empty ones without it;
+    // with it, the marker's holds one tag (count and tag zigzag varints),
+    // 0, its length (u32) 8 and the u64.
+    assert_eq!(&plain[plain.len() - 2..], &[0, 0]);
+    let mut tail = vec![2, 0, 8, 0, 0, 0];
+    tail.extend_from_slice(&5u64.to_le_bytes());
+    tail.push(0);
+    assert_eq!(&decided[decided.len() - tail.len()..], &tail[..]);
+    assert_eq!(decided[..decided.len() - tail.len()], plain[..plain.len() - 2], "the rest is as before");
+    assert_eq!(decode_request(plain).unwrap().1, marker(None));
+    assert_eq!(decode_request(decided).unwrap().1, marker(Some(5)));
+}
+
+/// `VerifyTxn`'s tag 2 `add` (ADR 0155): absent, the question is written
+/// exactly as before, so a node of an earlier release reads it; with the
+/// tenant's tag beside it, both are read.
+#[test]
+fn a_verify_txn_s_add_is_tag_2_and_absent_without_it() {
+    let verify = |tenant: &str, add| {
+        Request::VerifyTxn(VerifyTxnRequest {
+            txn_id: "t".into(),
+            tenant: tenant.into(),
+            producer_id: 4,
+            producer_epoch: 1,
+            resource_id: 7,
+            partition: 0,
+            add,
+        })
+    };
+    let plain = encode_request(1, &verify(DEFAULT_TENANT, false));
+    assert_eq!(plain.last(), Some(&0), "no tags without it");
+    let adding = encode_request(1, &verify(DEFAULT_TENANT, true));
+    // One tag: count 1 and tag 2 as zigzag varints, its length (u32) 1, the byte 1.
+    assert_eq!(&adding[adding.len() - 7..], &[2, 4, 1, 0, 0, 0, 1]);
+    assert_eq!(adding[..adding.len() - 7], plain[..plain.len() - 1], "the rest is as before");
+    for req in [verify(DEFAULT_TENANT, false), verify(DEFAULT_TENANT, true), verify("acme", true)] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
 #[test]
 fn every_response_round_trips() {
     for (i, (key, resp)) in responses().into_iter().enumerate() {

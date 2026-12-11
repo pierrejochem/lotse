@@ -220,8 +220,14 @@ fn a_batch_that_is_not_data_becomes_an_empty_kafka_batch() {
 /// ABORT record; without it the producer's later committed data would be skipped.
 #[test]
 fn a_transaction_marker_carries_kafka_s_control_record() {
-    for (marker, ty) in [(ControlType::Abort, 0u8), (ControlType::Commit, 1u8)] {
-        let mut lotse = BytesMut::from(&lotse_record::control_batch(9, 2, marker, 5, TS).unwrap()[..]);
+    // Marker record version 1 (ADR 0155) carries a decision that Kafka's record has no room for: the same record.
+    for (marker, ty, decision) in [
+        (ControlType::Abort, 0u8, None),
+        (ControlType::Commit, 1u8, None),
+        (ControlType::Abort, 0u8, Some(3)),
+        (ControlType::Commit, 1u8, Some(1 << 40)),
+    ] {
+        let mut lotse = BytesMut::from(&lotse_record::control_batch(9, 2, marker, 5, decision, TS).unwrap()[..]);
         lotse_record::stamp(&mut lotse, 30, 6).unwrap();
         let out = kafka(&parse(lotse.freeze()));
         let record: &[u8] = &[
@@ -233,7 +239,7 @@ fn a_transaction_marker_carries_kafka_s_control_record() {
             0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // value: 6 bytes, version 0, coordinator epoch 0
             0x00, // no headers
         ];
-        assert_eq!(&out[KAFKA_HEADER_LEN..], record, "{marker:?}");
+        assert_eq!(&out[KAFKA_HEADER_LEN..], record, "{marker:?} {decision:?}");
         assert_eq!(be_i32(&out, 8) as usize, out.len() - 12, "batch length");
         assert_eq!((be_i64(&out, 0), be_i32(&out, 12)), (30, 6), "offset and leader epoch");
         assert_eq!(be_i16(&out, 21), 0b11_0000, "transactional and control");
