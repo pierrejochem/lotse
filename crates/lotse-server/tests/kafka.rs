@@ -9922,7 +9922,8 @@ fn add_partitions_and_end_txn_while_0_4_is_in_force_are_refused_and_nothing_is_w
                 let r = add_partitions(&conn, 1 + i32::from(version), version, "tx", (1, 0), &[("orders", &[0])]).await;
                 assert_eq!(add_codes(&r), [("orders".to_string(), 0, UNSUPPORTED_VERSION)], "version {version}");
             }
-            for version in 0..=4 {
+            // Version 5 too, the entry point of transaction version 2.
+            for version in 0..=5 {
                 let r = end_txn(&conn, 10 + i32::from(version), version, "tx", (1, 0), true).await;
                 assert_eq!(r.error_code, UNSUPPORTED_VERSION, "version {version}: {r:?}");
             }
@@ -10581,15 +10582,36 @@ fn txn_offset_commit_without_member_fields_is_taken_while_the_group_has_members(
     });
 }
 
+/// `EndTxn` version 1 asked again while it answers `CONCURRENT_TRANSACTIONS`: the answer.
+async fn end_txn_v1_settled(
+    rt: &SimRuntime,
+    conn: &SimConn,
+    ids: i32,
+    producer: (i64, i16),
+    committed: bool,
+) -> lotse_kafka::messages::EndTxnResponse {
+    for i in 0..200 {
+        let r = end_txn(conn, ids + i, 1, "tx", producer, committed).await;
+        if r.error_code != CONCURRENT_TRANSACTIONS {
+            return r;
+        }
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("EndTxn settles");
+}
+
+/// Final ruling on ADR 0155's ruling 6: below version 5 a `TxnOffsetCommit` is taken only while the transaction is
+/// ongoing, as Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the offsets partition; from
+/// version 5 (transaction version 2) it adds them itself.
 #[test]
-fn txn_offset_commit_v5_needs_no_add_offsets_to_txn() {
+fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, _root) = with_orders_at_0_5(&rt).await;
             let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
             let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
-            let orders = || vec![txn_topic("orders", [0; 16], &[(0, 6)])];
-            // Without `AddOffsetsToTxn` first at any version: the coordinator holds the offsets itself (ADR 0155).
+            let orders = |offset| vec![txn_topic("orders", [0; 16], &[(0, offset)])];
+            // Without `AddOffsetsToTxn` first: refused, nothing opened.
             for version in [0, 3, 4] {
                 let r = txn_offset_commit(
                     &conn,
@@ -10599,12 +10621,62 @@ fn txn_offset_commit_v5_needs_no_add_offsets_to_txn() {
                     producer,
                     "readers",
                     ("", -1),
-                    orders(),
+                    orders(6),
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&r), [INVALID_TXN_STATE], "v{version}: {r:?}");
+            }
+            let r = end_txn(&conn, 310, 1, "tx", producer, true).await;
+            assert_eq!(r.error_code, INVALID_TXN_STATE, "no transaction was opened: {r:?}");
+            // After `AddOffsetsToTxn`, taken at every version below 5.
+            let r = add_offsets(&conn, 320, 3, "tx", producer, "readers").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            for version in [0, 3, 4] {
+                let r = txn_offset_commit(
+                    &conn,
+                    330 + i32::from(version),
+                    version,
+                    "tx",
+                    producer,
+                    "readers",
+                    ("", -1),
+                    orders(6),
                 )
                 .await;
                 assert_eq!(txn_commit_codes(&r), [0], "v{version}: {r:?}");
             }
-            // Version 5 adds them itself (transaction version 2).
+            let r = end_txn_v1_settled(&rt, &conn, 340, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 6).await, 6);
+            // A late copy of that commit at the same epoch, after the transaction completed and the next one
+            // committed, opens no transaction that would carry the group's offset back.
+            let r = add_offsets(&conn, 600, 3, "tx", producer, "readers").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let r = txn_offset_commit(&conn, 610, 3, "tx", producer, "readers", ("", -1), orders(9)).await;
+            assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
+            let r = end_txn_v1_settled(&rt, &conn, 620, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 9).await, 9);
+            let r = txn_offset_commit(&conn, 900, 3, "tx", producer, "readers", ("", -1), orders(6)).await;
+            assert_eq!(txn_commit_codes(&r), [INVALID_TXN_STATE], "the late copy: {r:?}");
+            // An abort of a completed commit is refused; one of a transaction the copy opened would be taken.
+            let r = end_txn(&conn, 910, 1, "tx", producer, false).await;
+            assert_eq!(r.error_code, INVALID_TXN_STATE, "no transaction holds the late copy: {r:?}");
+            assert_eq!(offset_of(&rt, "readers", 0).await, 9, "the group's offset stays");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn txn_offset_commit_v5_needs_no_add_offsets_to_txn() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let orders = || vec![txn_topic("orders", [0; 16], &[(0, 6)])];
+            // Version 5 adds the offsets itself (transaction version 2).
             let r = txn_offset_commit(&conn, 310, 5, "tx", producer, "readers", ("", -1), orders()).await;
             assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
             let r = end_txn_v5_settled(&rt, &conn, 320, producer, true).await;

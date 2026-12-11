@@ -754,21 +754,30 @@ impl Clients {
     /// once the producer id and epoch passed, `ongoing` while the transaction is: `Some(NONE)` for an
     /// `AddOffsetsToTxn` of an ongoing transaction, which Kafka answers without a write; for a `TxnOffsetCommit` the
     /// group's check ([`Clients::kafka_commit_check`] as a transactional commit). `None`: write. A `TxnOffsetCommit`
-    /// needs no `AddOffsetsToTxn` before it at any version (ADR 0155): the coordinator holds the offsets itself.
+    /// below version 5 (not `tv2`) is taken only while the transaction is ongoing, else `INVALID_TXN_STATE`, as
+    /// Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the offsets partition: a late copy
+    /// of a finished transaction's commit at the same epoch must not open a new transaction holding its stale offsets
+    /// (ADR 0155). From version 5 (transaction version 2) it adds them itself.
     fn kafka_offsets_check<R: Runtime, S: StateMachine>(
         &mut self,
         req: &lotse_proto::AddOffsetsToTxnRequest,
         committer: Option<&KafkaCommitter>,
         ongoing: bool,
+        tv2: bool,
         view: &ClusterView<'_>,
         groups: &BTreeMap<GroupId, Replica<R, S>>,
     ) -> Option<i16> {
         let Some(by) = committer else { return ongoing.then_some(code::NONE) };
+        if !tv2 && !ongoing {
+            return Some(code::INVALID_TXN_STATE);
+        }
         // The classic groups of this term, which the check reads.
         if let Err(error_code) = self.classic_ready(view, groups) {
             return Some(error_code);
         }
-        let replica = view.coordinator.and_then(|g| groups.get(&g))?;
+        let Some(replica) = view.coordinator.and_then(|g| groups.get(&g)) else {
+            return Some(code::NOT_COORDINATOR);
+        };
         let tps: BTreeSet<Tp> =
             req.resources.iter().flat_map(|r| r.partitions.iter().map(move |p| (r.resource_id, p.partition))).collect();
         let state = replica.coordinator().groups();
@@ -845,7 +854,9 @@ impl Clients {
                 }
                 if let Request::AddOffsetsToTxn(req) = &request {
                     let ongoing = state.get(&req.txn_id).is_some_and(|m| m.phase == Phase::Ongoing);
-                    if let Some(error_code) = self.kafka_offsets_check(req, committer.as_ref(), ongoing, view, groups) {
+                    if let Some(error_code) =
+                        self.kafka_offsets_check(req, committer.as_ref(), ongoing, txn.tv2(), view, groups)
+                    {
                         return outbox.kafka_fulfil(id, ctx.refused(error_code));
                     }
                 }

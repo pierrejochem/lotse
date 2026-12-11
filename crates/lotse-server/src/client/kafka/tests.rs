@@ -548,14 +548,13 @@ fn a_node_hosting_the_coordinator_group_names_its_replica_s_leader() {
     });
 }
 
-/// Kafka's transaction version 2 is spoken from `EndTxn` 5, `Produce` 12 and `TxnOffsetCommit` 5, never by
-/// `AddPartitionsToTxn` up to 3, `AddOffsetsToTxn` or `InitProducerId`.
+/// Kafka's transaction version 2 is spoken from `EndTxn` 5 and `TxnOffsetCommit` 5, never by `AddPartitionsToTxn`
+/// up to 3, `AddOffsetsToTxn` or `InitProducerId` (a `Produce` names its version through `Dialect::Translated`).
 #[test]
 fn transaction_version_2_by_request_and_version() {
     use crate::client::coord::KafkaTxn;
     let tv2 = |api_key, version| KafkaTxn { api_key, version }.tv2();
     assert!(!tv2(26, 4) && tv2(26, 5));
-    assert!(!tv2(0, 11) && tv2(0, 12));
     assert!(!tv2(28, 4) && tv2(28, 5));
     for version in 0..=5 {
         assert!(!tv2(22, version) && !tv2(25, version), "{version}");

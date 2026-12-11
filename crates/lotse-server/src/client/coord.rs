@@ -57,16 +57,14 @@ pub(crate) struct KafkaTxn {
 
 impl KafkaTxn {
     /// Whether the request speaks Kafka's transaction version 2 (KIP-890
-    /// part 2): `EndTxn` from version 5, `Produce` from 12 and
-    /// `TxnOffsetCommit` from 5. `AddPartitionsToTxn` up to version 3,
-    /// `AddOffsetsToTxn` and `InitProducerId` say nothing of it.
+    /// part 2): `EndTxn` and `TxnOffsetCommit` from version 5.
+    /// `AddPartitionsToTxn` up to version 3, `AddOffsetsToTxn` and
+    /// `InitProducerId` say nothing of it. A `Produce` (from version 12)
+    /// carries no `KafkaTxn`: its version travels as
+    /// `Dialect::Translated::txn_version`.
     pub(crate) fn tv2(&self) -> bool {
-        // Kafka's API keys: `Produce` 0, `EndTxn` 26, `TxnOffsetCommit` 28.
-        match self.api_key {
-            26 | 28 => self.version >= 5,
-            0 => self.version >= 12,
-            _ => false,
-        }
+        // Kafka's API keys: `EndTxn` 26, `TxnOffsetCommit` 28.
+        matches!(self.api_key, 26 | 28) && self.version >= 5
     }
 }
 
