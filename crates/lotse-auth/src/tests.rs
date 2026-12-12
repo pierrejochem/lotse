@@ -536,6 +536,9 @@ mod acl_tests {
         assert!(!Acl { principal: "alice".into(), ..ok.clone() }.is_valid());
         assert!(!Acl { principal: "User:".into(), ..ok.clone() }.is_valid(), "no name after the prefix");
         assert!(Acl { principal: "Group:ops".into(), ..ok.clone() }.is_valid());
+        assert!(Acl { principal: "User:*".into(), ..ok.clone() }.is_valid());
+        // Group:* is no wildcard and would never match: a deny stored with it would be silently dead.
+        assert!(!Acl { principal: "Group:*".into(), ..ok.clone() }.is_valid());
         let t = topic("t", Literal, "User:alice", Op::Read, Allow);
         assert!(t.is_valid());
         assert!(!Acl { resource_name: String::new(), ..t.clone() }.is_valid());

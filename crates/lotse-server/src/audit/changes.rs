@@ -79,6 +79,19 @@ fn binding(b: &RoleBinding) -> Value {
     json!({ "subject": subject(&b.subject), "role": b.role.name(), "tenant": b.tenant, "prefix": b.prefix })
 }
 
+/// A Kafka ACL entry (ADR 0156), each field by Kafka's name.
+fn acl(a: &lotse_auth::acl::Acl) -> Value {
+    json!({
+        "resource_type": format!("{:?}", a.resource_type),
+        "resource_name": a.resource_name,
+        "pattern": format!("{:?}", a.pattern),
+        "principal": a.principal,
+        "host": a.host,
+        "operation": format!("{:?}", a.operation),
+        "permission": format!("{:?}", a.permission),
+    })
+}
+
 /// A runtime resource's name and tenant, or its id where it is not known.
 fn resource(state: &MetadataState, id: u64) -> (String, String) {
     if let Some(s) = state.streams.get(&id) {
@@ -398,6 +411,20 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             let owner = state.tokens.get(id).map(|t| t.owner.clone()).unwrap_or_default();
             d("", "revoke_token", owner, was, json!({ "id": id }))
         }
+        Change::AddAcls { tenant, acls } => d(
+            tenant,
+            "add_acls",
+            String::new(),
+            json!({ "acls": state.acls_of(tenant).acls.len() }),
+            json!({ "add": acls.iter().map(acl).collect::<Vec<_>>() }),
+        ),
+        Change::RemoveAcls { tenant, acls } => d(
+            tenant,
+            "remove_acls",
+            String::new(),
+            json!({ "acls": state.acls_of(tenant).acls.len() }),
+            json!({ "remove": acls.iter().map(acl).collect::<Vec<_>>() }),
+        ),
         Change::Attributed { change, .. } => describe(state, change),
         Change::AuditCopied { index } => d("", "audit_copied", String::new(), Value::Null, json!({ "index": index })),
     }

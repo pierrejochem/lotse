@@ -870,6 +870,103 @@ fn quota_messages_round_trip() {
     }
 }
 
+fn acl(name: &str) -> AclBinding {
+    AclBinding {
+        resource_type: 2,
+        resource_name: name.into(),
+        pattern: 3,
+        principal: "User:alice".into(),
+        host: "*".into(),
+        operation: 3,
+        permission: 3,
+    }
+}
+
+#[test]
+fn acl_messages_round_trip() {
+    let any = AclFilter::default();
+    assert_eq!(
+        (any.resource_type, any.pattern, any.operation, any.permission),
+        (acl_code::ANY, acl_code::ANY, acl_code::ANY, acl_code::ANY),
+        "the default filter matches everything"
+    );
+    let narrow = AclFilter {
+        resource_type: 2,
+        resource_name: Some("orders".into()),
+        pattern: acl_code::MATCH,
+        principal: Some("Group:ops".into()),
+        host: Some("10.0.0.1".into()),
+        operation: 8,
+        permission: 2,
+    };
+    let requests = [
+        Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![acl("orders"), acl("*")] }),
+        Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![] }),
+        Request::DescribeAcls(DescribeAclsRequest { tenant: "shop".into(), filter: any.clone() }),
+        Request::DescribeAcls(DescribeAclsRequest { tenant: "lab".into(), filter: narrow.clone() }),
+        Request::DeleteAcls(DeleteAclsRequest { tenant: "shop".into(), filters: vec![any, narrow] }),
+    ];
+    for (i, req) in requests.into_iter().enumerate() {
+        let key = req.api_key();
+        assert!([ApiKey::CREATE_ACLS, ApiKey::DESCRIBE_ACLS, ApiKey::DELETE_ACLS].contains(&key));
+        let (header, back) = decode_request(encode_request(i as u32, &req)).unwrap();
+        assert_eq!((back, header.api_key), (req, key));
+    }
+    assert_eq!((ApiKey::CREATE_ACLS.0, ApiKey::DESCRIBE_ACLS.0, ApiKey::DELETE_ACLS.0), (79, 80, 81));
+    for key in [ApiKey::CREATE_ACLS, ApiKey::DESCRIBE_ACLS, ApiKey::DELETE_ACLS] {
+        assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == key), "{key:?} is advertised");
+    }
+    let responses = [
+        (
+            ApiKey::CREATE_ACLS,
+            Response::Admin(AdminResponse {
+                error: ErrorCode::UNSUPPORTED_VERSION,
+                error_msg: Some("ACLs need cluster version 0.5".into()),
+                leader_hint: None,
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                acls: vec![acl("orders"), acl("*")],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NOT_LEADER,
+                error_msg: None,
+                leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                acls: vec![],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                results: vec![vec![acl("a"), acl("b")], vec![], vec![acl("c")]],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::INVALID_REQUEST,
+                error_msg: Some("no such pattern type".into()),
+                leader_hint: None,
+                results: vec![],
+            }),
+        ),
+    ];
+    for (key, resp) in responses {
+        assert_eq!(decode_response(encode_response(9, &resp), key).unwrap().1, resp);
+    }
+}
+
 #[test]
 fn quota_exceeded_is_not_retriable() {
     assert!(!ErrorCode::QUOTA_EXCEEDED.retriable());

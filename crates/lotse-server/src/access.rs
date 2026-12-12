@@ -93,6 +93,13 @@ impl Access {
 
     /// Whether `p` may do `op` on the resource called `name` in `tenant`.
     pub(crate) fn may(&self, p: &Principal, op: Operation, tenant: &str, name: &str) -> bool {
+        self.role_allows(p, op, tenant, name)
+    }
+
+    /// Whether a role of `p` allows `op` on the resource called `name` in
+    /// `tenant`, whatever any Kafka ACL says: what managing ACLs and role
+    /// bindings needs (ADR 0156), since an ACL never makes an admin.
+    fn role_allows(&self, p: &Principal, op: Operation, tenant: &str, name: &str) -> bool {
         match p {
             Principal::Anonymous => true,
             // Its marker client looks up leaders; nothing else gets past
@@ -363,6 +370,12 @@ impl Access {
                 }
             }
             Request::AlterConnectionLimit(_) => admin(),
+            // Kafka ACLs (ADR 0156): a tenant's are managed by an admin of the
+            // whole tenant or a cluster admin, by role only; describing them
+            // too, since they say who may do what.
+            Request::CreateAcls(r) => self.manages_acls(p, &r.tenant),
+            Request::DescribeAcls(r) => self.manages_acls(p, &r.tenant),
+            Request::DeleteAcls(r) => self.manages_acls(p, &r.tenant),
             Request::DescribeLimits(_) => match p {
                 Principal::User { .. } => Ok(()),
                 _ => admin(),
@@ -455,6 +468,14 @@ impl Access {
     /// transactional id (Kafka's `DESCRIBE` on it, ADR 0154).
     pub(crate) fn describe_transactional_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
         self.id(p, Operation::Describe, tenant, id, "the transactional id")
+    }
+
+    /// Whether `p` may manage `tenant`'s Kafka ACLs: a cluster admin, or an
+    /// admin of the whole tenant, by a role and never by an ACL (ADR 0156).
+    fn manages_acls(&self, p: &Principal, tenant: &str) -> Result<(), String> {
+        let admin = self.role_allows(p, Operation::ClusterAdmin, "", "")
+            || (self.tenants.contains_key(tenant) && self.role_allows(p, Operation::Admin, tenant, ""));
+        if admin { Ok(()) } else { Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs")) }
     }
 
     fn create(&self, p: &Principal, tenant: &str, name: &str) -> Result<(), String> {

@@ -539,6 +539,74 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
+    /// Adds Kafka ACLs to `tenant` (ADR 0156), all in one change; an entry
+    /// already there stays as it is. Needs an admin role of the whole tenant
+    /// or a cluster admin's, and cluster version 0.5 (`UNSUPPORTED_VERSION`
+    /// before); an entry that could never match (such as `Group:*`) is
+    /// refused with `INVALID_REQUEST`, as is a tenant over 10,000 entries.
+    pub async fn create_acls(&self, tenant: &str, acls: Vec<lotse_auth::acl::Acl>) -> Result<(), ClientError> {
+        let acls = acls.iter().map(acl_binding).collect();
+        self.admin_change(Request::CreateAcls(lotse_proto::CreateAclsRequest { tenant: tenant.into(), acls })).await
+    }
+
+    /// `tenant`'s Kafka ACLs that `filter` matches (ADR 0156), in a fixed
+    /// order. Needs the same role as [`Client::create_acls`].
+    pub async fn describe_acls(
+        &self,
+        tenant: &str,
+        filter: lotse_auth::acl::AclFilter,
+    ) -> Result<Vec<lotse_auth::acl::Acl>, ClientError> {
+        let req = Request::DescribeAcls(lotse_proto::DescribeAclsRequest {
+            tenant: tenant.into(),
+            filter: acl_filter(&filter),
+        });
+        self.retrying(|| async {
+            match self.call_admin_read(&req).await? {
+                Response::DescribeAcls(d) => {
+                    self.acl_answer(d.error, d.leader_hint, d.error_msg)?;
+                    d.acls.iter().map(acl_entry).collect()
+                }
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
+    /// Removes `tenant`'s Kafka ACLs that any of `filters` matches (ADR
+    /// 0156), all in one change, and names per filter, in their order, the
+    /// entries it matched; an entry two filters match is named for each.
+    /// Needs the same role and cluster version as [`Client::create_acls`].
+    /// An attempt whose answer was lost may have removed them: the next
+    /// finds them gone and names nothing for them.
+    pub async fn delete_acls(
+        &self,
+        tenant: &str,
+        filters: Vec<lotse_auth::acl::AclFilter>,
+    ) -> Result<Vec<Vec<lotse_auth::acl::Acl>>, ClientError> {
+        let filters = filters.iter().map(acl_filter).collect();
+        let req = Request::DeleteAcls(lotse_proto::DeleteAclsRequest { tenant: tenant.into(), filters });
+        self.retrying(|| async {
+            match self.call_admin(&req).await? {
+                Response::DeleteAcls(d) => {
+                    self.acl_answer(d.error, d.leader_hint, d.error_msg)?;
+                    d.results.iter().map(|acls| acls.iter().map(acl_entry).collect()).collect()
+                }
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
+    /// [`Client::admin_answer`], a refusal carrying the broker's reason.
+    fn acl_answer(&self, error: ErrorCode, hint: Option<LeaderHint>, why: Option<String>) -> Result<(), Attempt> {
+        match self.admin_answer(error, hint) {
+            Err(Attempt::Fail(ClientError::Broker { code, .. })) => {
+                Err(Attempt::Fail(ClientError::Broker { code, message: why }))
+            }
+            other => other,
+        }
+    }
+
     /// Sets a byte rate on each node (ADR 0148), in and out in bytes per
     /// second, `None` for no limit that way; both `None` removes it. With
     /// no `subject` it is the tenant's own, which needs the cluster-admin
@@ -1309,5 +1377,50 @@ fn subject_ref(s: lotse_auth::roles::Subject) -> lotse_proto::SubjectRef {
     match s {
         lotse_auth::roles::Subject::User(name) => lotse_proto::SubjectRef { group: false, name },
         lotse_auth::roles::Subject::Group(name) => lotse_proto::SubjectRef { group: true, name },
+    }
+}
+
+/// A Kafka ACL entry as the protocol carries it (ADR 0156).
+fn acl_binding(a: &lotse_auth::acl::Acl) -> lotse_proto::AclBinding {
+    lotse_proto::AclBinding {
+        resource_type: a.resource_type.code(),
+        resource_name: a.resource_name.clone(),
+        pattern: a.pattern.code(),
+        principal: a.principal.clone(),
+        host: a.host.clone(),
+        operation: a.operation.code(),
+        permission: a.permission.code(),
+    }
+}
+
+/// The entry a broker names; one with a code this client does not know is
+/// an answer it cannot read.
+fn acl_entry(b: &lotse_proto::AclBinding) -> Result<lotse_auth::acl::Acl, Attempt> {
+    use lotse_auth::acl::{Acl, AclOperation, PatternType, Permission, ResourceType};
+    let unknown = || Attempt::Retry(format!("an ACL this client cannot read: {b:?}"));
+    Ok(Acl {
+        resource_type: ResourceType::from_code(b.resource_type).ok_or_else(unknown)?,
+        resource_name: b.resource_name.clone(),
+        pattern: PatternType::from_code(b.pattern).ok_or_else(unknown)?,
+        principal: b.principal.clone(),
+        host: b.host.clone(),
+        operation: AclOperation::from_code(b.operation).ok_or_else(unknown)?,
+        permission: Permission::from_code(b.permission).ok_or_else(unknown)?,
+    })
+}
+
+/// A filter as the protocol carries it: `None` as `ANY`, `matching` as
+/// Kafka's `MATCH`.
+fn acl_filter(f: &lotse_auth::acl::AclFilter) -> lotse_proto::AclFilter {
+    use lotse_proto::acl_code::{ANY, MATCH};
+    let pattern = if f.matching { MATCH } else { f.pattern.map_or(ANY, |p| p.code()) };
+    lotse_proto::AclFilter {
+        resource_type: f.resource_type.map_or(ANY, |t| t.code()),
+        resource_name: f.resource_name.clone(),
+        pattern,
+        principal: f.principal.clone(),
+        host: f.host.clone(),
+        operation: f.operation.map_or(ANY, |o| o.code()),
+        permission: f.permission.map_or(ANY, |p| p.code()),
     }
 }

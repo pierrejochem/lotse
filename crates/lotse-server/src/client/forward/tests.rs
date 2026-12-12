@@ -144,6 +144,8 @@ fn only_listed_requests_are_forwarded() {
         Request::DeleteResource(lotse_proto::DeleteResourceRequest { resource_id: 7, if_empty: false }),
         Request::CreatePartitions(lotse_proto::CreatePartitionsRequest { resource_id: 7, count: 2 }),
         Request::AlterConfigs(lotse_proto::AlterConfigsRequest { resource_id: 7, set: Vec::new(), delete: Vec::new() }),
+        Request::CreateAcls(lotse_proto::CreateAclsRequest { tenant: "shop".into(), acls: Vec::new() }),
+        Request::DeleteAcls(lotse_proto::DeleteAclsRequest { tenant: "shop".into(), filters: Vec::new() }),
     ] {
         assert!(forwardable(&listed), "{listed:?}");
     }

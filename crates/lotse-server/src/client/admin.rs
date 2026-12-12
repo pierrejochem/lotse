@@ -158,6 +158,9 @@ pub(crate) enum AdminThen {
     /// An access token (ADR 0133): its id is the record's index, and the
     /// answer carries it with the expiry.
     Token { id: u64, expires_at_ms: u64 },
+    /// Kafka ACLs removed (ADR 0156): the answer names, per filter, the
+    /// entries it matched when the record was proposed.
+    AclsDeleted { results: Vec<Vec<lotse_proto::AclBinding>> },
 }
 
 impl AdminThen {
@@ -173,6 +176,7 @@ impl AdminThen {
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
             AdminThen::Token { id, expires_at_ms } => super::tokens::created(code, None, h, *id, *expires_at_ms),
+            AdminThen::AclsDeleted { results } => super::acls::deleted(code, None, h, results),
         }
     }
 }

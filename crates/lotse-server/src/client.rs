@@ -61,6 +61,7 @@ use crate::replica::{Error, MarkerOutcome, ProposeError, Proposed, Replica, Stat
 use crate::signal::{Signal, race};
 use crate::wire::GroupId;
 
+mod acls;
 mod actions;
 mod admin;
 mod audit;
@@ -596,6 +597,7 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
         | Request::DescribeUpgrade(_)
         | Request::DescribeTenants(_)
         | Request::DescribeLimits(_)
+        | Request::DescribeAcls(_)
         | Request::DescribeRoleBindings(_) => view.admin.metadata,
         _ => None,
     }
@@ -679,6 +681,9 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
             Some(x) => by_id(x.resource_id),
             None => (r.group_id.clone(), r.tenant.clone()),
         },
+        Request::CreateAcls(r) => (String::new(), r.tenant.clone()),
+        Request::DescribeAcls(r) => (String::new(), r.tenant.clone()),
+        Request::DeleteAcls(r) => (String::new(), r.tenant.clone()),
         _ => (String::new(), String::new()),
     }
 }
@@ -735,7 +740,10 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::DescribeQuotas(_)
         | Request::AlterRate(_)
         | Request::AlterConnectionLimit(_)
-        | Request::DescribeLimits(_) => [metadata, None],
+        | Request::DescribeLimits(_)
+        | Request::CreateAcls(_)
+        | Request::DescribeAcls(_)
+        | Request::DeleteAcls(_) => [metadata, None],
         Request::AppendAudit(_) | Request::DescribeAudit(_) => [None, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
@@ -1090,6 +1098,9 @@ impl Clients {
                 self.alter_connection_limit(outbox, id, req, &principal, view, groups)
             }
             Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
+            Request::CreateAcls(req) => self.create_acls(outbox, id, req, view, groups),
+            Request::DescribeAcls(req) => self.describe_acls(&outbox, id, req, at_least, view, groups),
+            Request::DeleteAcls(req) => self.delete_acls(outbox, id, req, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
             Request::Forward(req) => self.serve_forward(outbox, id, req, (&principal, mechanism), view, groups).await?,

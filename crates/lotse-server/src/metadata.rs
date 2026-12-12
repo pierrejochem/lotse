@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use lotse_auth::acl::{Acl, AclOperation, Acls, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Role, RoleBinding, Subject};
 use lotse_auth::scram::ScramCredential;
 use lotse_raft::NodeId;
@@ -250,6 +251,14 @@ pub(crate) enum Change {
         segment_ms: Option<u64>,
         kafka_configs: BTreeMap<String, Option<String>>,
     },
+    /// Kafka ACLs added to a tenant (ADR 0156); an entry already there
+    /// stays as it is. Does nothing in a deleted tenant, nor when the
+    /// tenant would hold more than [`MAX_ACLS_PER_TENANT`]. Written only
+    /// from cluster version 0.5.
+    AddAcls { tenant: String, acls: Vec<Acl> },
+    /// Kafka ACLs removed from a tenant (ADR 0156); one not there is
+    /// skipped. Written only from cluster version 0.5.
+    RemoveAcls { tenant: String, acls: Vec<Acl> },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -584,6 +593,12 @@ pub(crate) const MAX_SUBJECT_RATES: usize = 1_000;
 /// included (ADR 0148).
 pub(crate) const MAX_CONNECTION_LIMITS: usize = 10_000;
 
+/// The most Kafka ACLs a tenant holds (ADR 0156).
+pub(crate) const MAX_ACLS_PER_TENANT: usize = 10_000;
+
+/// What [`MetadataState::acls_of`] gives for a tenant without ACLs.
+const NO_ACLS: &Acls = &Acls { acls: BTreeSet::new() };
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MetadataState {
     pub(crate) streams: BTreeMap<u64, DynStream>,
@@ -674,6 +689,8 @@ pub(crate) struct MetadataState {
     /// Runtime streams' stored Kafka topic configs (ADR 0150), where one is
     /// set: name to value.
     pub(crate) kafka_configs: BTreeMap<u64, BTreeMap<String, String>>,
+    /// Kafka ACLs (ADR 0156), by tenant; a tenant without any has no entry.
+    pub(crate) acls: BTreeMap<String, Acls>,
     /// The index of the `AuditCopied` record that said so: itself nothing
     /// the audit log waits for.
     pub(crate) audit_copied_at: u64,
@@ -764,6 +781,12 @@ impl MetadataState {
             partitions.into_iter().enumerate().map(|(p, voters)| (group_id(index, p as u32), voters)).collect();
         self.streams.insert(id, DynStream { name, tenant, resource_id: id, partitions, settings });
         true
+    }
+
+    /// `tenant`'s Kafka ACLs (ADR 0156): none for a tenant without any, or
+    /// one that does not exist.
+    pub(crate) fn acls_of(&self, tenant: &str) -> &Acls {
+        self.acls.get(tenant).unwrap_or(NO_ACLS)
     }
 
     /// Whether a format introduced by cluster version `since` may be
@@ -1091,6 +1114,32 @@ impl MetadataState {
                     self.bindings_of_roles.retain(|b| b.role.cluster_wide() || b.tenant != name);
                     self.quotas.retain(|(t, _), _| *t != name);
                     self.rates.retain(|(t, _), _| *t != name);
+                    self.acls.remove(&name);
+                }
+            }
+            Change::AddAcls { tenant, acls } => {
+                // Checked when proposed; a delete of the tenant, or other
+                // ACLs, may have come in between.
+                if !self.tenant_open(&tenant) {
+                    return Ok(());
+                }
+                let held = self.acls_of(&tenant);
+                let new: BTreeSet<Acl> = acls.into_iter().filter(|a| !held.acls.contains(a)).collect();
+                if held.acls.len() + new.len() > MAX_ACLS_PER_TENANT {
+                    return Ok(());
+                }
+                if !new.is_empty() {
+                    self.acls.entry(tenant).or_default().acls.extend(new);
+                }
+            }
+            Change::RemoveAcls { tenant, acls } => {
+                if let Some(held) = self.acls.get_mut(&tenant) {
+                    for a in &acls {
+                        held.acls.remove(a);
+                    }
+                    if held.acls.is_empty() {
+                        self.acls.remove(&tenant);
+                    }
                 }
             }
             Change::SetBindings { add, remove } => {
@@ -1542,7 +1591,8 @@ impl MetadataState {
         // segment ages (ADR 0146, the same), storage limits (ADR 0147, the
         // same), rates and connection limits (ADR 0148, the same), the audit
         // copy (ADR 0149, the same), streams' stored Kafka configs (ADR 0150,
-        // the same). A later section needs the ones before it, empty or not.
+        // the same), Kafka ACLs (ADR 0156, the same). A later section needs
+        // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
         let levels: Vec<(u64, u8)> = self
@@ -1564,7 +1614,9 @@ impl MetadataState {
             .filter(|q| q.limits.length != lotse_queue::LengthLimit::default())
             .map(|q| (q.resource_id, q.limits.length))
             .collect();
-        let sections = if !self.kafka_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let sections = if !self.acls.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            25
+        } else if !self.kafka_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             24
         } else if self.audit_copied > 0 && self.writes(crate::version::AUDIT_SINCE) {
             23
@@ -1821,6 +1873,13 @@ impl MetadataState {
                     put_str(&mut b, name);
                     put_str(&mut b, value);
                 }
+            }
+        }
+        if sections >= 25 {
+            b.put_u32_le(self.acls.len() as u32);
+            for (tenant, acls) in &self.acls {
+                put_str(&mut b, tenant);
+                put_acls(&mut b, acls.acls.iter());
             }
         }
         b.freeze()
@@ -2138,6 +2197,12 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
+            for _ in 0..count(b)? {
+                let tenant = get_str(b)?;
+                s.acls.insert(tenant, Acls { acls: get_acls(b)?.into_iter().collect() });
+            }
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2434,6 +2499,16 @@ fn change_bytes(change: &Change) -> Bytes {
                     put_str(&mut b, v);
                 }
             }
+        }
+        Change::AddAcls { tenant, acls } => {
+            b.put_u8(46);
+            put_str(&mut b, tenant);
+            put_acls(&mut b, acls.iter());
+        }
+        Change::RemoveAcls { tenant, acls } => {
+            b.put_u8(47);
+            put_str(&mut b, tenant);
+            put_acls(&mut b, acls.iter());
         }
         Change::Reassign { group, voters } => {
             b.put_u8(26);
@@ -2913,12 +2988,51 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             let change = StreamChange { retention_ms, retention_bytes, cleanup, delete_retention_ms };
             Change::AlterTopic { resource_id, change, segment_ms, kafka_configs }
         }
+        46 => Change::AddAcls { tenant: get_str(b)?, acls: get_acls(b)? },
+        47 => Change::RemoveAcls { tenant: get_str(b)?, acls: get_acls(b)? },
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
         return Err("metadata record has trailing bytes".into());
     }
     Ok(change)
+}
+
+/// Kafka ACL entries (ADR 0156): each field by Kafka's code or as text.
+fn put_acls<'a>(b: &mut BytesMut, acls: impl ExactSizeIterator<Item = &'a Acl>) {
+    b.put_u32_le(acls.len() as u32);
+    for a in acls {
+        b.put_u8(a.resource_type.code());
+        put_str(b, &a.resource_name);
+        b.put_u8(a.pattern.code());
+        put_str(b, &a.principal);
+        put_str(b, &a.host);
+        b.put_u8(a.operation.code());
+        b.put_u8(a.permission.code());
+    }
+}
+
+fn get_acls(b: &mut &[u8]) -> Result<Vec<Acl>, String> {
+    let code = |b: &mut &[u8]| -> Result<u8, String> {
+        need(b, 1)?;
+        Ok(b.get_u8())
+    };
+    let unknown = |what: &str, c: u8| format!("an ACL with an unknown {what} {c}");
+    let mut acls = Vec::new();
+    for _ in 0..count(b)? {
+        let t = code(b)?;
+        let resource_type = ResourceType::from_code(t).ok_or_else(|| unknown("resource type", t))?;
+        let resource_name = get_str(b)?;
+        let p = code(b)?;
+        let pattern = PatternType::from_code(p).ok_or_else(|| unknown("pattern type", p))?;
+        let (principal, host) = (get_str(b)?, get_str(b)?);
+        let o = code(b)?;
+        let operation = AclOperation::from_code(o).ok_or_else(|| unknown("operation", o))?;
+        let m = code(b)?;
+        let permission = Permission::from_code(m).ok_or_else(|| unknown("permission", m))?;
+        acls.push(Acl { resource_type, resource_name, pattern, principal, host, operation, permission });
+    }
+    Ok(acls)
 }
 
 fn put_limits(b: &mut BytesMut, l: &QueueLimits) {

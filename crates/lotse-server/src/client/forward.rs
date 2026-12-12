@@ -35,11 +35,17 @@ pub(crate) const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) type Then = Box<dyn FnOnce(Response) + Send>;
 
 /// Whether `request` may be forwarded: the admin writes a Kafka client
-/// sends that only the metadata leader carries out.
+/// sends that only the metadata leader carries out, Kafka ACLs among them
+/// (ADR 0156).
 pub(crate) fn forwardable(request: &Request) -> bool {
     matches!(
         request,
-        Request::CreateStream(_) | Request::DeleteResource(_) | Request::CreatePartitions(_) | Request::AlterConfigs(_)
+        Request::CreateStream(_)
+            | Request::DeleteResource(_)
+            | Request::CreatePartitions(_)
+            | Request::AlterConfigs(_)
+            | Request::CreateAcls(_)
+            | Request::DeleteAcls(_)
     )
 }
 

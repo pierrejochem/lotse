@@ -6015,3 +6015,259 @@ impl ListOffsetsResponse {
         Ok(ListOffsetsResponse { resources })
     }
 }
+
+/// The codes of a Kafka ACL's fields as the ACL requests carry them (ADR
+/// 0156): Kafka's own numbers for resource types, pattern types, operations
+/// and permissions, with Kafka's two filter values.
+pub mod acl_code {
+    /// In a filter: any value of the field.
+    pub const ANY: u8 = 1;
+    /// In a filter's pattern type: every literal, `*` or prefixed entry
+    /// that covers the filter's resource name (Kafka's `MATCH`).
+    pub const MATCH: u8 = 2;
+}
+
+/// One Kafka ACL entry (ADR 0156), each field as Kafka numbers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclBinding {
+    /// Topic 2, Group 3, Cluster 4, TransactionalId 5, DelegationToken 6.
+    pub resource_type: u8,
+    /// The resource's name, a prefix, or `*`.
+    pub resource_name: String,
+    /// Literal 3 or Prefixed 4.
+    pub pattern: u8,
+    /// `User:<name>`, `User:*` or `Group:<name>`.
+    pub principal: String,
+    /// An address, or `*`.
+    pub host: String,
+    /// All 2, Read 3, Write 4, Create 5, Delete 6, Alter 7, Describe 8,
+    /// ClusterAction 9, DescribeConfigs 10, AlterConfigs 11,
+    /// IdempotentWrite 12, CreateTokens 13, DescribeTokens 14.
+    pub operation: u8,
+    /// Deny 2 or Allow 3.
+    pub permission: u8,
+}
+
+fn put_acl(w: &mut Writer, a: &AclBinding) {
+    w.u8(a.resource_type);
+    w.string(&a.resource_name);
+    w.u8(a.pattern);
+    w.string(&a.principal);
+    w.string(&a.host);
+    w.u8(a.operation);
+    w.u8(a.permission);
+    w.no_tags();
+}
+
+fn get_acl(r: &mut Reader) -> Result<AclBinding, DecodeError> {
+    let a = AclBinding {
+        resource_type: r.u8()?,
+        resource_name: r.string()?,
+        pattern: r.u8()?,
+        principal: r.string()?,
+        host: r.string()?,
+        operation: r.u8()?,
+        permission: r.u8()?,
+    };
+    r.tags()?;
+    Ok(a)
+}
+
+/// type, name, pattern, principal, host, operation, permission, no tags.
+const ACL_MIN: usize = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+fn put_acls(w: &mut Writer, acls: &[AclBinding]) {
+    w.array(acls, put_acl);
+}
+
+fn get_acls(r: &mut Reader) -> Result<Vec<AclBinding>, DecodeError> {
+    r.array(ACL_MIN, get_acl)
+}
+
+/// Which ACLs a describe or delete asks for (ADR 0156): [`acl_code::ANY`]
+/// or an absent string matches every value of a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclFilter {
+    /// A resource type, or [`acl_code::ANY`].
+    pub resource_type: u8,
+    /// The resource name exactly (with [`acl_code::MATCH`], the name an
+    /// entry must cover); absent for any.
+    pub resource_name: Option<String>,
+    /// A pattern type, [`acl_code::ANY`] or [`acl_code::MATCH`].
+    pub pattern: u8,
+    /// The principal exactly; absent for any.
+    pub principal: Option<String>,
+    /// The host exactly; absent for any.
+    pub host: Option<String>,
+    /// An operation, or [`acl_code::ANY`].
+    pub operation: u8,
+    /// A permission, or [`acl_code::ANY`].
+    pub permission: u8,
+}
+
+impl Default for AclFilter {
+    fn default() -> Self {
+        AclFilter {
+            resource_type: acl_code::ANY,
+            resource_name: None,
+            pattern: acl_code::ANY,
+            principal: None,
+            host: None,
+            operation: acl_code::ANY,
+            permission: acl_code::ANY,
+        }
+    }
+}
+
+fn put_acl_filter(w: &mut Writer, f: &AclFilter) {
+    w.u8(f.resource_type);
+    w.opt_string(f.resource_name.as_deref());
+    w.u8(f.pattern);
+    w.opt_string(f.principal.as_deref());
+    w.opt_string(f.host.as_deref());
+    w.u8(f.operation);
+    w.u8(f.permission);
+    w.no_tags();
+}
+
+fn get_acl_filter(r: &mut Reader) -> Result<AclFilter, DecodeError> {
+    let f = AclFilter {
+        resource_type: r.u8()?,
+        resource_name: r.opt_string()?,
+        pattern: r.u8()?,
+        principal: r.opt_string()?,
+        host: r.opt_string()?,
+        operation: r.u8()?,
+        permission: r.u8()?,
+    };
+    r.tags()?;
+    Ok(f)
+}
+
+/// `CreateAcls` (ADR 0156): adds Kafka ACLs to a tenant, all in one
+/// metadata change; an entry already there stays as it is. Needs a tenant
+/// admin role of the whole tenant or a cluster admin's, whatever ACLs hold;
+/// from cluster version 0.5. Answered with [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateAclsRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// The entries.
+    pub acls: Vec<AclBinding>,
+}
+
+impl CreateAclsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        put_acls(w, &self.acls);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = CreateAclsRequest { tenant: r.string()?, acls: get_acls(r)? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// `DescribeAcls` (ADR 0156): a tenant's Kafka ACLs a filter matches. Needs
+/// the same role as [`CreateAclsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeAclsRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// Which entries.
+    pub filter: AclFilter,
+}
+
+impl DescribeAclsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        put_acl_filter(w, &self.filter);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = DescribeAclsRequest { tenant: r.string()?, filter: get_acl_filter(r)? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// Answer to [`DescribeAclsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DescribeAclsResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// Why, for a refusal.
+    pub error_msg: Option<String>,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// The entries, in a fixed order.
+    pub acls: Vec<AclBinding>,
+}
+
+impl DescribeAclsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.opt_string(self.error_msg.as_deref());
+        put_acls(w, &self.acls);
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, error_msg, acls) = (ErrorCode(r.u16()?), r.opt_string()?, get_acls(r)?);
+        Ok(DescribeAclsResponse { error, error_msg, leader_hint: get_hint(r)?, acls })
+    }
+}
+
+/// `DeleteAcls` (ADR 0156): removes a tenant's Kafka ACLs that any of the
+/// filters matches, all in one metadata change. Needs the same role as
+/// [`CreateAclsRequest`]; from cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteAclsRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// The filters.
+    pub filters: Vec<AclFilter>,
+}
+
+impl DeleteAclsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        w.array(&self.filters, put_acl_filter);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        // type, name?, pattern, principal?, host?, operation, permission, no tags.
+        let req =
+            DeleteAclsRequest { tenant: r.string()?, filters: r.array(1 + 2 + 1 + 2 + 2 + 1 + 1 + 1, get_acl_filter)? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// Answer to [`DeleteAclsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeleteAclsResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// Why, for a refusal.
+    pub error_msg: Option<String>,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// Per filter, in the request's order, the entries it matched, which are
+    /// gone; an entry two filters match is named for each.
+    pub results: Vec<Vec<AclBinding>>,
+}
+
+impl DeleteAclsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.opt_string(self.error_msg.as_deref());
+        w.array(&self.results, |w, acls| put_acls(w, acls));
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, error_msg) = (ErrorCode(r.u16()?), r.opt_string()?);
+        let results = r.array(1, get_acls)?;
+        Ok(DeleteAclsResponse { error, error_msg, leader_hint: get_hint(r)?, results })
+    }
+}

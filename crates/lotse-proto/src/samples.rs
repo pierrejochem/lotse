@@ -627,7 +627,56 @@ pub fn requests() -> Vec<Request> {
             tenant: "shop".into(),
             resources: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
         }),
+        // Kafka ACLs (ADR 0156); left out of the client vectors until the
+        // SDKs speak them.
+        Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![sample_acl(), sample_deny()] }),
+        Request::DescribeAcls(DescribeAclsRequest { tenant: "shop".into(), filter: AclFilter::default() }),
+        Request::DescribeAcls(DescribeAclsRequest {
+            tenant: "shop".into(),
+            filter: AclFilter {
+                resource_type: 2,
+                resource_name: Some("orders".into()),
+                pattern: acl_code::MATCH,
+                principal: None,
+                host: None,
+                operation: acl_code::ANY,
+                permission: 3,
+            },
+        }),
+        Request::DeleteAcls(DeleteAclsRequest {
+            tenant: "shop".into(),
+            filters: vec![
+                AclFilter { principal: Some("User:alice".into()), ..AclFilter::default() },
+                AclFilter::default(),
+            ],
+        }),
     ]
+}
+
+/// A Kafka ACL entry: alice may read the topic `orders`.
+fn sample_acl() -> AclBinding {
+    AclBinding {
+        resource_type: 2,
+        resource_name: "orders".into(),
+        pattern: 3,
+        principal: "User:alice".into(),
+        host: "*".into(),
+        operation: 3,
+        permission: 3,
+    }
+}
+
+/// A Kafka ACL entry: the group ops may not write to topics starting with `pay`, from one host.
+fn sample_deny() -> AclBinding {
+    AclBinding {
+        resource_type: 2,
+        resource_name: "pay".into(),
+        pattern: 4,
+        principal: "Group:ops".into(),
+        host: "10.0.0.7".into(),
+        operation: 4,
+        permission: 2,
+    }
 }
 
 /// One response of every shape, with the API key it answers.
@@ -1667,6 +1716,48 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
         (
             ApiKey::DELETE_OFFSETS,
             Response::DeleteOffsets(DeleteOffsetsResponse { error: ErrorCode::GROUP_NOT_FOUND, resources: vec![] }),
+        ),
+        // Kafka ACLs (ADR 0156); left out of the client vectors until the
+        // SDKs speak them.
+        (
+            ApiKey::CREATE_ACLS,
+            Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                acls: vec![sample_acl(), sample_deny()],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NOT_LEADER,
+                error_msg: None,
+                leader_hint: Some(LeaderHint { leader: 2, term: 5 }),
+                acls: vec![],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                results: vec![vec![sample_acl()], vec![sample_deny()]],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::UNSUPPORTED_VERSION,
+                error_msg: Some("ACLs need cluster version 0.5".into()),
+                leader_hint: None,
+                results: vec![],
+            }),
         ),
     ]
 }

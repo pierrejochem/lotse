@@ -1498,3 +1498,152 @@ fn kafka_configs_are_stored_from_0_5_only() {
     let decoded = MetadataState::decode(&s.encode()).unwrap();
     assert!(decoded.kafka_configs.is_empty(), "section 24 is not written before 0.5");
 }
+
+// Kafka ACLs in the metadata group (ADR 0156): per tenant, from cluster version 0.5.
+
+use lotse_auth::acl::{Acl, AclOperation, PatternType, Permission, ResourceType};
+
+fn kafka_acl(name: &str, principal: &str, op: AclOperation, permission: Permission) -> Acl {
+    Acl {
+        resource_type: ResourceType::Topic,
+        resource_name: name.into(),
+        pattern: PatternType::Literal,
+        principal: principal.into(),
+        host: "*".into(),
+        operation: op,
+        permission,
+    }
+}
+
+fn add_acls(tenant: &str, acls: Vec<Acl>) -> Change {
+    Change::AddAcls { tenant: tenant.into(), acls }
+}
+
+fn remove_acls(tenant: &str, acls: Vec<Acl>) -> Change {
+    Change::RemoveAcls { tenant: tenant.into(), acls }
+}
+
+/// A state at cluster version 0.5 with tenants `shop` and `lab`.
+fn acl_state() -> MetadataState {
+    let mut s = MetadataState::default();
+    s.apply(1, &payload(&Change::SetClusterVersion { version: crate::version::KAFKA_SINCE })).unwrap();
+    s.apply(2, &payload(&Change::CreateTenant { name: "shop".into(), incarnated: true })).unwrap();
+    s.apply(3, &payload(&Change::CreateTenant { name: "lab".into(), incarnated: true })).unwrap();
+    s
+}
+
+#[test]
+fn acl_changes_read_back() {
+    let read = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    let deny = Acl {
+        resource_type: ResourceType::Cluster,
+        resource_name: lotse_auth::acl::CLUSTER_NAME.into(),
+        pattern: PatternType::Prefixed,
+        host: "10.0.0.1".into(),
+        ..kafka_acl("x", "Group:ops", AclOperation::IdempotentWrite, Permission::Deny)
+    };
+    for change in
+        [add_acls("shop", vec![read.clone(), deny.clone()]), remove_acls("lab", vec![deny]), add_acls("shop", vec![])]
+    {
+        assert_eq!(decode_change(&payload(&change)).unwrap(), change);
+    }
+}
+
+#[test]
+fn acls_are_kept_per_tenant() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    let b = kafka_acl("orders", "User:bob", AclOperation::Write, Permission::Deny);
+    s.apply(4, &payload(&add_acls("shop", vec![a.clone()]))).unwrap();
+    s.apply(5, &payload(&add_acls("lab", vec![b.clone()]))).unwrap();
+    assert_eq!(s.acls_of("shop").acls, BTreeSet::from([a.clone()]));
+    assert_eq!(s.acls_of("lab").acls, BTreeSet::from([b.clone()]));
+    assert!(s.acls_of("nowhere").acls.is_empty());
+    // Removing in one tenant leaves the other's alone, even the same entry.
+    s.apply(6, &payload(&add_acls("lab", vec![a.clone()]))).unwrap();
+    s.apply(7, &payload(&remove_acls("shop", vec![a.clone()]))).unwrap();
+    assert!(s.acls_of("shop").acls.is_empty());
+    assert!(!s.acls.contains_key("shop"), "a tenant without ACLs leaves no entry");
+    assert_eq!(s.acls_of("lab").acls, BTreeSet::from([a, b]));
+    // They go with their tenant, and a tenant created again starts without them.
+    s.apply(8, &payload(&Change::DeleteTenant { name: "lab".into() })).unwrap();
+    assert!(s.acls.is_empty());
+    let late = kafka_acl("t", "User:carol", AclOperation::All, Permission::Allow);
+    s.apply(9, &payload(&add_acls("lab", vec![late.clone()]))).unwrap();
+    assert!(s.acls.is_empty(), "nothing is added to a deleted tenant");
+    s.apply(10, &payload(&Change::CreateTenant { name: "lab".into(), incarnated: true })).unwrap();
+    assert!(s.acls_of("lab").acls.is_empty());
+}
+
+#[test]
+fn adding_an_acl_twice_keeps_one() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    s.apply(4, &payload(&add_acls("shop", vec![a.clone(), a.clone()]))).unwrap();
+    s.apply(5, &payload(&add_acls("shop", vec![a.clone()]))).unwrap();
+    assert_eq!(s.acls_of("shop").acls.len(), 1);
+}
+
+#[test]
+fn removing_what_is_not_there_changes_nothing() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    s.apply(4, &payload(&add_acls("shop", vec![a.clone()]))).unwrap();
+    let before = s.clone();
+    let other = kafka_acl("orders", "User:alice", AclOperation::Write, Permission::Allow);
+    s.apply(5, &payload(&remove_acls("shop", vec![other.clone()]))).unwrap();
+    s.apply(6, &payload(&remove_acls("lab", vec![a]))).unwrap();
+    s.apply(7, &payload(&remove_acls("nowhere", vec![other]))).unwrap();
+    assert_eq!(s, before);
+}
+
+#[test]
+fn acls_survive_a_snapshot_and_replay() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    let b =
+        Acl { pattern: PatternType::Prefixed, ..kafka_acl("ord", "Group:ops", AclOperation::All, Permission::Deny) };
+    let records =
+        [add_acls("shop", vec![a.clone(), b.clone()]), add_acls("lab", vec![b.clone()]), remove_acls("shop", vec![b])];
+    for (i, r) in records.iter().enumerate() {
+        s.apply(4 + i as u64, &payload(r)).unwrap();
+    }
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(decoded, s, "in the snapshot and back");
+    assert_eq!(decoded.acls_of("shop").acls, BTreeSet::from([a]));
+    assert_eq!(decoded.acls_of("lab").acls.len(), 1);
+    // A replica that replays the records from the start ends where the leader did.
+    let mut replayed = acl_state();
+    for (i, r) in records.iter().enumerate() {
+        replayed.apply(4 + i as u64, &payload(r)).unwrap();
+    }
+    assert_eq!(replayed, s);
+}
+
+#[test]
+fn acls_are_not_snapshotted_before_0_5() {
+    let mut s = acl_state();
+    s.apply(4, &payload(&add_acls("shop", vec![kafka_acl("t", "User:a", AclOperation::Read, Permission::Allow)])))
+        .unwrap();
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.acls.is_empty(), "a 0.4 node could not read the ACL section");
+}
+
+#[test]
+fn acls_beyond_the_cap_are_not_kept() {
+    let mut s = acl_state();
+    let many: Vec<Acl> = (0..crate::metadata::MAX_ACLS_PER_TENANT)
+        .map(|i| kafka_acl(&format!("t{i}"), "User:a", AclOperation::Read, Permission::Allow))
+        .collect();
+    s.apply(4, &payload(&add_acls("shop", many.clone()))).unwrap();
+    assert_eq!(s.acls_of("shop").acls.len(), crate::metadata::MAX_ACLS_PER_TENANT);
+    // One more, beside one already there: the whole record is ignored.
+    let extra = kafka_acl("extra", "User:a", AclOperation::Read, Permission::Allow);
+    s.apply(5, &payload(&add_acls("shop", vec![many[0].clone(), extra.clone()]))).unwrap();
+    assert!(!s.acls_of("shop").acls.contains(&extra));
+    // Those already there may come again; another tenant has its own room.
+    s.apply(6, &payload(&add_acls("shop", vec![many[1].clone()]))).unwrap();
+    s.apply(7, &payload(&add_acls("lab", vec![extra.clone()]))).unwrap();
+    assert!(s.acls_of("lab").acls.contains(&extra));
+}

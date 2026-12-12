@@ -148,13 +148,15 @@ impl Acl {
     /// Whether the entry may be stored: a Cluster resource is named
     /// [`CLUSTER_NAME`], and names and principals are not empty, at most
     /// 4,096 bytes, and a principal starts with `User:` or `Group:` and names
-    /// someone after it.
+    /// someone after it. `Group:*` is refused: it is no wildcard and would
+    /// never match, so a deny stored with it would protect nothing.
     pub fn is_valid(&self) -> bool {
         let name_ok = !self.resource_name.is_empty()
             && self.resource_name.len() <= MAX_FIELD_BYTES
             && (self.resource_type != ResourceType::Cluster || self.resource_name == CLUSTER_NAME);
         let principal_ok = self.principal.len() <= MAX_FIELD_BYTES
-            && ["User:", "Group:"].iter().any(|p| self.principal.strip_prefix(p).is_some_and(|rest| !rest.is_empty()));
+            && ["User:", "Group:"].iter().any(|p| self.principal.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+            && self.principal != "Group:*";
         name_ok && principal_ok
     }
 
