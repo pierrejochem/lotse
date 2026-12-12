@@ -172,6 +172,7 @@ impl Clients {
         who: &Principal,
     ) {
         let mut resp = self.metrics(view, groups);
+        let host = crate::access::acl_host(&outbox.peer);
         // Who answers its leaders lately is told to other nodes, which
         // judge from it whether one may stop, and to who sees the whole
         // cluster (ADR 0117).
@@ -184,14 +185,14 @@ impl Clients {
         // The cluster's own groups (metadata, coordinator) belong to no
         // resource: only cluster admins and viewers see them.
         let visible = |r: u64| match view.access.resources.get(&r) {
-            Some((name, tenant)) => view.access.may(who, Operation::Describe, tenant, name),
+            Some((name, tenant)) => view.access.may(who, host, Operation::Describe, tenant, name),
             None => view.access.sees_cluster(who),
         };
         resp.partitions.retain(|p| visible(p.resource_id));
         resp.queues.retain(|q| visible(q.resource_id));
         resp.groups.retain(|g| {
             // The group itself, by its tenant and id (ADR 0062).
-            if !view.access.may(who, Operation::Describe, &g.tenant, &g.group_id) {
+            if view.access.describe_group_id(who, host, &g.tenant, &g.group_id).is_err() {
                 return false;
             }
             let owned = g.members.iter().flat_map(|m| m.owned.iter().map(|t| t.resource_id));

@@ -21,6 +21,7 @@ use lotse_rt::Runtime;
 
 use super::kafka::topics::{Resolved, TopicRef, resolve};
 use super::{ClientRequest, Clients, ClusterView, Dialect, Outbox};
+use crate::access::acl_host;
 use crate::auth::Principal;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
@@ -187,7 +188,8 @@ impl Clients {
             // A Kafka topic resolved here, from the leader's own state.
             let request = match topic {
                 None => request,
-                Some(topic) => match resolve(&topic, request, view, Some(meta.metadata()), principal) {
+                Some(topic) => match resolve(&topic, request, view, Some(meta.metadata()), (principal, acl_host(peer)))
+                {
                     Resolved::Write(request) => request,
                     Resolved::Answer(response, denied) => {
                         if let Some(denied) = denied {
@@ -360,7 +362,7 @@ impl Clients {
             }
             Some(Ok(topic)) => {
                 let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
-                match resolve(&topic, inner, view, state, &principal) {
+                match resolve(&topic, inner, view, state, (&principal, acl_host(&req.peer))) {
                     Resolved::Write(inner) => inner,
                     Resolved::Answer(response, denied) => {
                         if let Some(denied) = denied {

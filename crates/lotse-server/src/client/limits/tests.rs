@@ -210,7 +210,7 @@ fn refused_before_0_3() {
 fn the_access_check_refuses_early_on_any_node() {
     use lotse_proto::Request;
     let (_, access) = world(V);
-    let check = |who: &str, req: Request| access.check(&user(who), &req).is_ok();
+    let check = |who: &str, req: Request| access.check(&user(who), "h", &req).is_ok();
     let tenant_rate = || Request::AlterRate(rate("shop", None, Some(1)));
     let users_rate = || Request::AlterRate(rate("shop", ada(), Some(1)));
     let limit = || Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(1) });

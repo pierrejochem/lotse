@@ -21,6 +21,7 @@ use lotse_proto::{ErrorCode, PublishRequest, PublishResponse, PublishResult, Res
 use lotse_record::{Batch, BatchKind};
 
 use super::{Clients, ClusterView, Outbox};
+use crate::access::acl_host;
 use crate::auth::Principal;
 use lotse_auth::roles::Operation;
 
@@ -105,7 +106,7 @@ impl Clients {
                 response.entries.push(refused(error));
                 continue;
             }
-            if !targets.iter().all(|q| view.access.may_on(who, Operation::Write, *q)) {
+            if !targets.iter().all(|q| view.access.may_on(who, acl_host(&outbox.peer), Operation::Write, *q)) {
                 response.entries.push(refused(ErrorCode::UNAUTHORIZED));
                 continue;
             }

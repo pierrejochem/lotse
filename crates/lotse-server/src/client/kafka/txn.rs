@@ -321,7 +321,7 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
     let ctx = TxnCtx::Init(at.header.clone());
     let refuse = |error_code, denied| Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied };
     let request = Request::InitProducer(native);
-    if at.view.access.check(at.principal, &request).is_err() {
+    if at.view.access.check(at.principal, at.host, &request).is_err() {
         return refuse(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![request]);
     }
     let expected = match (r.producer_id, r.producer_epoch) {
@@ -406,7 +406,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
         Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied }
     };
     let txn_probe = native(&txn_id, (0, 0), Vec::new());
-    if at.view.access.check(at.principal, &txn_probe).is_err() {
+    if at.view.access.check(at.principal, at.host, &txn_probe).is_err() {
         return refuse_all(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![txn_probe]);
     }
     // What the principal may see of the topics: one it may not is unknown to it (ADR 0039).
@@ -415,7 +415,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
         &MetadataRequest { names: if names.is_empty() { vec![String::new()] } else { names.into_iter().collect() } },
         at.view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     );
     let mut denied = Vec::new();
     let mut failed = false;
@@ -429,7 +429,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
             Some(x) => {
                 let probe =
                     native(&txn_id, (0, 0), vec![TxnResource { resource_id: x.resource_id, partitions: Vec::new() }]);
-                match at.view.access.check(at.principal, &probe) {
+                match at.view.access.check(at.principal, at.host, &probe) {
                     Ok(()) => (x.resource_id, None),
                     Err(_) => {
                         denied.push(probe);
@@ -515,7 +515,7 @@ pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r:
         })
     };
     let probe = native((0, 0));
-    if at.view.access.check(at.principal, &probe).is_err() {
+    if at.view.access.check(at.principal, at.host, &probe).is_err() {
         return refuse(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![probe]);
     }
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
@@ -554,7 +554,7 @@ fn writes_txn_id<R: Runtime, S: StateMachine>(at: &Translating<'_, R, S>, txn_id
         producer_epoch: 0,
         commit: false,
     });
-    at.view.access.check(at.principal, &probe).is_ok()
+    at.view.access.check(at.principal, at.host, &probe).is_ok()
 }
 
 /// `AddOffsetsToTxn`, versions 0 to 4, checked in `KafkaApis`' order: `WRITE` on the transactional id

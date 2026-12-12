@@ -159,5 +159,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0153 | [The Kafka client suite is a required check](0153-the-kafka-client-suite-is-a-required-check.md) | Accepted; amends 0082 and 0088 |
 | 0154 | [Kafka consumer groups on the coordinator](0154-kafka-consumer-groups-on-the-coordinator.md) | Accepted |
 | 0155 | [Kafka transactions on the native coordinator](0155-kafka-transactions-on-the-native-coordinator.md) | Accepted |
+| 0156 | [Kafka ACLs as a second authorization model](0156-kafka-acls-as-a-second-authorization-model.md) | Accepted |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

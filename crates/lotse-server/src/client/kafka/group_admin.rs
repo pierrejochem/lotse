@@ -37,6 +37,7 @@ use lotse_rt::Runtime;
 
 use super::groups::{Named, group_refusal, id_ok, known_of, resolve};
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, topic_id};
+use crate::access::acl_host;
 use crate::auth::Principal;
 use crate::classic::ClassicStable;
 use crate::classic::group::ClassicState;
@@ -84,7 +85,7 @@ fn decide<R: Runtime, S: StateMachine>(
     let tenant = at.listener.tenant.as_str();
     ids.into_iter()
         .map(|id| {
-            let decided = if !at.view.access.may(at.principal, Operation::Describe, tenant, &id) {
+            let decided = if at.view.access.describe_group_id(at.principal, at.host, tenant, &id).is_err() {
                 denied.push(describe_denial(&id, tenant));
                 Some(code::GROUP_AUTHORIZATION_FAILED)
             } else if !id_ok(&id) {
@@ -188,7 +189,7 @@ pub(super) fn delete_groups<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
         .groups_names
         .into_iter()
         .map(|id| {
-            let decided = if at.view.access.check_group_id(at.principal, &tenant, &id).is_err() {
+            let decided = if at.view.access.delete_group_id(at.principal, at.host, &tenant, &id).is_err() {
                 denied
                     .push(Request::DeleteGroups(NativeDelete { group_ids: vec![id.clone()], tenant: tenant.clone() }));
                 Some(code::GROUP_AUTHORIZATION_FAILED)
@@ -391,9 +392,10 @@ impl Clients {
         let response = match call {
             AdminCall::List { states, types } => {
                 let (error_code, listed) = match (ready, state) {
-                    (Ok(()), Some(state)) => {
-                        (code::NONE, self.listed(state, &tenant, principal, view, &states, &types))
-                    }
+                    (Ok(()), Some(state)) => (
+                        code::NONE,
+                        self.listed(state, &tenant, (principal, acl_host(&outbox.peer)), view, &states, &types),
+                    ),
                     // A broker lists only the groups it coordinates, as Kafka's do.
                     (Err(code::NOT_COORDINATOR), _) | (_, None) => (code::NONE, Vec::new()),
                     (Err(code), _) => (code, Vec::new()),
@@ -430,7 +432,15 @@ impl Clients {
                         }
                         (None, Ok(()), Some(state)) => {
                             let k = key(&id);
-                            describe_consumer(state, &k, id, &tenant, principal, view, &mut denied)
+                            describe_consumer(
+                                state,
+                                &k,
+                                id,
+                                &tenant,
+                                (principal, acl_host(&outbox.peer)),
+                                view,
+                                &mut denied,
+                            )
                         }
                     })
                     .collect();
@@ -453,7 +463,7 @@ impl Clients {
         &self,
         state: &GroupsState,
         tenant: &str,
-        principal: &Principal,
+        (principal, host): (&Principal, &str),
         view: &ClusterView<'_>,
         states: &[String],
         types: &[String],
@@ -471,7 +481,7 @@ impl Clients {
         keys.into_iter()
             .filter_map(|key| {
                 let (t, i, id) = ids::parse(key);
-                if t != tenant || i != incarnation || !view.access.may(principal, Operation::Describe, t, id) {
+                if t != tenant || i != incarnation || view.access.describe_group_id(principal, host, t, id).is_err() {
                     return None;
                 }
                 let k = self.kafka_kind(state, key)?;
@@ -554,7 +564,7 @@ fn describe_consumer(
     key: &str,
     group_id: String,
     tenant: &str,
-    principal: &Principal,
+    (principal, host): (&Principal, &str),
     view: &ClusterView<'_>,
     denied: &mut Vec<Request>,
 ) -> ConsumerGroup {
@@ -621,7 +631,7 @@ fn describe_consumer(
             }
         })
         .collect();
-    if let Some(hidden) = topics.iter().find(|t| !view.access.may(principal, Operation::Describe, tenant, t)) {
+    if let Some(hidden) = topics.iter().find(|t| !view.access.may(principal, host, Operation::Describe, tenant, t)) {
         let rid = view.access.resources.iter().find(|(_, (n, t))| n == hidden && t == tenant).map(|(r, _)| *r);
         let resources =
             rid.map(|resource_id| TxnResource { resource_id, partitions: Vec::new() }).into_iter().collect();

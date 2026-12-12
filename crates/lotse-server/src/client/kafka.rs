@@ -424,6 +424,8 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     header: RequestHeader,
     listener: Arc<KafkaListener>,
     principal: &'a Principal,
+    /// The client's address as Kafka ACLs name it (ADR 0156).
+    host: &'a str,
     view: &'a ClusterView<'a>,
     groups: &'a BTreeMap<GroupId, Replica<R, S>>,
     /// The names this node is creating in the listener's tenant.
@@ -467,6 +469,7 @@ impl Clients {
             header,
             listener,
             principal: &principal,
+            host: crate::access::acl_host(&outbox.peer),
             view,
             groups: &*groups,
             creating,
@@ -878,7 +881,7 @@ fn auto_create<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> BTreeMap<String, i16> {
     let view = at.view;
     let probe = lotse_proto::MetadataRequest { names: names.to_vec() };
-    let known = super::metadata(&probe, view, at.groups, at.principal);
+    let known = super::metadata(&probe, view, at.groups, (at.principal, at.host));
     let taken = |n: &str| {
         n == crate::audit::NAME
             || view.streams.iter().any(|s| s.name == n)
@@ -903,7 +906,7 @@ fn auto_create<R: lotse_rt::Runtime, S: StateMachine>(
             replication,
             configs: Vec::new(),
         });
-        let code = match view.access.check(at.principal, &create) {
+        let code = match view.access.check(at.principal, at.host, &create) {
             Ok(()) => code::LEADER_NOT_AVAILABLE,
             Err(_) => code::TOPIC_AUTHORIZATION_FAILED,
         };

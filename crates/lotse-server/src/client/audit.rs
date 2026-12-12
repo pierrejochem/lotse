@@ -201,7 +201,8 @@ pub(super) async fn describe_audit<R: Runtime, S: StateMachine>(
     // Who sees what: everything, or the events of the tenants they
     // administer whole.
     let all = view.access.audits_cluster(principal);
-    let sees = |tenant: &str| all || (!tenant.is_empty() && view.access.may(principal, Operation::Audit, tenant, ""));
+    let sees =
+        |tenant: &str| all || (!tenant.is_empty() && view.access.role_allows(principal, Operation::Audit, tenant, ""));
     if !all && !view.access.tenants.keys().any(|t| sees(t)) {
         outbox.push(
             id,

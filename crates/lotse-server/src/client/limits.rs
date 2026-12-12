@@ -71,7 +71,7 @@ pub(crate) fn alter_rate_change(
     }
     // A rate covers the principal's traffic in the whole tenant: only an
     // admin of the whole tenant sets one.
-    if !admin && !access.may(who, Operation::Admin, &req.tenant, "") {
+    if !admin && !access.role_allows(who, Operation::Admin, &req.tenant, "") {
         let why = format!("{who} may not set rates in tenant {:?}; an admin of the whole tenant does", req.tenant);
         return Err((ErrorCode::UNAUTHORIZED, why));
     }
@@ -150,7 +150,7 @@ pub(crate) fn describe_limits_answer(
         (Some(Subject::Group(g)), Principal::User { groups, .. }) => groups.contains(g),
         _ => false,
     };
-    let lists = |t: &str| whole || access.may(who, Operation::Admin, t, "");
+    let lists = |t: &str| whole || access.role_allows(who, Operation::Admin, t, "");
     let rates = state
         .rates
         .iter()

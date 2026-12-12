@@ -41,6 +41,7 @@ use lotse_rt::{Instant, Runtime};
 
 use super::coord::{Busy, Then};
 use super::{Clients, ClusterView, Outbox};
+use crate::access::acl_host;
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::{
@@ -76,7 +77,7 @@ const MAX_PATTERN: usize = 1024;
 fn matching(
     timers: &mut GroupTimers,
     view: &ClusterView<'_>,
-    who: &Principal,
+    (who, host): (&Principal, &str),
     tenant: &str,
     pattern: &str,
 ) -> Result<BTreeSet<u64>, String> {
@@ -101,7 +102,7 @@ fn matching(
         .iter()
         .filter(|s| {
             view.access.resources.get(&s.resource_id).is_some_and(|(name, t)| {
-                t == tenant && re.is_match(name) && view.access.may(who, Operation::Read, t, name)
+                t == tenant && re.is_match(name) && view.access.may(who, host, Operation::Read, t, name)
             })
         })
         .map(|s| s.resource_id)
@@ -111,7 +112,12 @@ fn matching(
 /// The streams of `tenant` among `names` that `who` may read and Kafka can spell: a KIP-848 member's subscription by
 /// name, resolved with every heartbeat as a pattern is (ADR 0073), so a topic created later joins it, as Kafka's
 /// coordinator resolves the names it keeps.
-fn named(view: &ClusterView<'_>, who: &Principal, tenant: &str, names: &BTreeSet<String>) -> BTreeSet<u64> {
+fn named(
+    view: &ClusterView<'_>,
+    (who, host): (&Principal, &str),
+    tenant: &str,
+    names: &BTreeSet<String>,
+) -> BTreeSet<u64> {
     view.streams
         .iter()
         .filter(|s| {
@@ -119,7 +125,7 @@ fn named(view: &ClusterView<'_>, who: &Principal, tenant: &str, names: &BTreeSet
                 t == tenant
                     && names.contains(name)
                     && super::kafka::kafka_name_ok(name)
-                    && view.access.may(who, Operation::Read, t, name)
+                    && view.access.may(who, host, Operation::Read, t, name)
             })
         })
         .map(|s| s.resource_id)
@@ -436,7 +442,7 @@ impl Clients {
             })
         });
         let subscribed = match &pattern {
-            Some(p) => match matching(&mut self.group_timers, view, who, &tenant, p) {
+            Some(p) => match matching(&mut self.group_timers, view, (who, acl_host(&outbox.peer)), &tenant, p) {
                 Ok(m) => Some(m),
                 Err(why) => {
                     return outbox.push(id, &Response::Refused { code: ErrorCode::INVALID_REQUEST, message: why });
@@ -448,7 +454,7 @@ impl Clients {
             // gives an unknown stream no partitions, and the next heartbeat
             // spreads them once the stream is known.
             None => match &names {
-                Some(n) => Some(named(view, who, &tenant, n)),
+                Some(n) => Some(named(view, (who, acl_host(&outbox.peer)), &tenant, n)),
                 None => req.subscribed.as_ref().map(|s| s.iter().copied().collect()),
             },
         };

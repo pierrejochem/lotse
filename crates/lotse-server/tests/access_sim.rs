@@ -1,24 +1,31 @@
-//! Roles changing under load on a faulty cluster, checked over many seeds:
-//! nothing is ever allowed that no role binding allowed.
+//! Roles and Kafka ACLs changing under load on a faulty cluster, checked over
+//! many seeds: nothing is ever allowed that neither a role binding nor an
+//! ACL allowed, and an ACL deny refuses what a role allows (ADR 0156).
 //!
 //! Three or five nodes require authentication. A cluster admin from the
 //! configuration creates two tenants and keeps adding and removing role
 //! bindings for four users (each role, either tenant, with and without a
-//! name prefix), and sometimes changes a user's password. Meanwhile each
+//! name prefix) and Kafka ACLs (allow or deny, Read, Write, Describe, Create
+//! or All, on a stream by name, a prefix, `*` or the Cluster resource, for one
+//! user or `User:*`, from any host or one no client has), and sometimes
+//! changes a user's password. Meanwhile each
 //! user creates streams, produces, fetches and lists what it sees, as its
 //! roles of the moment allow or not; pairs of hosts are partitioned and
 //! nodes lose power.
 //!
 //! Checked:
-//! - every request that succeeded was allowed by some binding the admin had
-//!   asked for before the request completed: a produce by a producer, a
-//!   fetch by a consumer, a create by a tenant admin, in the resource's
-//!   tenant and matching the binding's prefix (cluster admins aside);
+//! - every request that succeeded was allowed by some binding or allow ACL
+//!   the admin had asked for before the request completed: a produce by a
+//!   producer or a Write ACL, a fetch by a consumer or a Read ACL, a create
+//!   by a tenant admin or a Create ACL, in the resource's tenant and matching
+//!   the binding's prefix or the ACL's pattern (cluster admins aside);
 //! - every resource a user saw in a listing it could see the same way;
 //! - nothing in a listing belongs to a tenant the user never had a role in;
-//! - after healing, with the bindings as the admin left them, every user
-//!   can do exactly what they allow: an allowed produce succeeds, a
-//!   forbidden one is refused or the resource is unknown to the user.
+//! - after healing, with the bindings and ACLs as the admin left them, every
+//!   user can do exactly what they allow: a produce or fetch that a binding
+//!   or an allow permits and no deny refuses succeeds, any other is refused
+//!   or the resource is unknown to the user; a deny refuses cluster admins
+//!   too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use lotse_auth::acl::{Acl, AclFilter, AclOperation, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Operation, Role, RoleBinding, Subject};
 use lotse_auth::scram::ScramCredential;
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
@@ -78,6 +86,95 @@ struct Asked {
     acked: bool,
 }
 
+/// ACLs, each with the tenant that holds it.
+type TenantAcls = BTreeSet<(String, Acl)>;
+
+/// An ACL change the admin asked for, in which tenant, when, and whether the
+/// cluster acknowledged it.
+#[derive(Debug, Clone)]
+struct AskedAcl {
+    tenant: String,
+    acl: Acl,
+    add: bool,
+    sent: Instant,
+    acked: bool,
+}
+
+/// The ACL operations the admin writes.
+const ACL_OPS: [AclOperation; 5] =
+    [AclOperation::Read, AclOperation::Write, AclOperation::Describe, AclOperation::Create, AclOperation::All];
+
+/// Kafka's ACL rules, written out here rather than taken from the code under
+/// test: whether `acl`, held in `held_in`, speaks for `user` about `asked` on
+/// the topic `name` of `tenant` (or, with `name` `None`, the tenant's Cluster
+/// resource), from a client host, which is never `elsewhere`.
+fn acl_matches(acl: &Acl, held_in: &str, user: &str, tenant: &str, name: Option<&str>) -> bool {
+    let principal = acl.principal == "User:*" || acl.principal == format!("User:{user}");
+    let resource = match name {
+        Some(name) => {
+            acl.resource_type == ResourceType::Topic
+                && match acl.pattern {
+                    PatternType::Literal => acl.resource_name == "*" || acl.resource_name == name,
+                    PatternType::Prefixed => name.starts_with(acl.resource_name.as_str()),
+                }
+        }
+        None => acl.resource_type == ResourceType::Cluster,
+    };
+    held_in == tenant && principal && acl.host == "*" && resource
+}
+
+/// Whether an allow of `held` allows `asked`: itself, All, and Kafka's
+/// implications of Describe.
+fn implies(held: AclOperation, asked: AclOperation) -> bool {
+    use AclOperation::*;
+    held == asked || held == All || (asked == Describe && matches!(held, Read | Write | Delete | Alter))
+}
+
+/// The role operation a test request needs, and the ACL operation.
+fn acl_op(op: Operation) -> AclOperation {
+    match op {
+        Operation::Describe => AclOperation::Describe,
+        Operation::Read => AclOperation::Read,
+        Operation::Write => AclOperation::Write,
+        _ => AclOperation::Create,
+    }
+}
+
+/// Whether one of `acls` (tenant, entry) allows `user` `op` on `name`, a
+/// create also by Create on the Cluster resource.
+fn acl_allows<'a>(
+    acls: impl IntoIterator<Item = &'a (String, Acl)>,
+    user: &str,
+    op: Operation,
+    tenant: &str,
+    name: &str,
+) -> bool {
+    let asked = acl_op(op);
+    acls.into_iter().any(|(t, a)| {
+        a.permission == Permission::Allow
+            && implies(a.operation, asked)
+            && (acl_matches(a, t, user, tenant, Some(name))
+                || (op == Operation::Admin && acl_matches(a, t, user, tenant, None)))
+    })
+}
+
+/// Whether one of `acls` denies `user` `op` on `name`: a deny covers its own
+/// operation and All, never what it implies.
+fn acl_denies<'a>(
+    acls: impl IntoIterator<Item = &'a (String, Acl)>,
+    user: &str,
+    op: Operation,
+    tenant: &str,
+    name: &str,
+) -> bool {
+    let asked = acl_op(op);
+    acls.into_iter().any(|(t, a)| {
+        a.permission == Permission::Deny
+            && (a.operation == asked || a.operation == AclOperation::All)
+            && acl_matches(a, t, user, tenant, Some(name))
+    })
+}
+
 /// What each role may do, written out here rather than taken from the code
 /// under test, so that a mistake there is not repeated in the check.
 fn permits(role: Role, op: Operation) -> bool {
@@ -126,6 +223,7 @@ enum Done {
 #[derive(Default)]
 struct History {
     asked: Vec<Asked>,
+    asked_acls: Vec<AskedAcl>,
     done: Vec<(Done, Instant)>,
     /// Every stream that exists, and its tenant.
     tenant_of: BTreeMap<String, String>,
@@ -139,6 +237,35 @@ impl History {
     /// it: what could possibly be in force then.
     fn ever(&self, t: Instant) -> Vec<RoleBinding> {
         self.asked.iter().filter(|a| a.add && a.sent <= t).map(|a| a.binding.clone()).collect()
+    }
+
+    /// Every allow the admin had asked to add by `t`, whatever became of it.
+    fn ever_acls(&self, t: Instant) -> Vec<(String, Acl)> {
+        self.asked_acls.iter().filter(|a| a.add && a.sent <= t).map(|a| (a.tenant.clone(), a.acl.clone())).collect()
+    }
+
+    /// The ACLs certainly in force at the end, and those that may be, as
+    /// [`History::at_end`] reads the bindings.
+    fn acls_at_end(&self) -> (TenantAcls, TenantAcls) {
+        let (mut sure, mut maybe) = (BTreeSet::new(), BTreeSet::new());
+        for a in &self.asked_acls {
+            let key = (a.tenant.clone(), a.acl.clone());
+            match (a.add, a.acked) {
+                (true, true) => {
+                    maybe.remove(&key);
+                    sure.insert(key);
+                }
+                (false, true) => {
+                    maybe.remove(&key);
+                    sure.remove(&key);
+                }
+                (_, false) => {
+                    sure.remove(&key);
+                    maybe.insert(key);
+                }
+            }
+        }
+        (sure, maybe)
     }
 
     /// The bindings certainly in force at the end, and those that may be:
@@ -320,6 +447,8 @@ async fn admin(
                 Err(ClientError::Unknown(_) | ClientError::GaveUp(..)) => generation.lock().unwrap()[u].1 = true,
                 Err(_) => {}
             }
+        } else if rt.chance(2, 5) {
+            acl_change(&rt, &root, &h).await;
         } else {
             let binding = RoleBinding {
                 subject: Subject::User(USERS[rt.below(USERS.len() as u64) as usize].into()),
@@ -350,6 +479,71 @@ async fn admin(
             }
         }
         rt.sleep(TICK * (5 + rt.below(20) as u32)).await;
+    }
+}
+
+/// One ACL added or taken back, at random.
+async fn acl_change(rt: &SimRuntime, root: &Client<SimRuntime>, h: &Arc<Mutex<History>>) {
+    let tenant = TENANTS[rt.below(2) as usize].to_string();
+    let principal = if rt.chance(1, 4) {
+        "User:*".to_string()
+    } else {
+        format!("User:{}", USERS[rt.below(USERS.len() as u64) as usize])
+    };
+    let operation = ACL_OPS[rt.below(ACL_OPS.len() as u64) as usize];
+    let (resource_type, resource_name, pattern) = match rt.below(6) {
+        0 => (ResourceType::Cluster, lotse_auth::acl::CLUSTER_NAME.to_string(), PatternType::Literal),
+        1 => (ResourceType::Topic, "*".to_string(), PatternType::Literal),
+        2 | 3 => (ResourceType::Topic, NAMES[rt.below(2) as usize].to_string(), PatternType::Prefixed),
+        _ => (ResourceType::Topic, format!("{}{tenant}", NAMES[rt.below(2) as usize]), PatternType::Literal),
+    };
+    let acl = Acl {
+        resource_type,
+        resource_name,
+        pattern,
+        principal,
+        // Now and then a host no client connects from: such an entry never applies.
+        host: if rt.chance(1, 8) { "elsewhere".into() } else { "*".into() },
+        operation,
+        permission: if rt.chance(1, 3) { Permission::Deny } else { Permission::Allow },
+    };
+    // Mostly adds, so entries accumulate; a removal takes one the admin asked for.
+    let add = rt.chance(3, 5) || h.lock().unwrap().asked_acls.iter().all(|a| !a.add);
+    let (tenant, acl) = if add {
+        (tenant, acl)
+    } else {
+        let added: Vec<AskedAcl> = h.lock().unwrap().asked_acls.iter().filter(|a| a.add).cloned().collect();
+        let a = &added[rt.below(added.len() as u64) as usize];
+        (a.tenant.clone(), a.acl.clone())
+    };
+    let at = {
+        let mut h = h.lock().unwrap();
+        h.asked_acls.push(AskedAcl { tenant: tenant.clone(), acl: acl.clone(), add, sent: rt.now(), acked: false });
+        h.asked_acls.len() - 1
+    };
+    let result = if add {
+        root.create_acls(&tenant, vec![acl.clone()]).await
+    } else {
+        let exactly = AclFilter {
+            resource_type: Some(acl.resource_type),
+            resource_name: Some(acl.resource_name.clone()),
+            pattern: Some(acl.pattern),
+            matching: false,
+            principal: Some(acl.principal.clone()),
+            host: Some(acl.host.clone()),
+            operation: Some(acl.operation),
+            permission: Some(acl.permission),
+        };
+        root.delete_acls(&tenant, vec![exactly]).await.map(|_| ())
+    };
+    match result {
+        Ok(()) => h.lock().unwrap().asked_acls[at].acked = true,
+        // Before the cluster runs at 0.5 nothing is written (ADR 0156):
+        // the change never happened.
+        Err(ClientError::Broker { code: ErrorCode::UNSUPPORTED_VERSION, .. }) => {
+            h.lock().unwrap().asked_acls.remove(at);
+        }
+        Err(e) => assert!(expected(&e), "{e}"),
     }
 }
 
@@ -488,8 +682,11 @@ async fn run(rt: SimRuntime) {
 
     // Nothing was ever allowed that no binding allowed.
     let h = Arc::try_unwrap(h).ok().expect("tasks done").into_inner().unwrap();
+    // A deny that may not be in force yet on the node that answered proves
+    // nothing while the admin changes ACLs: during the run only allows are
+    // checked, denies after healing.
     let may = |u: usize, op: Operation, tenant: &str, name: &str, at: Instant| {
-        allows(&h.ever(at), USERS[u], op, tenant, name)
+        allows(&h.ever(at), USERS[u], op, tenant, name) || acl_allows(&h.ever_acls(at), USERS[u], op, tenant, name)
     };
     let tenant = |s: &str| h.tenant_of.get(s).cloned().unwrap_or_default();
     for (done, at) in &h.done {
@@ -522,42 +719,86 @@ async fn run(rt: SimRuntime) {
         }
     }
 
-    // With the bindings as the admin left them, every user can do exactly
-    // what they allow: certainly allowed works, certainly not allowed is
-    // refused, a binding in doubt allows either.
+    // With the bindings and ACLs as the admin left them, every user can do
+    // exactly what they allow: certainly allowed works, certainly not
+    // allowed is refused, a binding or ACL in doubt allows either.
     let (sure, maybe) = h.at_end();
+    let (sure_acls, maybe_acls) = h.acls_at_end();
+    let possible_acls: TenantAcls = sure_acls.union(&maybe_acls).cloned().collect();
     let deadline = rt.now() + Duration::from_secs(20);
     rt.sleep(TICK * 100).await;
     let generation = generation.lock().unwrap().clone();
-    for (u, user) in USERS.iter().enumerate() {
-        let (sure_gen, next_maybe) = generation[u];
-        let mut c = client(&rt, &format!("final-{u}"), user, password(user, sure_gen), TENANTS[0], n);
+    let mut denied_admin = 0;
+    // The cluster admin, last: no binding of the admin's changes it, ACLs do.
+    let everyone: Vec<(&str, (u32, bool))> =
+        USERS.iter().enumerate().map(|(u, user)| (*user, generation[u])).chain([("root", (0, false))]).collect();
+    for &(user, (sure_gen, next_maybe)) in &everyone {
+        let pw = |g| if user == "root" { "root-pw".to_string() } else { password(user, g) };
+        let mut c = client(&rt, &format!("final-{user}"), user, pw(sure_gen), TENANTS[0], n);
         if next_maybe {
             // Which of the two passwords is in force is unknown: the one
             // that logs in.
-            let next = client(&rt, &format!("final-{u}-next"), user, password(user, sure_gen + 1), TENANTS[0], n);
+            let next = client(&rt, &format!("final-{user}-next"), user, pw(sure_gen + 1), TENANTS[0], n);
             if let Ok(Ok(_)) = probe(&rt, &next, deadline).await {
                 c = next;
             }
         }
+        let root_bindings: Vec<RoleBinding> = if user == "root" {
+            vec![RoleBinding {
+                subject: Subject::User("root".into()),
+                role: Role::ClusterAdmin,
+                tenant: String::new(),
+                prefix: String::new(),
+            }]
+        } else {
+            Vec::new()
+        };
         for (stream, t) in &h.tenant_of {
-            let surely = allows(&sure, user, Operation::Write, t, stream);
-            let possibly = allows(sure.iter().chain(maybe.iter()), user, Operation::Write, t, stream);
-            let result = loop {
-                match c.produce(stream, 0, batch("final")).await {
-                    Err(ClientError::GaveUp(..) | ClientError::Unknown(_)) if rt.now() < deadline => continue,
-                    other => break other,
+            for op in [Operation::Write, Operation::Read] {
+                // The client finds a stream through `Metadata`, which shows
+                // only what the user may see: using it needs Describe too,
+                // which a deny of Describe alone takes away.
+                let judged = |op: Operation| {
+                    let role_sure = allows(sure.iter().chain(&root_bindings), user, op, t, stream);
+                    let role_maybe = allows(sure.iter().chain(&maybe).chain(&root_bindings), user, op, t, stream);
+                    let surely = (role_sure || acl_allows(&sure_acls, user, op, t, stream))
+                        && !acl_denies(&possible_acls, user, op, t, stream);
+                    let possibly = (role_maybe || acl_allows(&possible_acls, user, op, t, stream))
+                        && !acl_denies(&sure_acls, user, op, t, stream);
+                    (surely, possibly)
+                };
+                let ((op_sure, op_maybe), (see_sure, see_maybe)) = (judged(op), judged(Operation::Describe));
+                let (surely, possibly) = (op_sure && see_sure, op_maybe && see_maybe);
+                let result = loop {
+                    let r = match op {
+                        Operation::Write => c.produce(stream, 0, batch("final")).await.map(|_| ()),
+                        _ => c.fetch(stream, 0, 0, TICK).await.map(|_| ()),
+                    };
+                    match r {
+                        Err(ClientError::GaveUp(..) | ClientError::Unknown(_)) if rt.now() < deadline => continue,
+                        // Past the access check: the read was allowed.
+                        Err(ClientError::OffsetOutOfRange { .. }) => break Ok(()),
+                        other => break other,
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        assert!(possibly, "{user} did {op:?} on {stream} without a binding or ACL that allows it")
+                    }
+                    Err(ClientError::Broker { code: ErrorCode::UNAUTHORIZED, .. } | ClientError::UnknownStream(..)) => {
+                        assert!(!surely, "{user} may {op:?} on {stream} but was kept out: {result:?}");
+                        if user == "root" {
+                            denied_admin += 1;
+                        }
+                    }
+                    Err(e) => panic!("{user} doing {op:?} on {stream} on the healed cluster: {e}"),
                 }
-            };
-            match result {
-                Ok(_) => assert!(possibly, "{user} wrote to {stream} without a binding that allows it"),
-                Err(ClientError::Broker { code: ErrorCode::UNAUTHORIZED, .. } | ClientError::UnknownStream(..)) => {
-                    assert!(!surely, "{user} may write to {stream} but was kept out")
-                }
-                Err(e) => panic!("{user} writing to {stream} on the healed cluster: {e}"),
             }
         }
     }
+    // Keep the simulation honest: ACLs were written, and denies took effect.
+    let written = h.asked_acls.iter().filter(|a| a.add && a.acked).count();
+    STATS.lock().unwrap().push((written, denied_admin));
     for (_, r) in std::mem::take(&mut w.running) {
         if let Some((node, handle)) = r {
             handle.stop();
@@ -566,7 +807,15 @@ async fn run(rt: SimRuntime) {
     }
 }
 
+/// Per seed: ACLs acknowledged, and the cluster admin's final requests a deny refused.
+static STATS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
 #[test]
-fn nothing_is_allowed_that_no_binding_allowed() {
+fn nothing_is_allowed_that_no_binding_or_acl_allowed() {
     check_seeds(20, |seed| Sim::new(seed).run(run));
+    let stats = STATS.lock().unwrap();
+    let written: usize = stats.iter().map(|s| s.0).sum();
+    let admin_denied = stats.iter().filter(|s| s.1 > 0).count();
+    eprintln!("access simulation: {} runs, {written} ACLs written, the admin denied in {admin_denied}", stats.len());
+    assert!(written > 0, "ACLs were written");
 }

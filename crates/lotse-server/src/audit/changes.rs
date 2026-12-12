@@ -92,6 +92,12 @@ fn acl(a: &lotse_auth::acl::Acl) -> Value {
     })
 }
 
+/// The ACL that denied a request, as a denial names it in the audit log
+/// (ADR 0156): the entry as JSON, as a change names it.
+pub(crate) fn acl_json(a: &lotse_auth::acl::Acl) -> String {
+    text(acl(a))
+}
+
 /// A runtime resource's name and tenant, or its id where it is not known.
 fn resource(state: &MetadataState, id: u64) -> (String, String) {
     if let Some(s) = state.streams.get(&id) {

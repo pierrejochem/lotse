@@ -292,7 +292,7 @@ pub(crate) fn resolve(
     mut request: Request,
     view: &ClusterView<'_>,
     state: Option<&MetadataState>,
-    principal: &Principal,
+    (principal, host): (&Principal, &str),
 ) -> Resolved {
     // Before the leader applied an entry of its term, its state may lack a
     // topic that exists (ADR 0145): nothing is written, ask again.
@@ -319,13 +319,13 @@ pub(crate) fn resolve(
         _ => {}
     }
     // Unknown to whoever may not see it; the attempt is a refusal on record.
-    if !view.access.may(principal, Operation::Describe, &topic.tenant, &name) {
+    if !view.access.may(principal, host, Operation::Describe, &topic.tenant, &name) {
         return Resolved::Answer(unknown, Some(request));
     }
     // Authorization first, then the comparison, as Kafka orders them: an
     // alter that would change nothing still needs the right to alter.
     if topic.alter.is_some()
-        && let Err(why) = view.access.check(principal, &request)
+        && let Err(why) = view.access.check(principal, host, &request)
     {
         return Resolved::Answer(Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why }, Some(request));
     }
@@ -371,7 +371,7 @@ impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
 
     fn found(&self, id: u64, name: &str) -> Found {
         let tenant = self.listener.tenant.as_str();
-        if self.view.access.may(self.principal, Operation::Describe, tenant, name) {
+        if self.view.access.may(self.principal, self.host, Operation::Describe, tenant, name) {
             Found::Seen(id, name.to_string())
         } else {
             Found::Hidden(id)
@@ -404,7 +404,7 @@ impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
     /// Refuses `request` as the native access check would: `Some` with
     /// Kafka's answer, the request recorded as denied.
     fn refused(&self, request: Request, denied: &mut Vec<Request>) -> Option<Decided> {
-        let why = self.view.access.check(self.principal, &request).err()?;
+        let why = self.view.access.check(self.principal, self.host, &request).err()?;
         denied.push(request);
         Some(Decided::fail(code::TOPIC_AUTHORIZATION_FAILED, why))
     }

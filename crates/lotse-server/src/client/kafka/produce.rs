@@ -108,7 +108,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked.into_iter().collect() } },
         view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     );
 
     // A transactional id the principal may not use refuses every partition
@@ -121,7 +121,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
             timeout_ms: 0,
             resources: Vec::new(),
         });
-        let why = view.access.check(at.principal, &probe).err()?;
+        let why = view.access.check(at.principal, at.host, &probe).err()?;
         denied.push(probe);
         Some(why)
     });
@@ -144,7 +144,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
                     timeout_ms: 0,
                     resources: vec![ProduceResource { resource_id: r.resource_id, partitions: Vec::new() }],
                 });
-                match view.access.check(at.principal, &probe) {
+                match view.access.check(at.principal, at.host, &probe) {
                     Ok(()) => Ok(r),
                     Err(why) => {
                         denied.push(probe);

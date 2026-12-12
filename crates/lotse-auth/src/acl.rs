@@ -171,6 +171,12 @@ impl Acl {
         }
     }
 
+    /// Whether this entry is for `who` from `host` on resources of type
+    /// `resource`.
+    fn applies(&self, who: &Who<'_>, host: &str, resource: ResourceType) -> bool {
+        self.resource_type == resource && self.is_for(who) && (self.host == "*" || self.host == host)
+    }
+
     /// Whether this entry's resource covers `name`.
     fn covers(&self, name: &str) -> bool {
         match self.pattern {
@@ -202,17 +208,68 @@ impl Acls {
     /// Kafka's `AclAuthorizer.authorize` over these entries: denies first,
     /// then allows. `host` is the address the request came from.
     pub fn decide(&self, who: &Who<'_>, host: &str, op: AclOperation, resource: ResourceType, name: &str) -> Decision {
-        let mut allowed = false;
-        for acl in self.acls.iter().filter(|a| {
-            a.resource_type == resource && a.covers(name) && a.is_for(who) && (a.host == "*" || a.host == host)
-        }) {
-            match acl.permission {
-                Permission::Deny if acl.operation.denies(op) => return Decision::Denied,
-                Permission::Allow if acl.operation.allows(op) => allowed = true,
-                _ => {}
+        if self.denying(who, host, op, resource, name).is_some() {
+            return Decision::Denied;
+        }
+        let allowed = self
+            .acls
+            .iter()
+            .filter(|a| a.applies(who, host, resource))
+            .any(|a| a.covers(name) && a.permission == Permission::Allow && a.operation.allows(op));
+        if allowed { Decision::Allowed } else { Decision::NoMatch }
+    }
+
+    /// The deny that refuses `op` on `name`, if one does: what a refusal
+    /// names in the audit log.
+    pub fn denying(
+        &self,
+        who: &Who<'_>,
+        host: &str,
+        op: AclOperation,
+        resource: ResourceType,
+        name: &str,
+    ) -> Option<&Acl> {
+        self.acls
+            .iter()
+            .filter(|a| a.applies(who, host, resource))
+            .find(|a| a.covers(name) && a.permission == Permission::Deny && a.operation.denies(op))
+    }
+
+    /// Kafka's `authorizeByResourceType`: whether some allow for `op` (or
+    /// `All`) on a resource of type `resource` is left that no deny covers
+    /// whole. A literal `*` deny refuses every name; a literal allow is taken
+    /// away by a literal deny of the same name or a prefixed deny it starts
+    /// with, a prefixed allow by a prefixed deny it starts with. Kafka asks
+    /// it where a request needs the operation on some resource of a type, as
+    /// `InitProducerId` without a transactional id needs `Write` on some
+    /// topic. Unlike [`Acls::decide`], nothing an operation implies counts.
+    pub fn allows_any(&self, who: &Who<'_>, host: &str, op: AclOperation, resource: ResourceType) -> bool {
+        let mut allows: Vec<&Acl> = Vec::new();
+        let (mut denied_literals, mut denied_prefixes) = (BTreeSet::new(), BTreeSet::new());
+        for a in self
+            .acls
+            .iter()
+            .filter(|a| a.applies(who, host, resource))
+            .filter(|a| a.operation == op || a.operation == AclOperation::All)
+        {
+            match (a.permission, a.pattern) {
+                (Permission::Deny, PatternType::Literal) if a.resource_name == "*" => return false,
+                (Permission::Deny, PatternType::Literal) => {
+                    denied_literals.insert(a.resource_name.as_str());
+                }
+                (Permission::Deny, PatternType::Prefixed) => {
+                    denied_prefixes.insert(a.resource_name.as_str());
+                }
+                (Permission::Allow, _) => allows.push(a),
             }
         }
-        if allowed { Decision::Allowed } else { Decision::NoMatch }
+        let wildcard = allows.iter().any(|a| a.pattern == PatternType::Literal && a.resource_name == "*");
+        wildcard
+            || allows.iter().any(|a| {
+                let name = a.resource_name.as_str();
+                let literal_denied = a.pattern == PatternType::Literal && denied_literals.contains(name);
+                !literal_denied && !denied_prefixes.iter().any(|p| name.starts_with(p))
+            })
     }
 }
 

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lotse_auth::acl::{Acl, AclOperation, Acls, Decision, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Grants, Operation, Role, RoleBinding, Subject, Who};
 use lotse_proto::{Request, config_source};
 
@@ -32,6 +33,77 @@ pub(crate) struct Access {
     pub(crate) incarnations: BTreeMap<String, u64>,
     /// Tenants deleted at runtime, with the incarnation they had.
     pub(crate) gone: BTreeMap<String, u64>,
+    /// Each tenant's Kafka ACLs (ADR 0156).
+    pub(crate) acls: BTreeMap<String, Acls>,
+}
+
+/// Why a request was refused: the reason for the client, and the ACL that
+/// denied it when one did, for the audit log (ADR 0156).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Denial {
+    /// What the client is told.
+    pub(crate) why: String,
+    /// The deny that refused it, if an ACL did.
+    pub(crate) acl: Option<Acl>,
+}
+
+impl From<String> for Denial {
+    fn from(why: String) -> Denial {
+        Denial { why, acl: None }
+    }
+}
+
+impl From<&str> for Denial {
+    fn from(why: &str) -> Denial {
+        Denial { why: why.into(), acl: None }
+    }
+}
+
+/// The name Kafka gives a client that did not sign in: ACLs see an
+/// anonymous principal as `User:ANONYMOUS`, as Kafka does.
+const ANONYMOUS: &str = "ANONYMOUS";
+
+/// The principal as ACLs see it; a broker node is subject to none.
+fn acl_who(p: &Principal) -> Option<Who<'_>> {
+    match p {
+        Principal::Anonymous => Some(Who { name: ANONYMOUS, groups: &[] }),
+        Principal::Node(_) => None,
+        Principal::User { name, groups } => Some(Who { name, groups }),
+    }
+}
+
+/// The host an ACL names for a connection from `peer`: its address without
+/// the port, an IPv6 address without brackets, as Kafka writes it.
+pub(crate) fn acl_host(peer: &str) -> &str {
+    let host = crate::throttle::host(peer);
+    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+}
+
+/// The ACL operation a native request's role operation stands for on a
+/// resource, where the request has no more exact one of its own (ADR 0156).
+/// Cluster administration and the audit log are the roles' alone: no ACL
+/// operation stands for them.
+pub(crate) fn kafka_op(op: Operation) -> Option<AclOperation> {
+    match op {
+        Operation::Describe => Some(AclOperation::Describe),
+        Operation::Read => Some(AclOperation::Read),
+        Operation::Write => Some(AclOperation::Write),
+        Operation::Admin => Some(AclOperation::Alter),
+        Operation::ClusterAdmin | Operation::Audit => None,
+    }
+}
+
+/// The role operation that allows a Kafka operation, for the role half of
+/// [`Access::may_kafka`]; none for what only brokers or token owners do.
+fn role_op(op: AclOperation) -> Option<Operation> {
+    use AclOperation::*;
+    match op {
+        Read => Some(Operation::Read),
+        Write | IdempotentWrite => Some(Operation::Write),
+        Describe | DescribeConfigs => Some(Operation::Describe),
+        All | Create | Delete | Alter | AlterConfigs => Some(Operation::Admin),
+        ClusterAction | CreateTokens | DescribeTokens => None,
+    }
 }
 
 impl Access {
@@ -82,7 +154,15 @@ impl Access {
             .map(|(t, _)| (t.clone(), incarnation(t)))
             .collect();
         let gone = state.deleted_tenants.iter().map(|t| (t.clone(), incarnation(t))).collect();
-        Access { grants: Grants { bindings }, configured: configured_bindings, tenants, resources, incarnations, gone }
+        Access {
+            grants: Grants { bindings },
+            configured: configured_bindings,
+            tenants,
+            resources,
+            incarnations,
+            gone,
+            acls: state.acls.clone(),
+        }
     }
 
     /// The incarnation of `tenant` (ADR 0069): 0 for a configured tenant and
@@ -91,15 +171,85 @@ impl Access {
         self.incarnations.get(tenant).copied().unwrap_or(0)
     }
 
-    /// Whether `p` may do `op` on the resource called `name` in `tenant`.
-    pub(crate) fn may(&self, p: &Principal, op: Operation, tenant: &str, name: &str) -> bool {
-        self.role_allows(p, op, tenant, name)
+    /// Whether `p`, connected from `host`, may do `op` on the resource
+    /// (stream, queue or exchange) called `name` in `tenant`: a role or an
+    /// ACL on the topic allows it, and no ACL denies it (ADR 0156).
+    pub(crate) fn may(&self, p: &Principal, host: &str, op: Operation, tenant: &str, name: &str) -> bool {
+        self.may_acl(p, host, op, ResourceType::Topic, tenant, name)
+    }
+
+    /// Whether `p` from `host` may do the role operation `op` on the
+    /// resource `name` of type `resource` in `tenant`: `false` when an ACL
+    /// denies [`kafka_op`] of it, `true` when an ACL allows that or a role
+    /// allows `op`. For [`ResourceType::Cluster`] the name is the tenant's.
+    pub(crate) fn may_acl(
+        &self,
+        p: &Principal,
+        host: &str,
+        op: Operation,
+        resource: ResourceType,
+        tenant: &str,
+        name: &str,
+    ) -> bool {
+        self.judge(p, host, Some(op), kafka_op(op), resource, tenant, name).is_ok()
+    }
+
+    /// Whether `p` from `host` may do the Kafka operation `op` on the
+    /// resource `name` of type `resource` in `tenant`, as a Kafka request
+    /// names it: the role half asks the role operation that stands for it
+    /// (Create, Delete, Alter and AlterConfigs an admin's, DescribeConfigs a
+    /// viewer's, IdempotentWrite a producer's).
+    pub(crate) fn may_kafka(
+        &self,
+        p: &Principal,
+        host: &str,
+        op: AclOperation,
+        resource: ResourceType,
+        tenant: &str,
+        name: &str,
+    ) -> bool {
+        self.judge(p, host, role_op(op), Some(op), resource, tenant, name).is_ok()
+    }
+
+    /// The one answer per resource: an ACL deny of `acl` refuses, naming
+    /// itself; an ACL allow of it, or a role that allows `role`, allows;
+    /// else refused. Only the tenant's own ACLs count. Roles judge the
+    /// Cluster resource as the whole tenant.
+    #[allow(clippy::too_many_arguments)]
+    fn judge(
+        &self,
+        p: &Principal,
+        host: &str,
+        role: Option<Operation>,
+        acl: Option<AclOperation>,
+        resource: ResourceType,
+        tenant: &str,
+        name: &str,
+    ) -> Result<(), Option<Acl>> {
+        let (acl_name, role_name) = match resource {
+            ResourceType::Cluster => (lotse_auth::acl::CLUSTER_NAME, ""),
+            _ => (name, name),
+        };
+        if let (Some(op), Some(who), Some(acls)) = (acl, acl_who(p), self.acls.get(tenant)) {
+            if let Some(deny) = acls.denying(&who, host, op, resource, acl_name) {
+                return Err(Some(deny.clone()));
+            }
+            if acls.decide(&who, host, op, resource, acl_name) == Decision::Allowed {
+                return Ok(());
+            }
+        }
+        match role {
+            Some(op) if self.role_allows(p, op, tenant, role_name) => Ok(()),
+            _ => Err(None),
+        }
     }
 
     /// Whether a role of `p` allows `op` on the resource called `name` in
-    /// `tenant`, whatever any Kafka ACL says: what managing ACLs and role
-    /// bindings needs (ADR 0156), since an ACL never makes an admin.
-    fn role_allows(&self, p: &Principal, op: Operation, tenant: &str, name: &str) -> bool {
+    /// `tenant`, whatever any Kafka ACL says: what every administrative
+    /// check asks (cluster administration, users, tenants, role bindings,
+    /// ACLs, limits, quotas, the audit log), since an ACL never makes an
+    /// admin (ADR 0156).
+    pub(crate) fn role_allows(&self, p: &Principal, op: Operation, tenant: &str, name: &str) -> bool {
         match p {
             Principal::Anonymous => true,
             // Its marker client looks up leaders; nothing else gets past
@@ -109,19 +259,64 @@ impl Access {
         }
     }
 
-    /// Whether `p` may do `op` on resource `id`. A resource this node does
-    /// not know is let through: the request then fails as unknown, the
-    /// same for everyone.
-    pub(crate) fn may_on(&self, p: &Principal, op: Operation, id: u64) -> bool {
+    /// Whether `p` from `host` may do `op` on resource `id`. A resource this
+    /// node does not know is let through: the request then fails as
+    /// unknown, the same for everyone.
+    pub(crate) fn may_on(&self, p: &Principal, host: &str, op: Operation, id: u64) -> bool {
         match self.resources.get(&id) {
-            Some((name, tenant)) => self.may(p, op, tenant, name),
+            Some((name, tenant)) => self.may(p, host, op, tenant, name),
             None => true,
         }
     }
 
+    /// Whether `p` from `host` may get a producer id without a transactional
+    /// id from a Kafka listener of `tenant`, as Kafka's `InitProducerId`
+    /// asks: `IdempotentWrite` on the Cluster resource, or `Write` on some
+    /// topic by Kafka's `authorizeByResourceType`, where each role binding
+    /// that writes under a prefix counts as an allow of that prefix.
+    pub(crate) fn may_idempotent(&self, p: &Principal, host: &str, tenant: &str) -> bool {
+        if self.may_kafka(p, host, AclOperation::IdempotentWrite, ResourceType::Cluster, tenant, "") {
+            return true;
+        }
+        let Some(who) = acl_who(p) else { return false };
+        let mut acls = self.acls.get(tenant).cloned().unwrap_or_default();
+        let prefixes: Vec<String> = match p {
+            Principal::User { name, groups } => self
+                .grants
+                .of(&Who { name, groups })
+                .filter_map(|b| {
+                    if b.role.cluster_wide() {
+                        Some(String::new())
+                    } else {
+                        (b.tenant == tenant).then(|| b.prefix.clone())
+                    }
+                })
+                .collect(),
+            _ => vec![String::new()],
+        };
+        for prefix in prefixes.into_iter().filter(|prefix| self.role_allows(p, Operation::Write, tenant, prefix)) {
+            let (resource_name, pattern) = if prefix.is_empty() {
+                ("*".to_string(), PatternType::Literal)
+            } else {
+                (prefix, PatternType::Prefixed)
+            };
+            acls.acls.insert(Acl {
+                resource_type: ResourceType::Topic,
+                resource_name,
+                pattern,
+                principal: format!("User:{}", who.name),
+                host: "*".into(),
+                operation: AclOperation::Write,
+                permission: Permission::Allow,
+            });
+        }
+        acls.allows_any(&who, host, AclOperation::Write, ResourceType::Topic)
+    }
+
     /// Whether `p` may administer the cluster (users, tenants, bindings).
+    /// By role alone (ADR 0156).
     pub(crate) fn cluster_admin(&self, p: &Principal) -> bool {
-        self.may(p, Operation::ClusterAdmin, "", "")
+        self.role_allows(p, Operation::ClusterAdmin, "", "")
     }
 
     /// Whether `p` may see what belongs to the whole cluster: its own
@@ -153,102 +348,79 @@ impl Access {
         }
     }
 
-    /// Whether `p` may send `req` at all; `Err` says why not. Requests that
-    /// return many resources (`Metadata`, `DescribeMetrics`,
-    /// `DescribeTenants`) are let through and filtered when answered.
-    pub(crate) fn check(&self, p: &Principal, req: &Request) -> Result<(), String> {
-        use Operation::*;
-        // A node acts as a client only to look up leaders and to write
-        // transaction markers; and only nodes write markers.
-        match (p, req) {
-            (_, Request::ApiVersions | Request::WhoAmI(_) | Request::Metadata(_) | Request::FindCoordinator(_)) => {
-                return Ok(());
-            }
-            (
-                Principal::Node(_) | Principal::Anonymous,
-                Request::WriteTxnMarkers(_)
-                | Request::SettleVoters(_)
-                | Request::RecordCertificates(_)
-                | Request::ReportDisk(_)
-                | Request::Turn(_)
-                | Request::ReportVersion(_)
-                | Request::DeadLetter(_)
-                | Request::VerifyTxn(_)
-                | Request::CheckEmpty(_)
-                | Request::AppendAudit(_)
-                | Request::Forward(_),
-            ) => {
-                return Ok(());
-            }
-            // A lagging node asks for the node list (ADR 0050); the metadata
-            // leader asks for the nodes' metrics to weigh moves (ADR 0052).
-            (Principal::Node(_), Request::DescribeNodes(_) | Request::DescribeMetrics(_)) => return Ok(()),
-            // `lotse upgrade status` on a node's machine, with its
-            // certificate (ADR 0127).
-            (Principal::Node(_), Request::DescribeUpgrade(_)) => return Ok(()),
-            // A node writes what it was asked to publish, with an idempotent
-            // producer of its own, once the publisher's roles allowed it
-            // (ADR 0079); never in a transaction.
-            (Principal::Node(_), Request::Produce(r)) if r.txn_id.is_none() => return Ok(()),
-            (Principal::Node(_), Request::InitProducer(r)) if r.txn_id.is_none() => return Ok(()),
-            (_, Request::WriteTxnMarkers(_)) => return Err("only broker nodes write transaction markers".into()),
-            (_, Request::SettleVoters(_)) => return Err("only broker nodes report a group's voters".into()),
-            (_, Request::RecordCertificates(_)) => return Err("only broker nodes report client certificates".into()),
-            (_, Request::ReportDisk(_)) => return Err("only broker nodes report their disk".into()),
-            (_, Request::Turn(_)) => {
-                return Err(
-                    "only broker nodes take restart turns; a cluster admin gives one back with AlterUpgrade".into()
-                );
-            }
-            (_, Request::ReportVersion(_)) => return Err("only broker nodes report their version".into()),
-            (_, Request::DeadLetter(_)) => return Err("only broker nodes forward dead letters".into()),
-            (_, Request::VerifyTxn(_)) => return Err("only broker nodes verify transactions".into()),
-            (_, Request::CheckEmpty(_)) => return Err("only broker nodes ask whether a partition is empty".into()),
-            (_, Request::AppendAudit(_)) => return Err("only broker nodes write to the audit log".into()),
-            // A node may act as any principal through it, so a client never
-            // may (ADR 0152).
-            (_, Request::Forward(_)) => return Err("only broker nodes forward admin writes".into()),
-            (Principal::Node(id), _) => {
-                return Err(format!(
-                    "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, check partitions for a delete, write what it publishes and write audit events"
-                ));
-            }
-            (Principal::Anonymous, _) => return Ok(()),
-            _ => {}
+    /// Whether `p`, connected from `host`, may send `req` at all; `Err`
+    /// says why not. Requests that return many resources (`Metadata`,
+    /// `DescribeMetrics`, `DescribeTenants`) are let through and filtered
+    /// when answered.
+    pub(crate) fn check(&self, p: &Principal, host: &str, req: &Request) -> Result<(), String> {
+        self.check_detail(p, host, req).map_err(|d| d.why)
+    }
+
+    /// The ACL that refused `req`, if an ACL did: what the audit log names
+    /// with the denial (ADR 0156).
+    pub(crate) fn refusing_acl(&self, p: &Principal, host: &str, req: &Request) -> Option<Acl> {
+        self.check_detail(p, host, req).err().and_then(|d| d.acl)
+    }
+
+    /// [`Access::check`], with the ACL that refused.
+    pub(crate) fn check_detail(&self, p: &Principal, host: &str, req: &Request) -> Result<(), Denial> {
+        if let Some(gate) = self.gate(p, req) {
+            return gate.map_err(Denial::from);
         }
-        let on = |op: Operation, ids: &mut dyn Iterator<Item = u64>| -> Result<(), String> {
+        match (p, self.checks(p, host, req)) {
+            // Without authentication everything is allowed but what a Kafka
+            // ACL denies, as Kafka's `User:ANONYMOUS`.
+            (Principal::Anonymous, Err(d)) if d.acl.is_none() => Ok(()),
+            (_, checked) => checked,
+        }
+    }
+
+    /// The checks of `req` for a principal past [`Access::gate`].
+    fn checks(&self, p: &Principal, host: &str, req: &Request) -> Result<(), Denial> {
+        use Operation::*;
+        // Each resource with the role operation and the ACL operation its
+        // request needs: the ACL operation Kafka checks for the request of
+        // the same kind (ADR 0156).
+        let on = |role: Operation, acl: AclOperation, ids: &mut dyn Iterator<Item = u64>| -> Result<(), Denial> {
             for id in ids {
-                if !self.may_on(p, op, id) {
-                    let (name, tenant) = self.resources.get(&id).cloned().unwrap_or_default();
-                    return Err(format!("{p} has no role that allows {} on {name} in tenant {tenant}", verb(op)));
-                }
+                let Some((name, tenant)) = self.resources.get(&id) else { continue };
+                self.judge(p, host, Some(role), Some(acl), ResourceType::Topic, tenant, name)
+                    .map_err(|acl| self.denial(p, acl, verb(role), name, tenant))?;
             }
             Ok(())
         };
-        let admin = || if self.cluster_admin(p) { Ok(()) } else { Err(format!("{p} is not a cluster admin")) };
+        let topics = |op: Operation, ids: &mut dyn Iterator<Item = u64>| {
+            on(op, kafka_op(op).expect("a resource operation"), ids)
+        };
+        let admin =
+            || if self.cluster_admin(p) { Ok(()) } else { Err(Denial::from(format!("{p} is not a cluster admin"))) };
         // A transactional id is the producer's and a group id the
         // consumer's, in the tenant the request names, with the binding's
         // prefix matched against the id (ADR 0062).
-        let txn = |tenant: &str, id: &str| self.id(p, Write, tenant, id, "the transactional id");
-        let group = |tenant: &str, id: &str| self.id(p, Read, tenant, id, "the group id");
+        let txn = |tenant: &str, id: &str| {
+            self.id(p, host, (Write, AclOperation::Write), ResourceType::TransactionalId, tenant, id)
+        };
+        let group =
+            |acl: AclOperation, tenant: &str, id: &str| self.id(p, host, (Read, acl), ResourceType::Group, tenant, id);
         match req {
             Request::Produce(r) => {
                 if let Some(id) = &r.txn_id {
                     txn(&r.tenant, id)?;
                 }
-                on(Write, &mut r.resources.iter().map(|x| x.resource_id))
+                topics(Write, &mut r.resources.iter().map(|x| x.resource_id))
             }
-            Request::Fetch(r) => on(Read, &mut r.resources.iter().map(|x| x.resource_id)),
+            Request::Fetch(r) => topics(Read, &mut r.resources.iter().map(|x| x.resource_id)),
             // Only nodes, and they were let through above.
             Request::AppendAudit(_) => Err("only broker nodes write to the audit log".into()),
             Request::Forward(_) => Err("only broker nodes forward admin writes".into()),
             // The queues a message routes to are checked when it is routed:
             // the roles must allow each of them too (ADR 0079).
-            Request::Publish(r) => on(Write, &mut r.entries.iter().map(|e| e.exchange_id)),
-            Request::ListOffsets(r) => on(Read, &mut r.resources.iter().map(|x| x.resource_id)),
+            Request::Publish(r) => topics(Write, &mut r.entries.iter().map(|e| e.exchange_id)),
+            // Kafka's ListOffsets needs Describe on the topic.
+            Request::ListOffsets(r) => on(Read, AclOperation::Describe, &mut r.resources.iter().map(|x| x.resource_id)),
             Request::AddPartitionsToTxn(r) => {
                 txn(&r.tenant, &r.txn_id)?;
-                on(Write, &mut r.resources.iter().map(|x| x.resource_id))
+                topics(Write, &mut r.resources.iter().map(|x| x.resource_id))
             }
             // A plain producer id grants nothing by itself: writing needs
             // the role per resource.
@@ -257,55 +429,63 @@ impl Access {
                 None => Ok(()),
             },
             Request::EndTxn(r) => txn(&r.tenant, &r.txn_id),
-            Request::Subscribe(r) => on(Read, &mut std::iter::once(r.queue_id)),
+            Request::Subscribe(r) => topics(Read, &mut std::iter::once(r.queue_id)),
             // In a transaction, the transactional id is the consumer's too
             // (ADR 0075).
             Request::Ack(r) => {
                 if let Some(id) = &r.txn_id {
                     txn(&r.tenant, id)?;
                 }
-                on(Read, &mut std::iter::once(r.queue_id))
+                topics(Read, &mut std::iter::once(r.queue_id))
             }
-            Request::Nack(r) => on(Read, &mut std::iter::once(r.queue_id)),
+            Request::Nack(r) => topics(Read, &mut std::iter::once(r.queue_id)),
             // Only ever about the connection's own subscriptions.
             Request::Credit(_) | Request::Unsubscribe(_) => Ok(()),
             Request::GroupHeartbeat(r) => {
-                group(&r.tenant, &r.group_id)?;
+                group(AclOperation::Read, &r.tenant, &r.group_id)?;
                 let subscribed = r.subscribed.iter().flatten().copied();
                 let owned = r.owned.iter().flatten().map(|t| t.resource_id);
-                on(Read, &mut subscribed.chain(owned))
+                topics(Read, &mut subscribed.chain(owned))
             }
             Request::CommitOffsets(r) => {
-                group(&r.tenant, &r.group_id)?;
-                on(Read, &mut r.resources.iter().map(|x| x.resource_id))
+                group(AclOperation::Read, &r.tenant, &r.group_id)?;
+                topics(Read, &mut r.resources.iter().map(|x| x.resource_id))
             }
             Request::AddOffsetsToTxn(r) => {
                 txn(&r.tenant, &r.txn_id)?;
-                group(&r.tenant, &r.group_id)?;
-                on(Read, &mut r.resources.iter().map(|x| x.resource_id))
+                group(AclOperation::Read, &r.tenant, &r.group_id)?;
+                topics(Read, &mut r.resources.iter().map(|x| x.resource_id))
             }
+            // Kafka's OffsetFetch needs Describe on the group and its topics.
             Request::OffsetFetch(r) => {
-                group(&r.tenant, &r.group_id)?;
-                on(Read, &mut r.resources.iter().map(|x| x.resource_id))
+                group(AclOperation::Describe, &r.tenant, &r.group_id)?;
+                on(Read, AclOperation::Describe, &mut r.resources.iter().map(|x| x.resource_id))
             }
-            // Kafka authorizes deleting a group with DELETE on it, which maps to the consumer role on the group
+            // Kafka authorizes deleting a group with DELETE on it; a role maps it to the consumer role on the group
             // (ADR 0154): who may use a group may also clean it up once it is empty. Every group named, all or
             // nothing.
-            Request::DeleteGroups(r) => r.group_ids.iter().try_for_each(|id| group(&r.tenant, id)),
-            Request::DeleteOffsets(r) => {
-                group(&r.tenant, &r.group_id)?;
-                on(Read, &mut r.resources.iter().map(|x| x.resource_id))
+            Request::DeleteGroups(r) => {
+                r.group_ids.iter().try_for_each(|id| group(AclOperation::Delete, &r.tenant, id))
             }
-            Request::CreateStream(r) => self.create(p, &r.tenant, &r.name),
-            Request::CreateQueue(r) => self.create(p, &r.tenant, &r.name),
-            Request::DeclareExchange(r) => self.create(p, &r.tenant, &r.name),
-            Request::Bind(r) | Request::Unbind(r) => on(Admin, &mut [r.exchange_id, r.queue_id].into_iter()),
-            Request::DeleteResource(r) => on(Admin, &mut std::iter::once(r.resource_id)),
-            // Destructive or moving: the tenant's admins (ADR 0064).
-            Request::PurgeQueue(r) | Request::Requeue(r) => on(Admin, &mut std::iter::once(r.queue_id)),
-            Request::AlterConfigs(r) => on(Admin, &mut std::iter::once(r.resource_id)),
-            Request::CreatePartitions(r) => on(Admin, &mut std::iter::once(r.resource_id)),
-            Request::DescribeConfigs(r) => on(Describe, &mut r.resource_ids.iter().copied()),
+            // Kafka's OffsetDelete: DELETE on the group, READ on each topic.
+            Request::DeleteOffsets(r) => {
+                group(AclOperation::Delete, &r.tenant, &r.group_id)?;
+                topics(Read, &mut r.resources.iter().map(|x| x.resource_id))
+            }
+            Request::CreateStream(r) => self.create(p, host, &r.tenant, &r.name),
+            Request::CreateQueue(r) => self.create(p, host, &r.tenant, &r.name),
+            Request::DeclareExchange(r) => self.create(p, host, &r.tenant, &r.name),
+            Request::Bind(r) | Request::Unbind(r) => topics(Admin, &mut [r.exchange_id, r.queue_id].into_iter()),
+            Request::DeleteResource(r) => on(Admin, AclOperation::Delete, &mut std::iter::once(r.resource_id)),
+            // Destructive or moving: the tenant's admins (ADR 0064). A purge
+            // deletes records, as Kafka's DeleteRecords does.
+            Request::PurgeQueue(r) => on(Admin, AclOperation::Delete, &mut std::iter::once(r.queue_id)),
+            Request::Requeue(r) => topics(Admin, &mut std::iter::once(r.queue_id)),
+            Request::AlterConfigs(r) => on(Admin, AclOperation::AlterConfigs, &mut std::iter::once(r.resource_id)),
+            Request::CreatePartitions(r) => topics(Admin, &mut std::iter::once(r.resource_id)),
+            Request::DescribeConfigs(r) => {
+                on(Describe, AclOperation::DescribeConfigs, &mut r.resource_ids.iter().copied())
+            }
             // Filtered when answered: the whole list for who sees the
             // cluster, a user's own sessions otherwise (ADR 0121).
             Request::DescribeMetrics(_) | Request::DescribeTenants(_) | Request::DescribeSessions(_) => Ok(()),
@@ -315,7 +495,7 @@ impl Access {
                 if self.audits_cluster(p) {
                     Ok(())
                 } else {
-                    Err(format!("{p} is neither a cluster admin nor a cluster auditor"))
+                    Err(format!("{p} is neither a cluster admin nor a cluster auditor").into())
                 }
             }
             Request::AlterUser(_)
@@ -343,13 +523,14 @@ impl Access {
             // binding. Judged here on any node, so a refusal does not wait
             // for the metadata leader; whether a cluster admin set the
             // limit only the metadata state knows, so the handler judges
-            // that. Anyone lists what they may see.
+            // that. Anyone lists what they may see. By role alone: an ACL
+            // never makes an admin (ADR 0156).
             Request::AlterQuota(r) if r.prefix.is_empty() => admin(),
             Request::AlterQuota(r) => {
-                if self.cluster_admin(p) || self.may(p, Admin, &r.tenant, &r.prefix) {
+                if self.cluster_admin(p) || self.role_allows(p, Admin, &r.tenant, &r.prefix) {
                     Ok(())
                 } else {
-                    Err(format!("{p} has no role that allows a limit on {:?} in tenant {}", r.prefix, r.tenant))
+                    Err(format!("{p} has no role that allows a limit on {:?} in tenant {}", r.prefix, r.tenant).into())
                 }
             }
             Request::DescribeQuotas(_) => match p {
@@ -358,24 +539,25 @@ impl Access {
             },
             // Rates and connection limits (ADR 0148): a tenant's own rate
             // and every connection limit are a cluster admin's; a user's or
-            // group's rate also an admin's of the whole tenant. Whether a
-            // cluster admin set a rate only the metadata state knows, so
-            // the handler judges that. Anyone lists what concerns them.
+            // group's rate also an admin's of the whole tenant, by role
+            // alone. Whether a cluster admin set a rate only the metadata
+            // state knows, so the handler judges that. Anyone lists what
+            // concerns them.
             Request::AlterRate(r) if r.subject.is_none() => admin(),
             Request::AlterRate(r) => {
-                if self.cluster_admin(p) || self.may(p, Admin, &r.tenant, "") {
+                if self.cluster_admin(p) || self.role_allows(p, Admin, &r.tenant, "") {
                     Ok(())
                 } else {
-                    Err(format!("{p} has no role that allows rates in tenant {}", r.tenant))
+                    Err(format!("{p} has no role that allows rates in tenant {}", r.tenant).into())
                 }
             }
             Request::AlterConnectionLimit(_) => admin(),
             // Kafka ACLs (ADR 0156): a tenant's are managed by an admin of the
             // whole tenant or a cluster admin, by role only; describing them
             // too, since they say who may do what.
-            Request::CreateAcls(r) => self.manages_acls(p, &r.tenant),
-            Request::DescribeAcls(r) => self.manages_acls(p, &r.tenant),
-            Request::DeleteAcls(r) => self.manages_acls(p, &r.tenant),
+            Request::CreateAcls(r) => self.manages_acls(p, &r.tenant).map_err(Denial::from),
+            Request::DescribeAcls(r) => self.manages_acls(p, &r.tenant).map_err(Denial::from),
+            Request::DeleteAcls(r) => self.manages_acls(p, &r.tenant).map_err(Denial::from),
             Request::DescribeLimits(_) => match p {
                 Principal::User { .. } => Ok(()),
                 _ => admin(),
@@ -395,7 +577,8 @@ impl Access {
                     } else {
                         Err(format!(
                             "{p} may ask for a certificate only in their own name, {name:?}; a cluster admin asks for others"
-                        ))
+                        )
+                        .into())
                     }
                 }
                 _ => admin(),
@@ -408,20 +591,20 @@ impl Access {
             // the handler checks that it was (ADR 0123).
             Request::RenewCertificate(_) => match p {
                 Principal::User { .. } => Ok(()),
-                _ => Err(format!("{p} has no client certificate to renew")),
+                _ => Err(format!("{p} has no client certificate to renew").into()),
             },
             Request::DescribeNodes(_) => {
                 if self.sees_cluster(p) {
                     Ok(())
                 } else {
-                    Err(format!("{p} may not see the cluster's nodes"))
+                    Err(format!("{p} may not see the cluster's nodes").into())
                 }
             }
             Request::DescribeUpgrade(_) => {
                 if self.sees_cluster(p) {
                     Ok(())
                 } else {
-                    Err(format!("{p} may not see the cluster's upgrade"))
+                    Err(format!("{p} may not see the cluster's upgrade").into())
                 }
             }
             Request::ApiVersions
@@ -442,32 +625,126 @@ impl Access {
         }
     }
 
-    /// Whether `p` may do `op` with the transactional or group `id` in
-    /// `tenant`, which must exist.
-    fn id(&self, p: &Principal, op: Operation, tenant: &str, id: &str, what: &str) -> Result<(), String> {
-        if !self.tenants.contains_key(tenant) || !self.may(p, op, tenant, id) {
-            return Err(format!("{p} has no role that allows using {what} {id} in tenant {tenant}"));
+    /// What every request passes or fails whoever it names: requests
+    /// anyone sends, and those only nodes send. `None` for the rest.
+    fn gate(&self, p: &Principal, req: &Request) -> Option<Result<(), String>> {
+        // A node acts as a client only to look up leaders and to write
+        // transaction markers; and only nodes write markers.
+        let decided = match (p, req) {
+            (_, Request::ApiVersions | Request::WhoAmI(_) | Request::Metadata(_) | Request::FindCoordinator(_)) => {
+                Ok(())
+            }
+            (
+                Principal::Node(_) | Principal::Anonymous,
+                Request::WriteTxnMarkers(_)
+                | Request::SettleVoters(_)
+                | Request::RecordCertificates(_)
+                | Request::ReportDisk(_)
+                | Request::Turn(_)
+                | Request::ReportVersion(_)
+                | Request::DeadLetter(_)
+                | Request::VerifyTxn(_)
+                | Request::CheckEmpty(_)
+                | Request::AppendAudit(_)
+                | Request::Forward(_),
+            ) => Ok(()),
+            // A lagging node asks for the node list (ADR 0050); the metadata
+            // leader asks for the nodes' metrics to weigh moves (ADR 0052).
+            (Principal::Node(_), Request::DescribeNodes(_) | Request::DescribeMetrics(_)) => Ok(()),
+            // `lotse upgrade status` on a node's machine, with its
+            // certificate (ADR 0127).
+            (Principal::Node(_), Request::DescribeUpgrade(_)) => Ok(()),
+            // A node writes what it was asked to publish, with an idempotent
+            // producer of its own, once the publisher's roles allowed it
+            // (ADR 0079); never in a transaction.
+            (Principal::Node(_), Request::Produce(r)) if r.txn_id.is_none() => Ok(()),
+            (Principal::Node(_), Request::InitProducer(r)) if r.txn_id.is_none() => Ok(()),
+            (_, Request::WriteTxnMarkers(_)) => Err("only broker nodes write transaction markers".into()),
+            (_, Request::SettleVoters(_)) => Err("only broker nodes report a group's voters".into()),
+            (_, Request::RecordCertificates(_)) => Err("only broker nodes report client certificates".into()),
+            (_, Request::ReportDisk(_)) => Err("only broker nodes report their disk".into()),
+            (_, Request::Turn(_)) => {
+                Err("only broker nodes take restart turns; a cluster admin gives one back with AlterUpgrade".into())
+            }
+            (_, Request::ReportVersion(_)) => Err("only broker nodes report their version".into()),
+            (_, Request::DeadLetter(_)) => Err("only broker nodes forward dead letters".into()),
+            (_, Request::VerifyTxn(_)) => Err("only broker nodes verify transactions".into()),
+            (_, Request::CheckEmpty(_)) => Err("only broker nodes ask whether a partition is empty".into()),
+            (_, Request::AppendAudit(_)) => Err("only broker nodes write to the audit log".into()),
+            // A node may act as any principal through it, so a client never
+            // may (ADR 0152).
+            (_, Request::Forward(_)) => Err("only broker nodes forward admin writes".into()),
+            (Principal::Node(id), _) => Err(format!(
+                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, check partitions for a delete, write what it publishes and write audit events"
+            )),
+            _ => return None,
+        };
+        Some(decided)
+    }
+
+    /// The refusal of `verb` on `name` in `tenant`, naming the ACL that
+    /// denied it if one did.
+    fn denial(&self, p: &Principal, acl: Option<Acl>, verb: &str, name: &str, tenant: &str) -> Denial {
+        let why = match &acl {
+            Some(_) => format!("an ACL denies {p} {verb} {name} in tenant {tenant}"),
+            None => format!("{p} has no role or ACL that allows {verb} {name} in tenant {tenant}"),
+        };
+        Denial { why, acl }
+    }
+
+    /// Whether `p` from `host` may use the transactional or group `id` in
+    /// `tenant`, which must exist, with the role and ACL operations `ops`.
+    fn id(
+        &self,
+        p: &Principal,
+        host: &str,
+        (role, acl): (Operation, AclOperation),
+        resource: ResourceType,
+        tenant: &str,
+        id: &str,
+    ) -> Result<(), Denial> {
+        let what = match resource {
+            ResourceType::Group => "the group id",
+            _ => "the transactional id",
+        };
+        if !self.tenants.contains_key(tenant) {
+            return Err(format!("{p} has no role or ACL that allows using {what} {id} in tenant {tenant}").into());
         }
-        Ok(())
+        self.judge(p, host, Some(role), Some(acl), resource, tenant, id)
+            .map_err(|acl| self.denial(p, acl, "using", &format!("{what} {id}"), tenant))
     }
 
-    /// Whether `p` may use the consumer group `id` in `tenant`: the consumer role with the binding's prefix
-    /// (ADR 0062). For a Kafka client's `FindCoordinator`, which the native one is not asked this for.
-    pub(crate) fn check_group_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
-        self.id(p, Operation::Read, tenant, id, "the group id")
+    /// Whether `p` from `host` may use the consumer group `id` in `tenant`: the consumer role with the binding's
+    /// prefix (ADR 0062), or an ACL allowing Read on the group (ADR 0156). For a Kafka client's group requests.
+    pub(crate) fn check_group_id(&self, p: &Principal, host: &str, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, host, (Operation::Read, AclOperation::Read), ResourceType::Group, tenant, id).map_err(|d| d.why)
     }
 
-    /// Whether `p` may see the consumer group `id` in `tenant`, which Kafka's `FindCoordinator` asks for a group
-    /// (Kafka's `DESCRIBE` on the group, ADR 0154): the viewer role with the binding's prefix is enough, so that a
-    /// tool that describes groups finds their coordinator.
-    pub(crate) fn describe_group_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
-        self.id(p, Operation::Describe, tenant, id, "the group id")
+    /// Whether `p` from `host` may delete the consumer group `id` in `tenant`: Kafka's `DELETE` on the group, which
+    /// the consumer role grants (ADR 0154).
+    pub(crate) fn delete_group_id(&self, p: &Principal, host: &str, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, host, (Operation::Read, AclOperation::Delete), ResourceType::Group, tenant, id).map_err(|d| d.why)
     }
 
-    /// Whether `p` may see the transactional id `id` in `tenant`, which Kafka's `FindCoordinator` asks for a
-    /// transactional id (Kafka's `DESCRIBE` on it, ADR 0154).
-    pub(crate) fn describe_transactional_id(&self, p: &Principal, tenant: &str, id: &str) -> Result<(), String> {
-        self.id(p, Operation::Describe, tenant, id, "the transactional id")
+    /// Whether `p` from `host` may see the consumer group `id` in `tenant`, which Kafka's `FindCoordinator` asks for
+    /// a group (Kafka's `DESCRIBE` on the group, ADR 0154): the viewer role with the binding's prefix is enough, so
+    /// that a tool that describes groups finds their coordinator.
+    pub(crate) fn describe_group_id(&self, p: &Principal, host: &str, tenant: &str, id: &str) -> Result<(), String> {
+        self.id(p, host, (Operation::Describe, AclOperation::Describe), ResourceType::Group, tenant, id)
+            .map_err(|d| d.why)
+    }
+
+    /// Whether `p` from `host` may see the transactional id `id` in `tenant`, which Kafka's `FindCoordinator` asks
+    /// for a transactional id (Kafka's `DESCRIBE` on it, ADR 0154).
+    pub(crate) fn describe_transactional_id(
+        &self,
+        p: &Principal,
+        host: &str,
+        tenant: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        self.id(p, host, (Operation::Describe, AclOperation::Describe), ResourceType::TransactionalId, tenant, id)
+            .map_err(|d| d.why)
     }
 
     /// Whether `p` may manage `tenant`'s Kafka ACLs: a cluster admin, or an
@@ -478,11 +755,16 @@ impl Access {
         if admin { Ok(()) } else { Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs")) }
     }
 
-    fn create(&self, p: &Principal, tenant: &str, name: &str) -> Result<(), String> {
-        if !self.may(p, Operation::Admin, tenant, name) {
-            return Err(format!("{p} has no role that allows creating {name} in tenant {tenant}"));
+    /// Whether `p` from `host` may create `name` in `tenant`, as Kafka's
+    /// `CreateTopics` asks: `Create` on the Cluster resource by an ACL, or
+    /// on the topic by a role or an ACL (ADR 0156).
+    fn create(&self, p: &Principal, host: &str, tenant: &str, name: &str) -> Result<(), Denial> {
+        let cluster = self.judge(p, host, None, Some(AclOperation::Create), ResourceType::Cluster, tenant, "");
+        if cluster.is_ok() {
+            return Ok(());
         }
-        Ok(())
+        self.judge(p, host, Some(Operation::Admin), Some(AclOperation::Create), ResourceType::Topic, tenant, name)
+            .map_err(|acl| self.denial(p, acl, "creating", name, tenant))
     }
 }
 

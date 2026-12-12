@@ -113,10 +113,10 @@ pub(super) fn find_coordinator<R: lotse_rt::Runtime, S: StateMachine>(
                 // group or transactional id (the viewer role), a refusal audited as denied.
                 GROUP | TRANSACTION => {
                     let (allowed, error, invalid, what) = if r.key_type == GROUP {
-                        let allowed = at.view.access.describe_group_id(at.principal, tenant, &key);
+                        let allowed = at.view.access.describe_group_id(at.principal, at.host, tenant, &key);
                         (allowed, code::GROUP_AUTHORIZATION_FAILED, code::INVALID_GROUP_ID, "a group id")
                     } else {
-                        let allowed = at.view.access.describe_transactional_id(at.principal, tenant, &key);
+                        let allowed = at.view.access.describe_transactional_id(at.principal, at.host, tenant, &key);
                         (
                             allowed,
                             code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
@@ -196,7 +196,7 @@ pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
     let tenant = at.listener.tenant.as_str();
     let refuse =
         |code| Then::Answer(Reply::Frame(lotse_kafka::frame::encode_response(&at.header, &refusal(&at.header, code))));
-    if at.view.access.check_group_id(at.principal, tenant, &group_id).is_err() {
+    if at.view.access.check_group_id(at.principal, at.host, tenant, &group_id).is_err() {
         let denied = Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
             group_id,
             tenant: tenant.to_string(),
@@ -512,7 +512,7 @@ pub(super) fn resolve<'k, R: Runtime, S: StateMachine>(
             match known.resources.iter().find(|r| r.name == name) {
                 Some(r) if r.error == ErrorCode::NONE && r.kind == kind::STREAM && r.tenant == tenant => {
                     let probe = probe(r.resource_id);
-                    match at.view.access.check(at.principal, &probe) {
+                    match at.view.access.check(at.principal, at.host, &probe) {
                         Ok(()) => Ok(r),
                         Err(_) => {
                             denied.push(probe);
@@ -544,7 +544,7 @@ pub(super) fn known_of<R: Runtime, S: StateMachine>(
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked.into_iter().collect() } },
         at.view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     )
 }
 
@@ -556,7 +556,7 @@ pub(super) fn group_refusal<R: Runtime, S: StateMachine>(
     denial: impl FnOnce() -> Request,
     denied: &mut Vec<Request>,
 ) -> Option<i16> {
-    if at.view.access.check_group_id(at.principal, &at.listener.tenant, group_id).is_err() {
+    if at.view.access.check_group_id(at.principal, at.host, &at.listener.tenant, group_id).is_err() {
         denied.push(denial());
         return Some(code::GROUP_AUTHORIZATION_FAILED);
     }
@@ -819,7 +819,7 @@ fn fetch_group<R: Runtime, S: StateMachine>(
                 else {
                     continue;
                 };
-                if at.view.access.check(at.principal, &probe(rid)).is_err() {
+                if at.view.access.check(at.principal, at.host, &probe(rid)).is_err() {
                     continue;
                 }
                 let partitions: Vec<i32> = state

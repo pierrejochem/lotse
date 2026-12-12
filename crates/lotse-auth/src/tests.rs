@@ -615,4 +615,50 @@ mod acl_tests {
         assert_eq!(Rt::from_code(6), Some(Rt::DelegationToken));
         assert_eq!(Rt::from_code(7), None);
     }
+
+    #[test]
+    fn denying_names_the_deny_that_refuses() {
+        let deny = topic("ord", Prefixed, "User:*", Op::Read, Deny);
+        let a = acls(vec![topic("orders", Literal, "User:alice", Op::All, Allow), deny.clone()]);
+        assert_eq!(a.denying(&alice(), "h", Op::Read, Rt::Topic, "orders"), Some(&deny));
+        assert_eq!(a.denying(&alice(), "h", Op::Write, Rt::Topic, "orders"), None, "a deny covers only its op");
+        assert_eq!(a.denying(&alice(), "h", Op::Read, Rt::Topic, "payments"), None);
+        assert_eq!(a.denying(&alice(), "h", Op::Read, Rt::Group, "orders"), None);
+    }
+
+    /// Kafka's `authorizeByResourceType`: some allow for the operation on the type that no deny wholly covers.
+    #[test]
+    fn allows_any_follows_authorize_by_resource_type() {
+        let any = |a: &Acls| a.allows_any(&alice(), "h", Op::Write, Rt::Topic);
+        assert!(!any(&acls(vec![])), "nothing allows");
+        assert!(any(&acls(vec![topic("t", Literal, "User:alice", Op::Write, Allow)])));
+        assert!(any(&acls(vec![topic("t", Literal, "User:alice", Op::All, Allow)])), "All counts");
+        assert!(any(&acls(vec![topic("t", Prefixed, "User:*", Op::Write, Allow)])), "a prefix and User:* count");
+        assert!(!any(&acls(vec![topic("t", Literal, "User:alice", Op::Read, Allow)])), "another op does not");
+        assert!(!any(&acls(vec![topic("t", Literal, "User:bob", Op::Write, Allow)])), "another principal does not");
+        assert!(
+            !any(&acls(vec![acl(Rt::Group, "t", Literal, "User:alice", "*", Op::Write, Allow)])),
+            "another type does not"
+        );
+        assert!(
+            !any(&acls(vec![acl(Rt::Topic, "t", Literal, "User:alice", "other", Op::Write, Allow)])),
+            "another host does not"
+        );
+        // A deny that covers the allow takes it away: the same literal, a prefix of it, or `*`.
+        let allow = topic("orders", Literal, "User:alice", Op::Write, Allow);
+        for deny in [
+            topic("orders", Literal, "User:alice", Op::Write, Deny),
+            topic("ord", Prefixed, "User:alice", Op::Write, Deny),
+            topic("*", Literal, "User:*", Op::All, Deny),
+        ] {
+            assert!(!any(&acls(vec![allow.clone(), deny.clone()])), "{deny:?}");
+        }
+        // A deny that covers only part of it leaves the rest.
+        let prefix_allow = topic("ord", Prefixed, "User:alice", Op::Write, Allow);
+        assert!(any(&acls(vec![prefix_allow.clone(), topic("orders", Literal, "User:alice", Op::Write, Deny)])));
+        assert!(!any(&acls(vec![prefix_allow.clone(), topic("o", Prefixed, "User:alice", Op::Write, Deny)])));
+        assert!(any(&acls(vec![prefix_allow, topic("orders", Prefixed, "User:alice", Op::Write, Deny)])));
+        assert!(any(&acls(vec![allow.clone(), topic("other", Literal, "User:alice", Op::Write, Deny)])));
+        assert!(any(&acls(vec![allow, topic("orders", Literal, "User:alice", Op::Read, Deny)])), "another op's deny");
+    }
 }

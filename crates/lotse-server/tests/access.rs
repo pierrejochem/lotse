@@ -1429,3 +1429,104 @@ fn acl_changes_are_audited_with_the_principal() {
         });
     });
 }
+
+// Roles and ACLs in one check (ADR 0156): a role or an ACL allows, an ACL deny refuses.
+
+fn deny_acl(name: &str, principal: &str, op: AclOperation) -> Acl {
+    Acl { permission: Permission::Deny, ..topic_acl(name, principal, op) }
+}
+
+/// Streams `orders` and `payments` in `shop`, made by its tenant admin, and a record in each.
+async fn shop_streams(rt: &SimRuntime) {
+    let ta = as_user(rt, "ta", "shop");
+    for s in ["orders", "payments"] {
+        ta.create_stream(s, 1, 3).await.unwrap();
+    }
+    settle(rt).await;
+    let p = as_user(rt, "p", "shop");
+    for s in ["orders", "payments"] {
+        p.produce(s, 0, batch("x")).await.unwrap();
+    }
+}
+
+#[test]
+fn an_acl_allow_grants_what_no_role_does() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            shop_streams(&rt).await;
+            // `mon` administers lab and has no role in shop.
+            let mon = as_user(&rt, "mon", "shop");
+            assert!(kept_out(mon.fetch("payments", 0, 0, TICK).await), "no role, no ACL");
+            root.create_acls("shop", vec![topic_acl("payments", "User:mon", AclOperation::Read)]).await.unwrap();
+            settle(&rt).await;
+            mon.fetch("payments", 0, 0, TICK).await.expect("the ACL allows reading");
+            let seen: Vec<String> = mon.metadata(&[]).await.unwrap().resources.into_iter().map(|r| r.name).collect();
+            assert_eq!(seen, vec!["payments".to_string()], "and seeing, which Read implies; nothing else");
+            assert!(kept_out(mon.produce("payments", 0, batch("y")).await), "not writing");
+            assert!(kept_out(mon.fetch("orders", 0, 0, TICK).await), "nor another topic");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn an_acl_deny_refuses_what_a_role_allows() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            shop_streams(&rt).await;
+            let c = as_user(&rt, "c", "shop");
+            c.fetch("orders", 0, 0, TICK).await.expect("the consumer role reads");
+            let deny = vec![
+                deny_acl("orders", "User:c", AclOperation::Read),
+                deny_acl("orders", "User:*", AclOperation::Write),
+            ];
+            root.create_acls("shop", deny).await.unwrap();
+            settle(&rt).await;
+            assert!(refused(c.fetch("orders", 0, 0, TICK).await), "the deny beats the role");
+            c.fetch("payments", 0, 0, TICK).await.expect("other topics still allowed");
+            // A deny for User:* holds for a cluster admin too: Lotse has no super users.
+            assert!(refused(root.produce("orders", 0, batch("y")).await), "the cluster admin is refused too");
+            root.produce("payments", 0, batch("y")).await.expect("elsewhere it writes");
+            // And administration stays the roles': the admin lifts the deny.
+            let all = AclFilter { permission: Some(Permission::Deny), ..AclFilter::default() };
+            assert_eq!(root.delete_acls("shop", vec![all]).await.unwrap()[0].len(), 2);
+            settle(&rt).await;
+            c.fetch("orders", 0, 0, TICK).await.expect("the role allows again");
+            root.produce("orders", 0, batch("z")).await.expect("so does the admin's");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn a_refused_request_is_audited_as_a_denial_naming_the_acl() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = audited_cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            shop_streams(&rt).await;
+            // A deny from the consumer's own host only: its client connects from `c-c`.
+            let deny = Acl { host: "c-c".into(), ..deny_acl("orders", "User:c", AclOperation::Read) };
+            root.create_acls("shop", vec![deny]).await.unwrap();
+            settle(&rt).await;
+            let c = as_user(&rt, "c", "shop");
+            assert!(refused(c.fetch("orders", 0, 0, TICK).await));
+            let log = audit_until(&rt, &root, |log| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:c" && r.resource == "orders")
+            })
+            .await;
+            let denied = log.iter().find(|r| r.kind == "denied" && r.principal == "user:c").unwrap();
+            assert_eq!(denied.tenant, "shop", "{denied:?}");
+            assert!(denied.before.contains("User:c") && denied.before.contains("\"host\":\"c-c\""), "{denied:?}");
+            assert!(denied.before.contains("Deny") && denied.before.contains("Read"), "{denied:?}");
+            stop(nodes).await;
+        });
+    });
+}

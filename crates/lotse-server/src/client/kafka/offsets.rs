@@ -72,7 +72,7 @@ fn topics<'v, R: lotse_rt::Runtime, S: StateMachine>(
                         resources: vec![ListOffsetsResource { resource_id: r.resource_id, partitions: Vec::new() }],
                         allow_follower: false,
                     });
-                    match at.view.access.check(at.principal, &probe) {
+                    match at.view.access.check(at.principal, at.host, &probe) {
                         Ok(()) => Ok(r),
                         Err(_) => {
                             denied.push(probe);
@@ -98,7 +98,7 @@ fn known<R: lotse_rt::Runtime, S: StateMachine>(
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked.into_iter().collect() } },
         at.view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     )
 }
 

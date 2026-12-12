@@ -55,7 +55,7 @@ use lotse_record::Batch;
 use lotse_route::Exchange;
 use lotse_rt::{Conn, Instant, Runtime};
 
-use crate::access::Access;
+use crate::access::{Access, acl_host};
 use crate::auth::{Auth, Principal};
 use crate::replica::{Error, MarkerOutcome, ProposeError, Proposed, Replica, StateMachine};
 use crate::signal::{Signal, race};
@@ -997,7 +997,7 @@ impl Clients {
             }
             _ => false,
         };
-        if !behind && let Err(why) = view.access.check(&principal, &request) {
+        if !behind && let Err(why) = view.access.check(&principal, acl_host(&outbox.peer), &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
             self.record_denied(&principal, mechanism, view, &outbox.peer, &request, None);
             return Ok(());
@@ -1020,7 +1020,9 @@ impl Clients {
                     features: vec!["streams".into(), "queues".into(), "groups".into()],
                 }),
             ),
-            Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
+            Request::Metadata(m) => {
+                outbox.push(id, &Response::Metadata(metadata(&m, view, groups, (&principal, acl_host(&outbox.peer)))))
+            }
             Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all, txn_version), view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
@@ -1139,12 +1141,17 @@ impl Clients {
             view.unix_ms,
             peer,
         );
+        let host = acl_host(peer);
         e.action = request_name(request);
         (e.resource, e.tenant) = request_resource(request, view.access);
-        // A native `DeleteGroups` is refused as a whole: it names the first group the roles refuse.
+        // A refusal by a Kafka ACL names the ACL (ADR 0156).
+        if let Some(acl) = view.access.refusing_acl(principal, host, request) {
+            e.before = crate::audit::changes::acl_json(&acl);
+        }
+        // A native `DeleteGroups` is refused as a whole: it names the first group refused.
         if let Request::DeleteGroups(r) = request
             && let Some(refused) =
-                r.group_ids.iter().find(|g| view.access.check_group_id(principal, &r.tenant, g).is_err())
+                r.group_ids.iter().find(|g| view.access.delete_group_id(principal, host, &r.tenant, g).is_err())
         {
             e.resource = refused.clone();
         }
@@ -1153,10 +1160,13 @@ impl Clients {
             let probe = |resources| {
                 Request::AddPartitionsToTxn(lotse_proto::AddPartitionsToTxnRequest { resources, ..r.clone() })
             };
-            if view.access.check(principal, &probe(Vec::new())).is_err() {
+            if view.access.check(principal, host, &probe(Vec::new())).is_err() {
                 (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
-            } else if let Some(one) =
-                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            } else if let Some(one) = r
+                .resources
+                .iter()
+                .map(|x| probe(vec![x.clone()]))
+                .find(|p| view.access.check(principal, host, p).is_err())
             {
                 (e.resource, e.tenant) = request_resource(&one, view.access);
             }
@@ -1172,12 +1182,15 @@ impl Clients {
             });
             let probe =
                 |resources| Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest { resources, ..r.clone() });
-            if view.access.check(principal, &txn).is_err() {
+            if view.access.check(principal, host, &txn).is_err() {
                 (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
-            } else if view.access.check_group_id(principal, &r.tenant, &r.group_id).is_err() {
+            } else if view.access.check_group_id(principal, host, &r.tenant, &r.group_id).is_err() {
                 (e.resource, e.tenant) = (r.group_id.clone(), r.tenant.clone());
-            } else if let Some(one) =
-                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            } else if let Some(one) = r
+                .resources
+                .iter()
+                .map(|x| probe(vec![x.clone()]))
+                .find(|p| view.access.check(principal, host, p).is_err())
             {
                 (e.resource, e.tenant) = request_resource(&one, view.access);
             }
@@ -2086,7 +2099,7 @@ fn metadata<R: Runtime, S: StateMachine>(
     req: &MetadataRequest,
     view: &ClusterView<'_>,
     groups: &BTreeMap<GroupId, Replica<R, S>>,
-    who: &Principal,
+    (who, host): (&Principal, &str),
 ) -> MetadataResponse {
     let brokers = view
         .client_addrs
@@ -2164,7 +2177,8 @@ fn metadata<R: Runtime, S: StateMachine>(
         }),
     };
     let hidden = |r: &ResourceMetadata| {
-        r.error == ErrorCode::NONE && !view.access.may(who, lotse_auth::roles::Operation::Describe, &r.tenant, &r.name)
+        r.error == ErrorCode::NONE
+            && !view.access.may(who, host, lotse_auth::roles::Operation::Describe, &r.tenant, &r.name)
     };
     let resources: Vec<ResourceMetadata> = if req.names.is_empty() {
         view.streams
