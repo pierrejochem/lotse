@@ -124,3 +124,116 @@ fn a_delete_names_per_filter_what_it_matches_and_writes_nothing_for_nothing() {
     let (old, access) = world(crate::version::AUDIT_SINCE);
     assert_eq!(delete_change(&access, &old, &req).err().map(|(c, _)| c), Some(ErrorCode::UNSUPPORTED_VERSION));
 }
+
+// Answers once applied: a create the metadata group took but did not keep is refused, not acknowledged.
+
+#[derive(Debug, Default)]
+struct Nothing;
+
+impl StateMachine for Nothing {
+    fn apply(&mut self, _: &lotse_record::Batch) {}
+    fn snapshot(&self) -> bytes::Bytes {
+        bytes::Bytes::new()
+    }
+    fn restore(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+const G: GroupId = 1;
+
+/// Ticks and processes the one-node metadata group `rounds` times.
+async fn run(groups: &mut Groups<lotse_sim::SimRuntime, Nothing>, rounds: usize) {
+    for _ in 0..rounds {
+        let replica = groups.get_mut(&G).unwrap();
+        replica.raft().tick();
+        replica.process().await.unwrap();
+    }
+}
+
+/// The answers written to `outbox`, as answers to `CreateAcls`.
+fn create_answers(outbox: &Outbox) -> Vec<lotse_proto::AdminResponse> {
+    let frames: Vec<bytes::Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+    frames
+        .into_iter()
+        .map(|f| match lotse_proto::decode_response(f, lotse_proto::ApiKey::CREATE_ACLS).unwrap().1 {
+            Response::Admin(a) => a,
+            other => panic!("an admin answer: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn of_two_creates_that_each_fit_but_not_together_only_the_kept_one_is_acknowledged() {
+    use lotse_rt::Clock;
+    lotse_sim::Sim::new(1).run(|rt| async move {
+        let cfg = lotse_raft::Config::new(1, vec![1]);
+        let r = Replica::open(rt.clone(), "m", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+        let mut groups: Groups<lotse_sim::SimRuntime, Nothing> = BTreeMap::from([(G, r)]);
+        run(&mut groups, 40).await;
+        assert_eq!(groups[&G].raft_ref().role(), lotse_raft::Role::Leader);
+        // Cluster version 0.5, and the default tenant one entry short of the cap.
+        let tenant = crate::DEFAULT_TENANT.to_string();
+        let almost: Vec<Acl> =
+            (0..MAX_ACLS_PER_TENANT - 1).map(|i| entry(&read(&format!("t{i}"), "User:a")).unwrap()).collect();
+        for change in [
+            Change::SetClusterVersion { version: KAFKA_SINCE },
+            Change::AddAcls { tenant: tenant.clone(), acls: almost },
+        ] {
+            groups.get_mut(&G).unwrap().propose_internal(metadata::record(&change)).unwrap();
+        }
+        run(&mut groups, 5).await;
+        assert_eq!(groups[&G].metadata().acls_of(&tenant).acls.len(), MAX_ACLS_PER_TENANT - 1);
+
+        let access = Access::build(&crate::AuthConfig::none(), &[], groups[&G].metadata());
+        let (deleted, addrs) = (crate::metadata::Deleted::NONE, BTreeMap::new());
+        let (voters, lagging, current, members) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+        let view = ClusterView {
+            streams: &[],
+            queues: &[],
+            exchanges: &[],
+            deleted: &deleted,
+            group_session: std::time::Duration::from_secs(1),
+            group_heartbeat: std::time::Duration::from_millis(100),
+            admin: super::super::AdminView {
+                metadata: Some(G),
+                nodes: &[1],
+                configured_groups: 1,
+                voters: &voters,
+                members: &members,
+                ..super::super::AdminView::default()
+            },
+            client_addrs: &addrs,
+            zones: &addrs,
+            coordinator: None,
+            node: super::super::NodeView::default(),
+            now: rt.now(),
+            unix_ms: 0,
+            access: &access,
+            lagging: &lagging,
+            current_voters: &current,
+            metadata_behind: false,
+        };
+        let mut clients = Clients::default();
+        // Both are judged against the same applied state, where each fits.
+        let (first, second) = (Arc::new(Outbox::default()), Arc::new(Outbox::default()));
+        let (a, b) = (read("first", "User:alice"), read("second", "User:bob"));
+        clients.create_acls(first.clone(), 1, create(&tenant, vec![a.clone()]), &view, &mut groups);
+        clients.create_acls(second.clone(), 2, create(&tenant, vec![b.clone()]), &view, &mut groups);
+        assert!(create_answers(&first).is_empty() && create_answers(&second).is_empty(), "answered once applied");
+        run(&mut groups, 5).await;
+        clients.settle_admin(&view, &groups);
+
+        let (first, second) = (create_answers(&first), create_answers(&second));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].error, ErrorCode::NONE, "{first:?}");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].error, ErrorCode::INVALID_REQUEST, "{second:?}");
+        assert!(second[0].error_msg.is_some());
+        // The state holds exactly what was acknowledged.
+        let held = &groups[&G].metadata().acls_of(&tenant).acls;
+        assert_eq!(held.len(), MAX_ACLS_PER_TENANT);
+        assert!(held.contains(&entry(&a).unwrap()));
+        assert!(!held.contains(&entry(&b).unwrap()));
+    });
+}

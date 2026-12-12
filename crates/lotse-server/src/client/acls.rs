@@ -168,6 +168,14 @@ pub(crate) fn describe(
     Ok(state.acls_of(&req.tenant).acls.iter().filter(|a| f.matches(a)).map(binding).collect())
 }
 
+/// Why a create the metadata group applied added nothing: what was checked
+/// when it was proposed no longer held when it applied.
+pub(super) fn not_kept(tenant: &str) -> String {
+    format!(
+        "nothing was added: tenant {tenant:?} was deleted, or other ACLs took it to {MAX_ACLS_PER_TENANT} first;          look at its ACLs before sending it again"
+    )
+}
+
 /// A `DeleteAcls` answer; the entries go only with success.
 pub(super) fn deleted(
     error: ErrorCode,
@@ -206,7 +214,11 @@ impl Clients {
         let change =
             create_change(view.access, replica.metadata(), &req).and_then(|c| self.fits(replica, &c).map(|()| c));
         match change {
-            Ok(change) => self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed),
+            Ok(change) => {
+                let Change::AddAcls { tenant, acls } = &change else { unreachable!("a create adds ACLs") };
+                let then = AdminThen::AclsAdded { tenant: tenant.clone(), acls: acls.clone() };
+                self.propose_admin(replica, view.now, &change, (outbox, id), then)
+            }
             Err((code, why)) => outbox.push(id, &admin_response(code, Some(&why), None)),
         }
     }

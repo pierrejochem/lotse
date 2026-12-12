@@ -161,6 +161,11 @@ pub(crate) enum AdminThen {
     /// Kafka ACLs removed (ADR 0156): the answer names, per filter, the
     /// entries it matched when the record was proposed.
     AclsDeleted { results: Vec<Vec<lotse_proto::AclBinding>> },
+    /// Kafka ACLs added (ADR 0156), which hold only if the tenant holds
+    /// them once the record applied: a tenant deleted meanwhile, or other
+    /// creates that took it to its cap first, leave the record without
+    /// effect.
+    AclsAdded { tenant: String, acls: Vec<lotse_auth::acl::Acl> },
 }
 
 impl AdminThen {
@@ -173,6 +178,7 @@ impl AdminThen {
             | AdminThen::Altered { .. }
             | AdminThen::AlteredQueue { .. }
             | AdminThen::Turn { .. }
+            | AdminThen::AclsAdded { .. }
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
             AdminThen::Token { id, expires_at_ms } => super::tokens::created(code, None, h, *id, *expires_at_ms),
@@ -1642,6 +1648,12 @@ impl Clients {
                             let why = super::upgrade::turn_refused(state, *node)
                                 .unwrap_or_else(|| "another claim came first".into());
                             admin_response(ErrorCode::TURN_UNAVAILABLE, Some(&why), None)
+                        }
+                        AdminThen::AclsAdded { tenant, acls }
+                            if !acls.iter().all(|a| state.acls_of(tenant).acls.contains(a)) =>
+                        {
+                            let why = super::acls::not_kept(tenant);
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)
                         }
                         AdminThen::Deleted { resource_id } if state.queues.contains_key(resource_id) => {
                             let why = "a queue dead-letters into it; change that setting first";
