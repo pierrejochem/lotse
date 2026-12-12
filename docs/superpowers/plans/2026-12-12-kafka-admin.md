@@ -67,7 +67,7 @@
 
 - [ ] **Step 1: Write the failing tests**: `metadata.rs`: `acls_are_kept_per_tenant`, `adding_an_acl_twice_keeps_one`, `removing_what_is_not_there_changes_nothing`, `acls_survive_a_snapshot_and_replay`, `acls_are_not_written_while_0_4_is_in_force` (the native handler answers `UNSUPPORTED_VERSION`, the state unchanged); `access.rs`: `only_admins_manage_acls` (consumer, producer, viewer refused; tenant admin of the tenant may, tenant admin of another tenant may not, cluster admin may), `an_acl_all_on_the_cluster_does_not_make_an_admin` (Review Focus 2, with the ACL enforcement of Task 3 still off here: the request needs the role), `describe_acls_shows_only_the_requested_tenant`, `a_delete_returns_what_it_removed_per_filter`, `acl_changes_are_audited_with_the_principal`.
 - [ ] **Step 2: Run** → FAIL.
-- [ ] **Step 3: Implement** the changes (applied like `SetBindings`, validated with `Acl::is_valid`, at most 10,000 ACLs per tenant, refusing a request over it with `QUOTA_EXCEEDED`-style `INVALID_ARGUMENT` natively), the three handlers on the metadata leader (forwarded as other admin writes are, `client/forward.rs`, ADR 0152), the client calls; `make sdk-vectors`.
+- [ ] **Step 3: Implement** the changes (applied like `SetBindings`, validated with `Acl::is_valid`, at most 10,000 ACLs per tenant, refusing a request over it with `INVALID_REQUEST`), the three handlers on the metadata leader (forwarded as other admin writes are, `client/forward.rs`, ADR 0152), the client calls; `make sdk-vectors`.
 - [ ] **Step 4: Run**: the new tests, `cargo test -p lotse-server -p lotse-proto -p lotse-client`, `make sdk-vectors-check` → PASS.
 - [ ] **Step 5: Commit** "Store Kafka ACLs in the metadata group".
 
@@ -75,7 +75,8 @@
 
 **Files:**
 - Modify: `crates/lotse-server/src/access.rs` (`may`, `may_on`, `check_group_id`, `describe_group_id`, `describe_transactional_id`, `check`), `crates/lotse-server/src/client/kafka*.rs` where a Kafka request names its resource and operation, `crates/lotse-server/src/audit/*` (a denial names the ACL when one denied)
-- Create: `crates/lotse-server/tests/access_sim.rs` additions (the access simulation covers roles and ACLs together), `docs/adr/0156-kafka-acls-as-a-second-authorization-model.md`
+- Modify: `crates/lotse-server/tests/access_sim.rs` (the access simulation covers roles and ACLs together)
+- Create: `docs/adr/0156-kafka-acls-as-a-second-authorization-model.md`
 - Modify: `docs/design.md` (German), `docs/adr/README.md`
 
 **Interfaces:**
@@ -118,7 +119,7 @@
 **Interfaces:**
 - Produces: `ScramCredential::new(hash: ScramHash, password: &str, salt: &[u8], iterations: u32)`; the existing SHA-512 callers pass `ScramHash::Sha512`; `MetadataState::user_credential(user, hash) -> Option<&ScramCredential>`.
 
-- [ ] **Step 1: Write the failing tests**: `lotse-auth`: `sha256_scram_round_trips_between_client_and_server`, `sha256_matches_the_rfc_7677_test_vector`, `a_sha256_credential_has_32_byte_keys_and_is_invalid_with_64`, `the_sha512_flow_is_unchanged` (the existing vectors still pass); server: `a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_error` (Review Focus 3), `setting_the_password_stores_both_from_0_5_and_only_sha512_before`, `a_kafka_listener_offers_sha256_sha512_and_oauthbearer_but_not_plain_yet`, `a_native_listener_does_not_offer_sha256`, `a_snapshot_with_both_credentials_round_trips_and_an_old_one_reads`; `tests/kafka.rs`: `a_kafka_client_signs_in_with_scram_sha_256` (`kafka-clients`' `sasl.mechanism=SCRAM-SHA-256` is exercised in Task 15; here the test client).
+- [ ] **Step 1: Write the failing tests**: `lotse-auth`: `sha256_scram_round_trips_between_client_and_server`, `sha256_matches_the_rfc_7677_test_vector`, `a_sha256_credential_has_32_byte_keys_and_is_invalid_with_64`, `the_sha512_flow_is_unchanged` (the existing vectors still pass); server: `a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_error` (Review Focus 3), `setting_the_password_stores_both_from_0_5_and_only_sha512_before`, `a_kafka_listener_offers_sha256_sha512_and_oauthbearer_but_not_plain_yet`, `a_native_listener_does_not_offer_sha256`, `a_snapshot_with_both_credentials_round_trips_and_an_old_one_reads`; `tests/kafka.rs`: `a_kafka_client_signs_in_with_scram_sha_256` (`kafka-clients`' `sasl.mechanism=SCRAM-SHA-256` is exercised in Task 16; here the test client).
 - [ ] **Step 2: Run** → FAIL.
 - [ ] **Step 3: Implement** the generic hash (`sha2::Sha256` next to `Sha512`, `pbkdf2` generic over it), the stored second credential, the Kafka listener's mechanism list from `Listener` (`session.rs` `mechanisms()` takes the dialect), the session mechanism code and audit name `SCRAM-SHA-256`, the console and client derivation of the second credential.
 - [ ] **Step 4: Run**: `cargo test -p lotse-auth -p lotse-server --test auth`, `cd console/web && npm run typecheck && npm test` → PASS. Mutation: verify the SHA-256 proof against the SHA-512 stored key, a test fails.
