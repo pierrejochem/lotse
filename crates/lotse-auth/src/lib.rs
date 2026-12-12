@@ -5,6 +5,7 @@
 //! - [`oauth`]: OAUTHBEARER messages and OpenID Connect access tokens,
 //!   checked against the issuer's key set and a time the caller passes in.
 //! - [`roles`]: who may do what, from roles bound per tenant.
+//! - [`acl`]: Kafka ACLs, the second model next to roles.
 //! - [`x509`]: how an issuer is named, and whether a recorded client
 //!   certificate answers its signing request.
 //!
@@ -14,6 +15,7 @@
 
 #![warn(missing_docs)]
 
+pub mod acl;
 pub mod oauth;
 pub mod renew;
 pub mod roles;

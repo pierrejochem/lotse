@@ -357,3 +357,259 @@ fn base64_url(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
+
+mod acl_tests {
+    use crate::acl::{Acl, AclFilter, AclOperation as Op, Acls, Decision, PatternType, Permission, ResourceType as Rt};
+    use crate::roles::Who;
+    use std::collections::BTreeSet;
+
+    fn acl(rt: Rt, name: &str, pattern: PatternType, principal: &str, host: &str, op: Op, p: Permission) -> Acl {
+        Acl {
+            resource_type: rt,
+            resource_name: name.into(),
+            pattern,
+            principal: principal.into(),
+            host: host.into(),
+            operation: op,
+            permission: p,
+        }
+    }
+
+    fn topic(name: &str, pattern: PatternType, principal: &str, op: Op, p: Permission) -> Acl {
+        acl(Rt::Topic, name, pattern, principal, "*", op, p)
+    }
+
+    fn acls(list: Vec<Acl>) -> Acls {
+        Acls { acls: list.into_iter().collect::<BTreeSet<_>>() }
+    }
+
+    fn alice() -> Who<'static> {
+        Who { name: "alice", groups: &[] }
+    }
+
+    fn decide(a: &Acls, op: Op, name: &str) -> Decision {
+        a.decide(&alice(), "10.0.0.1", op, Rt::Topic, name)
+    }
+
+    use Decision::{Allowed, Denied, NoMatch};
+    use PatternType::{Literal, Prefixed};
+    use Permission::{Allow, Deny};
+
+    #[test]
+    fn literal_allow_matches_only_that_name() {
+        let a = acls(vec![topic("orders", Literal, "User:alice", Op::Read, Allow)]);
+        assert_eq!(decide(&a, Op::Read, "orders"), Allowed);
+        assert_eq!(decide(&a, Op::Read, "orders2"), NoMatch);
+        assert_eq!(decide(&a, Op::Read, "order"), NoMatch);
+    }
+
+    #[test]
+    fn star_literal_matches_every_name() {
+        let a = acls(vec![topic("*", Literal, "User:alice", Op::Read, Allow)]);
+        assert_eq!(decide(&a, Op::Read, "anything"), Allowed);
+    }
+
+    #[test]
+    fn prefixed_allow_matches_names_with_the_prefix() {
+        let a = acls(vec![topic("pay.", Prefixed, "User:alice", Op::Write, Allow)]);
+        assert_eq!(decide(&a, Op::Write, "pay.in"), Allowed);
+        assert_eq!(decide(&a, Op::Write, "pay."), Allowed);
+        assert_eq!(decide(&a, Op::Write, "pay"), NoMatch);
+        assert_eq!(decide(&a, Op::Write, "xpay.in"), NoMatch);
+    }
+
+    #[test]
+    fn deny_beats_allow_at_any_pattern() {
+        let a = acls(vec![
+            topic("orders", Literal, "User:alice", Op::Read, Allow),
+            topic("ord", Prefixed, "User:alice", Op::Read, Deny),
+        ]);
+        assert_eq!(decide(&a, Op::Read, "orders"), Denied, "a prefixed deny beats a literal allow");
+        let b = acls(vec![
+            topic("*", Literal, "User:alice", Op::Read, Allow),
+            topic("orders", Literal, "User:*", Op::Read, Deny),
+        ]);
+        assert_eq!(decide(&b, Op::Read, "orders"), Denied);
+        assert_eq!(decide(&b, Op::Read, "other"), Allowed);
+    }
+
+    #[test]
+    fn allow_all_allows_every_operation() {
+        let a = acls(vec![topic("t", Literal, "User:alice", Op::All, Allow)]);
+        for op in [Op::Read, Op::Write, Op::Create, Op::Delete, Op::Alter, Op::Describe, Op::AlterConfigs] {
+            assert_eq!(decide(&a, op, "t"), Allowed, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn allow_read_implies_describe_but_not_write() {
+        for implying in [Op::Read, Op::Write, Op::Delete, Op::Alter] {
+            let a = acls(vec![topic("t", Literal, "User:alice", implying, Allow)]);
+            assert_eq!(decide(&a, Op::Describe, "t"), Allowed, "{implying:?}");
+        }
+        let a = acls(vec![topic("t", Literal, "User:alice", Op::Read, Allow)]);
+        assert_eq!(decide(&a, Op::Write, "t"), NoMatch);
+        assert_eq!(decide(&a, Op::Create, "t"), NoMatch);
+        let c = acls(vec![topic("t", Literal, "User:alice", Op::Create, Allow)]);
+        assert_eq!(decide(&c, Op::Describe, "t"), NoMatch, "create does not imply describe");
+    }
+
+    #[test]
+    fn allow_alter_configs_implies_describe_configs() {
+        let a = acls(vec![topic("t", Literal, "User:alice", Op::AlterConfigs, Allow)]);
+        assert_eq!(decide(&a, Op::DescribeConfigs, "t"), Allowed);
+        assert_eq!(decide(&a, Op::Alter, "t"), NoMatch);
+        let b = acls(vec![topic("t", Literal, "User:alice", Op::DescribeConfigs, Allow)]);
+        assert_eq!(decide(&b, Op::AlterConfigs, "t"), NoMatch);
+    }
+
+    #[test]
+    fn a_deny_on_describe_leaves_an_allowed_read_allowed() {
+        let a = acls(vec![
+            topic("t", Literal, "User:alice", Op::Read, Allow),
+            topic("t", Literal, "User:alice", Op::Describe, Deny),
+        ]);
+        assert_eq!(decide(&a, Op::Read, "t"), Allowed);
+        assert_eq!(decide(&a, Op::Describe, "t"), Denied);
+    }
+
+    #[test]
+    fn deny_all_denies_everything() {
+        let a =
+            acls(vec![topic("t", Literal, "User:*", Op::All, Deny), topic("t", Literal, "User:alice", Op::All, Allow)]);
+        for op in [Op::Read, Op::Write, Op::Describe, Op::AlterConfigs, Op::DescribeConfigs] {
+            assert_eq!(decide(&a, op, "t"), Denied, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn a_deny_on_read_leaves_describe_allowed() {
+        // Kafka: a deny on Read does not deny Describe; only a deny on Describe does.
+        let a = acls(vec![
+            topic("t", Literal, "User:alice", Op::All, Allow),
+            topic("t", Literal, "User:alice", Op::Read, Deny),
+        ]);
+        assert_eq!(decide(&a, Op::Read, "t"), Denied);
+        assert_eq!(decide(&a, Op::Describe, "t"), Allowed);
+    }
+
+    #[test]
+    fn group_principals_match_the_whos_groups() {
+        let a = acls(vec![topic("t", Literal, "Group:ops", Op::Read, Allow)]);
+        let member = Who { name: "bob", groups: &["ops".to_string()] };
+        let other = Who { name: "bob", groups: &["dev".to_string()] };
+        assert_eq!(a.decide(&member, "h", Op::Read, Rt::Topic, "t"), Allowed);
+        assert_eq!(a.decide(&other, "h", Op::Read, Rt::Topic, "t"), NoMatch);
+        assert_eq!(a.decide(&alice(), "h", Op::Read, Rt::Topic, "t"), NoMatch);
+        let b = acls(vec![topic("t", Literal, "User:alice", Op::Read, Allow)]);
+        assert_eq!(b.decide(&member, "h", Op::Read, Rt::Topic, "t"), NoMatch);
+        let c = acls(vec![topic("t", Literal, "User:*", Op::Read, Allow)]);
+        assert_eq!(c.decide(&other, "h", Op::Read, Rt::Topic, "t"), Allowed);
+        let d = acls(vec![topic("t", Literal, "Group:*", Op::Read, Allow)]);
+        assert_eq!(d.decide(&member, "h", Op::Read, Rt::Topic, "t"), NoMatch, "Group:* is not a wildcard");
+    }
+
+    #[test]
+    fn a_host_other_than_the_request_does_not_match() {
+        let a = acls(vec![acl(Rt::Topic, "t", Literal, "User:alice", "10.0.0.2", Op::Read, Allow)]);
+        assert_eq!(a.decide(&alice(), "10.0.0.1", Op::Read, Rt::Topic, "t"), NoMatch);
+        assert_eq!(a.decide(&alice(), "10.0.0.2", Op::Read, Rt::Topic, "t"), Allowed);
+        let d = acls(vec![acl(Rt::Topic, "t", Literal, "User:alice", "10.0.0.2", Op::Read, Deny)]);
+        assert_eq!(d.decide(&alice(), "10.0.0.1", Op::Read, Rt::Topic, "t"), NoMatch);
+        assert_eq!(d.decide(&alice(), "10.0.0.2", Op::Read, Rt::Topic, "t"), Denied);
+    }
+
+    #[test]
+    fn an_acl_for_another_resource_type_never_matches() {
+        let a = acls(vec![acl(Rt::Group, "t", Literal, "User:alice", "*", Op::All, Allow)]);
+        assert_eq!(decide(&a, Op::Read, "t"), NoMatch);
+        assert_eq!(a.decide(&alice(), "h", Op::Read, Rt::Group, "t"), Allowed);
+        assert_eq!(a.decide(&alice(), "h", Op::Read, Rt::TransactionalId, "t"), NoMatch);
+    }
+
+    #[test]
+    fn invalid_acls_are_rejected() {
+        let ok = acl(Rt::Cluster, "kafka-cluster", Literal, "User:alice", "*", Op::All, Allow);
+        assert!(ok.is_valid());
+        assert!(!Acl { resource_name: "other".into(), ..ok.clone() }.is_valid());
+        assert!(!Acl { principal: String::new(), ..ok.clone() }.is_valid());
+        assert!(!Acl { principal: "alice".into(), ..ok.clone() }.is_valid());
+        assert!(!Acl { principal: "User:".into(), ..ok.clone() }.is_valid(), "no name after the prefix");
+        assert!(Acl { principal: "Group:ops".into(), ..ok.clone() }.is_valid());
+        let t = topic("t", Literal, "User:alice", Op::Read, Allow);
+        assert!(t.is_valid());
+        assert!(!Acl { resource_name: String::new(), ..t.clone() }.is_valid());
+        assert!(!Acl { resource_name: "a".repeat(4097), ..t.clone() }.is_valid());
+        assert!(Acl { resource_name: "a".repeat(4096), ..t.clone() }.is_valid());
+        assert!(!Acl { principal: format!("User:{}", "a".repeat(4096)), ..t.clone() }.is_valid());
+    }
+
+    #[test]
+    fn filters_match_by_every_field_and_none_matches_all() {
+        let a = acl(Rt::Topic, "orders", Literal, "User:alice", "10.0.0.1", Op::Read, Allow);
+        let all = AclFilter::default();
+        assert!(all.matches(&a));
+        let f = |g: &dyn Fn(&mut AclFilter)| {
+            let mut f = AclFilter::default();
+            g(&mut f);
+            f.matches(&a)
+        };
+        assert!(f(&|f| f.resource_type = Some(Rt::Topic)));
+        assert!(!f(&|f| f.resource_type = Some(Rt::Group)));
+        assert!(f(&|f| f.resource_name = Some("orders".into())));
+        assert!(!f(&|f| f.resource_name = Some("order".into())));
+        assert!(f(&|f| f.pattern = Some(Literal)));
+        assert!(!f(&|f| f.pattern = Some(Prefixed)));
+        assert!(f(&|f| f.principal = Some("User:alice".into())));
+        assert!(!f(&|f| f.principal = Some("User:bob".into())));
+        assert!(f(&|f| f.host = Some("10.0.0.1".into())));
+        assert!(!f(&|f| f.host = Some("*".into())));
+        assert!(f(&|f| f.operation = Some(Op::Read)));
+        assert!(!f(&|f| f.operation = Some(Op::Write)));
+        assert!(f(&|f| f.permission = Some(Allow)));
+        assert!(!f(&|f| f.permission = Some(Deny)));
+    }
+
+    #[test]
+    fn a_match_filter_covers_literal_star_and_prefix_acls() {
+        let lit = topic("orders", Literal, "User:a", Op::Read, Allow);
+        let star = topic("*", Literal, "User:a", Op::Read, Allow);
+        let pre = topic("ord", Prefixed, "User:a", Op::Read, Allow);
+        let longer = topic("orders2", Prefixed, "User:a", Op::Read, Allow);
+        let other = topic("payments", Literal, "User:a", Op::Read, Allow);
+        let m = AclFilter { resource_name: Some("orders".into()), matching: true, ..AclFilter::default() };
+        assert!(m.matches(&lit));
+        assert!(m.matches(&star));
+        assert!(m.matches(&pre));
+        assert!(!m.matches(&longer));
+        assert!(!m.matches(&other));
+        // without `matching` only the exact name is taken, whatever the pattern
+        let exact = AclFilter { resource_name: Some("orders".into()), ..AclFilter::default() };
+        assert!(exact.matches(&lit));
+        assert!(!exact.matches(&star));
+        assert!(!exact.matches(&pre));
+        // `matching` with no name matches any name
+        let any = AclFilter { matching: true, ..AclFilter::default() };
+        assert!(any.matches(&other));
+    }
+
+    #[test]
+    fn kafka_codes_round_trip() {
+        for (op, c) in
+            [(Op::All, 2), (Op::Read, 3), (Op::DescribeTokens, 14), (Op::CreateTokens, 13), (Op::IdempotentWrite, 12)]
+        {
+            assert_eq!(op.code(), c);
+            assert_eq!(Op::from_code(c), Some(op));
+        }
+        assert_eq!(Op::from_code(1), None);
+        assert_eq!(Op::from_code(15), None);
+        assert_eq!(Permission::Deny.code(), 2);
+        assert_eq!(Permission::from_code(3), Some(Allow));
+        assert_eq!(PatternType::Literal.code(), 3);
+        assert_eq!(PatternType::from_code(4), Some(Prefixed));
+        assert_eq!(PatternType::from_code(2), None, "match is a filter, not a pattern");
+        assert_eq!(Rt::Topic.code(), 2);
+        assert_eq!(Rt::from_code(6), Some(Rt::DelegationToken));
+        assert_eq!(Rt::from_code(7), None);
+    }
+}
