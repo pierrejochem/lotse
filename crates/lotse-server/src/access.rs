@@ -707,7 +707,9 @@ impl Access {
             ResourceType::Group => "the group id",
             _ => "the transactional id",
         };
-        if !self.tenants.contains_key(tenant) {
+        // Anonymous is refused only by an ACL deny ([`Access::check_detail`]): an unknown tenant must not end its
+        // check before the request's resources are asked, so it goes on, and the request fails later as unknown.
+        if !self.tenants.contains_key(tenant) && !matches!(p, Principal::Anonymous) {
             return Err(format!("{p} has no role or ACL that allows using {what} {id} in tenant {tenant}").into());
         }
         self.judge(p, host, Some(role), Some(acl), resource, tenant, id)

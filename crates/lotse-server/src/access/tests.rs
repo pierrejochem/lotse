@@ -429,3 +429,109 @@ mod acls {
         assert_eq!(a.refusing_acl(&user("c"), HOST, &fetch(PAYMENTS)), None, "allowed");
     }
 }
+
+mod anonymous_unknown_tenant {
+    use lotse_auth::acl::{Acl, AclOperation as Op, Acls, PatternType, Permission, ResourceType as Rt};
+    use lotse_proto::*;
+
+    use super::super::*;
+
+    const ORDERS: u64 = 10;
+
+    /// `orders` in `shop`, every topic op of `ops` denied to `User:*` there; `c` a consumer and `p` a producer of
+    /// `shop`.
+    fn access(ops: &[Op]) -> Access {
+        let deny = |operation| Acl {
+            resource_type: Rt::Topic,
+            resource_name: "orders".into(),
+            pattern: PatternType::Literal,
+            principal: "User:*".into(),
+            host: "*".into(),
+            operation,
+            permission: Permission::Deny,
+        };
+        let bind = |user: &str, role| lotse_auth::roles::RoleBinding {
+            subject: lotse_auth::roles::Subject::User(user.into()),
+            role,
+            tenant: "shop".into(),
+            prefix: String::new(),
+        };
+        Access {
+            grants: lotse_auth::roles::Grants {
+                bindings: [bind("c", lotse_auth::roles::Role::Consumer), bind("p", lotse_auth::roles::Role::Producer)]
+                    .into_iter()
+                    .collect(),
+            },
+            tenants: ["default", "shop"].iter().map(|t| (t.to_string(), config_source::DYNAMIC)).collect(),
+            resources: [(ORDERS, ("orders".to_string(), "shop".to_string()))].into_iter().collect(),
+            acls: [("shop".to_string(), Acls { acls: ops.iter().map(|o| deny(*o)).collect() })].into_iter().collect(),
+            ..Access::default()
+        }
+    }
+
+    /// Requests that name a transactional or group id in `tenant` and write or read `orders`.
+    fn requests(tenant: &str) -> Vec<Request> {
+        let orders = || vec![TxnResource { resource_id: ORDERS, partitions: vec![0] }];
+        vec![
+            Request::AddPartitionsToTxn(AddPartitionsToTxnRequest {
+                txn_id: "tx".into(),
+                tenant: tenant.into(),
+                producer_id: 1,
+                producer_epoch: 0,
+                resources: orders(),
+            }),
+            Request::Produce(ProduceRequest {
+                txn_id: Some("tx".into()),
+                tenant: tenant.into(),
+                timeout_ms: 0,
+                resources: vec![ProduceResource { resource_id: ORDERS, partitions: vec![] }],
+            }),
+            Request::GroupHeartbeat(GroupHeartbeatRequest {
+                group_id: "g".into(),
+                tenant: tenant.into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rebalance_timeout_ms: 0,
+                subscribed: Some(vec![ORDERS]),
+                owned: Some(orders()),
+                instance_id: None,
+                subscribed_pattern: None,
+            }),
+            Request::CommitOffsets(CommitOffsetsRequest {
+                group_id: "g".into(),
+                tenant: tenant.into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                resources: vec![OffsetCommitResource { resource_id: ORDERS, partitions: vec![] }],
+            }),
+        ]
+    }
+
+    /// Review of Task 3: an anonymous client's refusal that names no ACL is let through, so an id in a tenant that
+    /// does not exist must not stop the check before the topics' ACLs are asked.
+    #[test]
+    fn an_unknown_tenant_does_not_let_anonymous_past_an_acl_deny() {
+        let a = access(&[Op::Write, Op::Read]);
+        for r in requests("zzz") {
+            let acl = a.check_detail(&Principal::Anonymous, "h", &r).expect_err("the deny on orders refuses").acl;
+            assert!(acl.is_some(), "the deny is what refuses {r:?}");
+        }
+        // Without the deny, anonymous goes on as before.
+        let open = access(&[]);
+        for r in requests("zzz") {
+            assert!(open.check(&Principal::Anonymous, "h", &r).is_ok(), "{r:?}");
+        }
+    }
+
+    /// The same requests from a signed-in principal: an unknown tenant is a real refusal, whatever ACLs say.
+    #[test]
+    fn an_unknown_tenant_refuses_a_signed_in_principal() {
+        let open = access(&[]);
+        for who in ["c", "p"] {
+            let p = Principal::User { name: who.into(), groups: vec![] };
+            for r in requests("zzz") {
+                assert!(open.check(&p, "h", &r).is_err(), "{who} {r:?}");
+            }
+        }
+    }
+}
