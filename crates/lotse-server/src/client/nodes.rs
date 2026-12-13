@@ -194,7 +194,7 @@ impl Clients {
     }
 
     /// Kafka's preferred election of `group` on the metadata leader (ADR
-    /// 0160): `first` its preferred leader (ADR 0113, a pin included) and
+    /// 0160): `preferred` its preferred leader (ADR 0113, a pin included) and
     /// `pin` its pin, both from the leader's applied state. Who leads the
     /// group the leader knows from its own replica of it, else from the
     /// leader reports (ADR 0151).
@@ -202,11 +202,11 @@ impl Clients {
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
-        (group, first, pin): (GroupId, Option<NodeId>, Option<NodeId>),
+        (group, preferred, pin): (GroupId, Option<NodeId>, Option<NodeId>),
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let Some(first) = first else {
+        let Some(preferred) = preferred else {
             let why = "the partition has no voters";
             return outbox.push(id, &admin_response(ErrorCode::INVALID_REQUEST, Some(why), None));
         };
@@ -214,11 +214,11 @@ impl Clients {
             Some(r) => r.raft_ref().leader(),
             None => self.leaders.leader(group, view.now).map(|(n, _)| n),
         };
-        if leading == Some(first) {
-            let why = format!("node {first}, the partition's preferred leader, leads it already");
+        if leading == Some(preferred) {
+            let why = format!("node {preferred}, the partition's preferred leader, leads it already");
             return outbox.push(id, &admin_response(ErrorCode::RESOURCE_EXISTS, Some(&why), None));
         }
-        if pin == Some(first) {
+        if pin == Some(preferred) {
             // Pinned there already: its leader hands over in its next membership pass.
             return outbox.push(id, &admin_response(ErrorCode::NONE, None, None));
         }
@@ -226,8 +226,8 @@ impl Clients {
             Ok(r) => r,
             Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
         };
-        let change = Change::PinLeader { group, node: Some(first) };
-        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Pinned { group, node: first });
+        let change = Change::PinLeader { group, node: Some(preferred) };
+        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Pinned { group, node: preferred });
     }
 
     /// `ReassignPartition` (ADR 0115): places a partition on the named

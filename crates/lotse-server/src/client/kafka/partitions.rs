@@ -298,6 +298,8 @@ pub(super) fn elect_leaders<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
     let mut requests = Vec::new();
     let mut denied = Vec::new();
     let mut slots: Slots = Vec::new();
+    // Once per request: it runs over every managed group.
+    let preferred = at.preferred();
     for (topic, partitions) in asked {
         let mut row = Vec::new();
         for index in partitions {
@@ -316,7 +318,7 @@ pub(super) fn elect_leaders<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
                 }
                 Resolved::Partition(s, g) => {
                     // The leader pins the preferred leader of its own state; this node names the one it sees.
-                    let node_id = at.preferred().get(&g).copied().unwrap_or(0);
+                    let node_id = preferred.get(&g).copied().unwrap_or(0);
                     requests.push(Request::MoveLeader(MoveLeaderRequest {
                         resource_id: s.resource_id,
                         partition: partition_no(index),
