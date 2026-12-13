@@ -47,7 +47,7 @@ pub(crate) fn forwardable(request: &Request) -> bool {
             | Request::AlterConfigs(_)
             | Request::CreateAcls(_)
             | Request::DeleteAcls(_)
-    ) || matches!(request, Request::AlterUser(r) if r.mechanism_only.is_some())
+    ) || matches!(request, Request::AlterUser(r) if r.mechanisms.is_some())
 }
 
 /// The answer to a write that could not be forwarded, or whose answer did

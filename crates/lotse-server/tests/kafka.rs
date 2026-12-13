@@ -13540,12 +13540,10 @@ fn described(d: &DescribeUserScramCredentialsResponse) -> Vec<Described> {
     out
 }
 
-/// One user's mechanisms as a describe of that user alone answers them, once the node has applied them; the code
-/// and the mechanisms.
-async fn mechanisms_of(rt: &SimRuntime, admin: &mut testing::Client<SimRuntime>, user: &str) -> (i16, Vec<(i8, i32)>) {
+/// One user's mechanisms as a describe of that user alone answers them: the code and the mechanisms.
+async fn mechanisms_of(admin: &mut testing::Client<SimRuntime>, user: &str) -> (i16, Vec<(i8, i32)>) {
     let d = admin.describe_user_scram_credentials(Some(vec![user.to_string()])).await.unwrap();
     assert_eq!(d.error_code, 0, "{d:?}");
-    rt.sleep(TICK).await;
     let (_, code, infos) = described(&d).into_iter().next().expect("one result per user asked for");
     (code, infos)
 }
@@ -13678,7 +13676,7 @@ fn sha256_for_a_user_without_sha512_is_refused_with_115() {
             let (node, _root) = acl_node(&rt).await;
             let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
             assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha256, "hugo-pw").await, UNACCEPTABLE_CREDENTIAL);
-            assert_eq!(mechanisms_of(&rt, &mut alice, "hugo").await.0, RESOURCE_NOT_FOUND, "nothing was written");
+            assert_eq!(mechanisms_of(&mut alice, "hugo").await.0, RESOURCE_NOT_FOUND, "nothing was written");
             assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha512, "hugo-pw").await, 0);
             assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha256, "hugo-pw").await, 0);
             rt.sleep(TICK * 20).await;
@@ -13704,7 +13702,7 @@ fn deleting_one_mechanism_keeps_the_other() {
             rt.sleep(TICK * 20).await;
             assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "SHA-512 is kept");
             assert!(!signs_in(&rt, "c2", ScramHash::Sha256, "erin", "erin-pw").await, "SHA-256 is gone");
-            let (code, infos) = mechanisms_of(&rt, &mut alice, "erin").await;
+            let (code, infos) = mechanisms_of(&mut alice, "erin").await;
             assert_eq!((code, infos.iter().map(|i| i.0).collect::<Vec<_>>()), (0, vec![SHA_512]));
             // Deleting it again: there is nothing to delete.
             let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_256)], Vec::new());
@@ -13727,7 +13725,7 @@ fn deleting_the_last_mechanism_removes_the_user_credential() {
             assert_eq!(alter_codes(&a.await.unwrap()), [("ivan".to_string(), 0)]);
             rt.sleep(TICK * 20).await;
             assert!(!signs_in(&rt, "c2", ScramHash::Sha512, "ivan", "ivan-pw").await);
-            assert_eq!(mechanisms_of(&rt, &mut alice, "ivan").await.0, RESOURCE_NOT_FOUND);
+            assert_eq!(mechanisms_of(&mut alice, "ivan").await.0, RESOURCE_NOT_FOUND);
             assert!(!root.describe_users().await.unwrap().iter().any(|u| u.name == "ivan"), "the user is gone");
             let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("ivan", SHA_512)], Vec::new());
             assert_eq!(alter_codes(&a.await.unwrap()), [("ivan".to_string(), RESOURCE_NOT_FOUND)]);
@@ -13819,7 +13817,7 @@ fn only_cluster_admins_alter_credentials() {
             assert_eq!(d.results.iter().map(|r| r.error_code).collect::<Vec<_>>(), [CLUSTER_AUTHORIZATION_FAILED]);
 
             rt.sleep(TICK * 20).await;
-            assert_eq!(mechanisms_of(&rt, &mut alice, "mallory").await.0, RESOURCE_NOT_FOUND, "nothing was written");
+            assert_eq!(mechanisms_of(&mut alice, "mallory").await.0, RESOURCE_NOT_FOUND, "nothing was written");
             assert!(signs_in(&rt, "c1", ScramHash::Sha512, "carol", "carol-pw").await);
             stop(node).await;
         })
@@ -13833,30 +13831,83 @@ fn a_user_named_twice_answers_92() {
             let (node, _root) = acl_node(&rt).await;
             let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
             let u = |user: &str, hash| testing::scram_upsertion(user, hash, "pw", b"salt", 4096);
-            // Twice by upsertions of two mechanisms, by a deletion and an upsertion, and three times; the rest
-            // of the request is carried out.
+            // A duplicate is one user and one mechanism twice, or a user both deleted and upserted (KIP-554): the
+            // same mechanism upserted twice, three times, deleted twice, and a deletion with an upsertion of
+            // another mechanism. The rest of the request is carried out.
             let upsertions = vec![
                 u("jo", ScramHash::Sha512),
-                u("jo", ScramHash::Sha256),
-                u("kim", ScramHash::Sha512),
+                u("jo", ScramHash::Sha512),
+                u("kim", ScramHash::Sha256),
                 u("lu", ScramHash::Sha512),
                 u("lu", ScramHash::Sha512),
                 u("lu", ScramHash::Sha512),
                 u("max", ScramHash::Sha512),
             ];
-            let deletions = vec![testing::scram_deletion("kim", SHA_512)];
+            let deletions = vec![
+                testing::scram_deletion("kim", SHA_512),
+                testing::scram_deletion("ned", SHA_512),
+                testing::scram_deletion("ned", SHA_512),
+            ];
             let a = alice.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
             let s = |u: &str, c: i16| (u.to_string(), c);
             assert_eq!(
                 alter_codes(&a),
-                [s("jo", DUPLICATE_RESOURCE), s("kim", DUPLICATE_RESOURCE), s("lu", DUPLICATE_RESOURCE), s("max", 0)]
+                [
+                    s("jo", DUPLICATE_RESOURCE),
+                    s("kim", DUPLICATE_RESOURCE),
+                    s("lu", DUPLICATE_RESOURCE),
+                    s("max", 0),
+                    s("ned", DUPLICATE_RESOURCE)
+                ]
             );
             rt.sleep(TICK * 20).await;
             for user in ["jo", "kim", "lu"] {
-                assert_eq!(mechanisms_of(&rt, &mut alice, user).await.0, RESOURCE_NOT_FOUND, "{user}: nothing written");
+                assert_eq!(mechanisms_of(&mut alice, user).await.0, RESOURCE_NOT_FOUND, "{user}: nothing written");
             }
             let d = alice.describe_user_scram_credentials(Some(vec!["max".into(), "max".into()])).await.unwrap();
             assert_eq!(described(&d).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("max", 92)]);
+            stop(node).await;
+        })
+    });
+}
+
+/// Both mechanisms of one user in one request, as `kafka-configs --alter --add-config
+/// 'SCRAM-SHA-256=[...],SCRAM-SHA-512=[...]'` sends them: one change sets both, so a new user gets both, and
+/// deleting both in one request removes the user.
+#[test]
+fn both_mechanisms_in_one_request_set_both_credentials() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // SHA-256 first in the request: the order does not matter.
+            let upsertions = vec![
+                testing::scram_upsertion("quinn", ScramHash::Sha256, "quinn-pw", b"quinn-salt-256", 8192),
+                testing::scram_upsertion("quinn", ScramHash::Sha512, "quinn-pw", b"quinn-salt-512", 4096),
+            ];
+            let a = alice.alter_user_scram_credentials(Vec::new(), upsertions).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)], "one answer for the user");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(mechanisms_of(&mut alice, "quinn").await, (0, vec![(SHA_256, 8192), (SHA_512, 4096)]));
+            assert!(signs_in(&rt, "c1", ScramHash::Sha256, "quinn", "quinn-pw").await);
+            assert!(signs_in(&rt, "c2", ScramHash::Sha512, "quinn", "quinn-pw").await);
+
+            // An invalid part refuses the whole user, nothing of it written.
+            let upsertions = vec![
+                testing::scram_upsertion("rae", ScramHash::Sha512, "pw", b"salt", 4096),
+                testing::scram_upsertion("rae", ScramHash::Sha256, "pw", b"salt", 100),
+            ];
+            let a = alice.alter_user_scram_credentials(Vec::new(), upsertions).await.unwrap();
+            assert_eq!(alter_codes(&a), [("rae".to_string(), UNACCEPTABLE_CREDENTIAL)]);
+
+            let deletions = vec![testing::scram_deletion("quinn", SHA_512), testing::scram_deletion("quinn", SHA_256)];
+            let a = alice.alter_user_scram_credentials(deletions.clone(), Vec::new()).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)]);
+            rt.sleep(TICK * 20).await;
+            assert_eq!(mechanisms_of(&mut alice, "quinn").await.0, RESOURCE_NOT_FOUND, "the user is gone");
+            assert_eq!(mechanisms_of(&mut alice, "rae").await.0, RESOURCE_NOT_FOUND, "nothing of rae was written");
+            let a = alice.alter_user_scram_credentials(deletions, Vec::new()).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), RESOURCE_NOT_FOUND)]);
             stop(node).await;
         })
     });
@@ -13913,6 +13964,7 @@ fn credentials_are_not_written_while_0_4_is_in_force() {
             let users = root.describe_users().await.unwrap();
             assert!(!users.iter().any(|u| u.name == "new"), "nothing was written");
             assert!(users.iter().any(|u| u.name == "erin"));
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "erin's password is unchanged");
             stop_all(nodes).await;
         })
     });
@@ -14007,7 +14059,7 @@ fn credential_alters_work_from_any_node() {
             assert_eq!(upsert(&mut alice, "olga", ScramHash::Sha256, "olga-pw").await, 0);
             let mut seen = (0, Vec::new());
             for _ in 0..100 {
-                seen = mechanisms_of(&rt, &mut alice, "olga").await;
+                seen = mechanisms_of(&mut alice, "olga").await;
                 if seen.1.len() == 2 {
                     break;
                 }
@@ -14043,7 +14095,7 @@ fn the_metadata_leader_writes_no_single_mechanism_while_0_4_is_in_force() {
                     server_key: c.server_key.into(),
                 }),
                 credential_256: None,
-                mechanism_only: Some(SHA_512 as u8),
+                mechanisms: Some(SHA_512 as u8),
             });
             let conn = native_conn(&rt, "nat", "n1:9000").await;
             conn.send(lotse_proto::encode_request(1, &req)).await.unwrap();

@@ -343,7 +343,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             user: user.into(),
             credential: Some(credential),
             credential_256,
-            mechanism_only: None,
+            mechanisms: None,
         })
         .await
     }
@@ -355,7 +355,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             user: user.into(),
             credential: None,
             credential_256: None,
-            mechanism_only: None,
+            mechanisms: None,
         })
         .await
     }

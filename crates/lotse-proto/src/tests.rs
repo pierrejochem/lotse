@@ -98,7 +98,7 @@ fn an_alter_user_s_sha256_credential_is_tag_0_and_absent_without_one() {
             user: "alice".into(),
             credential: Some(data(64, 1)),
             credential_256,
-            mechanism_only: None,
+            mechanisms: None,
         })
     };
     let plain = encode_request(1, &alter(None));
@@ -112,17 +112,17 @@ fn an_alter_user_s_sha256_credential_is_tag_0_and_absent_without_one() {
     }
 }
 
-/// `AlterUser`'s tag 1 `mechanism_only` and `DescribeUsers`' tag 0
+/// `AlterUser`'s tag 1 `mechanisms` and `DescribeUsers`' tag 0
 /// `each_mechanism` (ADR 0157): absent, each request is written exactly as
 /// before.
 #[test]
 fn an_alter_of_one_mechanism_is_tag_1_and_a_describe_of_each_mechanism_tag_0() {
-    let only = |mechanism_only| {
+    let only = |mechanisms| {
         Request::AlterUser(AlterUserRequest {
             user: "alice".into(),
             credential: None,
             credential_256: None,
-            mechanism_only,
+            mechanisms,
         })
     };
     let before = encode_request(1, &only(None));

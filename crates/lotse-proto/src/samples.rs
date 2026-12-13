@@ -284,13 +284,13 @@ pub fn requests() -> Vec<Request> {
             // cover it.
             credential_256: None,
             // Tag 1 too (ADR 0157), which only nodes send.
-            mechanism_only: None,
+            mechanisms: None,
         }),
         Request::AlterUser(AlterUserRequest {
             user: "bob".into(),
             credential: None,
             credential_256: None,
-            mechanism_only: None,
+            mechanisms: None,
         }),
         Request::DescribeUsers(DescribeUsersRequest::default()),
         Request::CreateTenant(CreateTenantRequest { name: "shop".into() }),

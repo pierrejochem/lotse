@@ -6216,3 +6216,69 @@ fn a_v2_producer_rotates_its_producer_id_at_epoch_32766() {
         assert!(matches!(old, Some(Response::Outcome(o)) if o.error == ErrorCode::PRODUCER_FENCED), "{old:?}");
     });
 }
+
+/// A change of one SCRAM mechanism is checked against the applied state, so
+/// a write ahead of it in the log can make it do nothing when it applies
+/// (ADR 0157): it is then answered `INVALID_REQUEST`, never success. Both
+/// requests are taken before either is written: the user removed, then
+/// SCRAM-SHA-256 set for them, checked while the user was still there.
+#[test]
+fn a_scram_change_that_did_nothing_when_it_applied_is_refused() {
+    use lotse_auth::scram::{ScramCredential, ScramHash};
+    use lotse_proto::{AlterUserRequest, ScramCredentialData};
+    Sim::new(36).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let c512 = ScramCredential::new(ScramHash::Sha512, "pw", b"salt-512", 4096);
+        let c256 = ScramCredential::new(ScramHash::Sha256, "pw", b"salt-256", 4096);
+        let set = crate::metadata::Change::SetUser { user: "sam".into(), credential: Some(c512), credential_256: None };
+        let r = groups.get_mut(&G).unwrap();
+        r.propose_internal(crate::metadata::record(&set)).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        assert!(r.metadata().users.contains_key("sam"));
+        let data = |c: ScramCredential| ScramCredentialData {
+            iterations: c.iterations,
+            salt: c.salt.into(),
+            stored_key: c.stored_key.into(),
+            server_key: c.server_key.into(),
+        };
+        let requests = [
+            AlterUserRequest { user: "sam".into(), credential: None, credential_256: None, mechanisms: None },
+            AlterUserRequest {
+                user: "sam".into(),
+                credential: None,
+                credential_256: Some(Box::new(data(c256))),
+                mechanisms: Some(1),
+            },
+        ];
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let mut outboxes = Vec::new();
+        for request in requests {
+            let outbox = Arc::new(Outbox::default());
+            let header = RequestHeader { api_key: ApiKey::ALTER_USER, api_version: 0, correlation_id: 1, flags: 0 };
+            let req = ClientRequest {
+                outbox: outbox.clone(),
+                header,
+                request: Request::AlterUser(request),
+                principal: Principal::Anonymous,
+                mechanism: 0,
+                read_at_least: Vec::new(),
+                dialect: Dialect::Native,
+            };
+            d.clients.handle(req, &view, &mut groups).await.unwrap();
+            outboxes.push(outbox);
+        }
+        d.rounds(&mut groups).await;
+        let codes: Vec<ErrorCode> = outboxes
+            .iter()
+            .map(|o| match &drain(o, ApiKey::ALTER_USER).0[..] {
+                [Response::Admin(a)] => a.error,
+                other => panic!("expected one answer, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(codes, [ErrorCode::NONE, ErrorCode::INVALID_REQUEST], "the second did nothing and says so");
+        assert!(!groups[&G].metadata().users.contains_key("sam"), "SCRAM-SHA-256 alone is not held");
+    });
+}

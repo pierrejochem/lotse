@@ -166,6 +166,12 @@ pub(crate) enum AdminThen {
     /// creates that took it to its cap first, leave the record without
     /// effect.
     AclsAdded { tenant: String, acls: Vec<lotse_auth::acl::Acl> },
+    /// A user's SCRAM credentials of the mechanisms named set (`Some`) or
+    /// removed (`None`), the others kept (ADR 0157). It holds only if the
+    /// user holds exactly that once the record applied: a write ahead of it
+    /// in the log can leave it without effect (SCRAM-SHA-256's is never
+    /// held alone), and it is then refused, not answered success.
+    ScramAltered { user: String, set: Vec<(ScramHash, Option<ScramCredential>)> },
 }
 
 impl AdminThen {
@@ -179,6 +185,7 @@ impl AdminThen {
             | AdminThen::AlteredQueue { .. }
             | AdminThen::Turn { .. }
             | AdminThen::AclsAdded { .. }
+            | AdminThen::ScramAltered { .. }
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
             AdminThen::Token { id, expires_at_ms } => super::tokens::created(code, None, h, *id, *expires_at_ms),
@@ -1098,7 +1105,7 @@ impl Clients {
             stored_key: c.stored_key.to_vec(),
             server_key: c.server_key.to_vec(),
         };
-        if let Some(code) = req.mechanism_only {
+        if let Some(code) = req.mechanisms {
             return self.alter_one_mechanism(
                 outbox,
                 id,
@@ -1141,13 +1148,14 @@ impl Clients {
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }
 
-    /// Sets or removes one of a user's SCRAM credentials and keeps the other
+    /// Sets or removes a user's SCRAM credentials of the mechanisms named
     /// (`AlterUser` tag 1, ADR 0157), as Kafka's `AlterUserScramCredentials`
     /// asks: from cluster version 0.5. Refused here, from the applied state,
     /// with what Kafka's client is told: removing what the user does not
     /// have is `UNKNOWN_RESOURCE`, and SCRAM-SHA-256's alone, which cannot be
-    /// held, `INVALID_REQUEST`; the change itself keeps the other credential
-    /// as it is when it applies ([`Change::AlterScram`]).
+    /// held, `INVALID_REQUEST`. One mechanism's change keeps the other as it
+    /// is when it applies ([`Change::AlterScram`]); both are one `SetUser`.
+    /// The answer is decided once it applied ([`AdminThen::ScramAltered`]).
     #[allow(clippy::too_many_arguments)]
     fn alter_one_mechanism<R: Runtime, S: StateMachine>(
         &mut self,
@@ -1168,17 +1176,29 @@ impl Clients {
             server_key: c.server_key.to_vec(),
         };
         let (min, max) = (lotse_auth::scram::MIN_ITERATIONS, lotse_auth::scram::MAX_ITERATIONS);
-        let (hash, credential) = match (crate::metadata::scram_hash(code), credential, credential_256) {
-            (Some(ScramHash::Sha512), c, None) => (ScramHash::Sha512, c.map(stored)),
-            (Some(ScramHash::Sha256), None, c) => (ScramHash::Sha256, c.map(|c| stored(*c))),
-            (Some(_), _, _) => {
-                return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, "one mechanism's credential at a time"));
+        // Which mechanisms: 1 SCRAM-SHA-256, 2 SCRAM-SHA-512 (Kafka's
+        // numbers), 3 both; each set from its field, or removed when absent.
+        let (sha512, sha256) = match (code, credential, credential_256) {
+            (2, c, None) => (Some(c.map(stored)), None),
+            (1, None, c) => (None, Some(c.map(|c| stored(*c)))),
+            (3, c512, c256) if c512.is_some() == c256.is_some() => {
+                (Some(c512.map(stored)), Some(c256.map(|c| stored(*c))))
             }
-            (None, _, _) => return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, "an unknown SCRAM mechanism")),
+            (1..=3, _, _) => {
+                let why = "a credential only for each mechanism named, and both or neither of two";
+                return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, why));
+            }
+            _ => return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, "an unknown SCRAM mechanism")),
         };
+        let parts: Vec<(ScramHash, &Option<ScramCredential>)> =
+            [(ScramHash::Sha512, &sha512), (ScramHash::Sha256, &sha256)]
+                .into_iter()
+                .filter_map(|(hash, c)| c.as_ref().map(|c| (hash, c)))
+                .collect();
+        let invalid = parts.iter().find(|(hash, c)| c.as_ref().is_some_and(|c| !c.is_valid(*hash)));
         let refused = if user.is_empty() || user.len() > MAX_USER_NAME {
             Some(format!("a user name has 1 to {MAX_USER_NAME} bytes"))
-        } else if credential.as_ref().is_some_and(|c| !c.is_valid(hash)) {
+        } else if let Some((hash, _)) = invalid {
             let len = hash.key_len();
             Some(format!("a {} credential has a salt, {len}-byte keys and {min} to {max} iterations", hash.mechanism()))
         } else if view.admin.configured_users.contains_key(&user) {
@@ -1202,28 +1222,52 @@ impl Clients {
             return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION, &why));
         }
         let held = replica.metadata().users.get(&user);
-        let refused = match (hash, &credential, held) {
-            (ScramHash::Sha256, Some(_), None) => Some((
-                ErrorCode::INVALID_REQUEST,
-                "the user has no SCRAM-SHA-512 credential; set it first, as SCRAM-SHA-256 is held only beside it",
+        let has = |hash: ScramHash| held.is_some_and(|u| u.get(hash).is_some());
+        let refused = match (&sha512, &sha256) {
+            // Both set, or both removed.
+            (Some(Some(_)), Some(Some(_))) => None,
+            (Some(None), Some(None)) if !has(ScramHash::Sha512) || !has(ScramHash::Sha256) => Some((
+                ErrorCode::UNKNOWN_RESOURCE,
+                "the user does not have both a SCRAM-SHA-512 and a SCRAM-SHA-256 credential to delete",
             )),
-            (ScramHash::Sha512, None, None) => {
+            (None, Some(Some(_))) if !has(ScramHash::Sha512) => Some((
+                ErrorCode::INVALID_REQUEST,
+                "the user has no SCRAM-SHA-512 credential; set it first, or both in one request, as SCRAM-SHA-256 \
+                 is held only beside it",
+            )),
+            (Some(None), None) if !has(ScramHash::Sha512) => {
                 Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-512 credential to delete"))
             }
-            (ScramHash::Sha256, None, h) if h.is_none_or(|u| u.sha256.is_none()) => {
+            (None, Some(None)) if !has(ScramHash::Sha256) => {
                 Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-256 credential to delete"))
             }
-            (ScramHash::Sha512, None, Some(u)) if u.sha256.is_some() => Some((
+            (Some(None), None) if has(ScramHash::Sha256) => Some((
                 ErrorCode::INVALID_REQUEST,
-                "the user keeps a SCRAM-SHA-256 credential, which is held only beside SCRAM-SHA-512's; delete it first",
+                "the user keeps a SCRAM-SHA-256 credential, which is held only beside SCRAM-SHA-512's; delete it \
+                 first, or both in one request",
             )),
             _ => None,
         };
         if let Some((code, why)) = refused {
             return outbox.push(id, &refuse(code, why));
         }
-        let change = Change::AlterScram { user, hash, credential };
-        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
+        let set: Vec<(ScramHash, Option<ScramCredential>)> = [(ScramHash::Sha512, sha512), (ScramHash::Sha256, sha256)]
+            .into_iter()
+            .filter_map(|(hash, c)| c.map(|c| (hash, c)))
+            .collect();
+        // Both mechanisms at once replace everything the user holds, which
+        // one `SetUser` does without reading what is there; one mechanism
+        // keeps the other as it is when the change applies.
+        let change = match &set[..] {
+            [(_, c512), (_, c256)] => {
+                Change::SetUser { user: user.clone(), credential: c512.clone(), credential_256: c256.clone() }
+            }
+            [(hash, credential)] => {
+                Change::AlterScram { user: user.clone(), hash: *hash, credential: credential.clone() }
+            }
+            _ => unreachable!("one or two mechanisms"),
+        };
+        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::ScramAltered { user, set });
     }
 
     /// Lists the users with a credential: configured and runtime ones.
@@ -1773,6 +1817,15 @@ impl Clients {
                         {
                             let why = super::acls::not_kept(tenant);
                             admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)
+                        }
+                        AdminThen::ScramAltered { user, set }
+                            if !set
+                                .iter()
+                                .all(|(hash, c)| state.users.get(user).and_then(|u| u.get(*hash)) == c.as_ref()) =>
+                        {
+                            let why = "the change did nothing when it applied: a change of the user ahead of it \
+                                       left SCRAM-SHA-256's alone or replaced it; look at the user and send it again";
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(why), None)
                         }
                         AdminThen::Deleted { resource_id } if state.queues.contains_key(resource_id) => {
                             let why = "a queue dead-letters into it; change that setting first";

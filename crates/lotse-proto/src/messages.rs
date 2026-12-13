@@ -3406,7 +3406,7 @@ impl ScramCredentialData {
 /// `AlterUserRequest` tag: the SCRAM-SHA-256 credential (ADR 0157).
 const TAG_CREDENTIAL_256: u64 = 0;
 /// `AlterUserRequest` tag: change one mechanism's credential only (ADR 0157).
-const TAG_MECHANISM_ONLY: u64 = 1;
+const TAG_MECHANISMS: u64 = 1;
 
 /// Sets or removes a user's SCRAM credentials (admin). Answered with
 /// [`AdminResponse`].
@@ -3422,14 +3422,16 @@ pub struct AlterUserRequest {
     /// it from cluster version 0.5, and drops it before. Boxed: every
     /// request is as large as the largest.
     pub credential_256: Option<Box<ScramCredentialData>>,
-    /// Tag 1: change only the credential of this SCRAM mechanism, by
-    /// Kafka's number (1 SCRAM-SHA-256, 2 SCRAM-SHA-512), and keep the
-    /// other as it is (ADR 0157): set it from `credential` (SHA-512) or
-    /// `credential_256` (SHA-256), or remove it when that is absent; the
-    /// other field must be absent. A node takes it from cluster version
-    /// 0.5; a node of an earlier release does not know the tag and would
-    /// read the request as removing the user, so nothing sends it before.
-    pub mechanism_only: Option<u8>,
+    /// Tag 1: change only the credentials of these SCRAM mechanisms, by
+    /// Kafka's numbers added (1 SCRAM-SHA-256, 2 SCRAM-SHA-512, 3 both),
+    /// and keep the other as it is (ADR 0157): each set from `credential`
+    /// (SHA-512) or `credential_256` (SHA-256), or removed when that is
+    /// absent; a field of a mechanism not named must be absent, and with
+    /// both named both fields are present or neither. Send it only while
+    /// cluster version 0.5 is in force: a node takes it from then, and a
+    /// node of an earlier release does not know the tag and would read the
+    /// request as removing the user. Only a node sends it, for Kafka.
+    pub mechanisms: Option<u8>,
 }
 
 impl AlterUserRequest {
@@ -3448,10 +3450,10 @@ impl AlterUserRequest {
             c.put(&mut v);
             tags.push((TAG_CREDENTIAL_256, v.finish()));
         }
-        if let Some(m) = self.mechanism_only {
+        if let Some(m) = self.mechanisms {
             let mut v = Writer::new();
             v.u8(m);
-            tags.push((TAG_MECHANISM_ONLY, v.finish()));
+            tags.push((TAG_MECHANISMS, v.finish()));
         }
         w.tags(&tags);
     }
@@ -3462,19 +3464,19 @@ impl AlterUserRequest {
             1 => Some(ScramCredentialData::get(r)?),
             _ => return Err(DecodeError::Malformed("credential flag is neither 0 nor 1")),
         };
-        let (mut credential_256, mut mechanism_only) = (None, None);
+        let (mut credential_256, mut mechanisms) = (None, None);
         for (tag, value) in r.tags()? {
             if tag == TAG_CREDENTIAL_256 {
                 let mut v = Reader::new(value);
                 credential_256 = Some(Box::new(ScramCredentialData::get(&mut v)?));
                 v.finish()?;
-            } else if tag == TAG_MECHANISM_ONLY {
+            } else if tag == TAG_MECHANISMS {
                 let mut v = Reader::new(value);
-                mechanism_only = Some(v.u8()?);
+                mechanisms = Some(v.u8()?);
                 v.finish()?;
             }
         }
-        Ok(AlterUserRequest { user, credential, credential_256, mechanism_only })
+        Ok(AlterUserRequest { user, credential, credential_256, mechanisms })
     }
 }
 
