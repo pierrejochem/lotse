@@ -208,6 +208,9 @@ apis! {
     RenewDelegationToken(RenewDelegationTokenRequest, RenewDelegationTokenResponse),
     ExpireDelegationToken(ExpireDelegationTokenRequest, ExpireDelegationTokenResponse),
     DescribeDelegationToken(DescribeDelegationTokenRequest, DescribeDelegationTokenResponse),
+    ElectLeaders(ElectLeadersRequest, ElectLeadersResponse),
+    AlterPartitionReassignments(AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse),
+    ListPartitionReassignments(ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse),
 }
 
 /// Reads a request frame of a signed-in client.

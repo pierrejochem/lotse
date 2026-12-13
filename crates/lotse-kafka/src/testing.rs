@@ -22,6 +22,7 @@ use lotse_auth::scram::{ScramClient, ScramHash};
 use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 
 use crate::messages::alter_client_quotas_request::EntryData as QuotaEntry;
+use crate::messages::alter_partition_reassignments_request::{ReassignablePartition, ReassignableTopic};
 use crate::messages::alter_user_scram_credentials_request::{ScramCredentialDeletion, ScramCredentialUpsertion};
 use crate::messages::create_acls_request::AclCreation;
 use crate::messages::create_delegation_token_request::CreatableRenewers;
@@ -29,7 +30,9 @@ use crate::messages::delete_acls_request::DeleteAclsFilter;
 use crate::messages::describe_client_quotas_request::ComponentData;
 use crate::messages::describe_delegation_token_request::DescribeDelegationTokenOwner;
 use crate::messages::describe_user_scram_credentials_request::UserName;
+use crate::messages::elect_leaders_request::TopicPartitions as ElectTopicPartitions;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
+use crate::messages::list_partition_reassignments_request::ListPartitionReassignmentsTopics;
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
@@ -43,7 +46,14 @@ use crate::messages::{
     RenewDelegationTokenRequest, RenewDelegationTokenResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
     SaslHandshakeRequest, SaslHandshakeResponse,
 };
+use crate::messages::{
+    AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse, ElectLeadersRequest, ElectLeadersResponse,
+    ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse,
+};
 use crate::wire::{Decode, Encode, WireError};
+
+/// A partition of a reassignment: its index and the brokers to place it on, `None` to cancel.
+pub type Reassignment = (i32, Option<Vec<i32>>);
 
 mod classic;
 mod consumer;
@@ -684,6 +694,81 @@ impl<R: Runtime> Client<R> {
         let req = AlterClientQuotasRequest { entries, validate_only, ..Default::default() };
         let flexible = version >= AlterClientQuotasRequest::FLEXIBLE_FROM;
         self.admin(AlterClientQuotasRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `ElectLeaders` at `version` (0 to 2) of `election_type` (0 preferred, 1 unclean; version 0 sends
+    /// none) for `topics` and their partitions, `None` for every partition, sent as [`Client::create_acls`] is.
+    pub async fn elect_leaders(
+        &mut self,
+        version: i16,
+        election_type: i8,
+        topics: Option<Vec<(&str, Vec<i32>)>>,
+    ) -> Result<ElectLeadersResponse, KafkaError> {
+        let topic_partitions = topics.map(|t| {
+            t.into_iter()
+                .map(|(topic, partitions)| ElectTopicPartitions {
+                    topic: topic.to_string(),
+                    partitions,
+                    ..Default::default()
+                })
+                .collect()
+        });
+        let req = ElectLeadersRequest { election_type, topic_partitions, timeout_ms: 60_000, ..Default::default() };
+        let flexible = version >= ElectLeadersRequest::FLEXIBLE_FROM;
+        self.admin(ElectLeadersRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `AlterPartitionReassignments` at `version` (0 or 1): each topic's partitions with the brokers to place
+    /// them on, `None` to cancel, sent as [`Client::create_acls`] is. `allow_factor_change` is sent from version 1.
+    pub async fn alter_partition_reassignments(
+        &mut self,
+        version: i16,
+        allow_factor_change: bool,
+        topics: Vec<(&str, Vec<Reassignment>)>,
+    ) -> Result<AlterPartitionReassignmentsResponse, KafkaError> {
+        let topics = topics
+            .into_iter()
+            .map(|(name, partitions)| ReassignableTopic {
+                name: name.to_string(),
+                partitions: partitions
+                    .into_iter()
+                    .map(|(partition_index, replicas)| ReassignablePartition {
+                        partition_index,
+                        replicas,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let req = AlterPartitionReassignmentsRequest {
+            timeout_ms: 60_000,
+            allow_replication_factor_change: allow_factor_change,
+            topics,
+            ..Default::default()
+        };
+        let flexible = version >= AlterPartitionReassignmentsRequest::FLEXIBLE_FROM;
+        self.admin(AlterPartitionReassignmentsRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `ListPartitionReassignments` (version 0) of `topics` and their partitions, `None` for all, sent as
+    /// [`Client::create_acls`] is.
+    pub async fn list_partition_reassignments(
+        &mut self,
+        topics: Option<Vec<(&str, Vec<i32>)>>,
+    ) -> Result<ListPartitionReassignmentsResponse, KafkaError> {
+        let topics = topics.map(|t| {
+            t.into_iter()
+                .map(|(name, partition_indexes)| ListPartitionReassignmentsTopics {
+                    name: name.to_string(),
+                    partition_indexes,
+                    ..Default::default()
+                })
+                .collect()
+        });
+        let req = ListPartitionReassignmentsRequest { timeout_ms: 60_000, topics, ..Default::default() };
+        // Flexible from its only version, 0.
+        self.admin(ListPartitionReassignmentsRequest::API_KEY, 0, true, &req).await
     }
 
     /// One admin request to the brokers in turn until one answers or `retry_for` runs out.

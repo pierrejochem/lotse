@@ -72,6 +72,7 @@ mod code {
     pub(super) const TOPIC_ALREADY_EXISTS: i16 = 36;
     pub(super) const INVALID_PARTITIONS: i16 = 37;
     pub(super) const INVALID_REPLICATION_FACTOR: i16 = 38;
+    pub(super) const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
     pub(super) const INVALID_CONFIG: i16 = 40;
     pub(super) const INVALID_REQUEST: i16 = 42;
     pub(super) const POLICY_VIOLATION: i16 = 44;
@@ -85,6 +86,7 @@ mod code {
     pub(super) const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
     pub(super) const OPERATION_NOT_ATTEMPTED: i16 = 55;
     pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
+    pub(super) const REASSIGNMENT_IN_PROGRESS: i16 = 60;
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
     pub(super) const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
@@ -92,7 +94,11 @@ mod code {
     pub(super) const FENCED_LEADER_EPOCH: i16 = 74;
     pub(super) const UNKNOWN_LEADER_EPOCH: i16 = 75;
     pub(super) const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
+    pub(super) const PREFERRED_LEADER_NOT_AVAILABLE: i16 = 80;
     pub(super) const FENCED_INSTANCE_ID: i16 = 82;
+    pub(super) const ELIGIBLE_LEADERS_NOT_AVAILABLE: i16 = 83;
+    pub(super) const ELECTION_NOT_NEEDED: i16 = 84;
+    pub(super) const NO_REASSIGNMENT_IN_PROGRESS: i16 = 85;
     pub(super) const INVALID_RECORD: i16 = 87;
     pub(super) const UNSTABLE_OFFSET_COMMIT: i16 = 88;
     pub(super) const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
@@ -549,6 +555,9 @@ impl Clients {
             KafkaRequest::RenewDelegationToken(r) => tokens::renew(at, r),
             KafkaRequest::ExpireDelegationToken(r) => tokens::expire(at, r),
             KafkaRequest::DescribeDelegationToken(r) => tokens::describe(at, r),
+            KafkaRequest::ElectLeaders(r) => partitions::elect_leaders(at, r),
+            KafkaRequest::AlterPartitionReassignments(r) => partitions::alter_partition_reassignments(at, r),
+            KafkaRequest::ListPartitionReassignments(r) => partitions::list_partition_reassignments(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -1167,6 +1176,7 @@ mod fetch;
 mod group_admin;
 mod groups;
 mod offsets;
+mod partitions;
 mod produce;
 mod producer_id;
 mod quotas;

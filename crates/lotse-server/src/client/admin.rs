@@ -186,6 +186,12 @@ pub(crate) enum AdminThen {
         in_bps: Option<u64>,
         out_bps: Option<u64>,
     },
+    /// A partition's leader pinned to `node` for Kafka's preferred election
+    /// (ADR 0160). It holds only if the pin is to `node` and `node` is still
+    /// one of the group's voters once the record applied: a placement ahead
+    /// of it can move the partition off `node`, which leaves the pin without
+    /// effect, and it is then refused, not answered success.
+    Pinned { group: GroupId, node: lotse_raft::NodeId },
 }
 
 impl AdminThen {
@@ -201,6 +207,7 @@ impl AdminThen {
             | AdminThen::AclsAdded { .. }
             | AdminThen::ScramAltered { .. }
             | AdminThen::RateAltered { .. }
+            | AdminThen::Pinned { .. }
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
             AdminThen::Token { id, expires_at_ms, .. } => super::tokens::created(code, None, h, *id, *expires_at_ms),
@@ -1857,6 +1864,16 @@ impl Clients {
                                        tenant, set the rate as a cluster admin or filled the tenant's rates; look at \
                                        the rate and send it again";
                             admin_response(ErrorCode::INVALID_REQUEST, Some(why), None)
+                        }
+                        AdminThen::Pinned { group, node }
+                            if state.pins.get(group) != Some(node)
+                                || !state.voters_of(*group).unwrap_or_default().contains(node) =>
+                        {
+                            let why = format!(
+                                "the pin did nothing when it applied: a change ahead of it moved the partition off \
+                                 node {node} or pinned it elsewhere; look at the partition and elect again"
+                            );
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)
                         }
                         AdminThen::Deleted { resource_id } if state.queues.contains_key(resource_id) => {
                             let why = "a queue dead-letters into it; change that setting first";

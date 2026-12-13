@@ -38,8 +38,9 @@ pub(crate) type Then = Box<dyn FnOnce(Response) + Send>;
 /// Whether `request` may be forwarded: the admin writes a Kafka client
 /// sends that only the metadata leader carries out, Kafka ACLs among them
 /// (ADR 0156), a change of one SCRAM mechanism (ADR 0157), a byte rate
-/// a client quota sets (ADR 0158), and a Kafka delegation token made or
-/// expired (ADR 0159).
+/// a client quota sets (ADR 0158), a Kafka delegation token made or
+/// expired (ADR 0159), and a leader pinned or a partition placed for
+/// Kafka's `ElectLeaders` and `AlterPartitionReassignments` (ADR 0160).
 pub(crate) fn forwardable(request: &Request) -> bool {
     matches!(
         request,
@@ -51,6 +52,8 @@ pub(crate) fn forwardable(request: &Request) -> bool {
             | Request::DeleteAcls(_)
             | Request::AlterRate(_)
             | Request::RevokeToken(_)
+            | Request::MoveLeader(_)
+            | Request::ReassignPartition(_)
     ) || matches!(request, Request::AlterUser(r) if r.mechanisms.is_some())
         || matches!(request, Request::CreateToken(r) if r.kafka.is_some())
 }
@@ -337,8 +340,8 @@ impl Clients {
         };
         if !forwardable(&inner) {
             let why = "only CreateStream, DeleteResource, CreatePartitions, AlterConfigs, CreateAcls, DeleteAcls, \
-                       AlterUser of named mechanisms, AlterRate, CreateToken of a Kafka token and RevokeToken are \
-                       forwarded";
+                       AlterUser of named mechanisms, AlterRate, CreateToken of a Kafka token, RevokeToken, \
+                       MoveLeader and ReassignPartition are forwarded";
             refuse(ErrorCode::INVALID_REQUEST, why);
             return Ok(());
         }

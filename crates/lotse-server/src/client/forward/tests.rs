@@ -153,6 +153,12 @@ fn only_listed_requests_are_forwarded() {
             out_bps: None,
             directions: None,
         }),
+        Request::MoveLeader(lotse_proto::MoveLeaderRequest { resource_id: 7, partition: 0, node_id: 1 }),
+        Request::ReassignPartition(lotse_proto::ReassignPartitionRequest {
+            resource_id: 7,
+            partition: 0,
+            voters: vec![1],
+        }),
     ] {
         assert!(forwardable(&listed), "{listed:?}");
     }
@@ -172,6 +178,7 @@ fn only_listed_requests_are_forwarded() {
             }),
             Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
             Request::AlterConnectionLimit(lotse_proto::AlterConnectionLimitRequest { subject: None, max: Some(1) }),
+            Request::RemoveNode(lotse_proto::RemoveNodeRequest { node_id: 2 }),
         ];
         for inner in &unlisted {
             assert!(!forwardable(inner), "{inner:?}");
