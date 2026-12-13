@@ -133,7 +133,8 @@ fn read_probe(resource_id: u64) -> Request {
     })
 }
 
-/// `DescribeProducers`, version 0: each topic checked as Kafka's `handleDescribeProducersRequest` checks it, with the
+/// `DescribeProducers`, version 0: each topic and partition answered once, by name and index, however often the
+/// request names it; each topic checked as Kafka's `handleDescribeProducersRequest` checks it, with the
 /// rule that a topic the principal may not see is unknown to it: one it does not see `UNKNOWN_TOPIC_OR_PARTITION`,
 /// one it sees but may not read (`READ` on the topic, by a role or an ACL) `TOPIC_AUTHORIZATION_FAILED`, audited. Then
 /// each partition: one the topic does not have 3, and one this node does not lead, or leads without having applied an
@@ -144,7 +145,13 @@ pub(super) fn describe_producers<R: Runtime, S: StateMachine>(
 ) -> Plan {
     let view = at.view;
     let tenant = at.listener.tenant.as_str();
-    let asked: Vec<String> = r.topics.iter().map(|t| t.name.clone()).filter(|n| kafka_name_ok(n)).collect();
+    // Each topic and partition once, however often the request names it: a partition's answer lists up to
+    // `max_producers` producers, so a repeated one must not make the node build that list again.
+    let mut wanted: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
+    for t in r.topics {
+        wanted.entry(t.name).or_default().extend(t.partition_indexes);
+    }
+    let asked: Vec<String> = wanted.keys().filter(|n| kafka_name_ok(n)).cloned().collect();
     let known = crate::client::metadata(
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked } },
         view,
@@ -152,11 +159,10 @@ pub(super) fn describe_producers<R: Runtime, S: StateMachine>(
         (at.principal, at.host),
     );
     let mut denied = Vec::new();
-    let topics = r
-        .topics
+    let topics = wanted
         .into_iter()
-        .map(|t| {
-            let res = known.resources.iter().find(|x| x.name == t.name && kafka_name_ok(&t.name));
+        .map(|(name, partition_indexes)| {
+            let res = known.resources.iter().find(|x| x.name == name && kafka_name_ok(&name));
             let stream: Result<&StreamConfig, i16> = match res {
                 Some(x) if x.error == ErrorCode::NONE && x.kind == kind::STREAM && x.tenant == tenant => {
                     let probe = read_probe(x.resource_id);
@@ -176,8 +182,7 @@ pub(super) fn describe_producers<R: Runtime, S: StateMachine>(
                 Some(x) if x.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
                 _ => Err(code::UNKNOWN_TOPIC_OR_PARTITION),
             };
-            let partitions = t
-                .partition_indexes
+            let partitions = partition_indexes
                 .into_iter()
                 .map(|partition_index| {
                     let group = stream.and_then(|s| {
@@ -194,7 +199,7 @@ pub(super) fn describe_producers<R: Runtime, S: StateMachine>(
                     }
                 })
                 .collect();
-            TopicResponse { name: t.name, partitions, ..Default::default() }
+            TopicResponse { name, partitions, ..Default::default() }
         })
         .collect();
     let response = DescribeProducersResponse { topics, ..Default::default() };

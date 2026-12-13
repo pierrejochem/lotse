@@ -110,8 +110,8 @@ mod code {
     pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
     pub(super) const RESOURCE_NOT_FOUND: i16 = 91;
     pub(super) const DUPLICATE_RESOURCE: i16 = 92;
-    pub(super) const UNACCEPTABLE_CREDENTIAL: i16 = 115;
-    pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+    pub(super) const UNACCEPTABLE_CREDENTIAL: i16 = 93;
+    pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 115;
     pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
 }
 

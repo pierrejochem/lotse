@@ -57,7 +57,7 @@ const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 const UNKNOWN_TOPIC_ID: i16 = 100;
-const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+const UNSUPPORTED_ENDPOINT_TYPE: i16 = 115;
 const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
 const UNSUPPORTED_VERSION: i16 = 35;
 const SASL_AUTHENTICATION_FAILED: i16 = 58;
@@ -1110,6 +1110,7 @@ fn metadata_lists_the_tenant_s_streams_at_advertised_addresses() {
             send(&payments, 60, 1, 8, 0, &DescribeClusterRequest { endpoint_type: 2, ..Default::default() }).await;
             let d: DescribeClusterResponse = answer(&payments, 8, 1, true).await;
             assert_eq!(d.error_code, UNSUPPORTED_ENDPOINT_TYPE);
+            assert_eq!(d.error_code, 115, "Kafka's UNSUPPORTED_ENDPOINT_TYPE");
             stop(node).await;
         })
     });
@@ -13512,7 +13513,7 @@ use lotse_kafka::messages::{
 
 const RESOURCE_NOT_FOUND: i16 = 91;
 const DUPLICATE_RESOURCE: i16 = 92;
-const UNACCEPTABLE_CREDENTIAL: i16 = 115;
+const UNACCEPTABLE_CREDENTIAL: i16 = 93;
 const SHA_256: i8 = 1;
 const SHA_512: i8 = 2;
 
@@ -13671,7 +13672,7 @@ fn an_upsert_with_a_salted_password_lets_the_user_sign_in() {
 
 /// SCRAM-SHA-256 alone cannot be held (ADR 0157): a user without SCRAM-SHA-512's gets it first.
 #[test]
-fn sha256_for_a_user_without_sha512_is_refused_with_115() {
+fn sha256_for_a_user_without_sha512_is_refused_with_93() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, _root) = acl_node(&rt).await;
@@ -13736,7 +13737,7 @@ fn deleting_the_last_mechanism_removes_the_user_credential() {
 }
 
 #[test]
-fn unacceptable_iterations_answer_115() {
+fn unacceptable_iterations_answer_93() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, _root) = acl_node(&rt).await;
@@ -13780,6 +13781,7 @@ fn unacceptable_iterations_answer_115() {
             let deletions = vec![testing::scram_deletion("u-4096", 3), testing::scram_deletion("", SHA_512)];
             let a = alice.alter_user_scram_credentials(deletions, Vec::new()).await.unwrap();
             assert_eq!(alter_codes(&a), [s("", UNACCEPTABLE_CREDENTIAL), s("u-4096", UNSUPPORTED_SASL_MECHANISM)]);
+            assert_eq!(UNACCEPTABLE_CREDENTIAL, 93, "Kafka's UNACCEPTABLE_CREDENTIAL");
             rt.sleep(TICK * 20).await;
             let all = described(&alice.describe_user_scram_credentials(None).await.unwrap());
             let names: Vec<&str> = all.iter().map(|r| r.0.as_str()).filter(|n| n.starts_with("u-")).collect();
@@ -17148,8 +17150,6 @@ fn describe_apis_are_in_the_api_versions_table() {
     assert_eq!(range(66), Some((0, 2)), "ListTransactions");
     assert_eq!(range(35), Some((1, 5)), "DescribeLogDirs");
     assert_eq!(range(75), Some((0, 0)), "DescribeTopicPartitions");
-    assert_eq!(range(71), Some((0, 0)), "GetTelemetrySubscriptions");
-    assert_eq!(range(72), Some((0, 0)), "PushTelemetry");
     assert_eq!(range(74), Some((0, 1)), "ListConfigResources");
 }
 
@@ -17161,6 +17161,11 @@ fn unanswered_requests_are_not_in_api_versions() {
     let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(76..=94).collect();
     for key in unanswered {
         assert!(table.iter().all(|a| a.api_key != key), "API key {key} is not answered, so not offered");
+    }
+    // GetTelemetrySubscriptions and PushTelemetry are answered when sent, but not offered: Lotse keeps no client
+    // metrics, as a Kafka broker without a client-telemetry reporter (telemetry_requests_are_answered_and_store_nothing).
+    for key in [71, 72] {
+        assert!(table.iter().all(|a| a.api_key != key), "API key {key} is answered but not offered");
     }
     // Asked anyway, it ends the connection, as Kafka's broker does.
     lotse_sim::check_few_seeds(1, |seed| {
@@ -17214,6 +17219,60 @@ fn describe_producers_lists_the_active_producer_with_its_open_transaction() {
             // A partition the topic lacks and a topic that is not there.
             assert_eq!(describe_producers(&conn, 200, "orders", 1).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
             assert_eq!(describe_producers(&conn, 201, "missing", 0).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+/// A topic of a `DescribeProducers` answer: each partition's index, code and number of producers.
+type ProducersRow = (String, Vec<(i32, i16, usize)>);
+
+#[test]
+fn describe_producers_answers_each_partition_once_however_often_it_is_named() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("pay", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Partition 0 of orders 50,000 times in one entry, orders again with 0 and 9, and pay twice.
+            let topic = |name: &str, partition_indexes: Vec<i32>| ProducersTopic {
+                name: name.into(),
+                partition_indexes,
+                ..Default::default()
+            };
+            let req = DescribeProducersRequest {
+                topics: vec![
+                    topic("orders", vec![0; 50_000]),
+                    topic("pay", vec![1, 1]),
+                    topic("orders", vec![9, 0]),
+                    topic("pay", vec![1]),
+                ],
+                ..Default::default()
+            };
+            send(&conn, 61, 0, 10, 0, &req).await;
+            let r: DescribeProducersResponse = answer(&conn, 10, 0, true).await;
+            let got: Vec<ProducersRow> = r
+                .topics
+                .iter()
+                .map(|t| {
+                    let parts = t
+                        .partitions
+                        .iter()
+                        .map(|p| (p.partition_index, p.error_code, p.active_producers.len()))
+                        .collect();
+                    (t.name.clone(), parts)
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("orders".to_string(), vec![(0, 0, 1), (9, UNKNOWN_TOPIC_OR_PARTITION, 0)]),
+                    ("pay".to_string(), vec![(1, 0, 0)]),
+                ]
+            );
             stop(node).await;
         })
     });
