@@ -443,7 +443,15 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::ElectLeaders(_)
         | KafkaRequest::AlterPartitionReassignments(_)
         | KafkaRequest::ListPartitionReassignments(_)
-        | KafkaRequest::DeleteRecords(_) => None,
+        | KafkaRequest::DeleteRecords(_)
+        | KafkaRequest::DescribeProducers(_)
+        | KafkaRequest::DescribeTransactions(_)
+        | KafkaRequest::ListTransactions(_)
+        | KafkaRequest::DescribeLogDirs(_)
+        | KafkaRequest::DescribeTopicPartitions(_)
+        | KafkaRequest::GetTelemetrySubscriptions(_)
+        | KafkaRequest::PushTelemetry(_)
+        | KafkaRequest::ListConfigResources(_) => None,
     }
 }
 

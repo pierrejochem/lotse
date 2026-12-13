@@ -230,6 +230,19 @@ impl TxnState {
         }
     }
 
+    /// The first offset of `producer_id`'s transaction open in the applied
+    /// state, for Kafka's `DescribeProducers`: `None` when none is open, or
+    /// the open one holds no data yet.
+    pub(crate) fn applied_open_start(&self, producer_id: u64) -> Option<u64> {
+        self.open.get(&producer_id).filter(|o| o.first != 0).map(|o| o.first - 1)
+    }
+
+    /// The highest coordinator epoch of `producer_id`'s markers applied
+    /// here, if any.
+    pub(crate) fn applied_coordinator_epoch(&self, producer_id: u64) -> Option<u32> {
+        self.coordinator_epochs.get(&producer_id).copied()
+    }
+
     /// Transactions open in the whole log (ADR 0122).
     pub(crate) fn open_count(&self) -> usize {
         self.open.len()

@@ -447,6 +447,9 @@ enum Then {
     GroupAdmin(Box<group_admin::GroupAdmin>),
     /// A transaction request for the coordinator's leader ([`txn`]).
     Txn(Box<txn::KafkaTxnCall>),
+    /// A describe request the node finishes: from the coordinator's state, or refused on Kafka's Cluster resource
+    /// ([`describe`]).
+    Describe(Box<describe::DescribeCall>),
 }
 
 /// What a translation reads.
@@ -562,6 +565,14 @@ impl Clients {
             KafkaRequest::AlterPartitionReassignments(r) => partitions::alter_partition_reassignments(at, r),
             KafkaRequest::ListPartitionReassignments(r) => partitions::list_partition_reassignments(at, r),
             KafkaRequest::DeleteRecords(r) => records::delete_records(at, r),
+            KafkaRequest::DescribeProducers(r) => describe::describe_producers(at, r),
+            KafkaRequest::DescribeTransactions(r) => describe::describe_transactions(at, r),
+            KafkaRequest::ListTransactions(r) => describe::list_transactions(at, r),
+            KafkaRequest::DescribeLogDirs(r) => describe::describe_log_dirs(at, r),
+            KafkaRequest::DescribeTopicPartitions(r) => describe::describe_topic_partitions(at, r),
+            KafkaRequest::GetTelemetrySubscriptions(r) => describe::get_telemetry_subscriptions(at, r),
+            KafkaRequest::PushTelemetry(r) => describe::push_telemetry(at, r),
+            KafkaRequest::ListConfigResources(r) => describe::list_config_resources(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -642,6 +653,10 @@ impl Clients {
             }
             Then::Txn(call) => {
                 self.kafka_txn(outbox, *call, view, groups);
+                Ok(())
+            }
+            Then::Describe(call) => {
+                self.kafka_describe(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
             }
             Then::GroupAdmin(call) => {
@@ -1213,6 +1228,7 @@ impl DescribeClusterCtx {
 
 mod acls;
 pub(super) mod classic;
+mod describe;
 mod fetch;
 mod group_admin;
 mod groups;

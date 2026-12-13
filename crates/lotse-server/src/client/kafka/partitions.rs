@@ -186,7 +186,7 @@ impl<'a, R: Runtime, S: StateMachine> Translating<'a, R, S> {
     }
 
     /// The streams of the listener's tenant the principal may see, by name.
-    fn visible_streams(&self) -> Vec<&'a StreamConfig> {
+    pub(super) fn visible_streams(&self) -> Vec<&'a StreamConfig> {
         let tenant = self.listener.tenant.as_str();
         let mut streams: Vec<&StreamConfig> = self
             .view

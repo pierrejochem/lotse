@@ -233,3 +233,40 @@ fn a_transactional_ack_leaves_the_producers_sequences_alone() {
     assert_eq!(s.check(&batch(7, 0, 2, 1)), Check::New, "the ack took no sequence: the next data follows on");
     commit(&mut s, next, &batch(7, 0, 2, 1));
 }
+
+/// A batch as [`batch`], its one record at `timestamp`.
+fn batch_at(id: u64, base_seq: i32, timestamp: i64) -> Batch {
+    let mut b = BatchBuilder::new(BatchOptions::default());
+    b.push(timestamp, None, Some(b"v"), &[]);
+    let mut raw = BytesMut::from(&b.finish().unwrap()[..]);
+    lotse_record::set_producer(&mut raw, id, 0, base_seq).unwrap();
+    Batch::parse(&raw.freeze()).unwrap().0
+}
+
+#[test]
+fn described_producers_name_their_last_sequence_and_timestamp() {
+    let mut s = ProducerState::new(10);
+    let next = commit(&mut s, 1, &batch_at(7, 0, 1_000));
+    let next = commit(&mut s, next, &batch(9, 2, 0, 3));
+    let next = commit(&mut s, next, &batch_at(7, 1, 2_000));
+    let d: Vec<Described> = s.described().collect();
+    assert_eq!(
+        d,
+        [
+            Described { producer_id: 7, epoch: 0, last_sequence: Some(1), last_timestamp: Some(2_000) },
+            Described { producer_id: 9, epoch: 2, last_sequence: Some(2), last_timestamp: Some(0) },
+        ]
+    );
+    // An appended batch not applied yet is not described.
+    s.appended(next, next, 1, &batch_at(7, 2, 3_000));
+    assert_eq!(s.described().next().unwrap().last_timestamp, Some(2_000));
+    s.truncated(next);
+    // A forgotten producer is gone with its timestamp; one restored from a snapshot has none until it writes.
+    let next = expire(&mut s, next, &[(9, 2)]);
+    assert_eq!(s.described().map(|d| d.producer_id).collect::<Vec<_>>(), [7]);
+    let snapshot = s.encode();
+    s.restore(&snapshot).unwrap();
+    assert_eq!(s.described().next().unwrap().last_timestamp, None);
+    commit(&mut s, next, &batch_at(7, 2, 4_000));
+    assert_eq!(s.described().next().unwrap().last_timestamp, Some(4_000));
+}

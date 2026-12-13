@@ -604,3 +604,29 @@ fn a_coordinator_record_too_large_is_unknown_server_error_to_kafka() {
         assert_eq!(txn::txn_code(ErrorCode::MESSAGE_TOO_LARGE, api_key, 3), code::UNKNOWN_SERVER_ERROR, "{api_key}");
     }
 }
+
+/// `DescribeProducers` is answered only by a leader that has applied an entry of its term: before that its applied
+/// state may lack producers an earlier leader acknowledged, so it answers `NOT_LEADER_OR_FOLLOWER` and the client asks
+/// again.
+#[test]
+fn describe_producers_waits_for_an_entry_of_the_leaders_term() {
+    lotse_sim::Sim::new(5).run(|rt| async move {
+        let cfg = lotse_raft::Config::new(1, vec![1]);
+        let mut r = Replica::open(rt.clone(), "p", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
+        assert_eq!(describe::producers_of(Some(&r)), Err(code::NOT_LEADER_OR_FOLLOWER), "a follower");
+        for _ in 0..40 {
+            if r.raft_ref().role() == lotse_raft::Role::Leader {
+                break;
+            }
+            r.raft().tick();
+        }
+        assert_eq!(r.raft_ref().role(), lotse_raft::Role::Leader, "it leads before it processed anything");
+        assert_eq!(describe::producers_of(Some(&r)), Err(code::NOT_LEADER_OR_FOLLOWER), "nothing of its term applied");
+        for _ in 0..10 {
+            r.process().await.unwrap();
+            r.raft().tick();
+        }
+        assert_eq!(describe::producers_of(Some(&r)), Ok(Vec::new()), "a leader with its term applied answers");
+        assert_eq!(describe::producers_of::<lotse_sim::SimRuntime, Nothing>(None), Err(code::NOT_LEADER_OR_FOLLOWER));
+    });
+}

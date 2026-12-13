@@ -212,6 +212,15 @@ apis! {
     AlterPartitionReassignments(AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse),
     ListPartitionReassignments(ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse),
     DeleteRecords(DeleteRecordsRequest, DeleteRecordsResponse),
+    DescribeProducers(DescribeProducersRequest, DescribeProducersResponse),
+    DescribeTransactions(DescribeTransactionsRequest, DescribeTransactionsResponse),
+    ListTransactions(ListTransactionsRequest, ListTransactionsResponse),
+    // Version 0 is no longer stable in Kafka 4.4.0: not generated, not offered.
+    DescribeLogDirs(DescribeLogDirsRequest, DescribeLogDirsResponse),
+    DescribeTopicPartitions(DescribeTopicPartitionsRequest, DescribeTopicPartitionsResponse),
+    GetTelemetrySubscriptions(GetTelemetrySubscriptionsRequest, GetTelemetrySubscriptionsResponse),
+    PushTelemetry(PushTelemetryRequest, PushTelemetryResponse),
+    ListConfigResources(ListConfigResourcesRequest, ListConfigResourcesResponse),
 }
 
 /// Reads a request frame of a signed-in client.

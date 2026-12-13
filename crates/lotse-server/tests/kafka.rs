@@ -17003,3 +17003,716 @@ fn a_delete_below_an_uncommitted_start_is_not_acknowledged() {
         })
     });
 }
+
+// Kafka's describe requests: producers, transactions, log dirs and topic partitions, and the ones a client sends
+// without asking for anything Lotse keeps.
+
+use lotse_kafka::messages::describe_log_dirs_request::DescribableLogDirTopic;
+use lotse_kafka::messages::describe_producers_request::TopicRequest as ProducersTopic;
+use lotse_kafka::messages::describe_producers_response::PartitionResponse as ProducersPartition;
+use lotse_kafka::messages::describe_topic_partitions_request::{
+    Cursor as DescribeCursor, TopicRequest as DescribeTopicRequest,
+};
+use lotse_kafka::messages::describe_transactions_response::TransactionState as DescribedTxn;
+use lotse_kafka::messages::{
+    DescribeLogDirsRequest, DescribeLogDirsResponse, DescribeProducersRequest, DescribeProducersResponse,
+    DescribeTopicPartitionsRequest, DescribeTopicPartitionsResponse, DescribeTransactionsRequest,
+    DescribeTransactionsResponse, GetTelemetrySubscriptionsRequest, GetTelemetrySubscriptionsResponse,
+    ListConfigResourcesRequest, ListConfigResourcesResponse, ListTransactionsRequest, ListTransactionsResponse,
+    PushTelemetryRequest, PushTelemetryResponse,
+};
+
+const TRANSACTIONAL_ID_NOT_FOUND: i16 = 105;
+const INVALID_REGULAR_EXPRESSION: i16 = 128;
+
+/// Kafka's `DescribeProducers` of partition `partition` of `topic` on `conn`; the partition's answer.
+async fn describe_producers(conn: &SimConn, correlation_id: i32, topic: &str, partition: i32) -> ProducersPartition {
+    let req = DescribeProducersRequest {
+        topics: vec![ProducersTopic { name: topic.into(), partition_indexes: vec![partition], ..Default::default() }],
+        ..Default::default()
+    };
+    send(conn, 61, 0, correlation_id, 0, &req).await;
+    let r: DescribeProducersResponse = answer(conn, correlation_id, 0, true).await;
+    assert_eq!(r.topics.len(), 1, "{r:?}");
+    assert_eq!((r.topics[0].name.as_str(), r.topics[0].partitions.len()), (topic, 1), "{r:?}");
+    r.topics[0].partitions[0].clone()
+}
+
+/// Kafka's `DescribeTransactions` of `ids` on `conn`.
+async fn describe_txns(conn: &SimConn, correlation_id: i32, ids: &[&str]) -> Vec<DescribedTxn> {
+    let req = DescribeTransactionsRequest {
+        transactional_ids: ids.iter().map(|i| i.to_string()).collect(),
+        ..Default::default()
+    };
+    send(conn, 65, 0, correlation_id, 0, &req).await;
+    let r: DescribeTransactionsResponse = answer(conn, correlation_id, 0, true).await;
+    assert_eq!(r.transaction_states.len(), ids.len(), "{r:?}");
+    r.transaction_states
+}
+
+/// Kafka's `ListTransactions` at `version` on `conn`.
+async fn list_txns(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    req: &ListTransactionsRequest,
+) -> ListTransactionsResponse {
+    send(conn, 66, version, correlation_id, 0, req).await;
+    answer(conn, correlation_id, version, true).await
+}
+
+/// The ids and states of a listing, by id.
+fn listed(r: &ListTransactionsResponse) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> =
+        r.transaction_states.iter().map(|t| (t.transactional_id.clone(), t.transaction_state.clone())).collect();
+    out.sort();
+    out
+}
+
+/// Kafka's `DescribeLogDirs` at `version` on `conn`, of `topics` (all for `None`).
+async fn log_dirs(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    topics: Option<Vec<(&str, Vec<i32>)>>,
+) -> DescribeLogDirsResponse {
+    let req = DescribeLogDirsRequest {
+        topics: topics.map(|t| {
+            t.into_iter()
+                .map(|(topic, partitions)| DescribableLogDirTopic {
+                    topic: topic.into(),
+                    partitions,
+                    ..Default::default()
+                })
+                .collect()
+        }),
+        ..Default::default()
+    };
+    send(conn, 35, version, correlation_id, 2, &req).await;
+    answer(conn, correlation_id, version, version >= 2).await
+}
+
+/// Each topic and partition of a `DescribeLogDirs` answer's one directory with its size.
+fn dir_sizes(r: &DescribeLogDirsResponse) -> Vec<(String, i32, i64)> {
+    assert_eq!(r.results.len(), 1, "one directory: {r:?}");
+    assert_eq!((r.results[0].error_code, r.results[0].log_dir.as_str()), (0, "/lotse"), "{r:?}");
+    r.results[0]
+        .topics
+        .iter()
+        .flat_map(|t| t.partitions.iter().map(move |p| (t.name.clone(), p.partition_index, p.partition_size)))
+        .collect()
+}
+
+/// Kafka's `DescribeTopicPartitions` of `topics` (all for none) with `limit` and `cursor` on `conn`.
+async fn topic_partitions(
+    conn: &SimConn,
+    correlation_id: i32,
+    topics: &[&str],
+    limit: i32,
+    cursor: Option<(&str, i32)>,
+) -> DescribeTopicPartitionsResponse {
+    let req = DescribeTopicPartitionsRequest {
+        topics: topics.iter().map(|t| DescribeTopicRequest { name: t.to_string(), ..Default::default() }).collect(),
+        response_partition_limit: limit,
+        cursor: cursor.map(|(t, p)| DescribeCursor { topic_name: t.into(), partition_index: p, ..Default::default() }),
+        ..Default::default()
+    };
+    send(conn, 75, 0, correlation_id, 0, &req).await;
+    answer(conn, correlation_id, 0, true).await
+}
+
+/// Each topic of a `DescribeTopicPartitions` answer with its code and partitions, and the next cursor.
+type Page = (Vec<(String, i16, Vec<i32>)>, Option<(String, i32)>);
+
+fn page(r: &DescribeTopicPartitionsResponse) -> Page {
+    let topics = r
+        .topics
+        .iter()
+        .map(|t| {
+            (t.name.clone().unwrap_or_default(), t.error_code, t.partitions.iter().map(|p| p.partition_index).collect())
+        })
+        .collect();
+    (topics, r.next_cursor.as_ref().map(|c| (c.topic_name.clone(), c.partition_index)))
+}
+
+fn page_of(topics: &[(&str, i16, &[i32])], next: Option<(&str, i32)>) -> Page {
+    (topics.iter().map(|(n, c, p)| (n.to_string(), *c, p.to_vec())).collect(), next.map(|(t, p)| (t.to_string(), p)))
+}
+
+#[test]
+fn describe_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(61), Some((0, 0)), "DescribeProducers");
+    assert_eq!(range(65), Some((0, 0)), "DescribeTransactions");
+    assert_eq!(range(66), Some((0, 2)), "ListTransactions");
+    assert_eq!(range(35), Some((1, 5)), "DescribeLogDirs");
+    assert_eq!(range(75), Some((0, 0)), "DescribeTopicPartitions");
+    assert_eq!(range(71), Some((0, 0)), "GetTelemetrySubscriptions");
+    assert_eq!(range(72), Some((0, 0)), "PushTelemetry");
+    assert_eq!(range(74), Some((0, 1)), "ListConfigResources");
+}
+
+#[test]
+fn unanswered_requests_are_not_in_api_versions() {
+    let table = lotse_kafka::frame::api_versions_table();
+    // WriteTxnMarkers, AlterReplicaLogDirs, DescribeQuorum, UpdateFeatures, UnregisterBroker, and the share and
+    // streams groups with the share state requests (76 to 94).
+    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(76..=94).collect();
+    for key in unanswered {
+        assert!(table.iter().all(|a| a.api_key != key), "API key {key} is not answered, so not offered");
+    }
+    // Asked anyway, it ends the connection, as Kafka's broker does.
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            send_raw(&conn, 55, 0, 1, true, &[0, 0]).await;
+            assert!(closed(&rt, &conn).await, "DescribeQuorum closes the connection");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_producers_lists_the_active_producer_with_its_open_transaction() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a"), Bytes::from_static(b"b")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let first = p.produce("orders", 0, &[Bytes::from_static(b"t1")]).await.unwrap();
+            let (txn_id, txn_epoch) = p.producer();
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let d = describe_producers(&conn, 10, "orders", 0).await;
+            assert_eq!(d.error_code, 0, "{d:?}");
+            assert_eq!(d.active_producers.len(), 2, "{d:?}");
+            let txn = d.active_producers.iter().find(|s| s.producer_id == txn_id).expect("the transactional producer");
+            assert_eq!(
+                (txn.producer_epoch, txn.last_sequence, txn.current_txn_start_offset, txn.coordinator_epoch),
+                (i32::from(txn_epoch), 0, first, -1),
+                "{txn:?}"
+            );
+            assert!(txn.last_timestamp > 0, "{txn:?}");
+            let idem = d.active_producers.iter().find(|s| s.producer_id != txn_id).unwrap();
+            assert_eq!((idem.last_sequence, idem.current_txn_start_offset), (1, -1), "two records: 0 and 1");
+            // Committed: no transaction open, and the marker's coordinator epoch.
+            p.commit().await.unwrap();
+            let mut done = None;
+            for i in 0..100 {
+                let d = describe_producers(&conn, 20 + i, "orders", 0).await;
+                let txn = d.active_producers.iter().find(|s| s.producer_id == txn_id).cloned().unwrap();
+                if txn.current_txn_start_offset == -1 {
+                    done = Some(txn);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let txn = done.expect("the transaction closes");
+            assert!(txn.coordinator_epoch >= 0, "{txn:?}");
+            // A partition the topic lacks and a topic that is not there.
+            assert_eq!(describe_producers(&conn, 200, "orders", 1).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            assert_eq!(describe_producers(&conn, 201, "missing", 0).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_topic_the_principal_may_not_read_is_29_in_describe_producers() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            // bob sees the topic but may not read it; carol may do nothing here.
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, tenant)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let d = describe_producers(&bob, 10, "orders", 0).await;
+            assert_eq!((d.error_code, d.active_producers.len()), (TOPIC_AUTHORIZATION_FAILED, 0), "{d:?}");
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let d = describe_producers(&carol, 11, "orders", 0).await;
+            assert_eq!(d.error_code, UNKNOWN_TOPIC_OR_PARTITION, "a topic carol may not see is unknown to her");
+            assert!(denied_in_audit(&rt, &root, "user:bob", "Fetch", "orders").await, "bob's refusal is audited");
+            stop(node).await;
+        })
+    });
+}
+
+/// A stream `name` on nodes 1 to 3 of four, the leader of its partition, a node that follows it and node 4, which
+/// does not host it.
+async fn on_three_of_four(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    name: &str,
+) -> (NodeId, NodeId) {
+    let voters = [1, 2, 3];
+    let g = placed_stream(rt, root, nodes, name, &voters).await;
+    keep_on(rt, root, name, &voters).await;
+    for _ in 0..600 {
+        if let Some((leader, _)) = leader_of(nodes, &voters, g) {
+            let follower = voters.into_iter().find(|v| *v != leader).unwrap();
+            return (leader, follower);
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} has a leader");
+}
+
+#[test]
+fn describe_producers_on_a_follower_answers_6() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let (leader, follower) = on_three_of_four(&rt, &root, &nodes, "w").await;
+            root.produce("w", 0, native_batch(&[(1_000, None, b"v")])).await.unwrap();
+            let mut answered = None;
+            for i in 0..100 {
+                let conn = kafka_as(&rt, &format!("l{i}"), &format!("n{leader}:9092"), "alice", "alice-pw").await;
+                let d = describe_producers(&conn, 1, "w", 0).await;
+                if d.error_code == 0 {
+                    answered = Some(d);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(answered.is_some_and(|d| !d.active_producers.is_empty()), "the leader answers");
+            for (n, what) in [(follower, "a follower"), (4, "a node without the partition")] {
+                let conn = kafka_as(&rt, &format!("f{n}"), &format!("n{n}:9092"), "alice", "alice-pw").await;
+                let d = describe_producers(&conn, 2, "w", 0).await;
+                assert_eq!((d.error_code, d.active_producers.len()), (NOT_LEADER_OR_FOLLOWER, 0), "{what}: {d:?}");
+            }
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn describe_transactions_shows_an_ongoing_transaction_with_its_partitions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("tx-out", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let before = rt.unix_time().as_millis() as u64;
+            let mut p = txn_producer(&rt, "p1", "tx-1", 1).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            p.produce("tx-out", 1, &[Bytes::from_static(b"b")]).await.unwrap();
+            let (producer_id, producer_epoch) = p.producer();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let t = describe_txns(&conn, 10, &["tx-1"]).await.remove(0);
+            assert_eq!(
+                (t.error_code, t.transactional_id.as_str(), t.transaction_state.as_str(), t.transaction_timeout_ms),
+                (0, "tx-1", "Ongoing", 60_000),
+                "{t:?}"
+            );
+            assert_eq!((t.producer_id, t.producer_epoch), (producer_id, producer_epoch));
+            let topics: Vec<(String, Vec<i32>)> =
+                t.topics.iter().map(|x| (x.topic.clone(), x.partitions.clone())).collect();
+            assert_eq!(topics, [("orders".to_string(), vec![0]), ("tx-out".to_string(), vec![1])]);
+            let start = u64::try_from(t.transaction_start_time_ms).expect("a start time");
+            assert!(before <= start && start <= rt.unix_time().as_millis() as u64, "{before} <= {start}");
+            // bob may see transactional ids and topics starting with `tx-` only: orders is left out.
+            let viewer = RoleBindingData {
+                prefix: "tx-".into(),
+                ..user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![viewer], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let t = describe_txns(&bob, 11, &["tx-1"]).await.remove(0);
+            let topics: Vec<&str> = t.topics.iter().map(|x| x.topic.as_str()).collect();
+            assert_eq!((t.error_code, topics), (0, vec!["tx-out"]), "{t:?}");
+            // Committed: its state, and no start time.
+            p.commit().await.unwrap();
+            let mut t = describe_txns(&conn, 12, &["tx-1"]).await.remove(0);
+            for i in 0..100 {
+                if t.transaction_state != "PrepareCommit" {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+                t = describe_txns(&conn, 13 + i, &["tx-1"]).await.remove(0);
+            }
+            assert_eq!((t.transaction_state.as_str(), t.transaction_start_time_ms), ("CompleteCommit", -1), "{t:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_unknown_transactional_id_answers_105() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            let mut p = txn_producer(&rt, "p1", "tx-1", 1).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let codes: Vec<i16> =
+                describe_txns(&conn, 10, &["nope", "tx-1", ""]).await.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TRANSACTIONAL_ID_NOT_FOUND, 0, TRANSACTIONAL_ID_NOT_FOUND]);
+            // carol may not describe it: 53, audited, whether it is there or not.
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let codes: Vec<i16> =
+                describe_txns(&carol, 11, &["tx-1", "nope"]).await.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TRANSACTIONAL_ID_AUTHORIZATION_FAILED; 2]);
+            assert!(denied_in_audit(&rt, &root, "user:carol", "FindCoordinator", "tx-1").await, "audited");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_transactions_filters_by_state_and_hides_ids_the_principal_may_not_describe() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let mut a = txn_producer(&rt, "p1", "tx-a", 1).await;
+            a.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut b = txn_producer(&rt, "p2", "tx-b", 1).await;
+            b.produce("orders", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            b.commit().await.unwrap();
+            let mut o = txn_producer(&rt, "p3", "other", 1).await;
+            o.produce("orders", 0, &[Bytes::from_static(b"o")]).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Its markers written.
+            for i in 0..100 {
+                if describe_txns(&conn, 100 + i, &["tx-b"]).await[0].transaction_state == "CompleteCommit" {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let all = ListTransactionsRequest::default();
+            let row = |id: &str, state: &str| (id.to_string(), state.to_string());
+            let l = list_txns(&conn, 10, 0, &all).await;
+            assert_eq!(l.error_code, 0);
+            assert_eq!(listed(&l), [row("other", "Ongoing"), row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]);
+            let ongoing = ListTransactionsRequest { state_filters: vec!["Ongoing".into()], ..Default::default() };
+            assert_eq!(
+                listed(&list_txns(&conn, 11, 0, &ongoing).await),
+                [row("other", "Ongoing"), row("tx-a", "Ongoing")]
+            );
+            let bogus = ListTransactionsRequest { state_filters: vec!["Bogus".into()], ..Default::default() };
+            let l = list_txns(&conn, 12, 0, &bogus).await;
+            assert_eq!((l.error_code, listed(&l), l.unknown_state_filters), (0, vec![], vec!["Bogus".to_string()]));
+            let by_producer =
+                ListTransactionsRequest { producer_id_filters: vec![a.producer().0], ..Default::default() };
+            assert_eq!(listed(&list_txns(&conn, 13, 0, &by_producer).await), [row("tx-a", "Ongoing")]);
+            // Version 1: running longer than the duration; only an ongoing transaction has a start.
+            rt.sleep(TICK * 10).await;
+            let long = ListTransactionsRequest { duration_filter: 3_600_000, ..Default::default() };
+            assert_eq!(listed(&list_txns(&conn, 14, 1, &long).await), []);
+            let any = ListTransactionsRequest { duration_filter: 0, ..Default::default() };
+            assert_eq!(listed(&list_txns(&conn, 15, 1, &any).await), [row("other", "Ongoing"), row("tx-a", "Ongoing")]);
+            // Version 2: a pattern the whole id matches; one that does not compile is 128.
+            let pattern =
+                ListTransactionsRequest { transactional_id_pattern: Some("tx-.".into()), ..Default::default() };
+            assert_eq!(
+                listed(&list_txns(&conn, 16, 2, &pattern).await),
+                [row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]
+            );
+            let bad = ListTransactionsRequest { transactional_id_pattern: Some("(".into()), ..Default::default() };
+            assert_eq!(list_txns(&conn, 17, 2, &bad).await.error_code, INVALID_REGULAR_EXPRESSION);
+            // bob may describe ids starting with `tx-` only; carol none.
+            let viewer = RoleBindingData {
+                prefix: "tx-".into(),
+                ..user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![viewer], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            assert_eq!(
+                listed(&list_txns(&bob, 20, 0, &all).await),
+                [row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]
+            );
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let l = list_txns(&carol, 21, 0, &all).await;
+            assert_eq!((l.error_code, listed(&l)), (0, vec![]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn only_the_coordinators_leader_describes_and_lists_transactions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.create_stream("orders", 1, 3).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx-1", NODES).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut leader = None;
+            for _ in 0..600 {
+                leader = leader_of(&nodes, &[1, 2, 3, 4], 2).map(|(l, _)| l);
+                if leader.is_some() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let leader = leader.expect("the coordinator group has a leader");
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let conn = kafka_as(&rt, "o", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            let t = describe_txns(&conn, 1, &["tx-1"]).await.remove(0);
+            assert_eq!(t.error_code, NOT_COORDINATOR, "{t:?}");
+            let l = list_txns(&conn, 2, 0, &ListTransactionsRequest::default()).await;
+            assert_eq!((l.error_code, listed(&l)), (0, vec![]), "a broker lists only what it coordinates");
+            // An admin client asks every broker and the coordinator answers.
+            let mut admin = acl_admin(&rt, "a", &format!("n{other}:9092"), "alice", "alice-pw");
+            assert_eq!(admin.describe_transaction("tx-1").await.unwrap().transaction_state, "Ongoing");
+            let all = admin.list_transactions(0, ListTransactionsRequest::default()).await.unwrap();
+            let ids: Vec<&str> = all.iter().map(|t| t.transactional_id.as_str()).collect();
+            assert_eq!(ids, ["tx-1"]);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn describe_log_dirs_reports_each_partitions_size_on_this_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            root.create_stream("pay", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let size_of = |m: &lotse_proto::DescribeMetricsResponse, rid: u64, p: u32| {
+                m.partitions.iter().find(|x| x.resource_id == rid && x.partition == p).map(|x| x.size_bytes as i64)
+            };
+            let ids = root.metadata(&["orders", "pay"]).await.unwrap();
+            let rid = |name: &str| ids.resources.iter().find(|r| r.name == name).unwrap().resource_id;
+            let metrics = root.node_metrics().await.unwrap().remove(0).1.unwrap();
+            let expected: Vec<(String, i32, i64)> = vec![
+                ("orders".into(), 0, size_of(&metrics, rid("orders"), 0).unwrap()),
+                ("pay".into(), 0, size_of(&metrics, rid("pay"), 0).unwrap()),
+                ("pay".into(), 1, size_of(&metrics, rid("pay"), 1).unwrap()),
+            ];
+            assert!(expected[0].2 > 0, "{expected:?}");
+            for version in 1..=5 {
+                let r = log_dirs(&conn, 10 + i32::from(version), version, None).await;
+                assert_eq!((r.error_code, dir_sizes(&r)), (0, expected.clone()), "version {version}");
+            }
+            // Those asked for only; a partition or topic that is not there is left out.
+            let r = log_dirs(&conn, 20, 4, Some(vec![("pay", vec![1, 7]), ("missing", vec![0])])).await;
+            assert_eq!(dir_sizes(&r), [expected[2].clone()]);
+            // Deleting records moves the start, not the bytes on disk.
+            assert_eq!(delete_records(&conn, 21, 2, "orders", 0, at[5]).await.error_code, 0);
+            let r = log_dirs(&conn, 22, 4, Some(vec![("orders", vec![0])])).await;
+            assert!(dir_sizes(&r)[0].2 >= expected[0].2, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_log_dirs_needs_describe_on_the_cluster_and_shows_only_what_the_principal_sees() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            root.create_stream("pay", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let r = log_dirs(&carol, 10, 4, None).await;
+            assert_eq!((r.error_code, r.results.len()), (CLUSTER_AUTHORIZATION_FAILED, 0), "{r:?}");
+            // Below version 3 the answer has no code of its own: no directories.
+            assert_eq!(log_dirs(&carol, 11, 2, None).await.results.len(), 0);
+            assert!(denied_in_audit(&rt, &root, "user:carol", "DescribeLogDirs", "kafka-cluster:Describe").await);
+            // With an ACL to describe the cluster and to see `pay`, carol sees the directory and `pay` alone.
+            let mut alice = acl_admin(&rt, "a", KAFKA_ADDR, "alice", "alice-pw");
+            let acls = vec![
+                creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:carol", k::DESCRIBE, k::ALLOW),
+                creation(k::TOPIC, "pay", k::LITERAL, "User:carol", k::DESCRIBE, k::ALLOW),
+            ];
+            assert!(alice.create_acls(3, acls).await.unwrap().results.iter().all(|r| r.error_code == 0));
+            rt.sleep(TICK * 20).await;
+            let r = log_dirs(&carol, 12, 4, None).await;
+            let names: Vec<String> = dir_sizes(&r).into_iter().map(|(n, _, _)| n).collect();
+            assert_eq!((r.error_code, names), (0, vec!["pay".to_string()]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_topic_partitions_pages_with_the_cursor() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            for (name, partitions) in [("a", 3), ("b", 2), ("c", 1)] {
+                root.create_stream(name, partitions, 1).await.unwrap();
+            }
+            rt.sleep(TICK * 30).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Every topic, two partitions a page.
+            let p1 = topic_partitions(&conn, 10, &[], 2, None).await;
+            assert_eq!(page(&p1), page_of(&[("a", 0, &[0, 1])], Some(("a", 2))));
+            let p2 = topic_partitions(&conn, 11, &[], 2, Some(("a", 2))).await;
+            assert_eq!(page(&p2), page_of(&[("a", 0, &[2]), ("b", 0, &[0])], Some(("b", 1))));
+            let p3 = topic_partitions(&conn, 12, &[], 2, Some(("b", 1))).await;
+            assert_eq!(page(&p3), page_of(&[("b", 0, &[1]), ("c", 0, &[0])], None));
+            // A page that ends with a topic points at the next topic's first partition.
+            let p = topic_partitions(&conn, 13, &[], 3, None).await;
+            assert_eq!(page(&p), page_of(&[("a", 0, &[0, 1, 2])], Some(("b", 0))));
+            // Topics asked for, by name; one that is not there is unknown and takes no room.
+            let p = topic_partitions(&conn, 14, &["c", "missing", "a"], 10, None).await;
+            assert_eq!(
+                page(&p),
+                page_of(&[("a", 0, &[0, 1, 2]), ("c", 0, &[0]), ("missing", UNKNOWN_TOPIC_OR_PARTITION, &[])], None)
+            );
+            // The partitions as Metadata describes them.
+            let part = &p.topics[0].partitions[0];
+            assert_eq!((part.leader_id, part.replica_nodes.clone(), part.isr_nodes.clone()), (1, vec![1], vec![1]));
+            assert!(part.leader_epoch > 0, "{part:?}");
+            let resource_id = root.metadata(&["a"]).await.unwrap().resources[0].resource_id;
+            assert_eq!(p.topics[0].topic_id, topic_id_of(resource_id));
+            // A cursor on a topic not asked for, or a negative partition, is refused for every topic.
+            let p = topic_partitions(&conn, 15, &["a", "b"], 10, Some(("c", 0))).await;
+            assert_eq!(page(&p), page_of(&[("a", INVALID_REQUEST, &[]), ("b", INVALID_REQUEST, &[])], None));
+            let p = topic_partitions(&conn, 16, &["a"], 10, Some(("a", -1))).await;
+            assert_eq!(page(&p), page_of(&[("a", INVALID_REQUEST, &[])], None));
+            // carol sees no topic: a listing is empty, a topic asked for unknown.
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            assert_eq!(page(&topic_partitions(&carol, 17, &[], 10, None).await), page_of(&[], None));
+            let p = topic_partitions(&carol, 18, &["a"], 10, None).await;
+            assert_eq!(page(&p), page_of(&[("a", UNKNOWN_TOPIC_OR_PARTITION, &[])], None));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn telemetry_requests_are_answered_and_store_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            send(&conn, 71, 0, 10, 0, &GetTelemetrySubscriptionsRequest::default()).await;
+            let s: GetTelemetrySubscriptionsResponse = answer(&conn, 10, 0, true).await;
+            assert_eq!(s.error_code, 0);
+            assert_ne!(s.client_instance_id, [0; 16], "a new instance id");
+            assert_eq!(s.client_instance_id[6] >> 4, 4, "a UUID of version 4");
+            assert_eq!((s.push_interval_ms, s.requested_metrics.len()), (300_000, 0), "{s:?}");
+            let again =
+                GetTelemetrySubscriptionsRequest { client_instance_id: s.client_instance_id, ..Default::default() };
+            send(&conn, 71, 0, 11, 0, &again).await;
+            let t: GetTelemetrySubscriptionsResponse = answer(&conn, 11, 0, true).await;
+            assert_eq!(t.client_instance_id, s.client_instance_id, "its own id kept");
+            let before: Vec<(u64, u64)> =
+                [1, 2, AUDIT].iter().map(|g| (*g, node.handle().status(*g).unwrap().commit)).collect();
+            let push = PushTelemetryRequest {
+                client_instance_id: s.client_instance_id,
+                subscription_id: s.subscription_id,
+                metrics: Bytes::from_static(b"some metrics"),
+                ..Default::default()
+            };
+            send(&conn, 72, 0, 12, 0, &push).await;
+            let p: PushTelemetryResponse = answer(&conn, 12, 0, true).await;
+            assert_eq!(p.error_code, 0);
+            rt.sleep(TICK * 20).await;
+            let after: Vec<(u64, u64)> =
+                [1, 2, AUDIT].iter().map(|g| (*g, node.handle().status(*g).unwrap().commit)).collect();
+            assert_eq!(before, after, "nothing written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_config_resources_lists_the_topics_the_principal_may_see() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            root.create_stream("pay", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let list = |types: Vec<i8>| ListConfigResourcesRequest { resource_types: types, ..Default::default() };
+            let names = |r: &ListConfigResourcesResponse| -> Vec<(String, i8)> {
+                r.config_resources.iter().map(|c| (c.resource_name.clone(), c.resource_type)).collect()
+            };
+            let topics = vec![("orders".to_string(), 2i8), ("pay".to_string(), 2)];
+            send(&conn, 74, 1, 10, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 10, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, topics.clone()));
+            send(&conn, 74, 1, 11, 0, &list(vec![2])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 11, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, topics));
+            // Groups and brokers: none Lotse answers configs of; version 0 asks for client metrics only.
+            send(&conn, 74, 1, 12, 0, &list(vec![4, 32])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 12, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, vec![]));
+            send(&conn, 74, 0, 13, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 13, 0, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, vec![]));
+            send(&conn, 74, 1, 14, 0, &list(vec![99])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 14, 1, true).await;
+            assert_eq!(r.error_code, UNSUPPORTED_VERSION);
+            // carol may not describe the cluster's configs.
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            send(&carol, 74, 1, 15, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&carol, 15, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (CLUSTER_AUTHORIZATION_FAILED, vec![]));
+            assert!(
+                denied_in_audit(&rt, &root, "user:carol", "ListConfigResources", "kafka-cluster:DescribeConfigs").await
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_answers_stay_within_the_listeners_tenant() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let listeners = vec![listener("payments"), KafkaListener { port: Some(9093), ..listener("billing") }];
+            let node = node_with(&rt, listeners).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            native(&rt, "admin", "alice", "alice-pw", "billing").create_stream("invoices", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let producer = |host: &'static str, addr: &'static str, id: &'static str| {
+                let rt = rt.clone();
+                async move {
+                    let mut config = testing::Config::new(vec![addr.to_string()], "alice", "alice-pw");
+                    config.retry_for = Duration::from_secs(10);
+                    let client = testing::Client::connect(rt.node(host), config);
+                    testing::TxnProducer::init(client, id, 60_000, testing::TxnVersion::V1).await.expect("initialised")
+                }
+            };
+            let mut p = producer("p1", "n1:9092", "tx-p").await;
+            p.produce("orders", 0, &[Bytes::from_static(b"p")]).await.unwrap();
+            let mut b = producer("p2", "n1:9093", "tx-b").await;
+            b.produce("invoices", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            let billing = kafka_as(&rt, "c1", "n1:9093", "alice", "alice-pw").await;
+            let l = list_txns(&billing, 10, 0, &ListTransactionsRequest::default()).await;
+            assert_eq!(listed(&l), [("tx-b".to_string(), "Ongoing".to_string())]);
+            let codes: Vec<i16> =
+                describe_txns(&billing, 11, &["tx-p", "tx-b"]).await.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TRANSACTIONAL_ID_NOT_FOUND, 0], "payments' id is not billing's");
+            let d = describe_producers(&billing, 12, "orders", 0).await;
+            assert_eq!(d.error_code, UNKNOWN_TOPIC_OR_PARTITION, "payments' topic is unknown here");
+            let names: Vec<String> =
+                dir_sizes(&log_dirs(&billing, 13, 4, None).await).into_iter().map(|t| t.0).collect();
+            assert_eq!(names, ["invoices"]);
+            assert_eq!(
+                page(&topic_partitions(&billing, 14, &[], 10, None).await),
+                page_of(&[("invoices", 0, &[0])], None)
+            );
+            send(&billing, 74, 1, 15, 0, &ListConfigResourcesRequest::default()).await;
+            let r: ListConfigResourcesResponse = answer(&billing, 15, 1, true).await;
+            let listed: Vec<&str> = r.config_resources.iter().map(|c| c.resource_name.as_str()).collect();
+            assert_eq!(listed, ["invoices"]);
+            stop(node).await;
+        })
+    });
+}

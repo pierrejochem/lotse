@@ -208,7 +208,21 @@ impl Access {
         tenant: &str,
         name: &str,
     ) -> bool {
-        self.judge(p, host, role_op(op), Some(op), resource, tenant, name).is_ok()
+        self.judge_kafka(p, host, op, resource, tenant, name).is_ok()
+    }
+
+    /// [`Access::may_kafka`] with the reason for a refusal: the ACL that
+    /// denies, if one does; `None` when nothing allows.
+    pub(crate) fn judge_kafka(
+        &self,
+        p: &Principal,
+        host: &str,
+        op: AclOperation,
+        resource: ResourceType,
+        tenant: &str,
+        name: &str,
+    ) -> Result<(), Option<Acl>> {
+        self.judge(p, host, role_op(op), Some(op), resource, tenant, name)
     }
 
     /// The one answer per resource: an ACL deny of `acl` refuses, naming

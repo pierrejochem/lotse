@@ -31,10 +31,15 @@ use crate::messages::delete_records_request::{DeleteRecordsPartition, DeleteReco
 use crate::messages::delete_records_response::DeleteRecordsPartitionResult;
 use crate::messages::describe_client_quotas_request::ComponentData;
 use crate::messages::describe_delegation_token_request::DescribeDelegationTokenOwner;
+use crate::messages::describe_log_dirs_response::DescribeLogDirsResult;
+use crate::messages::describe_producers_request::TopicRequest as DescribeProducersTopic;
+use crate::messages::describe_producers_response::PartitionResponse as DescribedProducers;
+use crate::messages::describe_transactions_response::TransactionState as DescribedTransaction;
 use crate::messages::describe_user_scram_credentials_request::UserName;
 use crate::messages::elect_leaders_request::TopicPartitions as ElectTopicPartitions;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
 use crate::messages::list_partition_reassignments_request::ListPartitionReassignmentsTopics;
+use crate::messages::list_transactions_response::TransactionState as ListedTransaction;
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
@@ -50,8 +55,10 @@ use crate::messages::{
 };
 use crate::messages::{
     AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse, DeleteRecordsRequest,
-    DeleteRecordsResponse, ElectLeadersRequest, ElectLeadersResponse, ListPartitionReassignmentsRequest,
-    ListPartitionReassignmentsResponse,
+    DeleteRecordsResponse, DescribeLogDirsRequest, DescribeLogDirsResponse, DescribeProducersRequest,
+    DescribeProducersResponse, DescribeTransactionsRequest, DescribeTransactionsResponse, ElectLeadersRequest,
+    ElectLeadersResponse, ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse,
+    ListTransactionsRequest, ListTransactionsResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
 
@@ -75,6 +82,12 @@ pub mod code {
     pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
     /// The partition has no leader at the moment.
     pub const LEADER_NOT_AVAILABLE: i16 = 5;
+    /// The coordinator is still loading its state: ask again.
+    pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+    /// The coordinator has no leader at the moment.
+    pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    /// This broker is not the coordinator.
+    pub const NOT_COORDINATOR: i16 = 16;
     /// This broker does not lead the partition.
     pub const NOT_LEADER_OR_FOLLOWER: i16 = 6;
     /// The produce was not answered within its timeout: it may have been written.
@@ -826,6 +839,149 @@ impl<R: Runtime> Client<R> {
         let req = ListPartitionReassignmentsRequest { timeout_ms: 60_000, topics, ..Default::default() };
         // Flexible from its only version, 0.
         self.admin(ListPartitionReassignmentsRequest::API_KEY, 0, true, &req).await
+    }
+
+    /// Kafka's `DescribeProducers` (version 0) of `partition` of `topic`, as Kafka's admin client sends it: to the
+    /// partition's leader, again after a lost answer or one that names another leader, until `retry_for` runs out.
+    /// The partition's answer as it came, whatever its code.
+    pub async fn describe_producers(&mut self, topic: &str, partition: i32) -> Result<DescribedProducers, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        self.know(topic);
+        let key = (topic.to_string(), partition);
+        let req = DescribeProducersRequest {
+            topics: vec![DescribeProducersTopic {
+                name: topic.into(),
+                partition_indexes: vec![partition],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut last = None;
+        while self.rt.now() < deadline {
+            let Some(addr) = self.leader(topic, partition).await else {
+                self.rt.sleep(self.config.backoff).await;
+                continue;
+            };
+            let Ok(resp) = self
+                .call::<_, DescribeProducersResponse>(&addr, DescribeProducersRequest::API_KEY, 0, true, &req)
+                .await
+            else {
+                self.leaders.remove(&key);
+                self.rt.sleep(self.config.backoff).await;
+                continue;
+            };
+            let Some(p) = resp.topics.first().and_then(|t| t.partitions.first()) else {
+                return Err(KafkaError::Wire("a DescribeProducers answer without its partition".into()));
+            };
+            last = Some(p.error_code);
+            match p.error_code {
+                code::NOT_LEADER_OR_FOLLOWER | code::LEADER_NOT_AVAILABLE => {
+                    self.leaders.remove(&key);
+                }
+                _ => return Ok(p.clone()),
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: false })
+    }
+
+    /// Kafka's `DescribeTransactions` (version 0) of one transactional id, as Kafka's admin client sends it: to the
+    /// brokers in turn until the coordinator answers (any code but `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE` and
+    /// `COORDINATOR_LOAD_IN_PROGRESS`), or `retry_for` runs out. The id's answer as it came.
+    pub async fn describe_transaction(&mut self, transactional_id: &str) -> Result<DescribedTransaction, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        let req =
+            DescribeTransactionsRequest { transactional_ids: vec![transactional_id.into()], ..Default::default() };
+        let mut last = None;
+        // Every broker, not only those it was given to start with.
+        self.refresh().await;
+        while self.rt.now() < deadline {
+            let addr = self.next_broker();
+            if let Ok(resp) = self
+                .call::<_, DescribeTransactionsResponse>(&addr, DescribeTransactionsRequest::API_KEY, 0, true, &req)
+                .await
+            {
+                let Some(t) = resp.transaction_states.into_iter().next() else {
+                    return Err(KafkaError::Wire("a DescribeTransactions answer without its id".into()));
+                };
+                last = Some(t.error_code);
+                if !matches!(
+                    t.error_code,
+                    code::NOT_COORDINATOR | code::COORDINATOR_NOT_AVAILABLE | code::COORDINATOR_LOAD_IN_PROGRESS
+                ) {
+                    return Ok(t);
+                }
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: false })
+    }
+
+    /// Kafka's `ListTransactions` at `version` (0 to 2) with the filters of `req`, as Kafka's admin client sends it:
+    /// to every broker it knows, each until it answers without `COORDINATOR_LOAD_IN_PROGRESS` or `retry_for` runs
+    /// out, every listing put together; the first error any broker answered with fails the call.
+    pub async fn list_transactions(
+        &mut self,
+        version: i16,
+        req: ListTransactionsRequest,
+    ) -> Result<Vec<ListedTransaction>, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        self.refresh().await;
+        let brokers: Vec<String> = self.brokers.values().cloned().collect();
+        let mut listed = Vec::new();
+        for addr in brokers {
+            let mut last = None;
+            loop {
+                if self.rt.now() >= deadline {
+                    return Err(KafkaError::GaveUp { last, maybe_written: false });
+                }
+                match self
+                    .call::<_, ListTransactionsResponse>(&addr, ListTransactionsRequest::API_KEY, version, true, &req)
+                    .await
+                {
+                    Ok(r) if r.error_code == code::NONE => {
+                        listed.extend(r.transaction_states);
+                        break;
+                    }
+                    Ok(r) if r.error_code == code::COORDINATOR_LOAD_IN_PROGRESS => last = Some(r.error_code),
+                    Ok(r) => return Err(KafkaError::GaveUp { last: Some(r.error_code), maybe_written: false }),
+                    Err(_) => {}
+                }
+                self.rt.sleep(self.config.backoff).await;
+            }
+        }
+        listed.sort_by(|a, b| a.transactional_id.cmp(&b.transactional_id));
+        Ok(listed)
+    }
+
+    /// Kafka's `DescribeLogDirs` at `version` (1 to 5) of every partition, sent to each broker the client knows, as
+    /// Kafka's admin client sends it; each broker's answer by node id.
+    pub async fn describe_log_dirs(
+        &mut self,
+        version: i16,
+    ) -> Result<BTreeMap<i32, (i16, Vec<DescribeLogDirsResult>)>, KafkaError> {
+        self.refresh().await;
+        let brokers: Vec<(i32, String)> = self.brokers.iter().map(|(id, a)| (*id, a.clone())).collect();
+        let req = DescribeLogDirsRequest { topics: None, ..Default::default() };
+        let flexible = version >= DescribeLogDirsRequest::FLEXIBLE_FROM;
+        let mut out = BTreeMap::new();
+        for (node, addr) in brokers {
+            let deadline = self.rt.now() + self.config.retry_for;
+            loop {
+                if self.rt.now() >= deadline {
+                    return Err(KafkaError::GaveUp { last: None, maybe_written: false });
+                }
+                if let Ok(r) = self
+                    .call::<_, DescribeLogDirsResponse>(&addr, DescribeLogDirsRequest::API_KEY, version, flexible, &req)
+                    .await
+                {
+                    out.insert(node, (r.error_code, r.results));
+                    break;
+                }
+                self.rt.sleep(self.config.backoff).await;
+            }
+        }
+        Ok(out)
     }
 
     /// One admin request to the brokers in turn until one answers or `retry_for` runs out.

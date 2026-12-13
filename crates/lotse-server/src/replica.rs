@@ -993,6 +993,11 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         self.propose_internal(batch).ok()
     }
 
+    /// The partition's idempotent producers, as applied.
+    pub(crate) fn producers(&self) -> &ProducerState {
+        &self.state.producers
+    }
+
     /// The partition's transaction state, as applied.
     pub(crate) fn txns(&self) -> &TxnState {
         &self.state.txns
