@@ -35,7 +35,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use lotse_auth::scram::{ScramClient, ScramCredential, ScramServer};
+use lotse_auth::scram::{ScramClient, ScramCredential, ScramHash, ScramServer};
 use lotse_proto::samples;
 use lotse_proto::{
     ApiKey, ErrorCode, FrameTags, GroupIndex, OutcomeResponse, Request, Response, decode_request,
@@ -700,9 +700,9 @@ fn main() {
     let scram: Vec<String> = cases
         .iter()
         .map(|(label, user, password, salt, iterations, cn, sn)| {
-            let credential = ScramCredential::new(password, salt, *iterations);
-            let mut client = ScramClient::new(user, password, cn);
-            let mut server = ScramServer::new();
+            let credential = ScramCredential::new(ScramHash::Sha512, password, salt, *iterations);
+            let mut client = ScramClient::new(ScramHash::Sha512, user, password, cn);
+            let mut server = ScramServer::new(ScramHash::Sha512);
             let client_first = client.first();
             let server_first = server.first(&client_first, |_| Some(credential.clone()), sn).expect("server first");
             let client_final = client.respond(&server_first).expect("client final");

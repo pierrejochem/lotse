@@ -26,7 +26,7 @@ fn changes_with_secrets() -> Vec<Change> {
     let mut hash = [0u8; 32];
     hash[..6].copy_from_slice(SECRET.as_bytes());
     vec![
-        Change::SetUser { user: "alice".into(), credential: Some(cred) },
+        Change::SetUser { user: "alice".into(), credential: Some(cred.clone()), credential_256: Some(cred) },
         Change::RequestCertificate {
             id: [3; 32],
             principal: "alice".into(),

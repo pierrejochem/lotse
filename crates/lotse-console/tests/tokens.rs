@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, Credentials};
 use lotse_console::auth::AuthConfig;
 use lotse_console::cluster::Cluster;
@@ -75,7 +75,15 @@ impl Setup {
         let users: BTreeMap<String, ScramCredential> = ["admin", "alice", "bob"]
             .into_iter()
             .map(|u| {
-                (u.to_string(), ScramCredential::new(&format!("{u}-pw"), format!("salt-for-{u}").as_bytes(), 4096))
+                (
+                    u.to_string(),
+                    ScramCredential::new(
+                        ScramHash::Sha512,
+                        &format!("{u}-pw"),
+                        format!("salt-for-{u}").as_bytes(),
+                        4096,
+                    ),
+                )
             })
             .collect();
         let auth = NodeAuth {

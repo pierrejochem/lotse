@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, Credentials};
 use lotse_log::LogConfig;
 use lotse_mcp::{ToolResult, Tools};
@@ -43,8 +43,10 @@ const USERS: [&str; 3] = ["root", "ta", "v"];
 
 fn config(id: NodeId) -> NodeConfig {
     let peers: BTreeMap<NodeId, String> = (1..=3).map(|i| (i, format!("n{i}:7000"))).collect();
-    let users =
-        USERS.iter().map(|u| (u.to_string(), ScramCredential::new(&format!("{u}-pw"), u.as_bytes(), 4096))).collect();
+    let users = USERS
+        .iter()
+        .map(|u| (u.to_string(), ScramCredential::new(ScramHash::Sha512, &format!("{u}-pw"), u.as_bytes(), 4096)))
+        .collect();
     NodeConfig {
         id,
         listen: peers[&id].clone(),

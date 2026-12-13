@@ -54,7 +54,7 @@ impl<R: Runtime> Connection<R> {
         kafka: Option<Arc<crate::kafka::KafkaListener>>,
     ) -> Connection<R> {
         let now_ms = unix_ms(&rt);
-        let session = Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms);
+        let session = Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms, kafka.is_some());
         // The inventory learns of the certificate now, and again every so
         // often while the connection lives (ADR 0091).
         session.note_cert(now_ms);

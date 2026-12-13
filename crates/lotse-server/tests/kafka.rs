@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, Credentials};
 use lotse_kafka::messages::fetch_request::{FetchPartition, FetchTopic};
 use lotse_kafka::messages::fetch_response::PartitionData;
@@ -64,10 +64,10 @@ const SASL_AUTHENTICATION_FAILED: i16 = 58;
 
 fn auth() -> AuthConfig {
     let mut users = BTreeMap::new();
-    users.insert("alice".to_string(), ScramCredential::new("alice-pw", b"salt-of-alice", 4096));
-    users.insert("bob".to_string(), ScramCredential::new("bob-pw", b"salt-of-bob", 4096));
-    users.insert("carol".to_string(), ScramCredential::new("carol-pw", b"salt-of-carol", 4096));
-    users.insert("dave".to_string(), ScramCredential::new("dave-pw", b"salt-of-dave", 4096));
+    users.insert("alice".to_string(), ScramCredential::new(ScramHash::Sha512, "alice-pw", b"salt-of-alice", 4096));
+    users.insert("bob".to_string(), ScramCredential::new(ScramHash::Sha512, "bob-pw", b"salt-of-bob", 4096));
+    users.insert("carol".to_string(), ScramCredential::new(ScramHash::Sha512, "carol-pw", b"salt-of-carol", 4096));
+    users.insert("dave".to_string(), ScramCredential::new(ScramHash::Sha512, "dave-pw", b"salt-of-dave", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -304,7 +304,11 @@ fn sasl_scram_sha_512_signs_in_over_kafka() {
             .await;
             let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
             assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
-            assert_eq!(hs.mechanisms, vec!["SCRAM-SHA-512".to_string()], "SCRAM only: OAUTHBEARER is not set up");
+            assert_eq!(
+                hs.mechanisms,
+                ["SCRAM-SHA-512", "SCRAM-SHA-256"].map(String::from).to_vec(),
+                "SCRAM only: OAUTHBEARER is not set up"
+            );
             assert!(closed(&rt, &conn).await, "a mechanism the node does not offer closes the connection, as in Kafka");
 
             let conn = connect(&rt, "c1").await;
@@ -323,6 +327,210 @@ fn sasl_scram_sha_512_signs_in_over_kafka() {
             let refused = scram(&wrong, "alice", "not-the-password").await;
             assert_eq!(refused.error_code, SASL_AUTHENTICATION_FAILED);
             assert!(closed(&rt, &wrong).await);
+            stop(node).await;
+        })
+    });
+}
+
+/// Signs in on `conn` with SCRAM-SHA-256 (ADR 0157).
+async fn scram_256(conn: &SimConn, user: &str, password: &str) -> SaslAuthenticateResponse {
+    testing::sign_in_with(conn, ScramHash::Sha256, user, password, "fixed-client-nonce")
+        .await
+        .expect("SCRAM-SHA-256 is offered and answered")
+}
+
+/// What a SCRAM-SHA-256 sign-in that fails answers: the code, the message, and whether the connection closed.
+async fn refused_256(rt: &SimRuntime, host: &str, user: &str, password: &str) -> (i16, Option<String>, bool) {
+    let conn = connect(rt, host).await;
+    let r = scram_256(&conn, user, password).await;
+    (r.error_code, r.error_message, closed(rt, &conn).await)
+}
+
+/// Raises a node of this release to cluster version 0.5.
+async fn raise_to_0_5(rt: &SimRuntime, root: &Client<SimRuntime>) {
+    use lotse_proto::cluster_version::of;
+    let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
+    let mut raised = false;
+    for _ in 0..100 {
+        if root.alter_upgrade(raise).await.is_ok() {
+            raised = true;
+            break;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    assert!(raised, "the cluster version was raised to 0.5");
+    cluster_version_is(rt, root, of(0, 5)).await;
+}
+
+#[test]
+fn a_kafka_listener_offers_sha256_sha512_and_oauthbearer_but_not_plain_yet() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let oidc = lotse_server::OidcConfig::new("https://idp.example", "lotse");
+            let config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+            let config = NodeConfig { auth: AuthConfig { oidc: Some(oidc), ..config.auth }, ..config };
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            // PLAIN comes with its own task: not offered yet, and asking for it closes the connection.
+            let conn = connect(&rt, "c1").await;
+            let hs = SaslHandshakeRequest { mechanism: "PLAIN".into(), ..Default::default() };
+            send(&conn, 17, 1, 1, i16::MAX, &hs).await;
+            let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+            assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
+            assert_eq!(
+                hs.mechanisms,
+                ["SCRAM-SHA-512", "SCRAM-SHA-256", "OAUTHBEARER"].map(String::from).to_vec(),
+                "no LOTSE-TOKEN, which is Lotse's own, and no PLAIN yet"
+            );
+            assert!(closed(&rt, &conn).await);
+            // Each one offered is chosen.
+            for (i, m) in ["SCRAM-SHA-512", "SCRAM-SHA-256", "OAUTHBEARER"].into_iter().enumerate() {
+                let conn = connect(&rt, &format!("c{}", i + 2)).await;
+                send(&conn, 17, 1, 1, i16::MAX, &SaslHandshakeRequest { mechanism: m.into(), ..Default::default() })
+                    .await;
+                let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+                assert_eq!(hs.error_code, 0, "{m}");
+                assert!(!closed(&rt, &conn).await, "{m}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_client_signs_in_with_scram_sha_256() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let conn = connect(&rt, "c1").await;
+            let signed = scram_256(&conn, "erin", "erin-pw").await;
+            assert_eq!(signed.error_code, 0, "{:?}", signed.error_message);
+            let max = i64::try_from(MAX_SESSION.as_millis()).unwrap();
+            assert_eq!(signed.session_lifetime_ms, max);
+            send(&conn, 3, 12, 4, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 4, 12, true).await;
+            assert!(!closed(&rt, &conn).await, "signed in, the connection serves requests");
+
+            // The session says how it signed in.
+            let sessions = root.node_sessions().await.unwrap();
+            let erin: Vec<u8> = sessions
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().ok())
+                .flat_map(|r| &r.sessions)
+                .filter(|e| e.name == "erin")
+                .map(|e| e.mechanism)
+                .collect();
+            assert_eq!(erin, vec![lotse_proto::session_mechanism::SCRAM_SHA_256]);
+
+            // And SCRAM-SHA-512 signs the same user in too.
+            let conn = connect(&rt, "c2").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0);
+
+            // A wrong password fails as with SHA-512.
+            let (code, _, closed) = refused_256(&rt, "c3", "erin", "nope").await;
+            assert_eq!((code, closed), (SASL_AUTHENTICATION_FAILED, true));
+
+            // The audit log names the mechanism.
+            let mut found = false;
+            for _ in 0..300 {
+                let log = audit_log(&root).await;
+                if log.iter().any(|r| {
+                    r.kind == "sign_in" && r.principal == "user:erin" && r.mechanism.as_deref() == Some("scram-sha-256")
+                }) {
+                    found = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(found, "the sign-in is audited as SCRAM-SHA-256");
+            stop(node).await;
+        })
+    });
+}
+
+/// Review focus 3 (ADR 0157): a password set while 0.4 was in force has no SHA-256 credential. SCRAM-SHA-256 then
+/// fails exactly as a wrong password does, SHA-512 works, and setting the password again gives both.
+#[test]
+fn a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_error() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            stop(node).await;
+
+            let node = node_at(&rt, &host, Default::default()).await;
+            raise_to_0_5(&rt, &root).await;
+            let conn = connect(&rt, "c1").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0, "SCRAM-SHA-512 works");
+
+            let right = refused_256(&rt, "c2", "erin", "erin-pw").await;
+            let wrong = refused_256(&rt, "c3", "erin", "not-the-password").await;
+            assert_eq!(right.0, SASL_AUTHENTICATION_FAILED);
+            assert!(right.2, "the connection closes");
+            assert_eq!(right, wrong, "the right password fails exactly as a wrong one: no hint of the difference");
+            assert_eq!(right, refused_256(&rt, "c4", "nobody", "erin-pw").await, "and as an unknown user");
+            // That its first answer gives nothing away either is `lotse-auth`'s
+            // `sha256_scram_round_trips_between_client_and_server`.
+
+            // Setting the password again, now at 0.5, stores both.
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = connect(&rt, "c6").await;
+            assert_eq!(scram_256(&conn, "erin", "erin-pw").await.error_code, 0, "SCRAM-SHA-256 works now");
+            stop(node).await;
+        })
+    });
+}
+
+/// The SHA-256 credential is a new format (ADR 0127): a password set while 0.4 is in force stores SHA-512's alone,
+/// whatever the client sent; one set from 0.5 stores both.
+#[test]
+fn setting_the_password_stores_both_from_0_5_and_only_sha512_before() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            // A 0.5 node in a cluster still at 0.4: it could write the SHA-256 credential, and must not.
+            let node =
+                node_at(&rt, &host, lotse_server::version::Versions { newest: of(0, 4), ..Default::default() }).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            // The client sends both; the node keeps SHA-512's alone.
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = connect(&rt, "c1").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0);
+            let (code, _, _) = refused_256(&rt, "c2", "erin", "erin-pw").await;
+            assert_eq!(code, SASL_AUTHENTICATION_FAILED, "no SHA-256 credential was stored at 0.4");
+            stop(node).await;
+            // A 0.4 node reads what was written (it is that release's format).
+            let node = node_at(&rt, &host, old).await;
+            let conn = connect(&rt, "c3").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0, "a 0.4 node reads the user");
+            stop(node).await;
+
+            // From 0.5, both.
+            let node = node_at(&rt, &host, Default::default()).await;
+            raise_to_0_5(&rt, &root).await;
+            root.set_user_password("frank", "frank-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = connect(&rt, "c4").await;
+            assert_eq!(scram(&conn, "frank", "frank-pw").await.error_code, 0);
+            let conn = connect(&rt, "c5").await;
+            assert_eq!(scram_256(&conn, "frank", "frank-pw").await.error_code, 0, "both stored from 0.5");
             stop(node).await;
         })
     });

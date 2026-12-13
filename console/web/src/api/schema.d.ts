@@ -998,7 +998,8 @@ export interface components {
             text: string;
         };
         /**
-         * @description A SCRAM credential derived in the browser (ADR 0089). There is no
+         * @description A SCRAM-SHA-512 credential derived in the browser (ADR 0089), with the
+         *     SCRAM-SHA-256 one for Kafka clients beside it (ADR 0157). There is no
          *     password field: the console never sees one.
          */
         Credential: {
@@ -1009,6 +1010,7 @@ export interface components {
             iterations: number;
             /** @description Salt, base64. */
             salt: string;
+            scram_sha_256?: components["schemas"]["Sha256Credential"] | null;
             /** @description `ServerKey`, base64. */
             server_key: string;
             /** @description `H(ClientKey)`, base64. */
@@ -1730,7 +1732,10 @@ export interface components {
             groups: string[];
             /** @description `user`, `node` or `anonymous`. */
             kind: string;
-            /** @description How it signed in: `certificate`, `SCRAM-SHA-512`, `OAUTHBEARER` or `none`. */
+            /**
+             * @description How it signed in: `certificate`, `SCRAM-SHA-512`, `SCRAM-SHA-256`,
+             *     `PLAIN`, `OAUTHBEARER`, `LOTSE-TOKEN` or `none`.
+             */
             mechanism: string;
             /** @description The node that holds the connection. */
             node: string;
@@ -1807,6 +1812,20 @@ export interface components {
             factor: number;
             /** @description The stream or queue. */
             resource: string;
+        };
+        /** @description A SCRAM-SHA-256 credential derived in the browser (ADR 0157). */
+        Sha256Credential: {
+            /**
+             * Format: int32
+             * @description PBKDF2 iterations; the broker refuses fewer than its minimum.
+             */
+            iterations: number;
+            /** @description Salt, base64. */
+            salt: string;
+            /** @description `ServerKey`, base64. */
+            server_key: string;
+            /** @description `H(ClientKey)`, base64. */
+            stored_key: string;
         };
         /** @description The stream detail screen. */
         StreamDetail: {

@@ -35,7 +35,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use lotse_auth::acl::{Acl, AclFilter, AclOperation, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Operation, Role, RoleBinding, Subject};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
 use lotse_proto::{ErrorCode, RoleBindingData, subject_kind};
@@ -308,7 +308,7 @@ fn subject(b: &RoleBinding) -> RoleBindingData {
 fn config(id: NodeId, n: u64) -> NodeConfig {
     let peers: BTreeMap<NodeId, String> = (1..=n).map(|i| (i, format!("n{i}:7000"))).collect();
     let mut users: BTreeMap<String, ScramCredential> = BTreeMap::new();
-    users.insert("root".into(), ScramCredential::new("root-pw", b"root", 4096));
+    users.insert("root".into(), ScramCredential::new(ScramHash::Sha512, "root-pw", b"root", 4096));
     NodeConfig {
         id,
         listen: peers[&id].clone(),
@@ -629,7 +629,7 @@ async fn run(rt: SimRuntime) {
     }
     let mut users: BTreeMap<String, ScramCredential> = BTreeMap::new();
     for u in USERS {
-        users.insert(u.into(), ScramCredential::new(&password(u, 0), u.as_bytes(), 4096));
+        users.insert(u.into(), ScramCredential::new(ScramHash::Sha512, &password(u, 0), u.as_bytes(), 4096));
     }
     let h = Arc::new(Mutex::new(History::default()));
     // Per user: the password generation certainly in force, and whether the

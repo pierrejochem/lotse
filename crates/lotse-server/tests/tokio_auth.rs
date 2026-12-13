@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_auth::testing::TestIssuer;
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
@@ -74,7 +74,7 @@ async fn every_way_in_on_real_sockets() {
     let peers: BTreeMap<NodeId, String> = (1..=3).map(|id| (id, format!("127.0.0.1:{}", free_port()))).collect();
     let clients: BTreeMap<NodeId, String> = (1..=3).map(|id| (id, format!("127.0.0.1:{}", free_port()))).collect();
     let mut users = BTreeMap::new();
-    users.insert("admin".to_string(), ScramCredential::new("admin-pw", b"salt-for-admin", 4096));
+    users.insert("admin".to_string(), ScramCredential::new(ScramHash::Sha512, "admin-pw", b"salt-for-admin", 4096));
     let auth = AuthConfig {
         required: true,
         mtls: true,

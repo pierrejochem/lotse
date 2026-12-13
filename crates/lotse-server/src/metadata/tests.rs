@@ -1108,7 +1108,7 @@ fn a_snapshot_without_section_19_reads_with_no_tokens() {
 #[test]
 fn deleting_a_user_drops_their_tokens() {
     let mut s = tokens_state();
-    s.apply(4, &payload(&Change::SetUser { user: "alice".into(), credential: None })).unwrap();
+    s.apply(4, &payload(&Change::SetUser { user: "alice".into(), credential: None, credential_256: None })).unwrap();
     assert!(!s.tokens.contains_key(&2), "alice's token is gone");
     assert!(s.tokens.contains_key(&3), "bob's stays");
 }
@@ -1646,4 +1646,66 @@ fn acls_beyond_the_cap_are_not_kept() {
     s.apply(6, &payload(&add_acls("shop", vec![many[1].clone()]))).unwrap();
     s.apply(7, &payload(&add_acls("lab", vec![extra.clone()]))).unwrap();
     assert!(s.acls_of("lab").acls.contains(&extra));
+}
+
+fn set_user(user: &str, password: &str, with_256: bool) -> Change {
+    use lotse_auth::scram::ScramHash;
+    Change::SetUser {
+        user: user.into(),
+        credential: Some(ScramCredential::new(ScramHash::Sha512, password, b"salt-512-of-user", 4096)),
+        credential_256: with_256.then(|| ScramCredential::new(ScramHash::Sha256, password, b"salt-256-of-user", 4096)),
+    }
+}
+
+/// ADR 0157: a user's SHA-256 credential beside SHA-512's, in the record
+/// and in the snapshot; a record or snapshot from before reads, its users
+/// with SHA-512 alone.
+#[test]
+fn a_snapshot_with_both_credentials_round_trips_and_an_old_one_reads() {
+    use lotse_auth::scram::ScramHash;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    let both = set_user("alice", "pw", true);
+    let old = set_user("bob", "pw", false);
+    for change in [&both, &old] {
+        assert_eq!(&decode_change(&payload(change)).unwrap(), change, "the record and back");
+    }
+    s.apply(1, &payload(&both)).unwrap();
+    s.apply(2, &payload(&old)).unwrap();
+    assert!(s.user_credential("alice", ScramHash::Sha256).is_some_and(|c| c.is_valid(ScramHash::Sha256)));
+    assert!(s.user_credential("alice", ScramHash::Sha512).is_some_and(|c| c.is_valid(ScramHash::Sha512)));
+    assert!(s.user_credential("bob", ScramHash::Sha256).is_none(), "bob's password was set without one");
+    assert!(s.user_credential("bob", ScramHash::Sha512).is_some());
+    assert!(s.user_credential("carol", ScramHash::Sha512).is_none());
+
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(decoded, s, "in the snapshot and back");
+
+    // A snapshot without the section, as a 0.4 node writes it, reads: its
+    // users keep SHA-512 alone.
+    let mut before = MetadataState { cluster_version: Some(crate::version::AUDIT_SINCE), ..MetadataState::default() };
+    before.apply(1, &payload(&old)).unwrap();
+    let decoded = MetadataState::decode(&before.encode()).unwrap();
+    assert_eq!(decoded, before);
+    assert!(decoded.user_credential("bob", ScramHash::Sha256).is_none());
+
+    // Setting the password again without SHA-256's drops the old one, which
+    // belongs to the old password.
+    s.apply(3, &payload(&set_user("alice", "new", false))).unwrap();
+    assert!(s.user_credential("alice", ScramHash::Sha256).is_none());
+    // Removing the user removes both.
+    s.apply(4, &payload(&Change::SetUser { user: "bob".into(), credential: None, credential_256: None })).unwrap();
+    assert!(s.user_credential("bob", ScramHash::Sha512).is_none());
+}
+
+/// While 0.4 is in force the section is not written: a 0.4 node could not
+/// read it.
+#[test]
+fn sha256_credentials_are_not_snapshotted_before_0_5() {
+    use lotse_auth::scram::ScramHash;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(1, &payload(&set_user("alice", "pw", true))).unwrap();
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.user_credential("alice", ScramHash::Sha256).is_none());
+    assert!(decoded.user_credential("alice", ScramHash::Sha512).is_some());
 }

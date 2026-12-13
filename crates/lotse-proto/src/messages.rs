@@ -3372,8 +3372,8 @@ impl SaslAuthenticateResponse {
     }
 }
 
-/// A user's SCRAM-SHA-512 credential as the broker keeps it: never the
-/// password.
+/// A user's SCRAM credential as the broker keeps it, SHA-512's or
+/// SHA-256's: never the password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScramCredentialData {
     /// PBKDF2 iterations, at least 4096.
@@ -3386,14 +3386,40 @@ pub struct ScramCredentialData {
     pub server_key: Bytes,
 }
 
-/// Sets or removes a user's SCRAM credential (admin). Answered with
+impl ScramCredentialData {
+    fn put(&self, w: &mut Writer) {
+        w.u32(self.iterations);
+        w.bytes(&self.salt);
+        w.bytes(&self.stored_key);
+        w.bytes(&self.server_key);
+    }
+    fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        Ok(ScramCredentialData {
+            iterations: r.u32()?,
+            salt: r.bytes()?,
+            stored_key: r.bytes()?,
+            server_key: r.bytes()?,
+        })
+    }
+}
+
+/// `AlterUserRequest` tag: the SCRAM-SHA-256 credential (ADR 0157).
+const TAG_CREDENTIAL_256: u64 = 0;
+
+/// Sets or removes a user's SCRAM credentials (admin). Answered with
 /// [`AdminResponse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterUserRequest {
     /// The user name.
     pub user: String,
-    /// The new credential; `None` removes the user's.
+    /// The new SCRAM-SHA-512 credential; `None` removes the user's
+    /// credentials.
     pub credential: Option<ScramCredentialData>,
+    /// Tag 0: the new SCRAM-SHA-256 credential beside it, with its own salt,
+    /// for Kafka clients (ADR 0157). Only with `credential`; a node stores
+    /// it from cluster version 0.5, and drops it before. Boxed: every
+    /// request is as large as the largest.
+    pub credential_256: Option<Box<ScramCredentialData>>,
 }
 
 impl AlterUserRequest {
@@ -3402,29 +3428,34 @@ impl AlterUserRequest {
         match &self.credential {
             Some(c) => {
                 w.u8(1);
-                w.u32(c.iterations);
-                w.bytes(&c.salt);
-                w.bytes(&c.stored_key);
-                w.bytes(&c.server_key);
+                c.put(w);
             }
             None => w.u8(0),
         }
-        w.no_tags();
+        let mut tags = Vec::new();
+        if let Some(c) = &self.credential_256 {
+            let mut v = Writer::new();
+            c.put(&mut v);
+            tags.push((TAG_CREDENTIAL_256, v.finish()));
+        }
+        w.tags(&tags);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let user = r.string()?;
         let credential = match r.u8()? {
             0 => None,
-            1 => Some(ScramCredentialData {
-                iterations: r.u32()?,
-                salt: r.bytes()?,
-                stored_key: r.bytes()?,
-                server_key: r.bytes()?,
-            }),
+            1 => Some(ScramCredentialData::get(r)?),
             _ => return Err(DecodeError::Malformed("credential flag is neither 0 nor 1")),
         };
-        r.tags()?;
-        Ok(AlterUserRequest { user, credential })
+        let mut credential_256 = None;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_CREDENTIAL_256 {
+                let mut v = Reader::new(value);
+                credential_256 = Some(Box::new(ScramCredentialData::get(&mut v)?));
+                v.finish()?;
+            }
+        }
+        Ok(AlterUserRequest { user, credential, credential_256 })
     }
 }
 
@@ -4851,6 +4882,11 @@ pub mod session_mechanism {
     /// An access token (`lotse_auth::token`); the entry names it in
     /// `token_id`.
     pub const TOKEN: u8 = 4;
+    /// SASL SCRAM-SHA-256, on a Kafka listener only (ADR 0157).
+    pub const SCRAM_SHA_256: u8 = 5;
+    /// SASL PLAIN, on a Kafka listener only; reserved, not yet offered
+    /// (ADR 0157).
+    pub const PLAIN: u8 = 6;
 }
 
 /// One open client session on a node.

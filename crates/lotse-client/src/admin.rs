@@ -298,33 +298,54 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
-    /// Sets `user`'s SCRAM-SHA-512 password, creating the user if needed.
-    /// Only a salted credential leaves the client; the password does not.
+    /// Sets `user`'s SCRAM password, creating the user if needed. Only
+    /// salted credentials leave the client; the password does not. Both
+    /// SCRAM-SHA-512's and SCRAM-SHA-256's are sent, each with a salt of its
+    /// own: a node stores the second from cluster version 0.5, for Kafka
+    /// clients, and drops it before (ADR 0157).
     pub async fn set_user_password(&self, user: &str, password: &str) -> Result<(), ClientError> {
-        let mut salt = [0u8; 16];
-        self.rt.fill_secret(&mut salt);
-        let c = lotse_auth::scram::ScramCredential::new(password, &salt, SCRAM_ITERATIONS);
-        let credential = ScramCredentialData {
-            iterations: c.iterations,
-            salt: Bytes::copy_from_slice(&c.salt),
-            stored_key: Bytes::from(c.stored_key),
-            server_key: Bytes::from(c.server_key),
+        use lotse_auth::scram::{ScramCredential, ScramHash};
+        let derive = |hash| {
+            let mut salt = [0u8; 16];
+            self.rt.fill_secret(&mut salt);
+            let c = ScramCredential::new(hash, password, &salt, SCRAM_ITERATIONS);
+            ScramCredentialData {
+                iterations: c.iterations,
+                salt: Bytes::copy_from_slice(&c.salt),
+                stored_key: Bytes::from(c.stored_key),
+                server_key: Bytes::from(c.server_key),
+            }
         };
-        self.set_user_credential(user, credential).await
+        let (credential, credential_256) = (derive(ScramHash::Sha512), derive(ScramHash::Sha256));
+        self.set_user_credentials(user, credential, Some(credential_256)).await
     }
 
     /// Sets `user`'s SCRAM-SHA-512 credential from one derived elsewhere,
     /// creating the user if needed. For callers that must not see the
     /// password, such as the console, whose browser derives it. The broker
-    /// refuses fewer iterations than its minimum.
+    /// refuses fewer iterations than its minimum. A SHA-256 credential the
+    /// user had goes: it belonged to the old password.
     pub async fn set_user_credential(&self, user: &str, credential: ScramCredentialData) -> Result<(), ClientError> {
-        self.alter_user(AlterUserRequest { user: user.into(), credential: Some(credential) }).await
+        self.set_user_credentials(user, credential, None).await
+    }
+
+    /// Sets `user`'s SCRAM-SHA-512 credential and, for Kafka clients, the
+    /// SCRAM-SHA-256 one beside it, both derived elsewhere (ADR 0157); a node
+    /// keeps the second from cluster version 0.5.
+    pub async fn set_user_credentials(
+        &self,
+        user: &str,
+        credential: ScramCredentialData,
+        credential_256: Option<ScramCredentialData>,
+    ) -> Result<(), ClientError> {
+        let credential_256 = credential_256.map(Box::new);
+        self.alter_user(AlterUserRequest { user: user.into(), credential: Some(credential), credential_256 }).await
     }
 
     /// Removes `user`'s SCRAM credential. Sessions it opened end at the
     /// latest when the node's maximum session time is up.
     pub async fn delete_user(&self, user: &str) -> Result<(), ClientError> {
-        self.alter_user(AlterUserRequest { user: user.into(), credential: None }).await
+        self.alter_user(AlterUserRequest { user: user.into(), credential: None, credential_256: None }).await
     }
 
     async fn alter_user(&self, req: AlterUserRequest) -> Result<(), ClientError> {

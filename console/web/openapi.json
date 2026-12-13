@@ -2947,7 +2947,7 @@
       },
       "Credential": {
         "type": "object",
-        "description": "A SCRAM credential derived in the browser (ADR 0089). There is no\npassword field: the console never sees one.",
+        "description": "A SCRAM-SHA-512 credential derived in the browser (ADR 0089), with the\nSCRAM-SHA-256 one for Kafka clients beside it (ADR 0157). There is no\npassword field: the console never sees one.",
         "required": [
           "salt",
           "iterations",
@@ -2964,6 +2964,17 @@
           "salt": {
             "type": "string",
             "description": "Salt, base64."
+          },
+          "scram_sha_256": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Credential",
+                "description": "The SCRAM-SHA-256 credential, with a salt of its own; the cluster\nkeeps it from cluster version 0.5."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "server_key": {
             "type": "string",
@@ -4445,7 +4456,7 @@
           },
           "mechanism": {
             "type": "string",
-            "description": "How it signed in: `certificate`, `SCRAM-SHA-512`, `OAUTHBEARER` or `none`."
+            "description": "How it signed in: `certificate`, `SCRAM-SHA-512`, `SCRAM-SHA-256`,\n`PLAIN`, `OAUTHBEARER`, `LOTSE-TOKEN` or `none`."
           },
           "node": {
             "type": "string",
@@ -4609,6 +4620,36 @@
           "resource": {
             "type": "string",
             "description": "The stream or queue."
+          }
+        }
+      },
+      "Sha256Credential": {
+        "type": "object",
+        "description": "A SCRAM-SHA-256 credential derived in the browser (ADR 0157).",
+        "required": [
+          "salt",
+          "iterations",
+          "stored_key",
+          "server_key"
+        ],
+        "properties": {
+          "iterations": {
+            "type": "integer",
+            "format": "int32",
+            "description": "PBKDF2 iterations; the broker refuses fewer than its minimum.",
+            "minimum": 0
+          },
+          "salt": {
+            "type": "string",
+            "description": "Salt, base64."
+          },
+          "server_key": {
+            "type": "string",
+            "description": "`ServerKey`, base64."
+          },
+          "stored_key": {
+            "type": "string",
+            "description": "`H(ClientKey)`, base64."
           }
         }
       },

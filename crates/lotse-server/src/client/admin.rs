@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lotse_auth::roles::{Role as AccessRole, RoleBinding, Subject, Who};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_proto::{
     AdminResponse, AlterConfigsRequest, AlterRoleBindingsRequest, AlterUserRequest, BindRequest, ConfigEntry,
     CreatePartitionsRequest, CreateQueueRequest, CreateResponse, CreateStreamRequest, CreateTenantRequest,
@@ -1082,7 +1082,8 @@ impl Clients {
         self.propose_admin(replica, view.now, &change, (outbox, id), then);
     }
 
-    /// Sets or removes a user's SCRAM credential.
+    /// Sets or removes a user's SCRAM credentials: SHA-512's, and SHA-256's
+    /// beside it, which is kept only from cluster version 0.5 (ADR 0157).
     pub(super) fn alter_user<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -1091,20 +1092,23 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let credential = req.credential.map(|c| ScramCredential {
+        let stored = |c: lotse_proto::ScramCredentialData| ScramCredential {
             iterations: c.iterations,
             salt: c.salt.to_vec(),
             stored_key: c.stored_key.to_vec(),
             server_key: c.server_key.to_vec(),
-        });
+        };
+        let credential = req.credential.map(stored);
+        let credential_256 = req.credential_256.map(|c| stored(*c));
+        let (min, max) = (lotse_auth::scram::MIN_ITERATIONS, lotse_auth::scram::MAX_ITERATIONS);
         let refused = if req.user.is_empty() || req.user.len() > MAX_USER_NAME {
             Some(format!("a user name has 1 to {MAX_USER_NAME} bytes"))
-        } else if credential.as_ref().is_some_and(|c| !c.is_valid()) {
-            Some(format!(
-                "a SCRAM-SHA-512 credential has a salt, 64-byte keys and {} to {} iterations",
-                lotse_auth::scram::MIN_ITERATIONS,
-                lotse_auth::scram::MAX_ITERATIONS
-            ))
+        } else if credential.as_ref().is_some_and(|c| !c.is_valid(ScramHash::Sha512)) {
+            Some(format!("a SCRAM-SHA-512 credential has a salt, 64-byte keys and {min} to {max} iterations"))
+        } else if credential_256.as_ref().is_some_and(|c| !c.is_valid(ScramHash::Sha256)) {
+            Some(format!("a SCRAM-SHA-256 credential has a salt, 32-byte keys and {min} to {max} iterations"))
+        } else if credential.is_none() && credential_256.is_some() {
+            Some("a SCRAM-SHA-256 credential comes with a SCRAM-SHA-512 one".into())
         } else if view.admin.configured_users.contains_key(&req.user) {
             Some("the user is in the node configuration; change it there".into())
         } else {
@@ -1117,7 +1121,11 @@ impl Clients {
             Ok(r) => r,
             Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
         };
-        let change = Change::SetUser { user: req.user, credential };
+        // A new format (ADR 0127): before 0.5 the SHA-256 credential is
+        // dropped, and the user signs in with SHA-512 alone until the
+        // password is set again.
+        let credential_256 = credential_256.filter(|_| replica.metadata().writes(crate::version::KAFKA_SINCE));
+        let change = Change::SetUser { user: req.user, credential, credential_256 };
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }
 
@@ -1144,7 +1152,7 @@ impl Clients {
             source,
         };
         let mut users: BTreeMap<&String, UserEntry> =
-            replica.metadata().users.iter().map(|(n, c)| (n, entry(n, c, config_source::DYNAMIC))).collect();
+            replica.metadata().users.iter().map(|(n, c)| (n, entry(n, &c.sha512, config_source::DYNAMIC))).collect();
         // Configured users win, as when logging in.
         for (n, c) in view.admin.configured_users {
             users.insert(n, entry(n, c, config_source::STATIC));

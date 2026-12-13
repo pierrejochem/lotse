@@ -82,6 +82,37 @@ fn a_verify_txn_s_add_is_tag_2_and_absent_without_it() {
     }
 }
 
+/// `AlterUser`'s tag 0 `credential_256` (ADR 0157): absent, the request is
+/// written exactly as before, so a node of an earlier release reads it and
+/// stores the SHA-512 credential alone.
+#[test]
+fn an_alter_user_s_sha256_credential_is_tag_0_and_absent_without_one() {
+    let data = |len: usize, fill: u8| ScramCredentialData {
+        iterations: 4096,
+        salt: Bytes::from(vec![fill; 16]),
+        stored_key: Bytes::from(vec![fill; len]),
+        server_key: Bytes::from(vec![fill + 1; len]),
+    };
+    let alter = |credential_256| {
+        Request::AlterUser(AlterUserRequest { user: "alice".into(), credential: Some(data(64, 1)), credential_256 })
+    };
+    let plain = encode_request(1, &alter(None));
+    assert_eq!(plain.last(), Some(&0), "no tags without it");
+    let both = encode_request(1, &alter(Some(Box::new(data(32, 7)))));
+    assert_eq!(both[..plain.len() - 1], plain[..plain.len() - 1], "the rest is as before");
+    // One tag: count 1 and tag 0 as zigzag varints, then its bytes.
+    assert_eq!(&both[plain.len() - 1..plain.len() + 1], &[2, 0]);
+    for req in [alter(None), alter(Some(Box::new(data(32, 7))))] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
+#[test]
+fn a_session_mechanism_names_sha256_and_reserves_plain() {
+    assert_eq!(session_mechanism::SCRAM_SHA_256, 5);
+    assert_eq!(session_mechanism::PLAIN, 6);
+}
+
 #[test]
 fn every_response_round_trips() {
     for (i, (key, resp)) in responses().into_iter().enumerate() {

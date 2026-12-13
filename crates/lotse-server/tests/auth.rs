@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::scram::{ScramClient, ScramCredential};
+use lotse_auth::scram::{ScramClient, ScramCredential, ScramHash};
 use lotse_auth::testing::TestIssuer;
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
@@ -111,7 +111,7 @@ fn issuer_of(cert: &[u8]) -> Vec<u8> {
 
 fn auth() -> AuthConfig {
     let mut users = BTreeMap::new();
-    users.insert("admin".to_string(), ScramCredential::new("admin-pw", b"configured-salt", 4096));
+    users.insert("admin".to_string(), ScramCredential::new(ScramHash::Sha512, "admin-pw", b"configured-salt", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -431,7 +431,7 @@ async fn call(rt: &SimRuntime, conn: &lotse_sim::SimConn, id: u32, req: &Request
 async fn login(rt: &SimRuntime, conn: &lotse_sim::SimConn, user: &str, password: &str) -> Result<u64, ErrorCode> {
     let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
     assert!(matches!(call(rt, conn, 10, &hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
-    let mut c = ScramClient::new(user, password, "rawclientnonce");
+    let mut c = ScramClient::new(ScramHash::Sha512, user, password, "rawclientnonce");
     let step = |b: Vec<u8>| Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(b) });
     let Response::SaslAuthenticate(first) = call(rt, conn, 11, &step(c.first())).await else { panic!("not an answer") };
     if first.error != ErrorCode::NONE {
@@ -506,6 +506,45 @@ fn sessions_end_and_keep_their_principal() {
                 }
                 other => panic!("{other:?}"),
             }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// SCRAM-SHA-256 is for Kafka clients (ADR 0157): a native listener neither
+/// offers nor takes it, also for a user who has a SHA-256 credential.
+#[test]
+fn a_native_listener_does_not_offer_sha256() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            // Set from cluster version 0.5: eve has both credentials.
+            admin.set_user_password("eve", "eve-pw").await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let conn = raw(&rt, "r1").await;
+            let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-256".into() });
+            match call(&rt, &conn, 1, &hs).await {
+                Response::SaslHandshake(r) => {
+                    assert_eq!(r.error, ErrorCode::UNSUPPORTED_SASL_MECHANISM);
+                    assert_eq!(
+                        r.mechanisms,
+                        ["SCRAM-SHA-512", "OAUTHBEARER", "LOTSE-TOKEN"].map(String::from).to_vec(),
+                        "neither SCRAM-SHA-256 nor PLAIN"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            // A SHA-256 exchange without a chosen mechanism goes nowhere.
+            let mut c = ScramClient::new(ScramHash::Sha256, "eve", "eve-pw", "rawclientnonce");
+            let first = Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(c.first()) });
+            match call(&rt, &conn, 2, &first).await {
+                Response::SaslAuthenticate(r) => assert_eq!(r.error, ErrorCode::AUTHENTICATION_FAILED),
+                other => panic!("{other:?}"),
+            }
+            // SHA-512 signs eve in as before.
+            let conn = raw(&rt, "r2").await;
+            login(&rt, &conn, "eve", "eve-pw").await.expect("SCRAM-SHA-512 still signs eve in");
             stop(nodes).await;
         });
     });

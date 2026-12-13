@@ -1,0 +1,45 @@
+# 157. SCRAM-SHA-256 and PLAIN on Kafka listeners
+
+- Status: Accepted
+- Date: 2026-12-13
+
+## Context
+
+Kafka clients sign in with SASL SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, OAUTHBEARER or a client certificate. Lotse stores one SCRAM-SHA-512 credential per user in the metadata group ([ADR 0038](0038-authentication.md)) and offers SCRAM-SHA-512, OAUTHBEARER and `LOTSE-TOKEN` on every listener. Many Kafka deployments, tools and managed-service habits use SCRAM-SHA-256 or PLAIN, so part 4 of the Kafka work ([ADR 0150](0150-kafka-clients-speak-to-lotse-through-listeners-in-the-node.md)) adds both, on Kafka listeners. The [Kafka protocol design](../superpowers/specs/2026-12-01-kafka-protocol-design.md) ("Sign-in") settles the outline: PLAIN only over TLS, checked against the SCRAM-SHA-512 credential; SCRAM-SHA-256 as a second credential stored beside the first when a password is set, from cluster version 0.5, so users set before have none until their password is set again.
+
+A SCRAM credential is bound to its hash: a SHA-256 credential cannot be derived from a SHA-512 one, only from the password. The broker never sees the password (ADR 0038, ADR 0089: the console's browser derives the credential), so the second credential has to come from whoever sets the password.
+
+## Decision
+
+**A user has a SCRAM-SHA-512 credential and, for a password set from cluster version 0.5, a SCRAM-SHA-256 credential beside it, each with a salt of its own. Kafka listeners offer SCRAM-SHA-512, SCRAM-SHA-256 and OAUTHBEARER (and PLAIN, below); native listeners keep SCRAM-SHA-512, OAUTHBEARER and `LOTSE-TOKEN`. A user without a SHA-256 credential fails SCRAM-SHA-256 exactly as with a wrong password.**
+
+### SCRAM-SHA-256
+
+- `lotse_auth::scram` is built on either hash: `ScramHash::{Sha256, Sha512}`, keys of 32 or 64 bytes. `ScramCredential::new(hash, ..)`, `ScramCredential::from_salted(hash, ..)` (for Kafka's `AlterUserScramCredentials`, which sends a salted password), `ScramServer::new(hash)` and `ScramClient::new(hash, ..)`. A credential does not carry its hash; `is_valid(hash)` checks the keys' length, and a server takes only a credential valid for its own hash, so a SHA-512 credential is never what a SHA-256 proof is checked against. The SHA-512 exchange is unchanged byte for byte, the made-up salt for an unknown user too.
+- Setting a password sends both credentials: `AlterUser` tag 0 `credential_256`, only beside a SHA-512 credential. The Rust client's `set_user_password` and the console's browser derive both, each with a fresh 16-byte salt. Separate salts matter: with one salt for both, a user who has both would show the same salt under both mechanisms while one who lacks SHA-256's would show the made-up salt for it, and the difference would tell an observer which credentials a user has.
+- The metadata leader keeps the SHA-256 credential only from cluster version 0.5 (`version::KAFKA_SINCE`, ADR 0127) and drops it before, storing SHA-512's alone. `SetUser` writes the pair with credential flag 2, which a node before 0.5 refuses to read, and a snapshot holds the SHA-256 credentials as section 26, written only from 0.5. Both are read either way. A password set without a SHA-256 credential removes the user's earlier one, which belongs to the old password.
+- Users from the node configuration have a SHA-512 credential only; they cannot sign in with SCRAM-SHA-256.
+- A user without a SHA-256 credential, unknown or not, gets the same answers as a user with a wrong password: a first answer with a made-up salt that depends only on the name and the mechanism, then `SASL_AUTHENTICATION_FAILED` (58) with the same message, and the connection closes. Nothing in the exchange says whether the user exists or lacks the credential. Setting the password again from 0.5 gives both.
+- `DescribeSessions` names the mechanism `5` (`session_mechanism::SCRAM_SHA_256`); the audit log names it `scram-sha-256` (SHA-512 stays `scram`).
+- Only Kafka listeners offer SCRAM-SHA-256: native clients have SHA-512 and gain nothing from a second hash, and a native listener that took it would widen what a stolen SHA-256 credential reaches.
+
+### PLAIN
+
+- SASL PLAIN is offered on Kafka listeners only, and only on a connection over TLS: the password travels in the message. It is checked against the stored SCRAM-SHA-512 credential: the node derives the salted password from the presented password with the credential's salt and iterations and compares the derived stored key in constant time. The authorization identity must be empty or name the user, as Kafka's `PlainSaslServer`. A failure answers `SASL_AUTHENTICATION_FAILED` (58) without saying whether the user exists.
+- `session_mechanism::PLAIN` is `6`, reserved with this decision; PLAIN itself is built in the next task of part 4.
+
+### Formats
+
+| What | Where | From |
+| --- | --- | --- |
+| `AlterUser` tag 0 `credential_256` | native protocol | always sent by the Rust client and console; stored from 0.5 |
+| `SetUser` credential flag 2 (SHA-512 then SHA-256) | metadata tag 7 | cluster version 0.5 |
+| users' SHA-256 credentials | metadata snapshot section 26 | cluster version 0.5 |
+| session mechanisms 5 and 6 | `DescribeSessions` | release 0.5 |
+
+## Consequences
+
+- Kafka clients configured for SCRAM-SHA-256 sign in once their user's password was set from 0.5. After an upgrade, users set before need their password set again for SCRAM-SHA-256; until then they sign in with SCRAM-SHA-512 or (once built) PLAIN.
+- Setting a password costs the client a second PBKDF2 derivation.
+- The SDKs (Java, Kotlin, C#, Node.js) still send SHA-512's credential alone: a password they set does not sign in with SCRAM-SHA-256 until they send the tag too. The golden vectors leave the tag out until they do.
+- `lotse mcp` gains no tools: signing in is not something an agent asks a cluster to do, and setting a password already goes through the client, which sends both credentials.

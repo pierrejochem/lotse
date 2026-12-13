@@ -14,14 +14,15 @@
 //! looking at the applied state.
 //!
 //! Users' SCRAM credentials live here too, so every node can check a login
-//! without asking anyone.
+//! without asking anyone: SHA-512's for every user, and SHA-256's beside it
+//! for a password set from cluster version 0.5 (ADR 0157).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lotse_auth::acl::{Acl, AclOperation, Acls, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Role, RoleBinding, Subject};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_raft::NodeId;
 use lotse_route::{Binding, ExchangeKind};
 
@@ -70,8 +71,11 @@ pub(crate) enum Change {
     /// Some of a stream's settings set or reset; the others stay as they
     /// are when this applies, so two changes of different keys both hold.
     AlterStream { resource_id: u64, change: StreamChange },
-    /// A user's SCRAM credential set, or removed with `None`.
-    SetUser { user: String, credential: Option<ScramCredential> },
+    /// A user's SCRAM credentials set, or removed with `None`: SHA-512's,
+    /// and SHA-256's beside it (ADR 0157; written only from cluster version
+    /// 0.5). Setting them replaces both, so a SHA-256 credential of an
+    /// earlier password goes when one is set without it.
+    SetUser { user: String, credential: Option<ScramCredential>, credential_256: Option<ScramCredential> },
     /// A tenant created.
     /// A tenant is created. `incarnated` (every create since ADR 0069)
     /// gives it the record's index as its incarnation; an older record's
@@ -599,6 +603,26 @@ pub(crate) const MAX_ACLS_PER_TENANT: usize = 10_000;
 /// What [`MetadataState::acls_of`] gives for a tenant without ACLs.
 const NO_ACLS: &Acls = &Acls { acls: BTreeSet::new() };
 
+/// A runtime user's SCRAM credentials (ADR 0157).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserCredentials {
+    /// SCRAM-SHA-512's: every user has it.
+    pub(crate) sha512: ScramCredential,
+    /// SCRAM-SHA-256's, for Kafka clients: only for a password set from
+    /// cluster version 0.5.
+    pub(crate) sha256: Option<ScramCredential>,
+}
+
+impl UserCredentials {
+    /// The credential for the mechanism built on `hash`, if the user has one.
+    pub(crate) fn get(&self, hash: ScramHash) -> Option<&ScramCredential> {
+        match hash {
+            ScramHash::Sha512 => Some(&self.sha512),
+            ScramHash::Sha256 => self.sha256.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MetadataState {
     pub(crate) streams: BTreeMap<u64, DynStream>,
@@ -610,7 +634,7 @@ pub(crate) struct MetadataState {
     /// still hold (ADR 0035, ADR 0100).
     pub(crate) deleted: BTreeMap<u64, Tombstone>,
     /// Users with a SCRAM credential, set at runtime.
-    pub(crate) users: BTreeMap<String, ScramCredential>,
+    pub(crate) users: BTreeMap<String, UserCredentials>,
     /// Tenants created at runtime.
     pub(crate) tenants: BTreeSet<String>,
     /// Role bindings made at runtime.
@@ -781,6 +805,14 @@ impl MetadataState {
             partitions.into_iter().enumerate().map(|(p, voters)| (group_id(index, p as u32), voters)).collect();
         self.streams.insert(id, DynStream { name, tenant, resource_id: id, partitions, settings });
         true
+    }
+
+    /// `user`'s runtime credential for the SCRAM mechanism built on `hash`:
+    /// none for a user without one, as one whose password was set before
+    /// cluster version 0.5 has none for SHA-256 (ADR 0157).
+    #[cfg_attr(not(test), expect(dead_code, reason = "SASL PLAIN reads it next (ADR 0157)"))]
+    pub(crate) fn user_credential(&self, user: &str, hash: ScramHash) -> Option<&ScramCredential> {
+        self.users.get(user)?.get(hash)
     }
 
     /// `tenant`'s Kafka ACLs (ADR 0156): none for a tenant without any, or
@@ -1088,10 +1120,10 @@ impl MetadataState {
                     change.apply(&mut s.settings);
                 }
             }
-            Change::SetUser { user, credential: Some(c) } => {
-                self.users.insert(user, c);
+            Change::SetUser { user, credential: Some(c), credential_256 } => {
+                self.users.insert(user, UserCredentials { sha512: c, sha256: credential_256 });
             }
-            Change::SetUser { user, credential: None } => {
+            Change::SetUser { user, credential: None, .. } => {
                 self.users.remove(&user);
                 // A token acts as its owner; without the user it must not
                 // outlive them.
@@ -1535,7 +1567,7 @@ impl MetadataState {
         b.put_u32_le(self.users.len() as u32);
         for (name, c) in &self.users {
             put_str(&mut b, name);
-            put_credential(&mut b, c);
+            put_credential(&mut b, &c.sha512);
         }
         for set in [&self.tenants, &self.deleted_tenants] {
             b.put_u32_le(set.len() as u32);
@@ -1591,7 +1623,8 @@ impl MetadataState {
         // segment ages (ADR 0146, the same), storage limits (ADR 0147, the
         // same), rates and connection limits (ADR 0148, the same), the audit
         // copy (ADR 0149, the same), streams' stored Kafka configs (ADR 0150,
-        // the same), Kafka ACLs (ADR 0156, the same). A later section needs
+        // the same), Kafka ACLs (ADR 0156, the same), users' SCRAM-SHA-256
+        // credentials (ADR 0157, the same). A later section needs
         // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
@@ -1614,7 +1647,11 @@ impl MetadataState {
             .filter(|q| q.limits.length != lotse_queue::LengthLimit::default())
             .map(|q| (q.resource_id, q.limits.length))
             .collect();
-        let sections = if !self.acls.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let sha256: Vec<(&String, &ScramCredential)> =
+            self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
+        let sections = if !sha256.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            26
+        } else if !self.acls.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             25
         } else if !self.kafka_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             24
@@ -1882,6 +1919,13 @@ impl MetadataState {
                 put_acls(&mut b, acls.acls.iter());
             }
         }
+        if sections >= 26 {
+            b.put_u32_le(sha256.len() as u32);
+            for (name, c) in sha256 {
+                put_str(&mut b, name);
+                put_credential(&mut b, c);
+            }
+        }
         b.freeze()
     }
 
@@ -1944,7 +1988,7 @@ impl MetadataState {
         }
         for _ in 0..count(b)? {
             let name = get_str(b)?;
-            s.users.insert(name, get_credential(b)?);
+            s.users.insert(name, UserCredentials { sha512: get_credential(b)?, sha256: None });
         }
         for _ in 0..count(b)? {
             s.tenants.insert(get_str(b)?);
@@ -2200,6 +2244,13 @@ impl MetadataState {
             for _ in 0..count(b)? {
                 let tenant = get_str(b)?;
                 s.acls.insert(tenant, Acls { acls: get_acls(b)?.into_iter().collect() });
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                let name = get_str(b)?;
+                let c = get_credential(b)?;
+                s.users.get_mut(&name).ok_or("a SHA-256 credential of a user without one")?.sha256 = Some(c);
             }
         }
         if b.has_remaining() {
@@ -2575,12 +2626,23 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u64_le(*at_ms);
             put_str(&mut b, reason);
         }
-        Change::SetUser { user, credential } => {
+        Change::SetUser { user, credential, credential_256 } => {
             b.put_u8(7);
             put_str(&mut b, user);
-            b.put_u8(u8::from(credential.is_some()));
-            if let Some(c) = credential {
-                put_credential(&mut b, c);
+            // 2: SHA-256's follows SHA-512's (ADR 0157), a flag a node
+            // before 0.5 refuses, so the metadata leader writes it only
+            // from cluster version 0.5.
+            match (credential, credential_256) {
+                (Some(c), Some(c256)) => {
+                    b.put_u8(2);
+                    put_credential(&mut b, c);
+                    put_credential(&mut b, c256);
+                }
+                (Some(c), None) => {
+                    b.put_u8(1);
+                    put_credential(&mut b, c);
+                }
+                (None, _) => b.put_u8(0),
             }
         }
         Change::CreateTenant { name, incarnated } => {
@@ -2702,12 +2764,13 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
         7 => {
             let user = get_str(b)?;
             need(b, 1)?;
-            let credential = match b.get_u8() {
-                0 => None,
-                1 => Some(get_credential(b)?),
+            let (credential, credential_256) = match b.get_u8() {
+                0 => (None, None),
+                1 => (Some(get_credential(b)?), None),
+                2 => (Some(get_credential(b)?), Some(get_credential(b)?)),
                 _ => return Err("bad credential flag".into()),
             };
-            Change::SetUser { user, credential }
+            Change::SetUser { user, credential, credential_256 }
         }
         8 => {
             let name = get_str(b)?;

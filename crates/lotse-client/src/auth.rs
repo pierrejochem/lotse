@@ -100,7 +100,7 @@ impl<C: Conn> Connection<C> {
             |bytes: Vec<u8>| Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(bytes) });
         let lifetime = match creds {
             Credentials::Scram { user, password } => {
-                let mut client = ScramClient::new(user, password, &nonce(rt));
+                let mut client = ScramClient::new(scram::ScramHash::Sha512, user, password, &nonce(rt));
                 let first = self.sasl(step(client.first()), rt, timeout).await?;
                 let last = client.respond(&first.0).map_err(|e| CallError::Denied(e.to_string()))?;
                 let (server_final, lifetime) = self.sasl(step(last), rt, timeout).await?;

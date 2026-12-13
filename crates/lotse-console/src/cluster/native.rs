@@ -405,6 +405,8 @@ fn session_row(node: u32, e: &lotse_proto::SessionEntry) -> SessionRow {
     let mechanism = match e.mechanism {
         session_mechanism::CERTIFICATE => "certificate",
         session_mechanism::SCRAM_SHA_512 => "SCRAM-SHA-512",
+        session_mechanism::SCRAM_SHA_256 => "SCRAM-SHA-256",
+        session_mechanism::PLAIN => "PLAIN",
         session_mechanism::OAUTHBEARER => "OAUTHBEARER",
         session_mechanism::TOKEN => "LOTSE-TOKEN",
         _ => "none",
@@ -1361,13 +1363,23 @@ impl Cluster for NativeCluster {
         let decode = |what: &str, v: &str| {
             BASE64.decode(v).map_err(|_| ApiError::BadRequest(format!("The {what} is not valid base64.")))
         };
+        let credential_256 = match &credential.scram_sha_256 {
+            Some(c) => Some(lotse_proto::ScramCredentialData {
+                iterations: c.iterations,
+                salt: bytes::Bytes::from(decode("SCRAM-SHA-256 salt", &c.salt)?),
+                stored_key: bytes::Bytes::from(decode("SCRAM-SHA-256 stored key", &c.stored_key)?),
+                server_key: bytes::Bytes::from(decode("SCRAM-SHA-256 server key", &c.server_key)?),
+            }),
+            None => None,
+        };
         let credential = lotse_proto::ScramCredentialData {
             iterations: credential.iterations,
             salt: bytes::Bytes::from(decode("salt", &credential.salt)?),
             stored_key: bytes::Bytes::from(decode("stored key", &credential.stored_key)?),
             server_key: bytes::Bytes::from(decode("server key", &credential.server_key)?),
         };
-        self.seat(who).client.set_user_credential(name, credential).await.map_err(|e| refused("the password", e))
+        let client = &self.seat(who).client;
+        client.set_user_credentials(name, credential, credential_256).await.map_err(|e| refused("the password", e))
     }
 
     async fn delete_user(&self, who: &Identity, name: &str) -> ApiResult<()> {

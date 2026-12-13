@@ -677,6 +677,8 @@ fn mechanism(m: u8) -> &'static str {
         NONE => "none",
         CERTIFICATE => "certificate",
         SCRAM_SHA_512 => "scram-sha-512",
+        SCRAM_SHA_256 => "scram-sha-256",
+        PLAIN => "plain",
         OAUTHBEARER => "oauthbearer",
         TOKEN => "token",
         _ => "unknown",

@@ -279,8 +279,12 @@ pub fn requests() -> Vec<Request> {
                 stored_key: Bytes::from(vec![1u8; 64]),
                 server_key: Bytes::from(vec![2u8; 64]),
             }),
+            // The SHA-256 credential's tag is left out of the golden vectors
+            // until the SDKs write it (ADR 0157); `lotse-proto`'s tests
+            // cover it.
+            credential_256: None,
         }),
-        Request::AlterUser(AlterUserRequest { user: "bob".into(), credential: None }),
+        Request::AlterUser(AlterUserRequest { user: "bob".into(), credential: None, credential_256: None }),
         Request::DescribeUsers(DescribeUsersRequest),
         Request::CreateTenant(CreateTenantRequest { name: "shop".into() }),
         Request::DeleteTenant(DeleteTenantRequest { name: "shop".into() }),

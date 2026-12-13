@@ -210,7 +210,7 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
                 .map_or(Value::Null, |s| json!({ "settings": format!("{:?}", s.settings) }));
             d(&tenant, "alter_stream", name, before, json!({ "change": format!("{change:?}") }))
         }
-        Change::SetUser { user, credential } => {
+        Change::SetUser { user, credential, .. } => {
             let was = if state.users.contains_key(user) { json!({ "credential": "set" }) } else { Value::Null };
             let now = if credential.is_some() { "set" } else { "removed" };
             d("", "set_user", user.clone(), was, json!({ "credential": now }))

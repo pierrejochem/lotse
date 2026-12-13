@@ -160,5 +160,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0154 | [Kafka consumer groups on the coordinator](0154-kafka-consumer-groups-on-the-coordinator.md) | Accepted |
 | 0155 | [Kafka transactions on the native coordinator](0155-kafka-transactions-on-the-native-coordinator.md) | Accepted |
 | 0156 | [Kafka ACLs as a second authorization model](0156-kafka-acls-as-a-second-authorization-model.md) | Accepted |
+| 0157 | [SCRAM-SHA-256 and PLAIN on Kafka listeners](0157-scram-sha-256-and-plain-on-kafka-listeners.md) | Accepted |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

@@ -1,6 +1,6 @@
 //! Authentication (and, later, authorization) for Lotse, free of I/O.
 //!
-//! - [`scram`]: SCRAM-SHA-512 for both ends; the broker keeps only salted
+//! - [`scram`]: SCRAM-SHA-512 and SCRAM-SHA-256 for both ends; the broker keeps only salted
 //!   keys, never passwords.
 //! - [`oauth`]: OAUTHBEARER messages and OpenID Connect access tokens,
 //!   checked against the issuer's key set and a time the caller passes in.

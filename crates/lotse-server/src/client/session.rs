@@ -1,6 +1,7 @@
 //! Who one connection acts as, and how it gets there: a certificate, SASL
 //! SCRAM-SHA-512, SASL OAUTHBEARER or an access token (`LOTSE-TOKEN`, ADR
-//! 0133), and authenticating again before the session ends.
+//! 0133), on a Kafka listener SCRAM-SHA-256 too (ADR 0157), and
+//! authenticating again before the session ends.
 //!
 //! All of this runs in the connection's own task. The main loop only ever
 //! sees requests together with the principal they act as.
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use lotse_auth::oauth;
-use lotse_auth::scram::{self, ScramServer};
+use lotse_auth::scram::{self, ScramHash, ScramServer};
 use lotse_auth::token::{self, Token};
 use lotse_proto::{
     ErrorCode, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
@@ -25,13 +26,29 @@ enum Sasl {
     Idle,
     /// `SaslHandshake` chose a mechanism; its first message comes next.
     Chosen(&'static str),
-    /// SCRAM's first round is done.
-    Scram(Box<ScramServer>),
+    /// SCRAM's first round is done, with the mechanism built on this hash.
+    Scram(Box<ScramServer>, ScramHash),
+}
+
+fn is_scram(mechanism: &str) -> bool {
+    ScramHash::from_mechanism(mechanism).is_some()
+}
+
+/// The audit log's name of a SCRAM mechanism: `scram` for SHA-512, as
+/// before ADR 0157.
+fn scram_audit_name(hash: ScramHash) -> &'static str {
+    match hash {
+        ScramHash::Sha512 => "scram",
+        ScramHash::Sha256 => "scram-sha-256",
+    }
 }
 
 /// One connection's authentication.
 pub(crate) struct Session<R> {
     auth: Arc<Auth<R>>,
+    /// The connection came through a Kafka listener: it offers what Kafka
+    /// clients speak, SCRAM-SHA-256 among it (ADR 0157).
+    kafka: bool,
     principal: Option<Principal>,
     /// The certificate the connection showed, if a cluster admin may revoke
     /// it (ADR 0090).
@@ -95,13 +112,15 @@ pub(crate) struct Step {
 }
 
 impl<R: Clock + Http + Rng + Clone> Session<R> {
-    /// A session for a connection whose other end proved `identity`.
+    /// A session for a connection whose other end proved `identity`;
+    /// `kafka` for one through a Kafka listener.
     pub(crate) fn new(
         auth: Arc<Auth<R>>,
         identity: Option<PeerIdentity>,
         cert: Option<CertInfo>,
         peer: String,
         now_ms: u64,
+        kafka: bool,
     ) -> Session<R> {
         // Node certificates are revoked in the CRL file only (ADR 0090).
         let cert = cert.filter(|_| !matches!(identity, Some(PeerIdentity::Node(_))));
@@ -122,6 +141,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         };
         let mut session = Session {
             auth,
+            kafka,
             principal,
             cert,
             cert_name,
@@ -181,8 +201,10 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         let (principal, mechanism) = match sasl {
             Some(bytes) => {
                 let (tried, mechanism) = match &self.sasl {
-                    Sasl::Chosen(m) if *m == scram::MECHANISM => (crate::audit::scram_name(bytes), Some("scram")),
-                    Sasl::Scram(_) => (self.tried.clone(), Some("scram")),
+                    Sasl::Chosen(m) if is_scram(m) => {
+                        (crate::audit::scram_name(bytes), ScramHash::from_mechanism(m).map(scram_audit_name))
+                    }
+                    Sasl::Scram(_, hash) => (self.tried.clone(), Some(scram_audit_name(*hash))),
                     Sasl::Chosen(m) if *m == token::MECHANISM => (None, Some("token")),
                     Sasl::Chosen(_) => (None, Some("oauth")),
                     Sasl::Idle => (None, None),
@@ -297,9 +319,11 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     }
 
     pub(crate) fn handshake(&mut self, req: &SaslHandshakeRequest) -> SaslHandshakeResponse {
-        let mechanisms = self.auth.cfg.mechanisms();
+        let mechanisms = self.auth.cfg.mechanisms_for(self.kafka);
         let chosen = match req.mechanism.as_str() {
             scram::MECHANISM if self.auth.cfg.scram => Some(scram::MECHANISM),
+            // Kafka clients' alone (ADR 0157): a native listener never takes it.
+            scram::MECHANISM_256 if self.auth.cfg.scram && self.kafka => Some(scram::MECHANISM_256),
             oauth::MECHANISM if self.auth.cfg.oidc.is_some() => Some(oauth::MECHANISM),
             token::MECHANISM if self.auth.cfg.tokens => Some(token::MECHANISM),
             _ => None,
@@ -320,11 +344,11 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// connection in or is refused (ADR 0149).
     pub(crate) async fn authenticate(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
         let mechanism = match &self.sasl {
-            Sasl::Chosen(m) if *m == scram::MECHANISM => {
+            Sasl::Chosen(m) if is_scram(m) => {
                 self.tried = crate::audit::scram_name(&req.auth_bytes);
-                Some("scram")
+                ScramHash::from_mechanism(m).map(scram_audit_name)
             }
-            Sasl::Scram(_) => Some("scram"),
+            Sasl::Scram(_, hash) => Some(scram_audit_name(*hash)),
             Sasl::Chosen(m) if *m == token::MECHANISM => Some("token"),
             Sasl::Chosen(_) => Some("oauth"),
             Sasl::Idle => None,
@@ -357,21 +381,28 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     async fn authenticate_once(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
         match std::mem::replace(&mut self.sasl, Sasl::Idle) {
             Sasl::Idle => failed("SaslHandshake comes first"),
-            Sasl::Chosen(scram::MECHANISM) => {
-                let mut server = ScramServer::new();
+            Sasl::Chosen(m) if is_scram(m) => {
+                let hash = ScramHash::from_mechanism(m).expect("a SCRAM mechanism");
+                // The user's credential of this exchange's hash: a user
+                // without one, as one whose password was set before 0.5 has
+                // none for SHA-256, fails as a wrong password does (ADR 0157).
+                let mut server = ScramServer::new(hash);
                 let auth = self.auth.clone();
-                match server.first(&req.auth_bytes, |u| auth.credential(u), &nonce(rt)) {
+                match server.first(&req.auth_bytes, |u| auth.credential(u, hash), &nonce(rt)) {
                     Ok(first) => {
-                        self.sasl = Sasl::Scram(Box::new(server));
+                        self.sasl = Sasl::Scram(Box::new(server), hash);
                         Step { response: answer(ErrorCode::NONE, None, first.into(), 0), close: false }
                     }
                     Err(_) => failed("authentication failed"),
                 }
             }
-            Sasl::Scram(mut server) => match server.last(&req.auth_bytes) {
+            Sasl::Scram(mut server, hash) => match server.last(&req.auth_bytes) {
                 Ok((name, last)) => {
                     let since = unix_ms(rt);
-                    let how = session_mechanism::SCRAM_SHA_512;
+                    let how = match hash {
+                        ScramHash::Sha512 => session_mechanism::SCRAM_SHA_512,
+                        ScramHash::Sha256 => session_mechanism::SCRAM_SHA_256,
+                    };
                     self.established(rt, how, name, Vec::new(), None, since, last.into(), None)
                 }
                 Err(_) => failed("authentication failed"),

@@ -1,15 +1,15 @@
 use crate::oauth::{self, Jwks, OidcSettings, TokenError};
-use crate::scram::{MIN_ITERATIONS, ScramClient, ScramCredential, ScramError, ScramServer};
+use crate::scram::{MIN_ITERATIONS, ScramClient, ScramCredential, ScramError, ScramHash, ScramServer};
 use crate::testing::TestIssuer;
 
 fn cred(password: &str) -> ScramCredential {
-    ScramCredential::new(password, b"0123456789abcdef", MIN_ITERATIONS)
+    ScramCredential::new(ScramHash::Sha512, password, b"0123456789abcdef", MIN_ITERATIONS)
 }
 
 /// One whole exchange: the user the server accepted, or where it failed.
 fn exchange(user: &str, password: &str, stored: Option<ScramCredential>) -> Result<String, ScramError> {
-    let mut c = ScramClient::new(user, password, "clientnonce");
-    let mut s = ScramServer::new();
+    let mut c = ScramClient::new(ScramHash::Sha512, user, password, "clientnonce");
+    let mut s = ScramServer::new(ScramHash::Sha512);
     let first = s.first(&c.first(), |u| stored.filter(|_| u == "alice"), "servernonce")?;
     let last = c.respond(&first)?;
     let (who, server_final) = s.last(&last)?;
@@ -28,8 +28,8 @@ fn scram_accepts_the_right_password_only() {
 #[test]
 fn an_unknown_user_looks_like_a_known_one_until_the_end() {
     let first = |user: &str| {
-        let mut c = ScramClient::new(user, "x", "n1");
-        let mut s = ScramServer::new();
+        let mut c = ScramClient::new(ScramHash::Sha512, user, "x", "n1");
+        let mut s = ScramServer::new(ScramHash::Sha512);
         String::from_utf8(s.first(&c.first(), |_| None, "n2").unwrap()).unwrap()
     };
     let (a, b) = (first("mallory"), first("mallory"));
@@ -40,8 +40,8 @@ fn an_unknown_user_looks_like_a_known_one_until_the_end() {
 #[test]
 fn names_with_commas_and_equals_signs_survive() {
     let user = "a,b=c";
-    let mut c = ScramClient::new(user, "pw", "cn");
-    let mut s = ScramServer::new();
+    let mut c = ScramClient::new(ScramHash::Sha512, user, "pw", "cn");
+    let mut s = ScramServer::new(ScramHash::Sha512);
     let mut seen = String::new();
     let first = s
         .first(
@@ -61,8 +61,8 @@ fn names_with_commas_and_equals_signs_survive() {
 #[test]
 fn a_tampered_exchange_fails() {
     let run = |tamper: &dyn Fn(String) -> String| {
-        let mut c = ScramClient::new("alice", "pw", "cn");
-        let mut s = ScramServer::new();
+        let mut c = ScramClient::new(ScramHash::Sha512, "alice", "pw", "cn");
+        let mut s = ScramServer::new(ScramHash::Sha512);
         let first = s.first(&c.first(), |_| Some(cred("pw")), "sn").unwrap();
         let last = String::from_utf8(c.respond(&first).unwrap()).unwrap();
         s.last(tamper(last).as_bytes())
@@ -93,8 +93,8 @@ fn a_tampered_exchange_fails() {
 
 #[test]
 fn the_client_checks_the_server() {
-    let mut c = ScramClient::new("alice", "pw", "cn");
-    let mut s = ScramServer::new();
+    let mut c = ScramClient::new(ScramHash::Sha512, "alice", "pw", "cn");
+    let mut s = ScramServer::new(ScramHash::Sha512);
     let first = s.first(&c.first(), |_| Some(cred("pw")), "sn").unwrap();
     let last = c.respond(&first).unwrap();
     s.last(&last).unwrap();
@@ -102,7 +102,7 @@ fn the_client_checks_the_server() {
     // A server that does not extend the client's nonce, or asks for too few
     // iterations.
     for first in ["r=other,s=c2FsdA==,i=4096", "r=cn,s=c2FsdA==,i=4096", "r=cnsn,s=c2FsdA==,i=1"] {
-        let mut c = ScramClient::new("alice", "pw", "cn");
+        let mut c = ScramClient::new(ScramHash::Sha512, "alice", "pw", "cn");
         c.first();
         assert!(c.respond(first.as_bytes()).is_err(), "{first}");
     }
@@ -110,19 +110,129 @@ fn the_client_checks_the_server() {
 
 #[test]
 fn steps_must_come_in_order() {
-    let mut s = ScramServer::new();
+    let mut s = ScramServer::new(ScramHash::Sha512);
     assert_eq!(s.last(b"c=biws,r=x,p=AAAA"), Err(ScramError::OutOfOrder));
-    let mut s = ScramServer::new();
+    let mut s = ScramServer::new(ScramHash::Sha512);
     assert!(s.first(b"y,,n=a,r=b", |_| None, "c").is_err(), "channel binding asked for");
     assert!(s.first(b"n,,n=a,r=b", |_| None, "c").is_err(), "a second first message");
 }
 
 #[test]
 fn credentials_have_sane_shapes() {
-    assert!(cred("pw").is_valid());
-    assert!(!ScramCredential::new("pw", b"salt", 1).is_valid(), "too few iterations");
-    assert!(!ScramCredential { stored_key: vec![0; 3], ..cred("pw") }.is_valid());
-    assert!(!ScramCredential { salt: Vec::new(), ..cred("pw") }.is_valid());
+    assert!(cred("pw").is_valid(ScramHash::Sha512));
+    assert!(
+        !ScramCredential::new(ScramHash::Sha512, "pw", b"salt", 1).is_valid(ScramHash::Sha512),
+        "too few iterations"
+    );
+    assert!(!ScramCredential { stored_key: vec![0; 3], ..cred("pw") }.is_valid(ScramHash::Sha512));
+    assert!(!ScramCredential { salt: Vec::new(), ..cred("pw") }.is_valid(ScramHash::Sha512));
+}
+
+/// One whole SCRAM-SHA-256 exchange against `stored`: the user the server
+/// accepted, or where it failed.
+fn exchange_256(user: &str, password: &str, stored: Option<ScramCredential>) -> Result<String, ScramError> {
+    let mut c = ScramClient::new(ScramHash::Sha256, user, password, "clientnonce");
+    let mut s = ScramServer::new(ScramHash::Sha256);
+    let first = s.first(&c.first(), |u| stored.filter(|_| u == "alice"), "servernonce")?;
+    let last = c.respond(&first)?;
+    let (who, server_final) = s.last(&last)?;
+    c.verify(&server_final)?;
+    Ok(who)
+}
+
+#[test]
+fn sha256_scram_round_trips_between_client_and_server() {
+    let stored = || Some(ScramCredential::new(ScramHash::Sha256, "s3cret", b"0123456789abcdef", MIN_ITERATIONS));
+    assert_eq!(exchange_256("alice", "s3cret", stored()), Ok("alice".into()));
+    assert_eq!(exchange_256("alice", "wrong", stored()), Err(ScramError::Failed));
+    assert_eq!(exchange_256("bob", "s3cret", stored()), Err(ScramError::Failed), "unknown user");
+    // A SHA-512 credential is not one of SHA-256: the exchange fails as a
+    // wrong password does, never by checking the proof against it.
+    assert_eq!(exchange_256("alice", "s3cret", Some(cred("s3cret"))), Err(ScramError::Failed));
+    // And its first answer is the one a user without any credential gets:
+    // nothing says that alice has a SHA-512 credential and lacks SHA-256's.
+    let first_256 = |stored: Option<ScramCredential>| {
+        let mut c = ScramClient::new(ScramHash::Sha256, "alice", "s3cret", "n1");
+        let mut s = ScramServer::new(ScramHash::Sha256);
+        s.first(&c.first(), |_| stored, "n2").unwrap()
+    };
+    assert_eq!(first_256(Some(cred("s3cret"))), first_256(None));
+    // Nor does a SHA-512 client get in with a SHA-256 credential.
+    assert_eq!(
+        exchange("alice", "s3cret", stored()),
+        Err(ScramError::Failed),
+        "a SHA-512 exchange with a SHA-256 credential"
+    );
+}
+
+/// RFC 7677, section 3: the example exchange for user `user` and password
+/// `pencil`, byte for byte from both ends.
+#[test]
+fn sha256_matches_the_rfc_7677_test_vector() {
+    use base64::Engine as _;
+    let salt = base64::engine::general_purpose::STANDARD.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+    let stored = ScramCredential::new(ScramHash::Sha256, "pencil", &salt, 4096);
+    let mut c = ScramClient::new(ScramHash::Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+    let mut s = ScramServer::new(ScramHash::Sha256);
+    let client_first = c.first();
+    assert_eq!(client_first, b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+    let server_first = s.first(&client_first, |_| Some(stored), "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0").unwrap();
+    assert_eq!(
+        String::from_utf8(server_first.clone()).unwrap(),
+        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    );
+    let client_final = c.respond(&server_first).unwrap();
+    assert_eq!(
+        String::from_utf8(client_final.clone()).unwrap(),
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    );
+    let (who, server_final) = s.last(&client_final).unwrap();
+    assert_eq!(who, "user");
+    assert_eq!(String::from_utf8(server_final.clone()).unwrap(), "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+    c.verify(&server_final).unwrap();
+}
+
+#[test]
+fn a_sha256_credential_has_32_byte_keys_and_is_invalid_with_64() {
+    let c = ScramCredential::new(ScramHash::Sha256, "pw", b"0123456789abcdef", MIN_ITERATIONS);
+    assert_eq!((c.stored_key.len(), c.server_key.len()), (32, 32));
+    assert!(c.is_valid(ScramHash::Sha256));
+    assert!(!c.is_valid(ScramHash::Sha512), "32-byte keys are not SHA-512's");
+    assert!(!cred("pw").is_valid(ScramHash::Sha256), "64-byte keys are not SHA-256's");
+    assert!(!ScramCredential { stored_key: vec![0; 64], ..c.clone() }.is_valid(ScramHash::Sha256));
+    assert!(!ScramCredential { server_key: vec![0; 64], ..c.clone() }.is_valid(ScramHash::Sha256));
+    // A salted password of the hash's length gives the same credential.
+    let salted = {
+        let mut out = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"pw", b"0123456789abcdef", MIN_ITERATIONS, &mut out);
+        out
+    };
+    assert_eq!(ScramCredential::from_salted(ScramHash::Sha256, &salted, b"0123456789abcdef", MIN_ITERATIONS), c);
+    assert_eq!(ScramHash::Sha256.mechanism(), "SCRAM-SHA-256");
+    assert_eq!(ScramHash::from_mechanism("SCRAM-SHA-256"), Some(ScramHash::Sha256));
+    assert_eq!(ScramHash::from_mechanism("SCRAM-SHA-1"), None);
+}
+
+#[test]
+fn the_sha512_flow_is_unchanged() {
+    // The existing vectors and exchanges still hold (the browser's vector
+    // below too); the mechanism keeps its name and 64-byte keys.
+    assert_eq!(ScramHash::Sha512.mechanism(), crate::scram::MECHANISM);
+    assert_eq!(ScramHash::from_mechanism("SCRAM-SHA-512"), Some(ScramHash::Sha512));
+    let c = cred("s3cret");
+    assert_eq!((c.stored_key.len(), c.server_key.len()), (64, 64));
+    assert_eq!(exchange("alice", "s3cret", Some(c)), Ok("alice".into()));
+    // An unknown user's made-up salt for SHA-512 is what it was, and differs
+    // from SHA-256's, as real users' salts do: the two answers say nothing
+    // about which credentials a user has.
+    let first = |hash| {
+        let mut c = ScramClient::new(hash, "mallory", "x", "n1");
+        let mut s = ScramServer::new(hash);
+        String::from_utf8(s.first(&c.first(), |_| None, "n2").unwrap()).unwrap()
+    };
+    let (a, b) = (first(ScramHash::Sha512), first(ScramHash::Sha256));
+    assert_eq!(a, "r=n1n2,s=UnUQ00KrMIplAckW3vUQ3w==,i=4096", "the made-up SHA-512 salt is unchanged");
+    assert_ne!(a, b);
 }
 
 const NOW: u64 = 1_800_000_000;
@@ -341,7 +451,7 @@ mod roles {
 fn the_credential_matches_the_browsers_vector() {
     use base64::Engine as _;
     let salt: Vec<u8> = (0..16).collect();
-    let c = ScramCredential::new("correct horse battery staple", &salt, MIN_ITERATIONS);
+    let c = ScramCredential::new(ScramHash::Sha512, "correct horse battery staple", &salt, MIN_ITERATIONS);
     let b64 = base64::engine::general_purpose::STANDARD;
     assert_eq!(
         b64.encode(&c.stored_key),
@@ -351,6 +461,18 @@ fn the_credential_matches_the_browsers_vector() {
         b64.encode(&c.server_key),
         "g8+8PdM5XuazUPbNGNF2tHolTXi0sKq726W8O6Rxo6ojgek5eSxEeRvKezIBKIr9zgQiZ0TMBHNhodkJr8OyFw=="
     );
+}
+
+/// The browser's SHA-256 credential (ADR 0157), with its own salt, checked
+/// against literals computed outside this code base (Python's `hashlib`).
+#[test]
+fn the_sha256_credential_matches_the_browsers_vector() {
+    use base64::Engine as _;
+    let salt: Vec<u8> = (16..32).collect();
+    let c = ScramCredential::new(ScramHash::Sha256, "correct horse battery staple", &salt, MIN_ITERATIONS);
+    let b64 = base64::engine::general_purpose::STANDARD;
+    assert_eq!(b64.encode(&c.stored_key), "yYs5GPWUIglFSTJlEhq0hNhDegYaxT9zCXjy/XRI5VY=");
+    assert_eq!(b64.encode(&c.server_key), "UU3d1fhIyk7txzvPer5TJmCB/2r3+pSYbhx1/DrEa/I=");
 }
 
 fn base64_url(bytes: &[u8]) -> String {

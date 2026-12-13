@@ -18,7 +18,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use lotse_auth::scram::ScramClient;
+use lotse_auth::scram::{ScramClient, ScramHash};
 use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 
 use crate::messages::create_acls_request::AclCreation;
@@ -766,6 +766,17 @@ pub async fn sign_in<C: Conn>(
     password: &str,
     nonce: &str,
 ) -> Result<SaslAuthenticateResponse, KafkaError> {
+    sign_in_with(conn, ScramHash::Sha512, user, password, nonce).await
+}
+
+/// Signs in as [`sign_in`] does, with the SCRAM mechanism built on `hash`.
+pub async fn sign_in_with<C: Conn>(
+    conn: &C,
+    hash: ScramHash,
+    user: &str,
+    password: &str,
+    nonce: &str,
+) -> Result<SaslAuthenticateResponse, KafkaError> {
     async fn ask<C: Conn, A: Decode>(
         conn: &C,
         frame: Bytes,
@@ -777,12 +788,12 @@ pub async fn sign_in<C: Conn>(
         let answer = conn.recv().await.map_err(|e| KafkaError::Wire(e.to_string()))?;
         decode_answer(answer.ok_or_else(|| KafkaError::Wire("closed".into()))?, id, version, tagged)
     }
-    let hs = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+    let hs = SaslHandshakeRequest { mechanism: hash.mechanism().into(), ..Default::default() };
     let hs: SaslHandshakeResponse = ask(conn, encode_request(17, 1, 1, false, &hs), 1, 1, false).await?;
     if hs.error_code != code::NONE {
         return Err(KafkaError::Refused { code: hs.error_code, maybe_written: false });
     }
-    let mut client = ScramClient::new(user, password, nonce);
+    let mut client = ScramClient::new(hash, user, password, nonce);
     let first = SaslAuthenticateRequest { auth_bytes: client.first().into(), ..Default::default() };
     let server_first: SaslAuthenticateResponse = ask(conn, encode_request(36, 2, 2, true, &first), 2, 2, true).await?;
     if server_first.error_code != code::NONE {

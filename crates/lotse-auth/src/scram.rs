@@ -1,7 +1,9 @@
-//! SCRAM-SHA-512 (RFC 5802, RFC 7677) for both ends, without I/O.
+//! SCRAM-SHA-512 and SCRAM-SHA-256 (RFC 5802, RFC 7677) for both ends,
+//! without I/O.
 //!
-//! The broker stores a [`ScramCredential`] per user: salt, iteration count,
-//! `StoredKey` and `ServerKey`. Neither the password nor anything that lets
+//! The broker stores a [`ScramCredential`] per user and hash: salt,
+//! iteration count, `StoredKey` and `ServerKey`. SHA-512 is Lotse's own;
+//! SHA-256 is there for Kafka clients, which sign in with either (ADR 0157). Neither the password nor anything that lets
 //! one log in without it is stored or sent: a stolen credential lets an
 //! attacker impersonate the server, not the user.
 //!
@@ -11,10 +13,81 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
-/// The mechanism's name in `SaslHandshake`.
+/// The SHA-512 mechanism's name in `SaslHandshake`.
 pub const MECHANISM: &str = "SCRAM-SHA-512";
+
+/// The SHA-256 mechanism's name in `SaslHandshake` (ADR 0157).
+pub const MECHANISM_256: &str = "SCRAM-SHA-256";
+
+/// The hash a SCRAM mechanism is built on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScramHash {
+    /// SCRAM-SHA-256: keys of 32 bytes.
+    Sha256,
+    /// SCRAM-SHA-512: keys of 64 bytes.
+    Sha512,
+}
+
+impl ScramHash {
+    /// The mechanism's name in `SaslHandshake`.
+    pub fn mechanism(self) -> &'static str {
+        match self {
+            ScramHash::Sha256 => MECHANISM_256,
+            ScramHash::Sha512 => MECHANISM,
+        }
+    }
+
+    /// The hash of the mechanism named `name`.
+    pub fn from_mechanism(name: &str) -> Option<ScramHash> {
+        match name {
+            MECHANISM_256 => Some(ScramHash::Sha256),
+            MECHANISM => Some(ScramHash::Sha512),
+            _ => None,
+        }
+    }
+
+    /// The length of the hash's output, and so of the salted password and
+    /// both keys.
+    pub fn key_len(self) -> usize {
+        match self {
+            ScramHash::Sha256 => 32,
+            ScramHash::Sha512 => 64,
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            ScramHash::Sha256 => Sha256::digest(data).to_vec(),
+            ScramHash::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+
+    fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        match self {
+            ScramHash::Sha256 => {
+                let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+                m.update(data);
+                m.finalize().into_bytes().to_vec()
+            }
+            ScramHash::Sha512 => {
+                let mut m = <Hmac<Sha512> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+                m.update(data);
+                m.finalize().into_bytes().to_vec()
+            }
+        }
+    }
+
+    fn salted_password(self, password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
+        let mut out = vec![0u8; self.key_len()];
+        match self {
+            ScramHash::Sha256 => pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut out),
+            ScramHash::Sha512 => pbkdf2::pbkdf2_hmac::<Sha512>(password.as_bytes(), salt, iterations, &mut out),
+        }
+        out
+    }
+}
 
 /// Fewest iterations a credential may have (RFC 7677 asks for 4096 at least).
 pub const MIN_ITERATIONS: u32 = 4096;
@@ -23,16 +96,18 @@ pub const MIN_ITERATIONS: u32 = 4096;
 /// costs the broker.
 pub const MAX_ITERATIONS: u32 = 1 << 20;
 
-/// What the broker keeps for one user.
+/// What the broker keeps for one user and hash. Which hash it is for is not
+/// part of it: the holder knows, and [`ScramCredential::is_valid`] checks the
+/// keys' length against it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ScramCredential {
     /// The salt.
     pub salt: Vec<u8>,
     /// PBKDF2 iterations.
     pub iterations: u32,
-    /// `H(ClientKey)`, 64 bytes.
+    /// `H(ClientKey)`, as long as the hash's output.
     pub stored_key: Vec<u8>,
-    /// `HMAC(SaltedPassword, "Server Key")`, 64 bytes.
+    /// `HMAC(SaltedPassword, "Server Key")`, as long as the hash's output.
     pub server_key: Vec<u8>,
 }
 
@@ -43,23 +118,28 @@ impl std::fmt::Debug for ScramCredential {
 }
 
 impl ScramCredential {
-    /// The credential for `password` with `salt` and `iterations`.
-    pub fn new(password: &str, salt: &[u8], iterations: u32) -> ScramCredential {
-        let salted = salted_password(password, salt, iterations);
-        let client_key = hmac(&salted, b"Client Key");
+    /// The credential of `hash` for `password` with `salt` and `iterations`.
+    pub fn new(hash: ScramHash, password: &str, salt: &[u8], iterations: u32) -> ScramCredential {
+        ScramCredential::from_salted(hash, &hash.salted_password(password, salt, iterations), salt, iterations)
+    }
+
+    /// The credential of `hash` from a salted password (`Hi(password, salt,
+    /// iterations)`), as Kafka's `AlterUserScramCredentials` sends it.
+    pub fn from_salted(hash: ScramHash, salted_password: &[u8], salt: &[u8], iterations: u32) -> ScramCredential {
+        let client_key = hash.hmac(salted_password, b"Client Key");
         ScramCredential {
             salt: salt.to_vec(),
             iterations,
-            stored_key: Sha512::digest(client_key).to_vec(),
-            server_key: hmac(&salted, b"Server Key"),
+            stored_key: hash.digest(&client_key),
+            server_key: hash.hmac(salted_password, b"Server Key"),
         }
     }
 
-    /// Whether the credential is well-formed: keys of the hash's length, a
-    /// salt, and an iteration count within bounds.
-    pub fn is_valid(&self) -> bool {
-        self.stored_key.len() == 64
-            && self.server_key.len() == 64
+    /// Whether the credential is well-formed for `hash`: keys of the hash's
+    /// length, a salt, and an iteration count within bounds.
+    pub fn is_valid(&self, hash: ScramHash) -> bool {
+        self.stored_key.len() == hash.key_len()
+            && self.server_key.len() == hash.key_len()
             && !self.salt.is_empty()
             && (MIN_ITERATIONS..=MAX_ITERATIONS).contains(&self.iterations)
     }
@@ -80,18 +160,6 @@ pub enum ScramError {
     /// The step does not fit the exchange's state.
     #[error("unexpected SCRAM step")]
     OutOfOrder,
-}
-
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut m = <Hmac<Sha512> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
-    m.update(data);
-    m.finalize().into_bytes().to_vec()
-}
-
-fn salted_password(password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
-    let mut out = vec![0u8; 64];
-    pbkdf2::pbkdf2_hmac::<Sha512>(password.as_bytes(), salt, iterations, &mut out);
-    out
 }
 
 /// Equality that takes as long for every input of one length.
@@ -142,31 +210,28 @@ enum ServerState {
 
 /// The broker's end of one exchange.
 pub struct ScramServer {
+    hash: ScramHash,
     state: ServerState,
 }
 
 impl std::fmt::Debug for ScramServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScramServer").finish_non_exhaustive()
-    }
-}
-
-impl Default for ScramServer {
-    fn default() -> Self {
-        ScramServer::new()
+        f.debug_struct("ScramServer").field("hash", &self.hash).finish_non_exhaustive()
     }
 }
 
 impl ScramServer {
-    /// A new exchange.
-    pub fn new() -> ScramServer {
-        ScramServer { state: ServerState::Start }
+    /// A new exchange of the mechanism built on `hash`.
+    pub fn new(hash: ScramHash) -> ScramServer {
+        ScramServer { hash, state: ServerState::Start }
     }
 
     /// Takes the client's first message and answers with the server's.
-    /// `lookup` finds the user's credential; `server_nonce` must be fresh and
-    /// unpredictable (printable ASCII without `,`). An unknown user gets an
-    /// answer like any other and fails at the end, so names cannot be probed.
+    /// `lookup` finds the user's credential for this exchange's hash;
+    /// `server_nonce` must be fresh and unpredictable (printable ASCII
+    /// without `,`). An unknown user, or one without a credential of this
+    /// hash, gets an answer like any other and fails at the end as a wrong
+    /// password does, so names cannot be probed.
     pub fn first(
         &mut self,
         msg: &[u8],
@@ -186,12 +251,22 @@ impl ScramServer {
         if user.is_empty() || !valid_nonce(client_nonce) || !valid_nonce(server_nonce) {
             return Err(ScramError::Malformed("empty user name or bad nonce"));
         }
-        let credential = lookup(&user).filter(ScramCredential::is_valid);
-        // An unknown user gets a salt that depends only on the name, so two
-        // attempts look alike.
+        // A credential of another hash has keys of another length: it is no
+        // credential here, never one to check a proof against.
+        let hash = self.hash;
+        let credential = lookup(&user).filter(|c| c.is_valid(hash));
+        // An unknown user gets a salt that depends only on the name and the
+        // mechanism, so two attempts look alike, and the two mechanisms'
+        // salts differ as a real user's do.
         let (salt, iterations) = match &credential {
             Some(c) => (c.salt.clone(), c.iterations),
-            None => (Sha512::digest(format!("lotse unknown user {user}")).to_vec()[..16].to_vec(), MIN_ITERATIONS),
+            None => {
+                let seed = match hash {
+                    ScramHash::Sha512 => format!("lotse unknown user {user}"),
+                    ScramHash::Sha256 => format!("lotse unknown user {MECHANISM_256} {user}"),
+                };
+                (Sha512::digest(seed).to_vec()[..16].to_vec(), MIN_ITERATIONS)
+            }
         };
         let nonce = format!("{client_nonce}{server_nonce}");
         let server_first = format!("r={nonce},s={},i={iterations}", B64.encode(&salt));
@@ -222,15 +297,16 @@ impl ScramServer {
         let proof = B64.decode(proof).map_err(|_| ScramError::Malformed("proof is not base64"))?;
         let Some(credential) = credential else { return Err(ScramError::Failed) };
         let auth_message = format!("{auth_prefix},{without_proof}");
-        let client_signature = hmac(&credential.stored_key, auth_message.as_bytes());
+        let hash = self.hash;
+        let client_signature = hash.hmac(&credential.stored_key, auth_message.as_bytes());
         if proof.len() != client_signature.len() {
             return Err(ScramError::Failed);
         }
         let client_key: Vec<u8> = proof.iter().zip(&client_signature).map(|(p, s)| p ^ s).collect();
-        if !ct_eq(&Sha512::digest(&client_key), &credential.stored_key) {
+        if !ct_eq(&hash.digest(&client_key), &credential.stored_key) {
             return Err(ScramError::Failed);
         }
-        let server_signature = hmac(&credential.server_key, auth_message.as_bytes());
+        let server_signature = hash.hmac(&credential.server_key, auth_message.as_bytes());
         Ok((user, format!("v={}", B64.encode(server_signature)).into_bytes()))
     }
 }
@@ -244,6 +320,7 @@ enum ClientState {
 
 /// A client's end of one exchange.
 pub struct ScramClient {
+    hash: ScramHash,
     user: String,
     password: String,
     nonce: String,
@@ -257,10 +334,17 @@ impl std::fmt::Debug for ScramClient {
 }
 
 impl ScramClient {
-    /// An exchange for `user` with `password`; `nonce` must be fresh and
-    /// unpredictable (printable ASCII without `,`).
-    pub fn new(user: &str, password: &str, nonce: &str) -> ScramClient {
-        ScramClient { user: user.into(), password: password.into(), nonce: nonce.into(), state: ClientState::Start }
+    /// An exchange of the mechanism built on `hash` for `user` with
+    /// `password`; `nonce` must be fresh and unpredictable (printable ASCII
+    /// without `,`).
+    pub fn new(hash: ScramHash, user: &str, password: &str, nonce: &str) -> ScramClient {
+        ScramClient {
+            hash,
+            user: user.into(),
+            password: password.into(),
+            nonce: nonce.into(),
+            state: ClientState::Start,
+        }
     }
 
     /// The client's first message.
@@ -290,15 +374,16 @@ impl ScramClient {
         {
             return Err(ScramError::Malformed("server nonce or iteration count not acceptable"));
         }
-        let salted = salted_password(&self.password, &salt, iterations);
-        let client_key = hmac(&salted, b"Client Key");
-        let stored_key = Sha512::digest(&client_key);
+        let hash = self.hash;
+        let salted = hash.salted_password(&self.password, &salt, iterations);
+        let client_key = hash.hmac(&salted, b"Client Key");
+        let stored_key = hash.digest(&client_key);
         let without_proof = format!("c=biws,r={nonce}");
         let auth_message = format!("{bare},{server_first},{without_proof}");
-        let client_signature = hmac(&stored_key, auth_message.as_bytes());
+        let client_signature = hash.hmac(&stored_key, auth_message.as_bytes());
         let proof: Vec<u8> = client_key.iter().zip(&client_signature).map(|(k, s)| k ^ s).collect();
-        let server_key = hmac(&salted, b"Server Key");
-        self.state = ClientState::SentFinal { server_signature: hmac(&server_key, auth_message.as_bytes()) };
+        let server_key = hash.hmac(&salted, b"Server Key");
+        self.state = ClientState::SentFinal { server_signature: hash.hmac(&server_key, auth_message.as_bytes()) };
         Ok(format!("{without_proof},p={}", B64.encode(proof)).into_bytes())
     }
 
