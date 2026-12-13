@@ -214,6 +214,20 @@ fn a_batch_that_is_not_data_becomes_an_empty_kafka_batch() {
     assert_kafka_crc(&out);
 }
 
+/// A log-start batch (ADR 0161) is the broker's own: a Kafka consumer meets an empty batch over its offset and
+/// moves past it, as past a Raft entry; no record and no control record reaches it.
+#[test]
+fn a_log_start_batch_becomes_an_empty_kafka_batch() {
+    let mut raw = BytesMut::from(&lotse_record::log_start_batch(7).unwrap()[..]);
+    lotse_record::stamp(&mut raw, 30, 2).unwrap();
+    let out = kafka(&parse(raw.freeze()));
+    assert_eq!(out.len(), KAFKA_HEADER_LEN, "no records");
+    assert_eq!((be_i64(&out, 0), be_i32(&out, 23), be_i32(&out, 57)), (30, 0, 0));
+    assert_eq!(be_i16(&out, 21), 0, "neither control nor transactional: nothing for a consumer to read");
+    assert_eq!((be_i64(&out, 43), be_i16(&out, 51), be_i32(&out, 53)), (-1, -1, -1));
+    assert_kafka_crc(&out);
+}
+
 /// A transaction marker is a control batch of its producer holding Kafka's control record: key version 0 and type
 /// (0 abort, 1 commit), value version 0 and coordinator epoch 0, all big-endian (Kafka's `ControlRecordType` and
 /// `EndTransactionMarker`). A read_committed Kafka consumer takes a producer out of its aborted set only on the

@@ -86,6 +86,7 @@ mod publish;
 pub(crate) use nodes::{managed_groups, moving};
 mod queues;
 mod quotas;
+mod records;
 mod retire;
 pub(crate) mod session;
 mod sessions;
@@ -649,6 +650,7 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::CreatePartitions(r) => by_id(r.resource_id),
         Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        Request::DeleteRecords(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         // Only a Kafka client's is ever denied; the listener names the tenant.
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
         Request::InitProducer(r) => (r.txn_id.clone().unwrap_or_default(), r.tenant.clone()),
@@ -778,7 +780,8 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::SaslAuthenticate(_)
         | Request::CheckEmpty(_)
         | Request::PurgeQueue(_)
-        | Request::Requeue(_) => [None, None],
+        | Request::Requeue(_)
+        | Request::DeleteRecords(_) => [None, None],
         // The answer it carries names what was applied where it ran.
         Request::Forward(_) => [None, None],
     };
@@ -843,6 +846,8 @@ pub(crate) struct Clients {
     inits: Vec<PendingInit>,
     fetches: Vec<PendingFetch>,
     markers: Vec<PendingMarkers>,
+    /// `DeleteRecords` waiting for their log-start batches (ADR 0161).
+    deletes: Vec<records::PendingDelete>,
     /// Coordinator records in flight, and the transactional ids they change.
     writes: Vec<coord::PendingWrite>,
     busy: std::collections::BTreeSet<coord::Busy>,
@@ -1124,6 +1129,7 @@ impl Clients {
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
             Request::CheckEmpty(req) => self.check_empty(&outbox, id, req, view, groups).await?,
+            Request::DeleteRecords(req) => self.delete_records(outbox, id, req, view, groups),
             Request::PurgeQueue(req) => self.queue_action(outbox, id, req, actions::Kind::Purge, view, groups).await?,
             Request::Requeue(req) => self.queue_action(outbox, id, req, actions::Kind::Requeue, view, groups).await?,
             Request::Fetch(f) => {
@@ -1417,6 +1423,7 @@ impl Clients {
         self.inits = inits.into_iter().filter_map(|p| settle_init(p, view.now, groups)).collect();
         let markers = std::mem::take(&mut self.markers);
         self.markers = markers.into_iter().filter_map(|p| settle_markers(p, view.now, groups)).collect();
+        self.settle_deletes(view.now, groups);
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
         self.classic_round(view, groups);
@@ -1895,7 +1902,8 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                     let raft = replica.raft_ref();
                     // Offsets below the commit index are committed (index = offset + 1).
                     let hw = raft.commit();
-                    let start = replica.log().start_offset();
+                    // Below the logical start too (ADR 0161).
+                    let start = replica.log_start();
                     // A follower asked for what it has serves the committed
                     // data it has applied (ADR 0104); it may lag the leader,
                     // but not for longer than `follower_max_lag`, and only

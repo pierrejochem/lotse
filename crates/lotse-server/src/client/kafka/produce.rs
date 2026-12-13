@@ -180,7 +180,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
                         let max = crate::client::batch_limit(view, at.groups, r.resource_id) - LONGER_HEADER;
                         sizes = Some((batch.len() - LONGER_HEADER, max));
                         let group = view.group_of(r.resource_id, i);
-                        log_start = group.and_then(|g| at.groups.get(&g)).map(|rep| rep.log().start_offset());
+                        log_start = group.and_then(|g| at.groups.get(&g)).map(|rep| rep.log_start());
                         elsewhere =
                             group.filter(|g| !at.groups.contains_key(g)).and_then(|g| at.leaders.leader(g, view.now));
                         native.push(ProducePartition { partition: i, batch });

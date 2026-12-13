@@ -236,7 +236,7 @@ async fn largest_timestamp<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> Result<Found, Error> {
     // The same bounds as the native `Fetch` and `ListOffsets`.
     let end = replica.readable_end(committed);
-    Ok(match crate::client::offsets::by_max_time(replica.log(), end).await? {
+    Ok(match crate::client::offsets::by_max_time(replica.log(), replica.log_start(), end).await? {
         Some((offset, timestamp, term)) => {
             (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
         }
@@ -255,7 +255,7 @@ async fn record_at<R: lotse_rt::Runtime, S: StateMachine>(
     committed: bool,
 ) -> Result<Found, Error> {
     let end = replica.readable_end(committed);
-    Ok(match crate::client::offsets::record_by_time(replica.log(), at, end).await? {
+    Ok(match crate::client::offsets::record_by_time(replica.log(), replica.log_start(), at, end).await? {
         Some((offset, timestamp, term)) => {
             (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
         }

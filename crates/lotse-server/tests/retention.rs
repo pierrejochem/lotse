@@ -782,3 +782,235 @@ async fn aging(rt: SimRuntime) {
 fn drained_queues_and_aged_streams_free_their_space() {
     lotse_sim::check_few_seeds(5, |seed| Sim::new(seed).run(aging));
 }
+
+// DeleteRecords (ADR 0161): a logical log start per partition, written as a
+// log-start batch every replica applies, under the same faults.
+
+/// What deleting saw: per partition, the highest offset a `DeleteRecords`
+/// was acknowledged for, and how many were.
+#[derive(Default)]
+struct Deletes {
+    acked: BTreeMap<u32, u64>,
+    count: u64,
+    /// Fetches checked against an acknowledged delete.
+    checked: u64,
+}
+
+/// Deletes the records of a random partition below one of its acknowledged
+/// offsets, now and then.
+async fn deleter(rt: SimRuntime, n: u64, out: Arc<Mutex<Outcomes>>, dels: Arc<Mutex<Deletes>>, stop: Arc<AtomicBool>) {
+    let client = Client::new(rt.clone(), client_config(n));
+    while !stop.load(Ordering::Relaxed) {
+        rt.sleep(TICK * (20 + rt.below(60) as u32)).await;
+        let p = rt.below(u64::from(PARTITIONS)) as u32;
+        let offsets: Vec<u64> =
+            out.lock().unwrap().acked.get(&p).map(|a| a.keys().copied().collect()).unwrap_or_default();
+        let Some(&target) = offsets.get(rt.below(offsets.len().max(1) as u64) as usize) else { continue };
+        match client.delete_records(STREAM, p, Some(target)).await {
+            Ok(start) => {
+                // The oracle, written here: the start never falls below what
+                // was asked for, nor below an earlier acknowledged delete.
+                assert!(start >= target, "partition {p}: deleted below {target}, but the start is {start}");
+                let mut d = dels.lock().unwrap();
+                let held = d.acked.entry(p).or_default();
+                assert!(start >= *held, "partition {p}: the start went back from {held} to {start}");
+                *held = (*held).max(target);
+                d.count += 1;
+            }
+            Err(ClientError::GaveUp(..)) => {}
+            Err(e) => panic!("partition {p}: deleting below acknowledged offset {target} failed: {e}"),
+        }
+    }
+}
+
+/// Follows a partition from the start as `reader` does, checking every answer
+/// against the deletes acknowledged before the fetch was sent: no fetch from
+/// below one succeeds, and one refused names a start at or past it.
+async fn delete_reader(rt: SimRuntime, n: u64, partition: u32, dels: Arc<Mutex<Deletes>>, stop: Arc<AtomicBool>) {
+    let client = Client::new(rt.clone(), client_config(n));
+    let mut offset = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        let deleted = dels.lock().unwrap().acked.get(&partition).copied().unwrap_or(0);
+        // Now and then from the very start again, below every delete.
+        if rt.chance(1, 10) {
+            offset = 0;
+        }
+        match client.fetch(STREAM, partition, offset, TICK * 20).await {
+            Ok(f) => {
+                assert!(
+                    offset >= deleted,
+                    "partition {partition}: a fetch from {offset} was served after records below {deleted} were deleted"
+                );
+                offset = f.next_offset(offset);
+                dels.lock().unwrap().checked += 1;
+            }
+            Err(ClientError::OffsetOutOfRange { log_start, .. }) if log_start > offset => {
+                assert!(
+                    log_start >= deleted,
+                    "partition {partition}: the start {log_start} is below deleted {deleted}"
+                );
+                offset = log_start;
+                dels.lock().unwrap().checked += 1;
+            }
+            Err(ClientError::OffsetOutOfRange { .. } | ClientError::GaveUp(..)) => {}
+            Err(e) => panic!("unexpected fetch error: {e}"),
+        }
+        if rt.chance(1, 4)
+            && let Ok(earliest) = client.list_offset(STREAM, partition, lotse_client::OffsetAt::Earliest).await
+        {
+            // Read again: a delete acknowledged meanwhile need not show.
+            assert!(
+                earliest >= deleted,
+                "partition {partition}: the earliest offset {earliest} is below deleted {deleted}"
+            );
+        }
+        rt.sleep(TICK * rt.below(30) as u32).await;
+    }
+}
+
+/// The base offsets of the segment files of `group` on `host`, sorted.
+async fn segment_bases(host: &SimRuntime, group: u64) -> Vec<u64> {
+    use lotse_rt::Disk;
+    let dir = std::path::PathBuf::from("groups").join(group.to_string()).join("log");
+    let mut bases: Vec<u64> = host
+        .list(&dir)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "log"))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok()))
+        .collect();
+    bases.sort();
+    bases
+}
+
+async fn deleting(rt: SimRuntime) {
+    let mut w = World::new(rt.clone(), RetentionConfig::keep()).await;
+    let n = w.cfgs.len() as u64;
+    let admin = Client::new(rt.node("admin"), ClientConfig { retry_for: Duration::from_secs(20), ..client_config(n) });
+    // The log-start batch is a format of cluster version 0.5, which a new
+    // cluster takes once every node has reported its release.
+    let deadline = rt.now() + Duration::from_secs(60);
+    loop {
+        let v = admin.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+        if v.is_some_and(|v| v >= lotse_server::version::KAFKA_SINCE) {
+            break;
+        }
+        assert!(rt.now() < deadline, "the cluster never took cluster version 0.5: {v:?}");
+        rt.sleep(TICK * 20).await;
+    }
+    let out = Arc::new(Mutex::new(Outcomes::default()));
+    let dels = Arc::new(Mutex::new(Deletes::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let tasks = vec![
+        rt.spawn(producer(rt.node("c1"), n, out.clone(), stop.clone())),
+        rt.spawn(deleter(rt.node("d1"), n, out.clone(), dels.clone(), stop.clone())),
+        rt.spawn(delete_reader(rt.node("r1"), n, 0, dels.clone(), stop.clone())),
+        rt.spawn(delete_reader(rt.node("r2"), n, 1, dels.clone(), stop.clone())),
+    ];
+    let mut hosts: Vec<String> = (1..=n).map(|i| format!("n{i}")).collect();
+    hosts.extend(["c1", "d1", "r1", "r2"].map(String::from));
+    let end = rt.now() + Duration::from_secs(6);
+    let mut partition_until = None;
+    while rt.now() < end {
+        rt.sleep(TICK * 2).await;
+        let back: Vec<NodeId> = w.down_until.iter().filter(|(_, t)| **t <= rt.now()).map(|(id, _)| *id).collect();
+        for id in back {
+            w.down_until.remove(&id);
+            w.start(id).await;
+        }
+        if partition_until.is_none() && rt.chance(1, 30) {
+            let (a, b) = (&hosts[rt.below(hosts.len() as u64) as usize], &hosts[rt.below(hosts.len() as u64) as usize]);
+            if a != b {
+                rt.net().block(a, b);
+                partition_until = Some(rt.now() + TICK * (10 + rt.below(80) as u32));
+            }
+        }
+        if partition_until.is_some_and(|t| t <= rt.now()) {
+            rt.net().heal();
+            partition_until = None;
+        }
+        let down = w.running.values().filter(|r| r.is_none()).count() as u64;
+        if down < (n - 1) / 2 && rt.chance(1, 30) {
+            let mid_write = rt.chance(1, 2);
+            w.crash(1 + rt.below(n), mid_write).await;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for t in tasks {
+        t.await;
+    }
+    rt.net().heal();
+    for id in std::mem::take(&mut w.down_until).into_keys() {
+        w.start(id).await;
+    }
+
+    let out = std::mem::take(&mut *out.lock().unwrap());
+    let dels = std::mem::take(&mut *dels.lock().unwrap());
+    assert!(dels.count > 0 && dels.checked > 0, "nothing was deleted or read: checked nothing");
+    // Enough new data after healing for a segment to close past each start.
+    let mut ends = BTreeMap::new();
+    for p in 0..PARTITIONS {
+        for i in 0..20 {
+            let value = format!("after-{p}-{i}");
+            loop {
+                match admin.produce(STREAM, p, batch(&value, now_ms(&rt))).await {
+                    Ok(o) => {
+                        ends.insert(p, o + 1);
+                        break;
+                    }
+                    Err(ClientError::Unknown(_)) => rt.sleep(TICK * 5).await,
+                    Err(e) => panic!("partition {p} made no progress after healing: {e}"),
+                }
+            }
+        }
+    }
+    for p in 0..PARTITIONS {
+        let deleted = dels.acked.get(&p).copied().unwrap_or(0);
+        let start = admin.list_offset(STREAM, p, lotse_client::OffsetAt::Earliest).await.expect("the healed cluster");
+        assert!(start >= deleted, "partition {p}: starts at {start}, below the acknowledged delete {deleted}");
+        // Nothing at or after the start is lost: the cluster keeps every
+        // record (retention keeps all), so each acknowledged one is there.
+        let (mut offset, mut log) = (start, BTreeMap::new());
+        while offset < ends[&p] {
+            let f = admin.fetch(STREAM, p, offset, TICK * 10).await.expect("a fetch from the start");
+            offset = f.next_offset(offset);
+            log.extend(committed(&f));
+        }
+        for (o, (v, _)) in out.acked.get(&p).into_iter().flatten() {
+            let batch_start = *o;
+            if batch_start >= start {
+                assert_eq!(log.get(o), Some(v), "partition {p}: acknowledged {v} at {o} is gone (start {start})");
+            }
+        }
+        // Every replica drops the segments wholly below the start, and
+        // none other: its first segment holds the start (ADR 0161). The
+        // partition's group is `p + 1`.
+        let deadline = rt.now() + Duration::from_secs(60);
+        loop {
+            let mut wrong = Vec::new();
+            for (id, host) in &w.hosts {
+                let bases = segment_bases(host, u64::from(p) + 1).await;
+                let below = bases.iter().filter(|b| **b <= start).count();
+                if below != 1 {
+                    wrong.push(format!("node {id}: segments {bases:?} for start {start}"));
+                }
+            }
+            if wrong.is_empty() {
+                break;
+            }
+            assert!(rt.now() < deadline, "partition {p}: segments below the start stay: {wrong:?}");
+            rt.sleep(TICK * 50).await;
+        }
+    }
+    drop(admin);
+    for (node, handle) in std::mem::take(&mut w.running).into_values().flatten() {
+        handle.stop();
+        let _ = node.join().await;
+    }
+}
+
+#[test]
+fn deleted_records_stay_deleted_under_faults() {
+    check_seeds(10, |seed| Sim::new(seed).run(deleting));
+}

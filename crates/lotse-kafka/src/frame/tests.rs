@@ -66,7 +66,7 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 28] = [
+    let cases: [(i16, (i16, i16), Body); 29] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
         (1, (4, 18), |v| body_of(&FetchRequest::default(), v)),
         (2, (1, 11), |v| body_of(&crate::messages::ListOffsetsRequest::default(), v)),
@@ -95,6 +95,7 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         (43, (0, 2), |v| body_of(&crate::messages::ElectLeadersRequest::default(), v)),
         (45, (0, 1), |v| body_of(&crate::messages::AlterPartitionReassignmentsRequest::default(), v)),
         (46, (0, 0), |v| body_of(&crate::messages::ListPartitionReassignmentsRequest::default(), v)),
+        (21, (0, 2), |v| body_of(&crate::messages::DeleteRecordsRequest::default(), v)),
     ];
     for (key, (lowest, highest), body) in cases {
         for version in [lowest, highest] {
@@ -116,7 +117,7 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
                 44 => version >= 1,
                 29..=31 => version >= 2,
                 48 | 49 => version >= 1,
-                43 => version >= 2,
+                43 | 21 => version >= 2,
                 _ => true,
             };
             let bytes = frame(key, version, 1, Some("c"), flexible, &body(version));
@@ -185,8 +186,8 @@ fn an_unknown_api_key_or_version_is_unsupported() {
         }
     }
     // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
-    let delete_records = frame(21, 2, 5, None, true, b"");
-    assert!(matches!(decode_request(delete_records).unwrap(), Decoded::Unsupported(_)));
+    let describe_producers = frame(61, 0, 5, None, true, b"");
+    assert!(matches!(decode_request(describe_producers).unwrap(), Decoded::Unsupported(_)));
     // Fetch before version 4, which Kafka 4 dropped.
     let old_fetch = frame(1, 3, 5, None, false, b"");
     assert!(matches!(decode_request(old_fetch).unwrap(), Decoded::Unsupported(_)));
@@ -243,12 +244,13 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(43), Some((0, 2)), "ElectLeaders");
     assert_eq!(range(45), Some((0, 1)), "AlterPartitionReassignments");
     assert_eq!(range(46), Some((0, 0)), "ListPartitionReassignments");
+    assert_eq!(range(21), Some((0, 2)), "DeleteRecords");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
         [
-            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33,
-            36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 60, 68, 69
+            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32,
+            33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 60, 68, 69
         ],
         "only what is answered, in key order"
     );

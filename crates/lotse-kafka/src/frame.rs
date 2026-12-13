@@ -211,6 +211,7 @@ apis! {
     ElectLeaders(ElectLeadersRequest, ElectLeadersResponse),
     AlterPartitionReassignments(AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse),
     ListPartitionReassignments(ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse),
+    DeleteRecords(DeleteRecordsRequest, DeleteRecordsResponse),
 }
 
 /// Reads a request frame of a signed-in client.

@@ -16509,3 +16509,384 @@ fn a_cluster_viewer_lists_reassignments() {
         })
     });
 }
+
+// Kafka's `DeleteRecords` (ADR 0161): a logical log start per partition, written as a log-start batch every replica
+// applies.
+
+use lotse_kafka::messages::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
+use lotse_kafka::messages::delete_records_response::DeleteRecordsPartitionResult;
+use lotse_kafka::messages::{DeleteRecordsRequest, DeleteRecordsResponse};
+
+/// Kafka's `DeleteRecords` at `version` of partition `partition` of `topic` below `offset`, on `conn`; the
+/// partition's answer.
+async fn delete_records(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    topic: &str,
+    partition: i32,
+    offset: i64,
+) -> DeleteRecordsPartitionResult {
+    let req = DeleteRecordsRequest {
+        topics: vec![DeleteRecordsTopic {
+            name: topic.into(),
+            partitions: vec![DeleteRecordsPartition { partition_index: partition, offset, ..Default::default() }],
+            ..Default::default()
+        }],
+        timeout_ms: 5_000,
+        ..Default::default()
+    };
+    send(conn, 21, version, correlation_id, 2, &req).await;
+    let r: DeleteRecordsResponse = answer(conn, correlation_id, version, version >= 2).await;
+    assert_eq!(r.topics.len(), 1, "{r:?}");
+    assert_eq!((r.topics[0].name.as_str(), r.topics[0].partitions.len()), (topic, 1), "{r:?}");
+    r.topics[0].partitions[0].clone()
+}
+
+/// `orders` (one partition) on one node at cluster version 0.5 with ten one-record batches `v0` to `v9` written
+/// at 1,000 to 1,009 ms, a native admin and a Kafka connection as alice; the offset of each record, one after the
+/// other (the leader's own first entry comes before them).
+async fn ten_orders(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>, SimConn, Vec<i64>) {
+    let (node, root) = with_orders_at_0_5(rt).await;
+    let mut at = Vec::new();
+    for i in 0..10 {
+        let o = root.produce("orders", 0, native_batch(&[(1_000 + i, None, format!("v{i}").as_bytes())])).await;
+        at.push(o.unwrap() as i64);
+    }
+    assert!(at.windows(2).all(|w| w[1] == w[0] + 1), "one after the other: {at:?}");
+    let conn = kafka_as(rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+    (node, root, conn, at)
+}
+
+/// The earliest offset Kafka's `ListOffsets` answers for partition 0 of `topic`.
+async fn earliest(conn: &SimConn, correlation_id: i32, topic: &str) -> i64 {
+    let got = offsets(&list_offsets(conn, correlation_id, 7, &list_offsets_of(topic, -1, &[-2])).await);
+    assert_eq!(got[0].0, 0, "{got:?}");
+    got[0].1
+}
+
+#[test]
+fn delete_records_is_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(21), Some((0, 2)), "DeleteRecords");
+}
+
+#[test]
+fn delete_records_answers_the_new_low_watermark() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            // Every version, each further than the last.
+            for (i, version) in (0..=2).enumerate() {
+                let to = at[2 + 2 * i];
+                let d = delete_records(&conn, 10 + i as i32, version, "orders", 0, to).await;
+                assert_eq!((d.error_code, d.low_watermark), (0, to), "version {version}: {d:?}");
+            }
+            // Below the start: nothing written, the start answered, as Kafka's leader leaves a start that is
+            // further.
+            let d = delete_records(&conn, 20, 2, "orders", 0, at[3]).await;
+            assert_eq!((d.error_code, d.low_watermark), (0, at[6]), "{d:?}");
+            // The native client says the same.
+            assert_eq!(root.delete_records("orders", 0, Some(at[1] as u64)).await.unwrap(), at[6] as u64);
+            assert_eq!(root.delete_records("orders", 0, Some(at[7] as u64)).await.unwrap(), at[7] as u64);
+            // A partition the topic lacks, a topic that is not there.
+            assert_eq!(delete_records(&conn, 21, 2, "orders", 1, at[8]).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            assert_eq!(delete_records(&conn, 22, 2, "missing", 0, at[8]).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // An offset below −1.
+            let d = delete_records(&conn, 23, 2, "orders", 0, -2).await;
+            assert_eq!((d.error_code, d.low_watermark), (OFFSET_OUT_OF_RANGE, -1));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_fetch_below_the_log_start_answers_1() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            assert_eq!(delete_records(&conn, 10, 2, "orders", 0, at[4]).await.error_code, 0);
+            let below = fetched(&kafka_fetch(&conn, 11, 12, &fetch_of("orders", 0, at[3], 1 << 20)).await).clone();
+            assert_eq!((below.error_code, below.log_start_offset), (OFFSET_OUT_OF_RANGE, at[4]), "{below:?}");
+            let from = fetched(&kafka_fetch(&conn, 12, 12, &fetch_of("orders", 0, at[4], 1 << 20)).await).clone();
+            // The log-start batch takes an offset of its own after v9: an empty batch to a Kafka consumer.
+            assert_eq!(
+                (from.error_code, from.log_start_offset, from.high_watermark),
+                (0, at[4], at[9] + 2),
+                "{from:?}"
+            );
+            let batches = kafka_batches(from.records.as_deref().unwrap_or_default());
+            assert_eq!(batches.first().map(|b| b.base_offset), Some(at[4]), "the records from the start on");
+            // A native reader too.
+            match root.fetch("orders", 0, 0, Duration::ZERO).await {
+                Err(lotse_client::ClientError::OffsetOutOfRange { log_start, .. }) => {
+                    assert_eq!(log_start, at[4] as u64)
+                }
+                other => panic!("a native fetch below the start: {other:?}"),
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_offsets_earliest_is_the_log_start() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            assert_eq!(earliest(&conn, 10, "orders").await, 0);
+            assert_eq!(delete_records(&conn, 11, 2, "orders", 0, at[5]).await.error_code, 0);
+            assert_eq!(earliest(&conn, 12, "orders").await, at[5]);
+            assert_eq!(root.list_offset("orders", 0, lotse_client::OffsetAt::Earliest).await.unwrap(), at[5] as u64);
+            // A time below the start finds the first record at or after it that is still there.
+            let got = offsets(&list_offsets(&conn, 13, 7, &list_offsets_of("orders", -1, &[1_000, -3])).await);
+            assert_eq!((got[0].0, got[0].1, got[0].2), (0, at[5], 1_005), "{got:?}");
+            assert_eq!((got[1].0, got[1].1), (0, at[9]), "the newest timestamp is still there: {got:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_delete_beyond_the_high_watermark_answers_1_and_deletes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            let group = *node.handle().statuses().keys().filter(|g| **g > AUDIT).max().expect("the stream's group");
+            let before = node.handle().status(group).unwrap();
+            let beyond = at[9] + 2;
+            let d = delete_records(&conn, 10, 2, "orders", 0, beyond).await;
+            assert_eq!((d.error_code, d.low_watermark), (OFFSET_OUT_OF_RANGE, -1), "{d:?}");
+            rt.sleep(TICK * 20).await;
+            let after = node.handle().status(group).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            assert_eq!(earliest(&conn, 11, "orders").await, 0);
+            let refused = root.delete_records("orders", 0, Some(beyond as u64)).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::OFFSET_OUT_OF_RANGE, .. })
+                ),
+                "{refused:?}"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_minus_one_deletes_everything_readable() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root, conn, at) = ten_orders(&rt).await;
+            let end = at[9] + 1;
+            let d = delete_records(&conn, 10, 2, "orders", 0, -1).await;
+            assert_eq!((d.error_code, d.low_watermark), (0, end), "{d:?}");
+            assert_eq!(earliest(&conn, 11, "orders").await, end);
+            let from = fetched(&kafka_fetch(&conn, 12, 12, &fetch_of("orders", 0, end, 1 << 20)).await).clone();
+            assert_eq!((from.error_code, from.log_start_offset), (0, end), "{from:?}");
+            // What is left is the log-start batch itself, which holds no record for a consumer.
+            let left = kafka_batches(from.records.as_deref().unwrap_or_default());
+            assert!(left.iter().all(|b| b.records.is_empty()), "nothing left to read: {left:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_compacted_streams_log_start_is_honoured() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream_with("both", 1, 1, &[("cleanup.policy", "compact,delete")]).await.unwrap();
+            root.create_stream_with("keys", 1, 1, &[("cleanup.policy", "compact")]).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut at = Vec::new();
+            for name in ["both", "keys"] {
+                for i in 0..6 {
+                    let key = format!("k{}", i % 2);
+                    let b = native_batch(&[(1_000 + i, Some(key.as_bytes()), format!("{name}{i}").as_bytes())]);
+                    let o = root.produce(name, 0, b).await.unwrap() as i64;
+                    if name == "both" {
+                        at.push(o);
+                    }
+                }
+            }
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // compact,delete deletes by offset too; compact alone keeps by key, as Kafka refuses it.
+            assert_eq!(delete_records(&conn, 10, 2, "both", 0, at[3]).await.error_code, 0);
+            let d = delete_records(&conn, 11, 2, "keys", 0, 1).await;
+            assert_eq!((d.error_code, d.low_watermark), (POLICY_VIOLATION, -1), "{d:?}");
+            assert_eq!(earliest(&conn, 12, "keys").await, 0);
+            let below = fetched(&kafka_fetch(&conn, 13, 12, &fetch_of("both", 0, at[2], 1 << 20)).await).clone();
+            assert_eq!((below.error_code, below.log_start_offset), (OFFSET_OUT_OF_RANGE, at[3]));
+            let from = fetched(&kafka_fetch(&conn, 14, 12, &fetch_of("both", 0, at[3], 1 << 20)).await).clone();
+            let values: Vec<String> = kafka_batches(from.records.as_deref().unwrap_or_default())
+                .iter()
+                .flat_map(|b| b.records.iter().map(|r| String::from_utf8(r.value.clone().unwrap()).unwrap()))
+                .collect();
+            assert_eq!(values, ["both3", "both4", "both5"]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn read_committed_fetches_are_unchanged_by_a_log_start() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let t1 = p.produce("orders", 0, &[Bytes::from_static(b"t1")]).await.unwrap();
+            p.commit().await.unwrap();
+            p.produce("orders", 0, &[Bytes::from_static(b"t2")]).await.unwrap();
+            p.abort().await.unwrap();
+            let b = plain.produce("orders", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            let mut reader = kafka_client(&rt, "c2");
+            let whole = reader.fetch_committed_raw("orders", 0, t1).await.unwrap();
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, 0).await.unwrap()), ["a", "t1", "b"]);
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(delete_records(&conn, 10, 2, "orders", 0, t1).await.error_code, 0);
+            // From the start on: the same records and aborted transactions as before the delete, the bounds one
+            // further for the log-start batch.
+            let after = reader.fetch_committed_raw("orders", 0, t1).await.unwrap();
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, t1).await.unwrap()), ["t1", "b"]);
+            assert_eq!(
+                (after.last_stable_offset, after.high_watermark, after.aborted_transactions.clone()),
+                (whole.last_stable_offset + 1, whole.high_watermark + 1, whole.aborted_transactions.clone())
+            );
+            assert_eq!(after.log_start_offset, t1);
+            assert!(after.high_watermark > b);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_records_is_refused_with_35_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            for i in 0..4 {
+                root.produce("orders", 0, native_batch(&[(1_000 + i, None, b"v")])).await.unwrap();
+            }
+            let group = *node.handle().statuses().keys().filter(|g| **g > AUDIT).max().expect("the stream's group");
+            let before = node.handle().status(group).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for version in 0..=2 {
+                let d = delete_records(&conn, 10 + i32::from(version), version, "orders", 0, 2).await;
+                assert_eq!((d.error_code, d.low_watermark), (UNSUPPORTED_VERSION, -1), "version {version}");
+            }
+            let native = root.delete_records("orders", 0, Some(2)).await;
+            assert!(
+                matches!(
+                    native,
+                    Err(lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::UNSUPPORTED_VERSION, .. })
+                ),
+                "{native:?}"
+            );
+            rt.sleep(TICK * 20).await;
+            let after = node.handle().status(group).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            assert_eq!(earliest(&conn, 20, "orders").await, 0);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_consumer_group_below_the_log_start_goes_on_from_it() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let mut at = Vec::new();
+            for i in 0..10 {
+                let b = native_batch(&[(1_000 + i, None, format!("v{i}").as_bytes())]);
+                at.push(root.produce("orders", 0, b).await.unwrap());
+                if i == 2 {
+                    break;
+                }
+            }
+            let cfg = lotse_client::GroupConfig { auto_commit: false, ..Default::default() };
+            let mut member = root.join_group("g", &["orders"], cfg.clone()).await.unwrap();
+            let mut read = Vec::new();
+            for _ in 0..100 {
+                read.extend(member.poll(TICK * 10).await.unwrap().into_iter().map(|r| r.record.offset));
+                if read.len() == 3 {
+                    break;
+                }
+            }
+            assert_eq!(read, at);
+            member.commit().await.unwrap();
+            member.close().await;
+            for i in 3..10 {
+                let b = native_batch(&[(1_000 + i, None, format!("v{i}").as_bytes())]);
+                at.push(root.produce("orders", 0, b).await.unwrap());
+            }
+            // The committed position, after v2, is now below the start.
+            assert_eq!(root.delete_records("orders", 0, Some(at[6])).await.unwrap(), at[6]);
+            let mut member = root.join_group("g", &["orders"], cfg).await.unwrap();
+            let mut read = Vec::new();
+            for _ in 0..100 {
+                read.extend(member.poll(TICK * 10).await.unwrap().into_iter().map(|r| r.record.offset));
+                if read.len() >= 4 {
+                    break;
+                }
+            }
+            assert_eq!(read, at[6..], "it goes on from the start (ADR 0046)");
+            member.close().await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn without_delete_rights_the_answer_is_29() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, _alice, at) = ten_orders(&rt).await;
+            audit_on(&rt, &root).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            // bob may write and read, which grants no delete; carol may do nothing here.
+            let roles = vec![user_binding("bob", role::PRODUCER, tenant), user_binding("bob", role::CONSUMER, tenant)];
+            root.alter_role_bindings(roles, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let d = delete_records(&bob, 10, 2, "orders", 0, at[5]).await;
+            assert_eq!((d.error_code, d.low_watermark), (TOPIC_AUTHORIZATION_FAILED, -1), "{d:?}");
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let d = delete_records(&carol, 11, 2, "orders", 0, at[5]).await;
+            assert_eq!(d.error_code, UNKNOWN_TOPIC_OR_PARTITION, "a topic carol may not see is unknown to her");
+            let alice = kafka_as(&rt, "a1", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(earliest(&alice, 12, "orders").await, 0, "nothing was deleted");
+            let denied = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == "user:bob"
+                        && r.action == "DeleteRecords"
+                        && r.resource == "orders"
+                        && r.peer.starts_with("b1")
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if denied(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(denied(&log), "bob's refusal is in the audit log: {log:?}");
+            stop(node).await;
+        })
+    });
+}

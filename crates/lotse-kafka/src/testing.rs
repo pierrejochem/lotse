@@ -27,6 +27,8 @@ use crate::messages::alter_user_scram_credentials_request::{ScramCredentialDelet
 use crate::messages::create_acls_request::AclCreation;
 use crate::messages::create_delegation_token_request::CreatableRenewers;
 use crate::messages::delete_acls_request::DeleteAclsFilter;
+use crate::messages::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
+use crate::messages::delete_records_response::DeleteRecordsPartitionResult;
 use crate::messages::describe_client_quotas_request::ComponentData;
 use crate::messages::describe_delegation_token_request::DescribeDelegationTokenOwner;
 use crate::messages::describe_user_scram_credentials_request::UserName;
@@ -47,8 +49,9 @@ use crate::messages::{
     SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use crate::messages::{
-    AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse, ElectLeadersRequest, ElectLeadersResponse,
-    ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse,
+    AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse, DeleteRecordsRequest,
+    DeleteRecordsResponse, ElectLeadersRequest, ElectLeadersResponse, ListPartitionReassignmentsRequest,
+    ListPartitionReassignmentsResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
 
@@ -524,6 +527,60 @@ impl<R: Runtime> Client<R> {
     ) -> Result<Vec<KafkaRecord>, KafkaError> {
         let f = self.fetch_isolated(topic, partition, offset, 1).await?;
         committed_records_of(&f.records, f.aborted_transactions.as_deref().unwrap_or_default())
+    }
+
+    /// Kafka's `DeleteRecords` at `version` (0 to 2) of `partition` of `topic` below `offset` (−1 for the high
+    /// watermark), as Kafka's admin client sends it: to the partition's leader, again after a lost answer or one
+    /// that names another leader (a delete sent twice deletes once), until `retry_for` runs out. The partition's
+    /// answer as it came, whatever its code.
+    pub async fn delete_records(
+        &mut self,
+        version: i16,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<DeleteRecordsPartitionResult, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        self.know(topic);
+        let key = (topic.to_string(), partition);
+        let req = DeleteRecordsRequest {
+            topics: vec![DeleteRecordsTopic {
+                name: topic.into(),
+                partitions: vec![DeleteRecordsPartition { partition_index: partition, offset, ..Default::default() }],
+                ..Default::default()
+            }],
+            timeout_ms: 30_000,
+            ..Default::default()
+        };
+        let flexible = version >= DeleteRecordsRequest::FLEXIBLE_FROM;
+        let mut last = None;
+        while self.rt.now() < deadline {
+            let Some(addr) = self.leader(topic, partition).await else {
+                self.rt.sleep(self.config.backoff).await;
+                continue;
+            };
+            let resp: DeleteRecordsResponse =
+                match self.call(&addr, DeleteRecordsRequest::API_KEY, version, flexible, &req).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        self.leaders.remove(&key);
+                        self.rt.sleep(self.config.backoff).await;
+                        continue;
+                    }
+                };
+            let Some(p) = resp.topics.first().and_then(|t| t.partitions.first()) else {
+                return Err(KafkaError::Wire("a DeleteRecords answer without its partition".into()));
+            };
+            last = Some(p.error_code);
+            match p.error_code {
+                code::NOT_LEADER_OR_FOLLOWER | code::LEADER_NOT_AVAILABLE | code::REQUEST_TIMED_OUT => {
+                    self.leaders.remove(&key);
+                }
+                _ => return Ok(p.clone()),
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: last.is_some() })
     }
 
     fn know(&mut self, topic: &str) {

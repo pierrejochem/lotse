@@ -275,7 +275,7 @@ impl Clients {
                 term: raft.term(),
                 high_watermark: hw,
                 last_stable: replica.txns().last_stable_offset(replica.applied()).min(hw),
-                log_start: replica.log().start_offset(),
+                log_start: replica.log_start(),
                 log_end: replica.log().next_offset(),
                 size_bytes: replica.log().size_bytes(),
                 produce_bytes: c.produce_bytes,

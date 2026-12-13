@@ -480,6 +480,11 @@ impl Access {
             // Destructive or moving: the tenant's admins (ADR 0064). A purge
             // deletes records, as Kafka's DeleteRecords does.
             Request::PurgeQueue(r) => on(Admin, AclOperation::Delete, &mut std::iter::once(r.queue_id)),
+            // Kafka's DeleteRecords needs DELETE on the topic (ADR 0161); of
+            // the roles, deleting records is the tenant admins', as a purge.
+            Request::DeleteRecords(r) => {
+                on(Admin, AclOperation::Delete, &mut r.resources.iter().map(|x| x.resource_id))
+            }
             Request::Requeue(r) => topics(Admin, &mut std::iter::once(r.queue_id)),
             Request::AlterConfigs(r) => on(Admin, AclOperation::AlterConfigs, &mut std::iter::once(r.resource_id)),
             Request::CreatePartitions(r) => topics(Admin, &mut std::iter::once(r.resource_id)),

@@ -442,7 +442,8 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::DescribeDelegationToken(_)
         | KafkaRequest::ElectLeaders(_)
         | KafkaRequest::AlterPartitionReassignments(_)
-        | KafkaRequest::ListPartitionReassignments(_) => None,
+        | KafkaRequest::ListPartitionReassignments(_)
+        | KafkaRequest::DeleteRecords(_) => None,
     }
 }
 

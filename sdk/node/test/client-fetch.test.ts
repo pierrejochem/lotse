@@ -192,7 +192,13 @@ describe("what a read_committed reader sees", () => {
   };
 
   test("control batches written by Rust are skipped and its transactional data is kept", () => {
-    const records = concat([vector("transactional"), vector("raft-noop"), vector("raft-config"), vector("control-commit")]);
+    const records = concat([
+      vector("transactional"),
+      vector("raft-noop"),
+      vector("raft-config"),
+      vector("log-start"),
+      vector("control-commit"),
+    ]);
     const batches = fetchedOf(records).committedBatches();
     assert.equal(batches.length, 1);
     assert.equal(batches[0]?.baseOffset, 200n);

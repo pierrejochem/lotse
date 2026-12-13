@@ -220,6 +220,9 @@ impl ApiKey {
     pub const DESCRIBE_ACLS: ApiKey = ApiKey(80);
     /// [`Request::DeleteAcls`]: a tenant's Kafka ACLs filters match removed.
     pub const DELETE_ACLS: ApiKey = ApiKey(81);
+    /// [`Request::DeleteRecords`]: stream partitions' log starts moved
+    /// forward (ADR 0161).
+    pub const DELETE_RECORDS: ApiKey = ApiKey(82);
     /// Publishes messages through exchanges; the node routes (ADR 0079).
     pub const PUBLISH: ApiKey = ApiKey(9);
     /// Subscribes to a queue.
@@ -244,7 +247,7 @@ impl ApiKey {
     pub const WRITE_TXN_MARKERS: ApiKey = ApiKey(1000);
 
     /// The keys this crate encodes, with their version range.
-    pub const SUPPORTED: [ApiVersionRange; 80] = [
+    pub const SUPPORTED: [ApiVersionRange; 81] = [
         ApiVersionRange { api_key: ApiKey::API_VERSIONS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::METADATA, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::FIND_COORDINATOR, min: 0, max: 0 },
@@ -324,6 +327,7 @@ impl ApiKey {
         ApiVersionRange { api_key: ApiKey::CREATE_ACLS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::DESCRIBE_ACLS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::DELETE_ACLS, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::DELETE_RECORDS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::PUBLISH, min: 0, max: 0 },
     ];
 }
@@ -734,6 +738,8 @@ pub enum Request {
     DescribeAcls(DescribeAclsRequest),
     /// [`ApiKey::DELETE_ACLS`].
     DeleteAcls(DeleteAclsRequest),
+    /// [`ApiKey::DELETE_RECORDS`].
+    DeleteRecords(DeleteRecordsRequest),
     /// [`ApiKey::PUBLISH`].
     Publish(PublishRequest),
     /// [`ApiKey::FORWARD`].
@@ -823,6 +829,7 @@ impl Request {
             Request::CreateAcls(_) => ApiKey::CREATE_ACLS,
             Request::DescribeAcls(_) => ApiKey::DESCRIBE_ACLS,
             Request::DeleteAcls(_) => ApiKey::DELETE_ACLS,
+            Request::DeleteRecords(_) => ApiKey::DELETE_RECORDS,
             Request::Publish(_) => ApiKey::PUBLISH,
             Request::Forward(_) => ApiKey::FORWARD,
         }
@@ -898,6 +905,8 @@ pub enum Response {
     DescribeAcls(DescribeAclsResponse),
     /// Answer to [`Request::DeleteAcls`].
     DeleteAcls(DeleteAclsResponse),
+    /// Answer to [`Request::DeleteRecords`].
+    DeleteRecords(DeleteRecordsResponse),
     /// Answer to [`Request::Forward`].
     Forward(ForwardResponse),
     /// Answer to [`Request::RenewCertificate`].
@@ -1088,6 +1097,7 @@ pub fn encode_request_tagged(correlation_id: u32, tags: &FrameTags, request: &Re
         Request::CreateAcls(r) => r.put(&mut w),
         Request::DescribeAcls(r) => r.put(&mut w),
         Request::DeleteAcls(r) => r.put(&mut w),
+        Request::DeleteRecords(r) => r.put(&mut w),
         Request::Publish(r) => r.put(&mut w),
         Request::Forward(r) => r.put(&mut w),
     }
@@ -1201,6 +1211,7 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
         ApiKey::CREATE_ACLS => Request::CreateAcls(CreateAclsRequest::get(&mut r)?),
         ApiKey::DESCRIBE_ACLS => Request::DescribeAcls(DescribeAclsRequest::get(&mut r)?),
         ApiKey::DELETE_ACLS => Request::DeleteAcls(DeleteAclsRequest::get(&mut r)?),
+        ApiKey::DELETE_RECORDS => Request::DeleteRecords(DeleteRecordsRequest::get(&mut r)?),
         ApiKey::PUBLISH => Request::Publish(PublishRequest::get(&mut r)?),
         ApiKey::FORWARD => Request::Forward(ForwardRequest::get(&mut r)?),
         _ => unreachable!("checked against SUPPORTED and INTERNAL"),
@@ -1253,6 +1264,7 @@ pub fn encode_response_tagged(correlation_id: u32, tags: &FrameTags, response: &
         Response::DeleteOffsets(r) => r.put(&mut w),
         Response::DescribeAcls(r) => r.put(&mut w),
         Response::DeleteAcls(r) => r.put(&mut w),
+        Response::DeleteRecords(r) => r.put(&mut w),
         Response::Forward(r) => r.put(&mut w),
         Response::RenewCertificate(r) => r.put(&mut w),
         Response::DescribeCertificateRequests(r) => r.put(&mut w),
@@ -1406,6 +1418,7 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         ApiKey::DELETE_OFFSETS => Response::DeleteOffsets(DeleteOffsetsResponse::get(&mut r)?),
         ApiKey::DESCRIBE_ACLS => Response::DescribeAcls(DescribeAclsResponse::get(&mut r)?),
         ApiKey::DELETE_ACLS => Response::DeleteAcls(DeleteAclsResponse::get(&mut r)?),
+        ApiKey::DELETE_RECORDS => Response::DeleteRecords(DeleteRecordsResponse::get(&mut r)?),
         ApiKey::RENEW_CERTIFICATE => Response::RenewCertificate(RenewCertificateResponse::get(&mut r)?),
         ApiKey::DESCRIBE_CERTIFICATE_REQUESTS => {
             Response::DescribeCertificateRequests(DescribeCertificateRequestsResponse::get(&mut r)?)

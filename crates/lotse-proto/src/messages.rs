@@ -6407,3 +6407,136 @@ impl DeleteAclsResponse {
         Ok(DeleteAclsResponse { error, error_msg, leader_hint: get_hint(r)?, results })
     }
 }
+
+/// What [`DeleteRecordsPartition::offset`] may ask for besides an offset.
+pub mod delete_records {
+    /// Everything committed: the partition's high watermark, as Kafka's
+    /// `DeleteRecords` reads −1.
+    pub const HIGH_WATERMARK: i64 = -1;
+}
+
+/// Moves stream partitions' log starts forward (ADR 0161): records below
+/// the new start are no longer read and go with whole segments later.
+/// Served by each partition's leader, which writes one log-start batch
+/// and answers once it applied it; from cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsRequest {
+    /// The partitions, per stream.
+    pub resources: Vec<DeleteRecordsResource>,
+    /// How long the leader waits for its batch to apply.
+    pub timeout_ms: u32,
+}
+
+/// The partitions of one stream whose records to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResource {
+    /// The stream.
+    pub resource_id: u64,
+    /// Its partitions.
+    pub partitions: Vec<DeleteRecordsPartition>,
+}
+
+/// One partition and where its log is to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteRecordsPartition {
+    /// Partition number.
+    pub partition: u32,
+    /// The offset the log is to start at, at most the high watermark, or
+    /// [`delete_records::HIGH_WATERMARK`].
+    pub offset: i64,
+}
+
+impl DeleteRecordsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.resources, |w, res| {
+            w.u64(res.resource_id);
+            w.array(&res.partitions, |w, p| {
+                w.u32(p.partition);
+                w.i64(p.offset);
+                w.no_tags();
+            });
+            w.no_tags();
+        });
+        w.u32(self.timeout_ms);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let resources = r.array(10, |r| {
+            let resource_id = r.u64()?;
+            let partitions = r.array(13, |r| {
+                let p = DeleteRecordsPartition { partition: r.u32()?, offset: r.i64()? };
+                r.tags()?;
+                Ok(p)
+            })?;
+            r.tags()?;
+            Ok(DeleteRecordsResource { resource_id, partitions })
+        })?;
+        let timeout_ms = r.u32()?;
+        r.tags()?;
+        Ok(DeleteRecordsRequest { resources, timeout_ms })
+    }
+}
+
+/// The answer for one partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteRecordsPartitionResponse {
+    /// Partition number.
+    pub partition: u32,
+    /// Outcome: [`ErrorCode::OFFSET_OUT_OF_RANGE`] for an offset above the
+    /// high watermark, nothing written.
+    pub error: ErrorCode,
+    /// The partition's log start once the batch applied (Kafka's low
+    /// watermark); 0 with an error.
+    pub low_watermark: u64,
+    /// The leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+}
+
+/// The answers for one stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResourceResponse {
+    /// The stream.
+    pub resource_id: u64,
+    /// Its partitions, in the order asked.
+    pub partitions: Vec<DeleteRecordsPartitionResponse>,
+}
+
+/// Answer to [`DeleteRecordsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResponse {
+    /// Per stream, in the order asked.
+    pub resources: Vec<DeleteRecordsResourceResponse>,
+}
+
+impl DeleteRecordsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.resources, |w, res| {
+            w.u64(res.resource_id);
+            w.array(&res.partitions, |w, p| {
+                w.u32(p.partition);
+                w.u16(p.error.0);
+                w.u64(p.low_watermark);
+                put_hint(w, p.leader_hint);
+            });
+            w.no_tags();
+        });
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let resources = r.array(10, |r| {
+            let resource_id = r.u64()?;
+            let partitions = r.array(15, |r| {
+                Ok(DeleteRecordsPartitionResponse {
+                    partition: r.u32()?,
+                    error: ErrorCode(r.u16()?),
+                    low_watermark: r.u64()?,
+                    leader_hint: get_hint(r)?,
+                })
+            })?;
+            r.tags()?;
+            Ok(DeleteRecordsResourceResponse { resource_id, partitions })
+        })?;
+        r.tags()?;
+        Ok(DeleteRecordsResponse { resources })
+    }
+}

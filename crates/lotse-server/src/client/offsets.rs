@@ -59,11 +59,11 @@ impl Clients {
                     Some(replica) => {
                         // The same bounds as `Fetch`.
                         let end = replica.readable_end(req.isolation == isolation::COMMITTED);
-                        let start = replica.log().start_offset();
+                        let start = replica.log_start();
                         match p.timestamp {
                             list_offsets::EARLIEST => out.offset = start,
                             list_offsets::LATEST => out.offset = end,
-                            at => match by_time(replica.log(), at, end).await? {
+                            at => match by_time(replica.log(), start, at, end).await? {
                                 Some((offset, timestamp)) => (out.offset, out.timestamp) = (offset, timestamp),
                                 None => out.offset = end,
                             },
@@ -83,8 +83,18 @@ impl Clients {
 /// its first offset and that record's timestamp. Segments whose newest
 /// record is older are skipped whole, and within a segment the search
 /// starts where its index says every batch before is older (ADR 0094).
-pub(crate) async fn by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<Option<(u64, i64)>, Error> {
-    let found = time_scan(log, at, end, |batch| Ok(Some((batch.base_offset(), batch.max_timestamp())))).await?;
+/// Nothing below `start`, the log start a reader sees, counts: a batch a
+/// logical start cuts through (ADR 0161) counts by its records from
+/// `start` on, and is named by `start`.
+pub(crate) async fn by_time<D: Disk>(log: &Log<D>, start: u64, at: i64, end: u64) -> Result<Option<(u64, i64)>, Error> {
+    let found = time_scan(log, start, at, end, |batch| {
+        if batch.base_offset() >= start {
+            return Ok(Some((batch.base_offset(), batch.max_timestamp())));
+        }
+        let newest = batch.records()?.into_iter().filter(|r| r.offset >= start).map(|r| r.timestamp).max();
+        Ok(newest.filter(|t| *t >= at).map(|t| (start, t)))
+    })
+    .await?;
     Ok(found.map(|(offset, timestamp, _)| (offset, timestamp)))
 }
 
@@ -93,9 +103,18 @@ pub(crate) async fn by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<
 /// batch's term. The batch [`by_time`] finds may begin with older records,
 /// which Kafka passes over; one whose newer records compaction removed
 /// answers nothing, and the search goes on.
-pub(crate) async fn record_by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
-    time_scan(log, at, end, |batch| {
-        Ok(batch.records()?.into_iter().find(|r| r.timestamp >= at).map(|r| (r.offset, r.timestamp)))
+pub(crate) async fn record_by_time<D: Disk>(
+    log: &Log<D>,
+    start: u64,
+    at: i64,
+    end: u64,
+) -> Result<Option<(u64, i64, u64)>, Error> {
+    time_scan(log, start, at, end, |batch| {
+        Ok(batch
+            .records()?
+            .into_iter()
+            .find(|r| r.timestamp >= at && r.offset >= start)
+            .map(|r| (r.offset, r.timestamp)))
     })
     .await
 }
@@ -104,11 +123,11 @@ pub(crate) async fn record_by_time<D: Disk>(log: &Log<D>, at: i64, end: u64) -> 
 /// and for which `pick` gives an offset and timestamp, with the batch's term.
 async fn time_scan<D: Disk>(
     log: &Log<D>,
+    start: u64,
     at: i64,
     end: u64,
     pick: impl Fn(&Batch) -> Result<Option<(u64, i64)>, Error>,
 ) -> Result<Option<(u64, i64, u64)>, Error> {
-    let start = log.start_offset();
     let candidates: Vec<_> =
         log.segments().filter(|s| s.max_timestamp >= at && s.next_offset > start && s.base_offset < end).collect();
     for seg in candidates {
@@ -128,7 +147,7 @@ async fn time_scan<D: Disk>(
                 let readable = !batch.attributes().control
                     && matches!(batch.attributes().kind, BatchKind::Data | BatchKind::DeadLetter);
                 if readable
-                    && first >= start
+                    && batch.next_offset() > start
                     && batch.max_timestamp() >= at
                     && let Some((offset, timestamp)) = pick(&batch)?
                 {
@@ -154,13 +173,12 @@ async fn time_scan<D: Disk>(
 /// the timestamp, and is then the answer (a consumer passes over it); a
 /// batch at or past `end`, which the reader may not fetch yet, or one whose
 /// record compaction removed, gives none, as Kafka answers.
-pub(crate) async fn by_max_time<D: Disk>(log: &Log<D>, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
-    Ok(max_time_scan(log, end).await?.0)
+pub(crate) async fn by_max_time<D: Disk>(log: &Log<D>, start: u64, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
+    Ok(max_time_scan(log, start, end).await?.0)
 }
 
 /// [`by_max_time`], and the bytes it read from the log.
-async fn max_time_scan<D: Disk>(log: &Log<D>, end: u64) -> Result<(Option<(u64, i64, u64)>, usize), Error> {
-    let start = log.start_offset();
+async fn max_time_scan<D: Disk>(log: &Log<D>, start: u64, end: u64) -> Result<(Option<(u64, i64, u64)>, usize), Error> {
     let newest = log
         .segments()
         .filter(|s| s.next_offset > start && s.base_offset < end && s.max_timestamp != i64::MIN)
@@ -186,7 +204,7 @@ async fn max_time_scan<D: Disk>(log: &Log<D>, end: u64) -> Result<(Option<(u64, 
                 return Ok((None, read));
             }
             if batch.max_timestamp() >= at {
-                return Ok((found(&batch, at, end)?, read));
+                return Ok((found(&batch, start, at, end)?, read));
             }
             scanned += batch.len();
             offset = batch.next_offset();
@@ -196,9 +214,10 @@ async fn max_time_scan<D: Disk>(log: &Log<D>, end: u64) -> Result<(Option<(u64, 
     Ok((None, read))
 }
 
-/// The answer from the batch that set the timestamp `at`.
-fn found(batch: &Batch, at: i64, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
-    if batch.base_offset() >= end {
+/// The answer from the batch that set the timestamp `at`; none when that
+/// lies below `start`, which a reader no longer sees (ADR 0161).
+fn found(batch: &Batch, start: u64, at: i64, end: u64) -> Result<Option<(u64, i64, u64)>, Error> {
+    if batch.base_offset() >= end || batch.next_offset() <= start {
         return Ok(None);
     }
     let data =
@@ -206,7 +225,8 @@ fn found(batch: &Batch, at: i64, end: u64) -> Result<Option<(u64, i64, u64)>, Er
     if !data {
         return Ok(Some((batch.base_offset(), at, batch.term())));
     }
-    Ok(batch.records()?.into_iter().find(|r| r.timestamp == at).map(|r| (r.offset, at, batch.term())))
+    let first = batch.records()?.into_iter().find(|r| r.timestamp == at);
+    Ok(first.filter(|r| r.offset >= start).map(|r| (r.offset, at, batch.term())))
 }
 
 #[cfg(test)]

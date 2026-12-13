@@ -554,6 +554,21 @@ fn control_batches_are_classified() {
 }
 
 #[test]
+fn a_log_start_batch_carries_its_offset() {
+    let raw = log_start_batch(1 << 40).unwrap();
+    let (b, _) = Batch::parse(&raw).unwrap();
+    assert!(b.attributes().control && !b.attributes().transactional, "a control batch outside transactions");
+    assert_eq!(b.producer_id(), 0);
+    assert_eq!(log_start(&b).unwrap(), Some(1 << 40));
+    assert!(matches!(control(&b).unwrap(), Some(Control::Internal(InternalControl::LogStart, _))));
+    assert_eq!(raft_control(&b).unwrap(), None, "a normal Raft entry");
+    let other = internal_control_batch(InternalControl::Metadata, b"x").unwrap();
+    assert_eq!(log_start(&Batch::parse(&other).unwrap().0).unwrap(), None);
+    let short = internal_control_batch(InternalControl::LogStart, &[1, 2, 3]).unwrap();
+    assert!(log_start(&Batch::parse(&short).unwrap().0).is_err());
+}
+
+#[test]
 fn a_batch_can_be_made_transactional() {
     let mut b = BatchBuilder::new(BatchOptions::default());
     b.push(0, None, Some(b"v"), &[]);

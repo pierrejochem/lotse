@@ -967,6 +967,12 @@ pub enum InternalControl {
     /// The stable generation of one classic Kafka consumer group (ADR
     /// 0154), written only from cluster version 0.5.
     ClassicGroup,
+    /// A stream partition's logical log start (ADR 0161): the value is the
+    /// offset, a little-endian `u64`, below which readers see nothing.
+    /// Written by a partition's leader for `DeleteRecords`, only from
+    /// cluster version 0.5; every replica raises its start when it applies
+    /// one.
+    LogStart,
 }
 
 /// Builds an internal control batch carrying `payload`.
@@ -991,6 +997,7 @@ pub fn internal_control_batch(kind: InternalControl, payload: &[u8]) -> Result<B
         InternalControl::Forget => 9,
         InternalControl::ExpireProducers => 10,
         InternalControl::ClassicGroup => 11,
+        InternalControl::LogStart => 12,
     };
     let mut key = [0u8; 4]; // version u16 | type u16
     key[2..].copy_from_slice(&ty.to_le_bytes());
@@ -1435,6 +1442,25 @@ pub fn dead_letter_origin(record: &Record) -> Result<Origin, Error> {
     })
 }
 
+/// Builds the control batch that moves a stream partition's logical log
+/// start to `offset` (ADR 0161).
+pub fn log_start_batch(offset: u64) -> Result<Bytes, Error> {
+    internal_control_batch(InternalControl::LogStart, &offset.to_le_bytes())
+}
+
+/// The logical log start a batch moves its partition to, if it is a
+/// log-start batch ([`log_start_batch`]); a malformed one is an error.
+pub fn log_start(batch: &Batch) -> Result<Option<u64>, Error> {
+    match control(batch)? {
+        Some(Control::Internal(InternalControl::LogStart, value)) => {
+            let raw: [u8; 8] =
+                value[..].try_into().map_err(|_| Error::Malformed("log start value has the wrong size"))?;
+            Ok(Some(u64::from_le_bytes(raw)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Joins the records of `items` (one-record batches from
 /// [`dead_letter_item`]) into one dead-letter batch stamped with `timestamp`,
 /// the time the leader of the receiving queue appends it.
@@ -1497,6 +1523,7 @@ pub fn control(batch: &Batch) -> Result<Option<Control>, Error> {
         9 => Control::Internal(InternalControl::Forget, value),
         10 => Control::Internal(InternalControl::ExpireProducers, value),
         11 => Control::Internal(InternalControl::ClassicGroup, value),
+        12 => Control::Internal(InternalControl::LogStart, value),
         _ => return Err(Error::Malformed("unknown control type")),
     }))
 }

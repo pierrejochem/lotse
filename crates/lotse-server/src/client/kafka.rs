@@ -373,6 +373,8 @@ pub(crate) enum KafkaCtx {
     DescribeClientQuotas(quotas::DescribeQuotasCtx),
     /// `DescribeDelegationToken`.
     DescribeTokens(tokens::DescribeTokensCtx),
+    /// `DeleteRecords`.
+    DeleteRecords(records::DeleteRecordsCtx),
 }
 
 impl KafkaCtx {
@@ -385,6 +387,7 @@ impl KafkaCtx {
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
             KafkaCtx::Txn(c) => return c.answer(response),
+            KafkaCtx::DeleteRecords(c) => return c.answer(response),
             KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
             KafkaCtx::OffsetDelete(c) => (c.header().clone(), KafkaResponse::OffsetDelete(c.answer(response))),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
@@ -558,6 +561,7 @@ impl Clients {
             KafkaRequest::ElectLeaders(r) => partitions::elect_leaders(at, r),
             KafkaRequest::AlterPartitionReassignments(r) => partitions::alter_partition_reassignments(at, r),
             KafkaRequest::ListPartitionReassignments(r) => partitions::list_partition_reassignments(at, r),
+            KafkaRequest::DeleteRecords(r) => records::delete_records(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -1217,6 +1221,7 @@ mod partitions;
 mod produce;
 mod producer_id;
 mod quotas;
+mod records;
 pub(crate) mod sessions;
 pub(crate) mod tokens;
 pub(super) mod topics;

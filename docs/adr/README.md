@@ -164,5 +164,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0158 | [Kafka client quotas map onto principal byte rates](0158-kafka-client-quotas-map-onto-principal-byte-rates.md) | Accepted |
 | 0159 | [Kafka delegation tokens on access tokens](0159-kafka-delegation-tokens-on-access-tokens.md) | Accepted |
 | 0160 | [Kafka elections and reassignments on pins and placements](0160-kafka-elections-and-reassignments-on-pins-and-placements.md) | Proposed |
+| 0161 | [DeleteRecords writes a log start into the log](0161-delete-records-writes-a-log-start-into-the-log.md) | Proposed |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

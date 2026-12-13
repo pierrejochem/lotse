@@ -35,4 +35,10 @@ public enum ControlKind
 
     /// <summary>Producers a partition's leader found idle long enough to forget (ADR 0110).</summary>
     ExpireProducers = 10,
+
+    /// <summary>A classic Kafka consumer group's stable generation, in the coordinator group (ADR 0154).</summary>
+    ClassicGroup = 11,
+
+    /// <summary>A stream partition's new log start after DeleteRecords (ADR 0161); a reader skips it like any other.</summary>
+    LogStart = 12,
 }

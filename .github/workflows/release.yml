@@ -63,7 +63,7 @@ jobs:
           save-if: ${{ matrix.shard == '1/2' }}
       # Many more seeds than the default test run. A failure prints the seed;
       # reproduce it locally with LOTSE_SIM_SEED=<seed> cargo test -p lotse-sim.
-      - run: cargo test -p lotse-sim -p lotse-server --release -- --skip clients_see_only_committed_data --skip queues_lose_nothing --skip a_consumer_group_processes --skip resources_created_changed_and_deleted --skip nothing_is_allowed_that_no_binding_allowed --skip retention_deletes_only_what_it_may --skip nodes_come_and_go_without_losing_anything --skip compaction_keeps_each_keys_newest_record --skip kafka_clients_keep_kafka_s_guarantees --skip kafka_groups_keep_kafka_s_guarantees --skip kafka_transactions_keep_kafka_s_guarantees
+      - run: cargo test -p lotse-sim -p lotse-server --release -- --skip clients_see_only_committed_data --skip queues_lose_nothing --skip a_consumer_group_processes --skip resources_created_changed_and_deleted --skip nothing_is_allowed_that_no_binding_allowed --skip retention_deletes_only_what_it_may --skip deleted_records_stay_deleted --skip nodes_come_and_go_without_losing_anything --skip compaction_keeps_each_keys_newest_record --skip kafka_clients_keep_kafka_s_guarantees --skip kafka_groups_keep_kafka_s_guarantees --skip kafka_transactions_keep_kafka_s_guarantees
         env:
           LOTSE_SIM_SEEDS: "5000"
           LOTSE_SIM_SHARD: ${{ matrix.shard }}
@@ -221,7 +221,7 @@ jobs:
           LOTSE_SIM_SHARD: ${{ matrix.shard }}
 
   # The retention simulation (ADR 0046): short limits and small segments
-  # under faults.
+  # under faults, and deleted records under faults (ADR 0161).
   retention-simulation:
     runs-on: ubuntu-latest
     steps:

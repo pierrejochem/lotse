@@ -163,6 +163,8 @@ fn batches() -> Vec<(String, Bytes)> {
         "internal-metadata",
         lotse_record::internal_control_batch(lotse_record::InternalControl::Metadata, b"payload").expect("batch"),
     );
+    // A stream partition's log start after DeleteRecords (ADR 0161): a control batch a reader skips.
+    add("log-start", stamped(lotse_record::log_start_batch(120).expect("batch"), 121, 3));
     add("ack", stamped(lotse_record::ack_batch(&[(0, 3), (5, 6), (1 << 40, (1 << 40) + 2)]).expect("batch"), 10, 1));
     add("queue-state", lotse_record::queue_state_batch(&[(4, 2), (9, 65_535)]).expect("batch"));
     let entries = [(4, dead_letter::Reason::MaxDeliveries, 5), (9, dead_letter::Reason::Expired, 1)];
@@ -427,6 +429,7 @@ fn main() {
                     | ApiKey::CREATE_ACLS
                     | ApiKey::DESCRIBE_ACLS
                     | ApiKey::DELETE_ACLS
+                    | ApiKey::DELETE_RECORDS
             )
         })
         .map(|(line, _)| line)
@@ -458,6 +461,7 @@ fn main() {
                     | ApiKey::CREATE_ACLS
                     | ApiKey::DESCRIBE_ACLS
                     | ApiKey::DELETE_ACLS
+                    | ApiKey::DELETE_RECORDS
             )
         })
         .map(|(i, (key, resp))| {

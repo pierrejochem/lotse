@@ -1271,3 +1271,44 @@ fn group_admin_round_trips() {
         assert!(!ErrorCode(code).retriable(), "{name} is not retried");
     }
 }
+
+#[test]
+fn delete_records_round_trips_at_key_82() {
+    assert_eq!(ApiKey::DELETE_RECORDS.0, 82);
+    assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::DELETE_RECORDS), "advertised");
+    let req = Request::DeleteRecords(DeleteRecordsRequest {
+        resources: vec![
+            DeleteRecordsResource {
+                resource_id: 1 << 40,
+                partitions: vec![
+                    DeleteRecordsPartition { partition: 0, offset: 0 },
+                    DeleteRecordsPartition { partition: 9, offset: delete_records::HIGH_WATERMARK },
+                ],
+            },
+            DeleteRecordsResource { resource_id: 3, partitions: vec![] },
+        ],
+        timeout_ms: 1,
+    });
+    let (header, back) = decode_request(encode_request(4, &req)).unwrap();
+    assert_eq!((header.api_key, back), (ApiKey::DELETE_RECORDS, req));
+    let resp = Response::DeleteRecords(DeleteRecordsResponse {
+        resources: vec![DeleteRecordsResourceResponse {
+            resource_id: 1 << 40,
+            partitions: vec![
+                DeleteRecordsPartitionResponse {
+                    partition: 0,
+                    error: ErrorCode::NONE,
+                    low_watermark: u64::MAX,
+                    leader_hint: None,
+                },
+                DeleteRecordsPartitionResponse {
+                    partition: 9,
+                    error: ErrorCode::NOT_LEADER,
+                    low_watermark: 0,
+                    leader_hint: Some(LeaderHint { leader: 2, term: 7 }),
+                },
+            ],
+        }],
+    });
+    assert_eq!(decode_response(encode_response(4, &resp), ApiKey::DELETE_RECORDS).unwrap().1, resp);
+}

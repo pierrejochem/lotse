@@ -664,6 +664,18 @@ pub fn requests() -> Vec<Request> {
                 AclFilter::default(),
             ],
         }),
+        // DeleteRecords (ADR 0161); left out of the client vectors until the
+        // SDKs speak it.
+        Request::DeleteRecords(DeleteRecordsRequest {
+            resources: vec![DeleteRecordsResource {
+                resource_id: 7,
+                partitions: vec![
+                    DeleteRecordsPartition { partition: 0, offset: 120 },
+                    DeleteRecordsPartition { partition: 2, offset: delete_records::HIGH_WATERMARK },
+                ],
+            }],
+            timeout_ms: 30_000,
+        }),
     ]
 }
 
@@ -1771,6 +1783,28 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 error_msg: Some("ACLs need cluster version 0.5".into()),
                 leader_hint: None,
                 results: vec![],
+            }),
+        ),
+        (
+            ApiKey::DELETE_RECORDS,
+            Response::DeleteRecords(DeleteRecordsResponse {
+                resources: vec![DeleteRecordsResourceResponse {
+                    resource_id: 7,
+                    partitions: vec![
+                        DeleteRecordsPartitionResponse {
+                            partition: 0,
+                            error: ErrorCode::NONE,
+                            low_watermark: 120,
+                            leader_hint: None,
+                        },
+                        DeleteRecordsPartitionResponse {
+                            partition: 2,
+                            error: ErrorCode::NOT_LEADER,
+                            low_watermark: 0,
+                            leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                        },
+                    ],
+                }],
             }),
         ),
     ]
