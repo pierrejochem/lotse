@@ -15,7 +15,7 @@ With TLS (ADR 0037) a node knows which connections come from nodes, and clients 
 - **SASL SCRAM-SHA-512** (RFC 5802, RFC 7677) with a user name and password;
 - **SASL OAUTHBEARER** (RFC 7628) with an OpenID Connect access token.
 
-`SaslHandshake` (30) chooses the mechanism, `SaslAuthenticate` (31) carries its steps. When `required` is set, a connection may send nothing else but `ApiVersions` until it is authenticated; anything else is answered with `UNAUTHORIZED` (13) at the frame level. A failed attempt is answered with `AUTHENTICATION_FAILED` (27), which says no more than that for SCRAM so names cannot be probed, and the connection closes. An unknown mechanism gets `UNSUPPORTED_SASL_MECHANISM` (28) and the list of enabled ones.
+`SaslHandshake` (30) chooses the mechanism, `SaslAuthenticate` (31) carries its steps. When `required` is set, a connection may send nothing else but `ApiVersions` until it is authenticated; anything else is answered with `UNAUTHORIZED` (13) at the frame level. A failed attempt is answered with `AUTHENTICATION_FAILED` (27), which for SCRAM does not say whether the user or the password was wrong, and the connection closes. An unknown mechanism gets `UNSUPPORTED_SASL_MECHANISM` (28) and the list of enabled ones.
 
 **Credentials live in the metadata group** (maintainer's choice). `AlterUser` (32) sets or removes a user's SCRAM credential; `DescribeUsers` (33) lists users. The broker keeps salt, iteration count, `StoredKey` and `ServerKey`, never the password, and the client derives them, so the password does not leave it either. Every node applies the metadata group and checks logins against its applied state without asking anyone; the snapshot format becomes 8. Users in the node configuration cannot be changed at runtime and win over runtime users of the same name.
 
@@ -38,3 +38,5 @@ With TLS (ADR 0037) a node knows which connections come from nodes, and clients 
 - A rotated key is unknown for up to 30 s if the node fetched the keys just before; identity providers publish new keys ahead of using them, which hides this.
 - Every authenticated principal may still do everything: who may do what follows in the next ADR.
 - Not built: SCRAM-SHA-256, PLAIN, Kerberos, token introspection for opaque tokens, and checking that a token was revoked before it expires.
+
+Note (2026-12-13): this ADR first said the answer says no more than `AUTHENTICATION_FAILED` "so names cannot be probed". The answer itself does not tell a wrong user from a wrong password, but SCRAM's first step does: the salt made up for an unknown user is an unkeyed SHA-512 of the name, which anyone who knows the algorithm can compute and compare. The sentence above is corrected; the gap and its fix (a made-up salt keyed under a cluster-wide secret) are in `docs/status.md` and [ADR 0157](0157-scram-sha-256-and-plain-on-kafka-listeners.md).

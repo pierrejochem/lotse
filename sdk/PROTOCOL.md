@@ -143,7 +143,7 @@ SaslHandshake(mechanism)  ->  error u16 | mechanisms array<string>        (no ta
 SaslAuthenticate(bytes)   ->  error u16 | error_msg optional string | auth_bytes bytes | session_lifetime_ms u64
 ```
 
-An unsuccessful `SaslAuthenticate` carries `AUTHENTICATION_FAILED` (27) and a message, and the node **closes the connection** after sending it. It does not say whether the user or the password was wrong.
+An unsuccessful `SaslAuthenticate` carries `AUTHENTICATION_FAILED` (27) and a message, and the node **closes the connection** after sending it. It does not say whether the user or the password was wrong. (The salt a node makes up for an unknown user in SCRAM's first step is computable from the name, so that step still shows whether a user exists: a known gap in `docs/status.md`.)
 
 **OAUTHBEARER** is one round: `n,,\x01auth=Bearer <token>\x01\x01`. Ask for the token on every authentication, including renewals.
 

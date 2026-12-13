@@ -412,8 +412,9 @@ impl ErrorCode {
     pub const CONCURRENT_GROUP_CHANGE: ErrorCode = ErrorCode(25);
     /// A resource with that name exists already; the answer names its id.
     pub const RESOURCE_EXISTS: ErrorCode = ErrorCode(26);
-    /// The credentials or token were not accepted. The node says no more
-    /// than that, so names cannot be probed.
+    /// The credentials or token were not accepted. The node does not say
+    /// whether the user or the password was wrong (SCRAM's made-up salt for
+    /// an unknown user is computable, a known gap in `docs/status.md`).
     pub const AUTHENTICATION_FAILED: ErrorCode = ErrorCode(27);
     /// The SASL mechanism is not enabled on this node; the answer lists the
     /// ones that are.
