@@ -479,10 +479,11 @@ fn a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_
             let wrong = refused_256(&rt, "c3", "erin", "not-the-password").await;
             assert_eq!(right.0, SASL_AUTHENTICATION_FAILED);
             assert!(right.2, "the connection closes");
-            assert_eq!(right, wrong, "the right password fails exactly as a wrong one: no hint of the difference");
+            assert_eq!(right, wrong, "the right password fails at the proof exactly as a wrong one");
             assert_eq!(right, refused_256(&rt, "c4", "nobody", "erin-pw").await, "and as an unknown user");
-            // That its first answer gives nothing away either is `lotse-auth`'s
-            // `sha256_scram_round_trips_between_client_and_server`.
+            // That its first answer carries a made-up salt, not the SHA-512 credential's, is `lotse-auth`'s
+            // `sha256_scram_round_trips_between_client_and_server`; that salt is computable from the name, a known
+            // gap (docs/status.md).
 
             // Setting the password again, now at 0.5, stores both.
             root.set_user_password("erin", "erin-pw").await.unwrap();

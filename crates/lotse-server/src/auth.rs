@@ -556,8 +556,8 @@ impl<R: Clock + Http + Clone> Auth<R> {
     /// The credential of `user` for the SCRAM mechanism built on `hash`:
     /// configured first, then runtime. A configured user has SHA-512's
     /// alone, and a runtime user SHA-256's only for a password set from
-    /// cluster version 0.5 (ADR 0157); without one the exchange fails as a
-    /// wrong password does.
+    /// cluster version 0.5 (ADR 0157); without one the exchange fails at
+    /// the proof as a wrong password does.
     pub(crate) fn credential(&self, user: &str, hash: ScramHash) -> Option<ScramCredential> {
         if let Some(c) = self.cfg.users.get(user) {
             return (hash == ScramHash::Sha512).then(|| c.clone());

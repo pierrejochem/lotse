@@ -385,7 +385,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 let hash = ScramHash::from_mechanism(m).expect("a SCRAM mechanism");
                 // The user's credential of this exchange's hash: a user
                 // without one, as one whose password was set before 0.5 has
-                // none for SHA-256, fails as a wrong password does (ADR 0157).
+                // none for SHA-256, fails at the proof as a wrong password does (ADR 0157).
                 let mut server = ScramServer::new(hash);
                 let auth = self.auth.clone();
                 match server.first(&req.auth_bytes, |u| auth.credential(u, hash), &nonce(rt)) {

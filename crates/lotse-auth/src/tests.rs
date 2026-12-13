@@ -150,7 +150,9 @@ fn sha256_scram_round_trips_between_client_and_server() {
     // wrong password does, never by checking the proof against it.
     assert_eq!(exchange_256("alice", "s3cret", Some(cred("s3cret"))), Err(ScramError::Failed));
     // And its first answer is the one a user without any credential gets:
-    // nothing says that alice has a SHA-512 credential and lacks SHA-256's.
+    // the SHA-512 credential's real salt is not shown. (The made-up salt is
+    // computable from the name, so it still shows that alice lacks
+    // SHA-256's: a known gap, docs/status.md.)
     let first_256 = |stored: Option<ScramCredential>| {
         let mut c = ScramClient::new(ScramHash::Sha256, "alice", "s3cret", "n1");
         let mut s = ScramServer::new(ScramHash::Sha256);
@@ -223,8 +225,9 @@ fn the_sha512_flow_is_unchanged() {
     assert_eq!((c.stored_key.len(), c.server_key.len()), (64, 64));
     assert_eq!(exchange("alice", "s3cret", Some(c)), Ok("alice".into()));
     // An unknown user's made-up salt for SHA-512 is what it was, and differs
-    // from SHA-256's, as real users' salts do: the two answers say nothing
-    // about which credentials a user has.
+    // from SHA-256's, as real users' salts do, so the two answers do not
+    // show one salt twice. Both are computable from the name (a known gap,
+    // docs/status.md).
     let first = |hash| {
         let mut c = ScramClient::new(hash, "mallory", "x", "n1");
         let mut s = ScramServer::new(hash);

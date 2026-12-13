@@ -230,8 +230,11 @@ impl ScramServer {
     /// `lookup` finds the user's credential for this exchange's hash;
     /// `server_nonce` must be fresh and unpredictable (printable ASCII
     /// without `,`). An unknown user, or one without a credential of this
-    /// hash, gets an answer like any other and fails at the end as a wrong
-    /// password does, so names cannot be probed.
+    /// hash, gets a first answer of the same form and fails at the end as a
+    /// wrong password does. Its salt is made up from the name and the
+    /// mechanism with no secret, so anyone who knows this algorithm can
+    /// compute it and tell from the salt that the user has no credential of
+    /// this hash (a known gap, `docs/status.md`).
     pub fn first(
         &mut self,
         msg: &[u8],
@@ -257,7 +260,9 @@ impl ScramServer {
         let credential = lookup(&user).filter(|c| c.is_valid(hash));
         // An unknown user gets a salt that depends only on the name and the
         // mechanism, so two attempts look alike, and the two mechanisms'
-        // salts differ as a real user's do.
+        // salts differ as a real user's do. Unkeyed, it is computable from
+        // the name: comparing against it reveals that the user lacks this
+        // credential (docs/status.md).
         let (salt, iterations) = match &credential {
             Some(c) => (c.salt.clone(), c.iterations),
             None => {
