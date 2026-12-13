@@ -15706,8 +15706,52 @@ fn partition_reassignment_apis_are_in_the_api_versions_table() {
     assert_eq!(range(46), Some((0, 0)), "ListPartitionReassignments");
 }
 
+/// The first replica Kafka's `Metadata` lists for partition `index` of `name`, asked on `conn`: the preferred leader
+/// (ADR 0160). `cid` the next correlation id.
+async fn first_replica(rt: &SimRuntime, conn: &SimConn, cid: &mut i32, name: &str, index: i32) -> NodeId {
+    for _ in 0..300 {
+        *cid += 1;
+        let m = metadata(conn, *cid, 12, Some(&[name]), false).await;
+        let p = m
+            .topics
+            .iter()
+            .find(|t| t.name.as_deref() == Some(name))
+            .and_then(|t| t.partitions.iter().find(|p| p.partition_index == index));
+        if let Some(first) = p.and_then(|p| p.replica_nodes.first()) {
+            return *first as NodeId;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} {index} has replicas");
+}
+
+/// Makes another voter than `name`'s preferred leader lead its partition 0, unpinned: pinned there, then unpinned,
+/// so the leader stays put until it hands back (a minute, ADR 0113). The preferred leader.
+#[allow(clippy::too_many_arguments)]
+async fn off_preferred(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    conn: &SimConn,
+    cid: &mut i32,
+    name: &str,
+    voters: &[NodeId],
+    g: u64,
+) -> NodeId {
+    pinned_to(rt, root, name, 0, 0).await;
+    let preferred = first_replica(rt, conn, cid, name, 0).await;
+    let other = *voters.iter().find(|v| **v != preferred).expect("another voter");
+    root.move_leader(name, 0, Some(other)).await.unwrap();
+    led_by(rt, nodes, voters, g, other).await;
+    root.move_leader(name, 0, None).await.unwrap();
+    pinned_to(rt, root, name, 0, 0).await;
+    assert_eq!(first_replica(rt, conn, cid, name, 0).await, preferred, "the same preferred leader, unpinned again");
+    assert_eq!(leader_of(nodes, voters, g).map(|(l, _)| l), Some(other), "still led by {other}");
+    preferred
+}
+
 #[test]
-fn a_preferred_election_pins_the_leader_to_the_first_voter() {
+fn a_preferred_election_pins_the_leader_to_the_preferred_voter() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let nodes = cluster(&rt, |_| Default::default()).await;
@@ -15715,18 +15759,80 @@ fn a_preferred_election_pins_the_leader_to_the_first_voter() {
             cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
             let g = placed_stream(&rt, &root, &nodes, "p", &[2, 3, 4]).await;
             keep_on(&rt, &root, "p", &[2, 3, 4]).await;
-            root.move_leader("p", 0, Some(4)).await.unwrap();
-            led_by(&rt, &nodes, &[2, 3, 4], g, 4).await;
-            // From a node that does not lead the metadata group: forwarded (ADR 0152).
             let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let preferred = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "p", &[2, 3, 4], g).await;
+            // From a node that does not lead the metadata group: forwarded (ADR 0152).
             let other = (1..=NODES).find(|n| *n != leader).unwrap();
             let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
             let e = alice.elect_leaders(1, 0, Some(vec![("p", vec![0])])).await.unwrap();
             assert_eq!((e.error_code, elected(&e)), (0, vec![part_row("p", 0, 0)]), "{e:?}");
-            // The pin moved to the first voter, and its leader handed over.
-            pinned_to(&rt, &root, "p", 0, 2).await;
-            led_by(&rt, &nodes, &[2, 3, 4], g, 2).await;
-            assert_eq!(native_partition(&rt, &root, "p", 0).await, (vec![2, 3, 4], 2, true));
+            // The pin is on the preferred voter, its leader handed over, and Kafka still lists it first.
+            pinned_to(&rt, &root, "p", 0, preferred as u32).await;
+            led_by(&rt, &nodes, &[2, 3, 4], g, preferred).await;
+            assert_eq!(first_replica(&rt, &conn, &mut cid, "p", 0).await, preferred);
+            let e = alice.elect_leaders(1, 0, Some(vec![("p", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("p", 0, ELECTION_NOT_NEEDED)], "{e:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: a preferred election moves each partition to the voter ADR 0113 prefers for it, which spreads leaders
+/// over the nodes, never to the lowest node id.
+#[test]
+fn preferred_elections_spread_leaders_over_the_nodes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster_of(&rt, 3, |_| Default::default()).await;
+            let root = Client::new(
+                rt.node("admin"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.create_stream("s", 3, 3).await.unwrap();
+            for i in 0..3 {
+                for _ in 0..300 {
+                    if native_partition(&rt, &root, "s", i).await.0.len() == 3 {
+                        break;
+                    }
+                    rt.sleep(TICK * 10).await;
+                }
+            }
+            let conn = kafka_as(&rt, "m", "n1:9092", "alice", "alice-pw").await;
+            let mut cid = 10;
+            let mut firsts = Vec::new();
+            for i in 0..3 {
+                firsts.push(first_replica(&rt, &conn, &mut cid, "s", i).await);
+            }
+            let mut distinct = firsts.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert_eq!(distinct.len(), 3, "three partitions on three nodes prefer three nodes: {firsts:?}");
+
+            let mut alice = acl_admin(&rt, "k", "n1:9092", "alice", "alice-pw");
+            let e = alice.elect_leaders(2, 0, None).await.unwrap();
+            for (_, partition, code) in elected(&e) {
+                assert!(code == 0, "partition {partition}: {e:?}");
+                pinned_to(&rt, &root, "s", partition as usize, firsts[partition as usize] as u32).await;
+            }
+            // Every partition ends up led by its own preferred voter: three leaders, one a node.
+            let mut leaders = Vec::new();
+            for _ in 0..1000 {
+                cid += 1;
+                let m = metadata(&conn, cid, 12, Some(&["s"]), false).await;
+                leaders = topic(&m, "s").partitions.iter().map(|p| p.leader_id as NodeId).collect();
+                if leaders == firsts {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(leaders, firsts, "each partition led by its preferred voter");
             stop_all(nodes).await;
         })
     });
@@ -15741,9 +15847,13 @@ fn an_election_for_the_current_leader_answers_84() {
             cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
             let g = placed_stream(&rt, &root, &nodes, "e", &[2, 3, 4]).await;
             keep_on(&rt, &root, "e", &[2, 3, 4]).await;
-            root.move_leader("e", 0, Some(2)).await.unwrap();
-            led_by(&rt, &nodes, &[2, 3, 4], g, 2).await;
+            // A pin is the preferred leader (ADR 0113), so the one Kafka lists first.
+            root.move_leader("e", 0, Some(3)).await.unwrap();
+            led_by(&rt, &nodes, &[2, 3, 4], g, 3).await;
             let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            assert_eq!(first_replica(&rt, &conn, &mut cid, "e", 0).await, 3);
             for node in [leader, (1..=NODES).find(|n| *n != leader).unwrap()] {
                 let mut alice = acl_admin(&rt, &format!("k{node}"), &format!("n{node}:9092"), "alice", "alice-pw");
                 // Version 0 names no type: preferred.
@@ -15752,11 +15862,12 @@ fn an_election_for_the_current_leader_answers_84() {
                     assert_eq!(elected(&e), [part_row("e", 0, ELECTION_NOT_NEEDED)], "n{node} v{version}: {e:?}");
                 }
             }
-            // Without a pin as well, while the first voter leads.
+            // Without a pin as well, while the preferred voter leads.
             root.move_leader("e", 0, None).await.unwrap();
             pinned_to(&rt, &root, "e", 0, 0).await;
+            let preferred = first_replica(&rt, &conn, &mut cid, "e", 0).await;
             let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
-            if leader_of(&nodes, &[2, 3, 4], g).map(|(l, _)| l) == Some(2) {
+            if leader_of(&nodes, &[2, 3, 4], g).map(|(l, _)| l) == Some(preferred) {
                 let e = alice.elect_leaders(2, 0, Some(vec![("e", vec![0])])).await.unwrap();
                 assert_eq!(elected(&e), [part_row("e", 0, ELECTION_NOT_NEEDED)], "{e:?}");
                 assert_eq!(native_partition(&rt, &root, "e", 0).await.1, 0, "nothing was pinned");
@@ -15819,11 +15930,12 @@ fn a_null_topic_list_elects_for_every_partition_of_the_tenant() {
             keep_on(&rt, &theirs, "o", &[2, 3]).await;
             let o_last: u32 = 3;
             theirs.move_leader("o", 0, Some(u64::from(o_last))).await.unwrap();
-            // Each of the tenant's partitions pinned to its last voter and led by it.
-            root.move_leader("a", 0, Some(2)).await.unwrap();
-            root.move_leader("b", 0, Some(4)).await.unwrap();
-            led_by(&rt, &nodes, &[1, 2], ga, 2).await;
-            led_by(&rt, &nodes, &[3, 4], gb, 4).await;
+            // Each of the tenant's partitions led by another voter than its preferred one, unpinned.
+            let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let fa = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "a", &[1, 2], ga).await;
+            let fb = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "b", &[3, 4], gb).await;
 
             let mut alice = acl_admin(&rt, "k", "n1:9092", "alice", "alice-pw");
             // Named, the other tenant's stream is unknown here, and neither it nor its pin is touched.
@@ -15835,14 +15947,14 @@ fn a_null_topic_list_elects_for_every_partition_of_the_tenant() {
             assert_eq!(ongoing(&l), Vec::<Ongoing>::new());
             let e = alice.elect_leaders(2, 0, None).await.unwrap();
             assert_eq!(elected(&e), [part_row("a", 0, 0), part_row("b", 0, 0)], "{e:?}");
-            pinned_to(&rt, &root, "a", 0, 1).await;
-            pinned_to(&rt, &root, "b", 0, 3).await;
+            pinned_to(&rt, &root, "a", 0, fa as u32).await;
+            pinned_to(&rt, &root, "b", 0, fb as u32).await;
             // Its pin and placement; its voters may still be moving to the placement.
             let (_, pin, placed) = native_partition(&rt, &theirs, "o", 0).await;
             assert_eq!((pin, placed), (o_last, true), "the other tenant's stays");
-            // Once the first voters lead, no election is needed, and every partition is left out.
-            led_by(&rt, &nodes, &[1, 2], ga, 1).await;
-            led_by(&rt, &nodes, &[3, 4], gb, 3).await;
+            // Once the preferred voters lead, no election is needed, and every partition is left out.
+            led_by(&rt, &nodes, &[1, 2], ga, fa).await;
+            led_by(&rt, &nodes, &[3, 4], gb, fb).await;
             let mut e = alice.elect_leaders(2, 0, None).await.unwrap();
             for _ in 0..100 {
                 if e.replica_election_results.is_empty() {
@@ -15906,7 +16018,9 @@ fn a_reassignment_places_the_partition_on_the_named_nodes_and_the_group_follows(
             assert!(done, "r moved to 2, 3 and 4: {:?}", native_partition(&rt, &root, "r", 0).await);
             let conn = kafka_as(&rt, "c", &format!("n{other}:9092"), "alice", "alice-pw").await;
             let m = metadata(&conn, 4, 12, Some(&["r"]), false).await;
-            assert_eq!(topic(&m, "r").partitions[0].replica_nodes, [2, 3, 4], "Kafka sees the new replicas");
+            let mut replicas = topic(&m, "r").partitions[0].replica_nodes.clone();
+            replicas.sort();
+            assert_eq!(replicas, [2, 3, 4], "Kafka sees the new replicas, its preferred leader first");
             // Version 0 is read and answered too.
             let a = alice.alter_partition_reassignments(0, true, vec![("r", vec![(0, Some(vec![2, 3, 4]))])]).await;
             assert_eq!(reassigned(&a.unwrap()), [part_row("r", 0, 0)]);
@@ -16008,6 +16122,9 @@ fn list_shows_a_placement_in_flight_and_nothing_once_settled() {
             }
             assert_eq!((l.error_code, ongoing(&l)), (0, Vec::new()), "a settled placement is not in progress");
             assert!(native_partition(&rt, &root, "m", 0).await.2, "placed");
+            // Pinned to a voter that is not the lowest: the preferred leader, which the listing names first.
+            root.move_leader("m", 0, Some(from[1])).await.unwrap();
+            pinned_to(&rt, &root, "m", 0, from[1] as u32).await;
 
             rt.net().isolate(&format!("n{cut}"));
             let to = vec![from[0] as i32, from[1] as i32, cut as i32];
@@ -16018,10 +16135,21 @@ fn list_shows_a_placement_in_flight_and_nothing_once_settled() {
             let mut replicas = sorted_to.clone();
             replicas.push(from[2] as i32);
             let expected = ("m".to_string(), 0, replicas, vec![cut as i32], vec![from[2] as i32]);
+            // The target first, in an order of its own (the preferred leader first), then the voter to go.
+            let normal = |l: &ListPartitionReassignmentsResponse| -> Vec<Ongoing> {
+                ongoing(l)
+                    .into_iter()
+                    .map(|(t, p, mut replicas, adding, removing)| {
+                        replicas[..3].sort();
+                        (t, p, replicas, adding, removing)
+                    })
+                    .collect()
+            };
             let l = alice.list_partition_reassignments(None).await.unwrap();
-            assert_eq!(ongoing(&l), std::slice::from_ref(&expected), "{l:?}");
+            assert_eq!(normal(&l), std::slice::from_ref(&expected), "{l:?}");
+            assert_eq!(ongoing(&l)[0].2[0], from[1] as i32, "the preferred leader first: {l:?}");
             let l = alice.list_partition_reassignments(Some(vec![("m", vec![0])])).await.unwrap();
-            assert_eq!(ongoing(&l), [expected], "asked for by name");
+            assert_eq!(normal(&l), [expected], "asked for by name");
             let l = alice.list_partition_reassignments(Some(vec![("m", vec![1]), ("nope", vec![0])])).await.unwrap();
             assert_eq!(ongoing(&l), Vec::<Ongoing>::new(), "only what was asked for");
             // A placement while it moves is refused.
@@ -16080,9 +16208,12 @@ fn non_admins_get_31() {
                 let rows =
                     [part_row("s", 0, CLUSTER_AUTHORIZATION_FAILED), part_row("s", 0, CLUSTER_AUTHORIZATION_FAILED)];
                 assert_eq!((a.error_code, reassigned(&a)), (CLUSTER_AUTHORIZATION_FAILED, rows.to_vec()), "{user}");
-                // Listing reads placement as the native Metadata does: never refused, only what they may see.
+                // Listing reads the cluster's placement, as DescribeNodes: a cluster viewer may, the others not.
                 let l = them.list_partition_reassignments(None).await.unwrap();
-                assert_eq!((l.error_code, ongoing(&l)), (0, Vec::new()), "{user} lists");
+                let code = if user == "dave" { 0 } else { CLUSTER_AUTHORIZATION_FAILED };
+                assert_eq!((l.error_code, ongoing(&l)), (code, Vec::new()), "{user} lists: {l:?}");
+                let named = them.list_partition_reassignments(Some(vec![("s", vec![0])])).await.unwrap();
+                assert_eq!(named.error_code, code, "{user} lists by name");
             }
             assert_eq!(native_partition(&rt, &root, "s", 0).await, (vec![1], 0, false), "nothing changed");
 
@@ -16093,6 +16224,9 @@ fn non_admins_get_31() {
                 ["user:bob", "user:carol", "user:dave"]
                     .iter()
                     .all(|who| has(log, who, "MoveLeader") && has(log, who, "ReassignPartition"))
+                    && has(log, "user:bob", "DescribeNodes")
+                    && has(log, "user:carol", "DescribeNodes")
+                    && !has(log, "user:dave", "DescribeNodes")
             };
             let mut log = Vec::new();
             for _ in 0..300 {
@@ -16119,9 +16253,10 @@ fn below_0_5_only_the_metadata_leader_takes_an_election() {
             cluster_version_is(&rt, &root, of(0, 4)).await;
             let g = placed_stream(&rt, &root, &nodes, "v", &[2, 3]).await;
             keep_on(&rt, &root, "v", &[2, 3]).await;
-            root.move_leader("v", 0, Some(3)).await.unwrap();
-            led_by(&rt, &nodes, &[2, 3], g, 3).await;
             let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let preferred = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "v", &[2, 3], g).await;
             let other = (1..=NODES).find(|n| *n != leader).unwrap();
             // No new format is written: the leader's own listener takes both, another node forwards nothing.
             let mut far = acl_admin(&rt, "kf", &format!("n{other}:9092"), "alice", "alice-pw");
@@ -16132,7 +16267,7 @@ fn below_0_5_only_the_metadata_leader_takes_an_election() {
             let mut near = acl_admin(&rt, "kn", &format!("n{leader}:9092"), "alice", "alice-pw");
             let e = near.elect_leaders(2, 0, Some(vec![("v", vec![0])])).await.unwrap();
             assert_eq!(elected(&e), [part_row("v", 0, 0)], "{e:?}");
-            pinned_to(&rt, &root, "v", 0, 2).await;
+            pinned_to(&rt, &root, "v", 0, preferred as u32).await;
             let a = near.alter_partition_reassignments(1, true, vec![("v", vec![(0, None)])]).await.unwrap();
             assert_eq!(reassigned(&a), [part_row("v", 0, 0)], "{a:?}");
             let mut placed = true;
@@ -16164,9 +16299,8 @@ fn an_election_behind_a_placement_that_moves_its_voter_off_answers_80() {
             let nodes = cluster(&rt, |_| Default::default()).await;
             let root = cluster_admin(&rt);
             cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
-            placed_stream(&rt, &root, &nodes, "z", &[1, 2]).await;
+            let g = placed_stream(&rt, &root, &nodes, "z", &[1, 2]).await;
             keep_on(&rt, &root, "z", &[1, 2]).await;
-            root.move_leader("z", 0, Some(2)).await.unwrap();
             let leader = metadata_leader(&rt, &nodes).await;
             let addr = format!("n{leader}:9092");
             let mut alice = acl_admin(&rt, "k", &addr, "alice", "alice-pw");
@@ -16176,8 +16310,10 @@ fn an_election_behind_a_placement_that_moves_its_voter_off_answers_80() {
                 }
                 rt.sleep(TICK * 10).await;
             }
-            pinned_to(&rt, &root, "z", 0, 2).await;
             let conn = kafka_as(&rt, "a", &addr, "alice", "alice-pw").await;
+            let mut cid = 100;
+            // Led by the voter it does not prefer, so the election writes a pin.
+            off_preferred(&rt, &root, &nodes, &conn, &mut cid, "z", &[1, 2], g).await;
             let place = AlterPartitionReassignmentsRequest {
                 topics: vec![ReassignableTopic {
                     name: "z".into(),
@@ -16331,6 +16467,45 @@ fn a_topic_hidden_by_a_deny_is_unknown_to_an_admin() {
             }
             assert!(wanted(&log), "the attempts are recorded: {log:?}");
             stop(node).await;
+        })
+    });
+}
+
+/// ADR 0160: a cluster viewer reads the reassignments in progress, as it reads the cluster's nodes.
+#[test]
+fn a_cluster_viewer_lists_reassignments() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("dave", role::CLUSTER_VIEWER, tenant)], Vec::new())
+                .await
+                .unwrap();
+            let leader = metadata_leader(&rt, &nodes).await;
+            let cut = (1..=NODES).rev().find(|n| *n != leader).unwrap();
+            let from: Vec<NodeId> = (1..=NODES).filter(|n| *n != cut).collect();
+            placed_stream(&rt, &root, &nodes, "w", &from).await;
+            keep_on(&rt, &root, "w", &from).await;
+            let addr = format!("n{leader}:9092");
+            let mut alice = acl_admin(&rt, "k", &addr, "alice", "alice-pw");
+            for _ in 0..1000 {
+                if ongoing(&alice.list_partition_reassignments(None).await.unwrap()).is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            rt.net().isolate(&format!("n{cut}"));
+            let to = vec![from[0] as i32, from[1] as i32, cut as i32];
+            let a = alice.alter_partition_reassignments(1, true, vec![("w", vec![(0, Some(to))])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("w", 0, 0)]);
+            let mut dave = acl_admin(&rt, "d", &addr, "dave", "dave-pw");
+            let l = dave.list_partition_reassignments(None).await.unwrap();
+            let listed: Vec<(String, i32)> = ongoing(&l).into_iter().map(|o| (o.0, o.1)).collect();
+            assert_eq!((l.error_code, listed), (0, vec![("w".to_string(), 0)]), "{l:?}");
+            rt.net().heal();
+            stop_all(nodes).await;
         })
     });
 }

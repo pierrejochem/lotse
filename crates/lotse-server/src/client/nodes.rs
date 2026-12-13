@@ -47,6 +47,16 @@ pub(crate) fn moving(state: &MetadataState, g: GroupId, voters: &[NodeId]) -> bo
     changed && !state.is_settled(g, voters)
 }
 
+/// Each managed group's preferred leader (ADR 0050, ADR 0113) as every node
+/// computes it from `state`: the same groups and pins the node's membership
+/// pass gives [`crate::membership::preferred_leaders`]. A pinned group
+/// prefers its pin. Kafka's preferred replica, the one a preferred election
+/// pins (ADR 0160).
+pub(crate) fn preferred_leaders(state: &MetadataState, view: &ClusterView<'_>) -> BTreeMap<GroupId, NodeId> {
+    let core: Vec<GroupId> = view.admin.metadata.into_iter().chain(view.coordinator).chain(view.admin.audit).collect();
+    crate::membership::preferred_leaders(&managed_groups(state, &core, view.admin.configured_voters), &state.pins)
+}
+
 fn valid_address(a: &str) -> bool {
     a.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
 }
@@ -134,13 +144,13 @@ impl Clients {
     /// membership pass, as it does for any preferred voter.
     ///
     /// A `MoveLeader` a node made from Kafka's `ElectLeaders` (`translated`,
-    /// ADR 0160) is a preferred election: it pins the partition to its first
-    /// voter as this leader's applied state lists them, whatever node it
-    /// names, and is decided here, not on the node that translated it. The
-    /// first voter leading with no pin elsewhere is `RESOURCE_EXISTS`
-    /// (Kafka's `ELECTION_NOT_NEEDED`); a pin to it already in place is
-    /// answered at once, the hand-over under way; else the pin is written and
-    /// answered once applied by whether it holds then
+    /// ADR 0160) is a preferred election: it pins the partition to its
+    /// preferred leader (ADR 0113, [`preferred_leaders`]) as this leader's
+    /// applied state gives it, whatever node it names, and is decided here,
+    /// not on the node that translated it. That voter leading already is
+    /// `RESOURCE_EXISTS` (Kafka's `ELECTION_NOT_NEEDED`); a pin to it already
+    /// in place is answered at once, the hand-over under way; else the pin is
+    /// written and answered once applied by whether it holds then
     /// ([`AdminThen::Pinned`]).
     pub(super) fn move_leader<R: Runtime, S: StateMachine>(
         &mut self,
@@ -167,9 +177,9 @@ impl Clients {
             return outbox.push(id, &admin_response(ErrorCode::UNKNOWN_RESOURCE, Some("no such partition"), None));
         };
         if translated {
-            let first = state.voters_of(group).and_then(|v| v.first().copied());
+            let preferred = preferred_leaders(state, view).get(&group).copied();
             let pin = state.pins.get(&group).copied();
-            return self.elect_preferred(outbox, id, (group, first, pin), view, groups);
+            return self.elect_preferred(outbox, id, (group, preferred, pin), view, groups);
         }
         let node = (req.node_id != 0).then_some(req.node_id);
         if let Some(n) = node {
@@ -184,9 +194,10 @@ impl Clients {
     }
 
     /// Kafka's preferred election of `group` on the metadata leader (ADR
-    /// 0160): `first` its first voter and `pin` its pin, both from the
-    /// leader's applied state. Who leads the group the leader knows from its
-    /// own replica of it, else from the leader reports (ADR 0151).
+    /// 0160): `first` its preferred leader (ADR 0113, a pin included) and
+    /// `pin` its pin, both from the leader's applied state. Who leads the
+    /// group the leader knows from its own replica of it, else from the
+    /// leader reports (ADR 0151).
     fn elect_preferred<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -203,8 +214,8 @@ impl Clients {
             Some(r) => r.raft_ref().leader(),
             None => self.leaders.leader(group, view.now).map(|(n, _)| n),
         };
-        if pin.is_none_or(|p| p == first) && leading == Some(first) {
-            let why = format!("node {first}, the partition's first voter, leads it already");
+        if leading == Some(first) {
+            let why = format!("node {first}, the partition's preferred leader, leads it already");
             return outbox.push(id, &admin_response(ErrorCode::RESOURCE_EXISTS, Some(&why), None));
         }
         if pin == Some(first) {

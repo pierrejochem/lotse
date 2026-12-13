@@ -13,8 +13,9 @@
 //! its own applied state, never from the translating node's view, as [`crate::client::Clients`]'s `move_leader` and
 //! `reassign_partition` describe for a translated request.
 //!
-//! A preferred election (type 0) pins the partition to its first voter, the first replica Kafka's `Metadata` lists:
-//! `ELECTION_NOT_NEEDED` when that voter leads already and no pin points elsewhere. Lotse never elects outside the
+//! A preferred election (type 0) pins the partition to its preferred leader, the voter every node computes for it to
+//! spread leadership (ADR 0113, a pin included), which Kafka's `Metadata` lists as the first replica:
+//! `ELECTION_NOT_NEEDED` when that voter leads already. Lotse never elects outside the
 //! voters that hold the committed log, so an unclean election (type 1) is `ELIGIBLE_LEADERS_NOT_AVAILABLE` for every
 //! partition it names. A null topic list asks for every partition of the tenant's streams the principal may see,
 //! and, as Kafka's controller answers it, leaves out those that needed no election.
@@ -25,8 +26,10 @@
 //! `NO_REASSIGNMENT_IN_PROGRESS` when no one placed the partition. A placement while the partition is still moving
 //! is `REASSIGNMENT_IN_PROGRESS`.
 //!
-//! `ListPartitionReassignments` reads this node's replica of the metadata group as the native `Metadata` reads
-//! placement: every stream of the tenant the principal may see, never refused. It lists the placed partitions whose
+//! `ListPartitionReassignments` (Kafka: `DESCRIBE` on the Cluster resource) needs the role that reads the cluster's
+//! placement natively, as `DescribeNodes` does: a cluster admin or cluster viewer, never an ACL; else top-level
+//! `CLUSTER_AUTHORIZATION_FAILED`, audited. It reads this node's replica of the metadata group, every stream of the
+//! tenant the principal may see, and lists the placed partitions whose
 //! move the planner has not yet settled (ADR 0048), with the nodes being added and removed; a settled placement is
 //! no reassignment in progress.
 
@@ -46,7 +49,7 @@ use lotse_kafka::messages::{
     ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse,
 };
 use lotse_kafka::wire;
-use lotse_proto::{ErrorCode, MoveLeaderRequest, ReassignPartitionRequest, Request, Response};
+use lotse_proto::{DescribeNodesRequest, ErrorCode, MoveLeaderRequest, ReassignPartitionRequest, Request, Response};
 use lotse_raft::NodeId;
 use lotse_rt::Runtime;
 
@@ -73,6 +76,11 @@ enum Slot {
 /// The partitions of a request by topic, in the order asked.
 type Slots = Vec<(String, Vec<(i32, Slot)>)>;
 
+/// A Kafka partition index as a native one: one that is negative, which no stream has, as one past every stream's last.
+fn partition_no(index: i32) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
 fn done(error: i16, why: impl Into<String>) -> Slot {
     Slot::Done((error, Some(wire::fit(why.into()))))
 }
@@ -98,7 +106,7 @@ fn common_code(native: ErrorCode) -> i16 {
     }
 }
 
-/// Kafka's answer to a translated `MoveLeader` (a preferred election): `RESOURCE_EXISTS` is the first voter leading
+/// Kafka's answer to a translated `MoveLeader` (a preferred election): `RESOURCE_EXISTS` is the preferred leader leading
 /// already, `INVALID_REQUEST` a pin that did not hold (or a partition without voters).
 fn election_outcome(response: &Response) -> Outcome {
     let Some((error, why)) = native_outcome(response) else { return (code::UNKNOWN_SERVER_ERROR, None) };
@@ -194,6 +202,15 @@ impl<'a, R: Runtime, S: StateMachine> Translating<'a, R, S> {
         streams
     }
 
+    /// Each managed group's preferred leader (ADR 0113) as this node's metadata state gives it: Kafka's preferred
+    /// replica, the first replica `Metadata` lists.
+    pub(super) fn preferred(&self) -> std::collections::BTreeMap<crate::wire::GroupId, NodeId> {
+        match self.view.admin.metadata.and_then(|g| self.groups.get(&g)) {
+            Some(r) => crate::client::nodes::preferred_leaders(r.metadata(), self.view),
+            None => Default::default(),
+        }
+    }
+
     /// The voters of runtime group `g` as this node's metadata state lists them, ascending.
     fn voters(&self, g: crate::wire::GroupId) -> Vec<NodeId> {
         self.view.admin.voters.get(&g).cloned().unwrap_or_default()
@@ -284,8 +301,9 @@ pub(super) fn elect_leaders<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
     for (topic, partitions) in asked {
         let mut row = Vec::new();
         for index in partitions {
-            let hidden =
-                |id| Request::MoveLeader(MoveLeaderRequest { resource_id: id, partition: index as u32, node_id: 0 });
+            let hidden = |id| {
+                Request::MoveLeader(MoveLeaderRequest { resource_id: id, partition: partition_no(index), node_id: 0 })
+            };
             let slot = match at.partition(&topic, index, hidden, &mut denied) {
                 Resolved::Answer(o) => Slot::Done(o),
                 Resolved::Partition(_, _) if election == UNCLEAN => done(
@@ -297,11 +315,11 @@ pub(super) fn elect_leaders<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
                     done(code::INVALID_REQUEST, format!("unknown election type {election}"))
                 }
                 Resolved::Partition(s, g) => {
-                    // The leader pins the first voter of its own state; this node names the one it sees.
-                    let node_id = at.voters(g).first().copied().unwrap_or(0);
+                    // The leader pins the preferred leader of its own state; this node names the one it sees.
+                    let node_id = at.preferred().get(&g).copied().unwrap_or(0);
                     requests.push(Request::MoveLeader(MoveLeaderRequest {
                         resource_id: s.resource_id,
-                        partition: index as u32,
+                        partition: partition_no(index),
                         node_id,
                     }));
                     Slot::Sent(requests.len() - 1)
@@ -387,7 +405,7 @@ pub(super) fn alter_partition_reassignments<R: Runtime, S: StateMachine>(
         at.view.admin.nodes.contains(&n) && state.is_none_or(|s| !s.draining.contains(&n) && !s.gone.contains(&n))
     };
     let mut requests = Vec::new();
-    let mut releases = Vec::new();
+    let mut releases = BTreeSet::new();
     let mut denied = Vec::new();
     let mut slots: Slots = Vec::new();
     for t in r.topics {
@@ -397,7 +415,7 @@ pub(super) fn alter_partition_reassignments<R: Runtime, S: StateMachine>(
             let hidden = |id| {
                 Request::ReassignPartition(ReassignPartitionRequest {
                     resource_id: id,
-                    partition: index as u32,
+                    partition: partition_no(index),
                     voters: Vec::new(),
                 })
             };
@@ -411,14 +429,14 @@ pub(super) fn alter_partition_reassignments<R: Runtime, S: StateMachine>(
             let send = |voters: Vec<NodeId>, requests: &mut Vec<Request>| {
                 requests.push(Request::ReassignPartition(ReassignPartitionRequest {
                     resource_id: s.resource_id,
-                    partition: index as u32,
+                    partition: partition_no(index),
                     voters,
                 }));
                 Slot::Sent(requests.len() - 1)
             };
             let slot = match p.replicas {
                 None => {
-                    releases.push(requests.len());
+                    releases.insert(requests.len());
                     send(Vec::new(), &mut requests)
                 }
                 Some(replicas) => match checked(&replicas, active) {
@@ -491,12 +509,31 @@ fn checked(replicas: &[i32], active: impl Fn(NodeId) -> bool) -> Result<Vec<Node
     Ok(nodes)
 }
 
+/// `voters` with `preferred` first, if it is one of them, the rest in their order: the replicas as Kafka's clients
+/// read them, the first the preferred replica (ADR 0160).
+pub(super) fn preferred_first(voters: &[NodeId], preferred: Option<NodeId>) -> Vec<NodeId> {
+    let first = preferred.filter(|p| voters.contains(p));
+    first.into_iter().chain(voters.iter().copied().filter(|v| Some(*v) != first)).collect()
+}
+
 /// `ListPartitionReassignments`, version 0.
 pub(super) fn list_partition_reassignments<R: Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     r: ListPartitionReassignmentsRequest,
 ) -> Plan {
+    // A read of the cluster's placement, as `DescribeNodes`: a cluster admin or viewer, by role.
+    let probe = Request::DescribeNodes(DescribeNodesRequest::default());
+    if let Err(why) = at.view.access.check(at.principal, at.host, &probe) {
+        let response = ListPartitionReassignmentsResponse {
+            error_code: code::CLUSTER_AUTHORIZATION_FAILED,
+            error_message: Some(wire::fit(why)),
+            ..Default::default()
+        };
+        let reply = frame_of(&at.header, KafkaResponse::ListPartitionReassignments(response));
+        return Plan { side: Vec::new(), then: Then::Answer(reply), denied: vec![probe] };
+    }
     let state = at.view.admin.metadata.and_then(|g| at.groups.get(&g)).map(|r| r.metadata());
+    let preferred = at.preferred();
     let streams = at.visible_streams();
     // Each topic asked for once, with the partitions asked for; `None` for all of them.
     let asked: Vec<(&StreamConfig, Option<BTreeSet<i32>>)> = match r.topics {
@@ -537,7 +574,9 @@ pub(super) fn list_partition_reassignments<R: Runtime, S: StateMachine>(
                         let from = state.settled.get(g).or_else(|| state.initial.get(g)).cloned().unwrap_or_default();
                         let adding: Vec<NodeId> = target.iter().copied().filter(|n| !from.contains(n)).collect();
                         let removing: Vec<NodeId> = from.iter().copied().filter(|n| !target.contains(n)).collect();
-                        // Kafka's replicas while a reassignment runs: the target, then those still to go.
+                        // Kafka's replicas while a reassignment runs: the target, its preferred leader first as
+                        // `Metadata` lists it, then those still to go.
+                        let target = preferred_first(target, preferred.get(g).copied());
                         let replicas: Vec<NodeId> = target.iter().chain(&removing).copied().collect();
                         Some(OngoingPartitionReassignment {
                             partition_index: index,

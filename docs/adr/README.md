@@ -163,6 +163,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0157 | [SCRAM-SHA-256 and PLAIN on Kafka listeners](0157-scram-sha-256-and-plain-on-kafka-listeners.md) | Accepted |
 | 0158 | [Kafka client quotas map onto principal byte rates](0158-kafka-client-quotas-map-onto-principal-byte-rates.md) | Accepted |
 | 0159 | [Kafka delegation tokens on access tokens](0159-kafka-delegation-tokens-on-access-tokens.md) | Accepted |
-| 0160 | [Kafka elections and reassignments on pins and placements](0160-kafka-elections-and-reassignments-on-pins-and-placements.md) | Accepted |
+| 0160 | [Kafka elections and reassignments on pins and placements](0160-kafka-elections-and-reassignments-on-pins-and-placements.md) | Proposed |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

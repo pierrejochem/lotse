@@ -86,9 +86,9 @@ mod code {
     pub(super) const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: i16 = 53;
     pub(super) const OPERATION_NOT_ATTEMPTED: i16 = 55;
     pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
-    pub(super) const REASSIGNMENT_IN_PROGRESS: i16 = 60;
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
+    pub(super) const REASSIGNMENT_IN_PROGRESS: i16 = 60;
     pub(super) const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
     pub(super) const INVALID_FETCH_SESSION_EPOCH: i16 = 71;
     pub(super) const FENCED_LEADER_EPOCH: i16 = 74;
@@ -797,6 +797,9 @@ pub(crate) struct MetadataCtx {
     /// The in-sync voters of each partition this node leads (ADR 0150):
     /// [`crate::replica::Replica::in_sync_voters`].
     in_sync: BTreeMap<(u64, u32), BTreeSet<NodeId>>,
+    /// The preferred leader (ADR 0113) of each partition of the listener tenant's streams asked for, which Kafka's
+    /// clients read as the first replica and a preferred election pins (ADR 0160).
+    preferred: BTreeMap<(u64, u32), NodeId>,
 }
 
 /// `Metadata`: the listener tenant's streams the principal may see, the
@@ -847,6 +850,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
     }
     let elsewhere = elsewhere(&at, asked.as_ref().map(|_| names.as_slice()));
     let in_sync = in_sync(&at, asked.as_ref().map(|_| names.as_slice()));
+    let preferred = preferred(&at, asked.as_ref().map(|_| names.as_slice()));
     let native = match &asked {
         None => Request::Metadata(lotse_proto::MetadataRequest { names: Vec::new() }),
         Some(_) if names.is_empty() => brokers_only(),
@@ -857,6 +861,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
         cluster_id: at.cluster_id(),
         elsewhere,
         in_sync,
+        preferred,
         header: at.header,
         listener: at.listener,
         asked,
@@ -908,6 +913,33 @@ fn in_sync<R: lotse_rt::Runtime, S: StateMachine>(
             if let (Ok(i), Some(voters)) = (u32::try_from(i), at.groups.get(g).and_then(|r| r.in_sync_voters(current)))
             {
                 out.insert((s.resource_id, i), voters);
+            }
+        }
+    }
+    out
+}
+
+/// The preferred leader of each partition of the listener tenant's streams (ADR 0113), as this node's metadata state
+/// gives it: Kafka's preferred replica, listed first (ADR 0160). Only the streams `names` lists, when the client asked
+/// for some.
+fn preferred<R: lotse_rt::Runtime, S: StateMachine>(
+    at: &Translating<'_, R, S>,
+    names: Option<&[String]>,
+) -> BTreeMap<(u64, u32), NodeId> {
+    let tenant = at.listener.tenant.as_str();
+    let mine = |id: &u64| at.view.access.resources.get(id).is_some_and(|(_, t)| t == tenant);
+    let asked = |name: &String| names.is_none_or(|n| n.contains(name));
+    let streams: Vec<&super::StreamConfig> =
+        at.view.streams.iter().filter(|s| asked(&s.name) && mine(&s.resource_id)).collect();
+    if streams.is_empty() {
+        return BTreeMap::new();
+    }
+    let every = at.preferred();
+    let mut out = BTreeMap::new();
+    for s in streams {
+        for (i, g) in s.partitions.iter().enumerate() {
+            if let (Ok(i), Some(p)) = (u32::try_from(i), every.get(g)) {
+                out.insert((s.resource_id, i), *p);
             }
         }
     }
@@ -1031,7 +1063,7 @@ impl MetadataCtx {
                 .resources
                 .iter()
                 .filter(|res| topic(res))
-                .map(|res| describe(res, &self.elsewhere, &self.in_sync))
+                .map(|res| describe(res, &self.elsewhere, &self.in_sync, &self.preferred))
                 .collect(),
             Some(asked) => asked
                 .iter()
@@ -1041,7 +1073,7 @@ impl MetadataCtx {
                     }
                     let found = r.resources.iter().find(|res| Some(&res.name) == a.name.as_ref());
                     match found {
-                        Some(res) if topic(res) => describe(res, &self.elsewhere, &self.in_sync),
+                        Some(res) if topic(res) => describe(res, &self.elsewhere, &self.in_sync, &self.preferred),
                         // This node's state may be behind (ADR 0145): ask again.
                         Some(res) if res.error == ErrorCode::NOT_LEADER => failed(a, code::LEADER_NOT_AVAILABLE),
                         _ if a.by_id.is_some() => failed(a, code::UNKNOWN_TOPIC_ID),
@@ -1055,7 +1087,8 @@ impl MetadataCtx {
 }
 
 /// A stream as Kafka's topic: each partition's leader and its term as the
-/// leader epoch, its voters as replicas, and as the in-sync replicas the
+/// leader epoch, its voters as replicas with its preferred leader first
+/// (ADR 0160), and as the in-sync replicas the
 /// voters `in_sync` names for a partition this node leads (ADR 0150), else
 /// every voter: a node that does not lead has no view of who is in sync,
 /// and the leader's own answer is the one a client acts on. A partition
@@ -1065,12 +1098,18 @@ fn describe(
     res: &lotse_proto::ResourceMetadata,
     elsewhere: &BTreeMap<(u64, u32), (NodeId, u64)>,
     in_sync: &BTreeMap<(u64, u32), BTreeSet<NodeId>>,
+    preferred: &BTreeMap<(u64, u32), NodeId>,
 ) -> MetadataResponseTopic {
     let partitions = res
         .partitions
         .iter()
         .map(|p| {
-            let voters: Vec<i32> = p.voters.iter().map(|v| node_id(*v)).collect();
+            // The preferred leader first: the replica Kafka's clients take as preferred (ADR 0160).
+            let ordered = partitions::preferred_first(
+                &p.voters.iter().map(|v| u64::from(*v)).collect::<Vec<NodeId>>(),
+                preferred.get(&(res.resource_id, p.partition)).copied(),
+            );
+            let voters: Vec<i32> = ordered.iter().map(|v| node_id(*v)).collect();
             let (leader, term) = match elsewhere.get(&(res.resource_id, p.partition)) {
                 Some(&(node, term)) if p.leader == 0 => (node, term),
                 _ => (u64::from(p.leader), p.leader_term),
@@ -1085,9 +1124,7 @@ fn describe(
                 leader_id,
                 leader_epoch,
                 isr_nodes: match in_sync.get(&(res.resource_id, p.partition)) {
-                    Some(heard) => {
-                        p.voters.iter().filter(|v| heard.contains(&u64::from(**v))).map(|v| node_id(*v)).collect()
-                    }
+                    Some(heard) => ordered.iter().filter(|v| heard.contains(v)).map(|v| node_id(*v)).collect(),
                     None => voters.clone(),
                 },
                 replica_nodes: voters,
