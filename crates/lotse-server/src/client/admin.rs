@@ -1098,6 +1098,18 @@ impl Clients {
             stored_key: c.stored_key.to_vec(),
             server_key: c.server_key.to_vec(),
         };
+        if let Some(code) = req.mechanism_only {
+            return self.alter_one_mechanism(
+                outbox,
+                id,
+                req.user,
+                code,
+                req.credential,
+                req.credential_256,
+                view,
+                groups,
+            );
+        }
         let credential = req.credential.map(stored);
         let credential_256 = req.credential_256.map(|c| stored(*c));
         let (min, max) = (lotse_auth::scram::MIN_ITERATIONS, lotse_auth::scram::MAX_ITERATIONS);
@@ -1129,11 +1141,97 @@ impl Clients {
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }
 
+    /// Sets or removes one of a user's SCRAM credentials and keeps the other
+    /// (`AlterUser` tag 1, ADR 0157), as Kafka's `AlterUserScramCredentials`
+    /// asks: from cluster version 0.5. Refused here, from the applied state,
+    /// with what Kafka's client is told: removing what the user does not
+    /// have is `UNKNOWN_RESOURCE`, and SCRAM-SHA-256's alone, which cannot be
+    /// held, `INVALID_REQUEST`; the change itself keeps the other credential
+    /// as it is when it applies ([`Change::AlterScram`]).
+    #[allow(clippy::too_many_arguments)]
+    fn alter_one_mechanism<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        user: String,
+        code: u8,
+        credential: Option<lotse_proto::ScramCredentialData>,
+        credential_256: Option<Box<lotse_proto::ScramCredentialData>>,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let refuse = |code: ErrorCode, why: &str| admin_response(code, Some(why), None);
+        let stored = |c: lotse_proto::ScramCredentialData| ScramCredential {
+            iterations: c.iterations,
+            salt: c.salt.to_vec(),
+            stored_key: c.stored_key.to_vec(),
+            server_key: c.server_key.to_vec(),
+        };
+        let (min, max) = (lotse_auth::scram::MIN_ITERATIONS, lotse_auth::scram::MAX_ITERATIONS);
+        let (hash, credential) = match (crate::metadata::scram_hash(code), credential, credential_256) {
+            (Some(ScramHash::Sha512), c, None) => (ScramHash::Sha512, c.map(stored)),
+            (Some(ScramHash::Sha256), None, c) => (ScramHash::Sha256, c.map(|c| stored(*c))),
+            (Some(_), _, _) => {
+                return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, "one mechanism's credential at a time"));
+            }
+            (None, _, _) => return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, "an unknown SCRAM mechanism")),
+        };
+        let refused = if user.is_empty() || user.len() > MAX_USER_NAME {
+            Some(format!("a user name has 1 to {MAX_USER_NAME} bytes"))
+        } else if credential.as_ref().is_some_and(|c| !c.is_valid(hash)) {
+            let len = hash.key_len();
+            Some(format!("a {} credential has a salt, {len}-byte keys and {min} to {max} iterations", hash.mechanism()))
+        } else if view.admin.configured_users.contains_key(&user) {
+            Some("the user is in the node configuration; change it there".into())
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, &why));
+        }
+        let replica = match Self::metadata_leader(view, groups) {
+            Ok(r) => r,
+            Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
+        };
+        // A new format (ADR 0127): nothing is written before 0.5.
+        if !replica.metadata().writes(crate::version::KAFKA_SINCE) {
+            let why = format!(
+                "changing one SCRAM mechanism needs cluster version {}; raise it with `lotse upgrade finalize`",
+                crate::version::display(crate::version::KAFKA_SINCE)
+            );
+            return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION, &why));
+        }
+        let held = replica.metadata().users.get(&user);
+        let refused = match (hash, &credential, held) {
+            (ScramHash::Sha256, Some(_), None) => Some((
+                ErrorCode::INVALID_REQUEST,
+                "the user has no SCRAM-SHA-512 credential; set it first, as SCRAM-SHA-256 is held only beside it",
+            )),
+            (ScramHash::Sha512, None, None) => {
+                Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-512 credential to delete"))
+            }
+            (ScramHash::Sha256, None, h) if h.is_none_or(|u| u.sha256.is_none()) => {
+                Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-256 credential to delete"))
+            }
+            (ScramHash::Sha512, None, Some(u)) if u.sha256.is_some() => Some((
+                ErrorCode::INVALID_REQUEST,
+                "the user keeps a SCRAM-SHA-256 credential, which is held only beside SCRAM-SHA-512's; delete it first",
+            )),
+            _ => None,
+        };
+        if let Some((code, why)) = refused {
+            return outbox.push(id, &refuse(code, why));
+        }
+        let change = Change::AlterScram { user, hash, credential };
+        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
+    }
+
     /// Lists the users with a credential: configured and runtime ones.
     pub(super) fn describe_users<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
+        req: lotse_proto::DescribeUsersRequest,
         at_least: Option<u64>,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
@@ -1151,14 +1249,27 @@ impl Clients {
             iterations: c.iterations,
             source,
         };
-        let mut users: BTreeMap<&String, UserEntry> =
-            replica.metadata().users.iter().map(|(n, c)| (n, entry(n, &c.sha512, config_source::DYNAMIC))).collect();
+        let mut users: BTreeMap<&String, Vec<UserEntry>> = replica
+            .metadata()
+            .users
+            .iter()
+            .map(|(n, c)| {
+                let mut entries = vec![entry(n, &c.sha512, config_source::DYNAMIC)];
+                // SCRAM-SHA-256's too, only when asked (ADR 0157): a client
+                // that does not know the tag reads one entry per user.
+                if let Some(c256) = c.sha256.as_ref().filter(|_| req.each_mechanism) {
+                    let mechanism = ScramHash::Sha256.mechanism().into();
+                    entries.push(UserEntry { mechanism, ..entry(n, c256, config_source::DYNAMIC) });
+                }
+                (n, entries)
+            })
+            .collect();
         // Configured users win, as when logging in.
         for (n, c) in view.admin.configured_users {
-            users.insert(n, entry(n, c, config_source::STATIC));
+            users.insert(n, vec![entry(n, c, config_source::STATIC)]);
         }
-        let resp =
-            DescribeUsersResponse { error: ErrorCode::NONE, leader_hint: None, users: users.into_values().collect() };
+        let users = users.into_values().flatten().collect();
+        let resp = DescribeUsersResponse { error: ErrorCode::NONE, leader_hint: None, users };
         outbox.push(id, &Response::DescribeUsers(resp));
     }
 

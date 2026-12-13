@@ -102,6 +102,9 @@ mod code {
     pub(super) const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106;
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
     pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
+    pub(super) const RESOURCE_NOT_FOUND: i16 = 91;
+    pub(super) const DUPLICATE_RESOURCE: i16 = 92;
+    pub(super) const UNACCEPTABLE_CREDENTIAL: i16 = 115;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
     pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
 }
@@ -358,6 +361,8 @@ pub(crate) enum KafkaCtx {
     Txn(txn::TxnCtx),
     /// `DescribeAcls`.
     DescribeAcls(acls::DescribeAclsCtx),
+    /// `DescribeUserScramCredentials`.
+    DescribeUserScram(users::DescribeUsersCtx),
 }
 
 impl KafkaCtx {
@@ -376,6 +381,9 @@ impl KafkaCtx {
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
             KafkaCtx::DescribeAcls(c) => (c.header().clone(), KafkaResponse::DescribeAcls(c.answer(response))),
+            KafkaCtx::DescribeUserScram(c) => {
+                (c.header().clone(), KafkaResponse::DescribeUserScramCredentials(c.answer(response)))
+            }
         };
         Reply::Frame(frame::encode_response(&header, &kafka))
     }
@@ -514,6 +522,8 @@ impl Clients {
             KafkaRequest::CreateAcls(r) => acls::create_acls(at, r),
             KafkaRequest::DescribeAcls(r) => acls::describe_acls(at, r),
             KafkaRequest::DeleteAcls(r) => acls::delete_acls(at, r),
+            KafkaRequest::DescribeUserScramCredentials(r) => users::describe(at, r),
+            KafkaRequest::AlterUserScramCredentials(r) => users::alter(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -1137,6 +1147,7 @@ mod producer_id;
 pub(crate) mod sessions;
 pub(super) mod topics;
 pub(super) mod txn;
+mod users;
 
 /// A node's fetch sessions, shared by the main loop, which takes a fetch's
 /// session fields, and the answers, which judge what has news.

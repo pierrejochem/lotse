@@ -163,7 +163,7 @@ fn only_listed_requests_are_forwarded() {
                 subject: "ada".into(),
                 before_ms: 0,
             }),
-            Request::DescribeUsers(lotse_proto::DescribeUsersRequest),
+            Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
         ];
         for inner in &unlisted {
             assert!(!forwardable(inner), "{inner:?}");

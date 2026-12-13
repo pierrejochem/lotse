@@ -13501,3 +13501,560 @@ fn acl_writes_and_reads_work_from_any_node() {
         })
     });
 }
+
+// Kafka's user SCRAM credential requests (ADR 0157).
+
+use lotse_kafka::messages::{
+    AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse, DescribeUserScramCredentialsRequest,
+    DescribeUserScramCredentialsResponse,
+};
+
+const RESOURCE_NOT_FOUND: i16 = 91;
+const DUPLICATE_RESOURCE: i16 = 92;
+const UNACCEPTABLE_CREDENTIAL: i16 = 115;
+const SHA_256: i8 = 1;
+const SHA_512: i8 = 2;
+
+/// Per user of an alter's answer, sorted: the user and the code.
+fn alter_codes(a: &AlterUserScramCredentialsResponse) -> Vec<(String, i16)> {
+    let mut out: Vec<(String, i16)> = a.results.iter().map(|r| (r.user.clone(), r.error_code)).collect();
+    out.sort();
+    out
+}
+
+/// A user of a describe's answer: the user, the code and its mechanisms with their iterations.
+type Described = (String, i16, Vec<(i8, i32)>);
+
+/// Per user of a describe's answer, sorted: the user, the code and its mechanisms with their iterations, sorted.
+fn described(d: &DescribeUserScramCredentialsResponse) -> Vec<Described> {
+    let mut out: Vec<Described> = d
+        .results
+        .iter()
+        .map(|r| {
+            let mut infos: Vec<(i8, i32)> = r.credential_infos.iter().map(|c| (c.mechanism, c.iterations)).collect();
+            infos.sort();
+            (r.user.clone(), r.error_code, infos)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// One user's mechanisms as a describe of that user alone answers them, once the node has applied them; the code
+/// and the mechanisms.
+async fn mechanisms_of(rt: &SimRuntime, admin: &mut testing::Client<SimRuntime>, user: &str) -> (i16, Vec<(i8, i32)>) {
+    let d = admin.describe_user_scram_credentials(Some(vec![user.to_string()])).await.unwrap();
+    assert_eq!(d.error_code, 0, "{d:?}");
+    rt.sleep(TICK).await;
+    let (_, code, infos) = described(&d).into_iter().next().expect("one result per user asked for");
+    (code, infos)
+}
+
+/// Whether `user` signs in with `password` over SCRAM of `hash`, on a new connection from `host`.
+async fn signs_in(rt: &SimRuntime, host: &str, hash: ScramHash, user: &str, password: &str) -> bool {
+    let conn = connect(rt, host).await;
+    let answer = match hash {
+        ScramHash::Sha256 => scram_256(&conn, user, password).await,
+        ScramHash::Sha512 => scram(&conn, user, password).await,
+    };
+    answer.error_code == 0
+}
+
+/// Upserts `user`'s credential of `hash` for `password` through Kafka, as alice; the code.
+async fn upsert(admin: &mut testing::Client<SimRuntime>, user: &str, hash: ScramHash, password: &str) -> i16 {
+    let u = testing::scram_upsertion(user, hash, password, format!("salt-{user}-{hash:?}").as_bytes(), 4096);
+    let a = admin.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap();
+    assert_eq!(a.results.len(), 1, "{a:?}");
+    a.results[0].error_code
+}
+
+#[test]
+fn user_scram_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(DescribeUserScramCredentialsRequest::API_KEY), Some((0, 0)));
+    assert_eq!(range(AlterUserScramCredentialsRequest::API_KEY), Some((0, 0)));
+}
+
+#[test]
+fn describe_lists_mechanisms_and_iterations_but_no_keys() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let salt = b"a-salt-nobody-else-uses";
+            let both = [ScramHash::Sha512, ScramHash::Sha256];
+            for (hash, iterations) in both.into_iter().zip([4096, 8192]) {
+                let u = testing::scram_upsertion("erin", hash, "erin-pw", salt, iterations);
+                let a = alice.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap();
+                assert_eq!(alter_codes(&a), [("erin".to_string(), 0)]);
+            }
+            root.set_user_password("frank", "frank-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let all = alice.describe_user_scram_credentials(None).await.unwrap();
+            assert_eq!(all.error_code, 0);
+            let all = described(&all);
+            let of = |user: &str| all.iter().find(|r| r.0 == user).map(|r| (r.1, r.2.clone()));
+            assert_eq!(of("erin"), Some((0, vec![(SHA_256, 8192), (SHA_512, 4096)])));
+            // A configured user has SCRAM-SHA-512's alone; a password set natively from 0.5 has both.
+            assert_eq!(of("bob"), Some((0, vec![(SHA_512, 4096)])));
+            assert_eq!(of("frank").map(|f| f.1.len()), Some(2));
+
+            let asked =
+                alice.describe_user_scram_credentials(Some(vec!["erin".into(), "nobody".into()])).await.unwrap();
+            let asked_rows = described(&asked);
+            assert_eq!(asked_rows[0], ("erin".to_string(), 0, vec![(SHA_256, 8192), (SHA_512, 4096)]));
+            assert_eq!((asked_rows[1].0.as_str(), asked_rows[1].1), ("nobody", RESOURCE_NOT_FOUND));
+            assert!(asked_rows[1].2.is_empty());
+
+            // Nothing of the credentials is in the answer: not the salt, not a key, not the salted password.
+            let mut bytes = BytesMut::new();
+            asked.encode(&mut bytes, 0);
+            let secrets = [
+                salt.to_vec(),
+                ScramHash::Sha512.salted_password("erin-pw", salt, 4096),
+                ScramCredential::new(ScramHash::Sha512, "erin-pw", salt, 4096).stored_key,
+                ScramCredential::new(ScramHash::Sha512, "erin-pw", salt, 4096).server_key,
+                ScramCredential::new(ScramHash::Sha256, "erin-pw", salt, 8192).stored_key,
+            ];
+            for secret in secrets {
+                assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "a secret in {asked:?}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_upsert_of_sha256_keeps_sha512() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "erin", ScramHash::Sha256, "new-256").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "SHA-512 is kept");
+            assert!(signs_in(&rt, "c2", ScramHash::Sha256, "erin", "new-256").await, "SHA-256 is the new one");
+            assert!(!signs_in(&rt, "c3", ScramHash::Sha256, "erin", "erin-pw").await, "the old SHA-256 is gone");
+            // And the other way: a new SHA-512 keeps the SHA-256 credential.
+            assert_eq!(upsert(&mut alice, "erin", ScramHash::Sha512, "new-512").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c4", ScramHash::Sha512, "erin", "new-512").await);
+            assert!(signs_in(&rt, "c5", ScramHash::Sha256, "erin", "new-256").await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_upsert_with_a_salted_password_lets_the_user_sign_in() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // The salted password is derived here, in the client; the node never sees the password.
+            let u = testing::scram_upsertion("gina", ScramHash::Sha512, "gina-pw", b"gina-salt-512", 4096);
+            assert_eq!(alter_codes(&alice.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap())[0].1, 0);
+            let u = testing::scram_upsertion("gina", ScramHash::Sha256, "gina-pw", b"gina-salt-256", 4096);
+            assert_eq!(alter_codes(&alice.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap())[0].1, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha256, "gina", "gina-pw").await, "SCRAM-SHA-256");
+            assert!(signs_in(&rt, "c2", ScramHash::Sha512, "gina", "gina-pw").await, "SCRAM-SHA-512");
+            assert!(!signs_in(&rt, "c3", ScramHash::Sha256, "gina", "wrong").await);
+            assert_eq!(plain_outcome(&rt, "c4", "", "gina", "gina-pw").await.0, 0, "PLAIN against SHA-512's");
+            stop(node).await;
+        })
+    });
+}
+
+/// SCRAM-SHA-256 alone cannot be held (ADR 0157): a user without SCRAM-SHA-512's gets it first.
+#[test]
+fn sha256_for_a_user_without_sha512_is_refused_with_115() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha256, "hugo-pw").await, UNACCEPTABLE_CREDENTIAL);
+            assert_eq!(mechanisms_of(&rt, &mut alice, "hugo").await.0, RESOURCE_NOT_FOUND, "nothing was written");
+            assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha512, "hugo-pw").await, 0);
+            assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha256, "hugo-pw").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha256, "hugo", "hugo-pw").await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn deleting_one_mechanism_keeps_the_other() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // SCRAM-SHA-512 cannot go while SCRAM-SHA-256 stays: SHA-256 alone cannot be held.
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_512)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("erin".to_string(), UNACCEPTABLE_CREDENTIAL)]);
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_256)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("erin".to_string(), 0)]);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "SHA-512 is kept");
+            assert!(!signs_in(&rt, "c2", ScramHash::Sha256, "erin", "erin-pw").await, "SHA-256 is gone");
+            let (code, infos) = mechanisms_of(&rt, &mut alice, "erin").await;
+            assert_eq!((code, infos.iter().map(|i| i.0).collect::<Vec<_>>()), (0, vec![SHA_512]));
+            // Deleting it again: there is nothing to delete.
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_256)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("erin".to_string(), RESOURCE_NOT_FOUND)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn deleting_the_last_mechanism_removes_the_user_credential() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "ivan", ScramHash::Sha512, "ivan-pw").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "ivan", "ivan-pw").await);
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("ivan", SHA_512)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("ivan".to_string(), 0)]);
+            rt.sleep(TICK * 20).await;
+            assert!(!signs_in(&rt, "c2", ScramHash::Sha512, "ivan", "ivan-pw").await);
+            assert_eq!(mechanisms_of(&rt, &mut alice, "ivan").await.0, RESOURCE_NOT_FOUND);
+            assert!(!root.describe_users().await.unwrap().iter().any(|u| u.name == "ivan"), "the user is gone");
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("ivan", SHA_512)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("ivan".to_string(), RESOURCE_NOT_FOUND)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn unacceptable_iterations_answer_115() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let with = |user: &str, iterations: i32| {
+                testing::scram_upsertion(user, ScramHash::Sha512, "pw", b"some-salt", iterations)
+            };
+            let mut no_salt = with("u-no-salt", 4096);
+            no_salt.salt = Bytes::new();
+            let mut unknown = with("u-unknown", 4096);
+            unknown.mechanism = 3;
+            let mut zero = with("u-zero", 4096);
+            zero.mechanism = 0;
+            let upsertions = vec![
+                with("u-4095", 4095),
+                with("u-4096", 4096),
+                with("u-16384", 16_384),
+                with("u-16385", 16_385),
+                with("u-negative", -1),
+                with("", 4096),
+                no_salt,
+                unknown,
+                zero,
+            ];
+            let a = alice.alter_user_scram_credentials(Vec::new(), upsertions).await.unwrap();
+            let s = |u: &str, c: i16| (u.to_string(), c);
+            assert_eq!(
+                alter_codes(&a),
+                [
+                    s("", UNACCEPTABLE_CREDENTIAL),
+                    s("u-16384", 0),
+                    s("u-16385", UNACCEPTABLE_CREDENTIAL),
+                    s("u-4095", UNACCEPTABLE_CREDENTIAL),
+                    s("u-4096", 0),
+                    s("u-negative", UNACCEPTABLE_CREDENTIAL),
+                    s("u-no-salt", UNACCEPTABLE_CREDENTIAL),
+                    s("u-unknown", UNSUPPORTED_SASL_MECHANISM),
+                    s("u-zero", UNSUPPORTED_SASL_MECHANISM),
+                ]
+            );
+            let deletions = vec![testing::scram_deletion("u-4096", 3), testing::scram_deletion("", SHA_512)];
+            let a = alice.alter_user_scram_credentials(deletions, Vec::new()).await.unwrap();
+            assert_eq!(alter_codes(&a), [s("", UNACCEPTABLE_CREDENTIAL), s("u-4096", UNSUPPORTED_SASL_MECHANISM)]);
+            rt.sleep(TICK * 20).await;
+            let all = described(&alice.describe_user_scram_credentials(None).await.unwrap());
+            let names: Vec<&str> = all.iter().map(|r| r.0.as_str()).filter(|n| n.starts_with("u-")).collect();
+            assert_eq!(names, ["u-16384", "u-4096"], "only what was accepted was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn only_cluster_admins_alter_credentials() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::TENANT_ADMIN, tenant)], Vec::new()).await.unwrap();
+            // An ACL never makes an admin: bob may do everything on the Cluster by ACL, and still may not.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![all]).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+
+            let mut bob = acl_admin(&rt, "b", KAFKA_ADDR, "bob", "bob-pw");
+            let upsertions = vec![
+                testing::scram_upsertion("mallory", ScramHash::Sha512, "pw", b"salt", 4096),
+                testing::scram_upsertion("alice", ScramHash::Sha256, "pw", b"salt", 4096),
+            ];
+            let deletions = vec![testing::scram_deletion("carol", SHA_512), testing::scram_deletion("alice", SHA_512)];
+            let a = bob.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
+            let s = |u: &str| (u.to_string(), CLUSTER_AUTHORIZATION_FAILED);
+            assert_eq!(alter_codes(&a), [s("alice"), s("carol"), s("mallory")], "one answer per user, all refused");
+            let d = bob.describe_user_scram_credentials(None).await.unwrap();
+            assert_eq!((d.error_code, d.results.len()), (CLUSTER_AUTHORIZATION_FAILED, 0));
+            let d = bob.describe_user_scram_credentials(Some(vec!["carol".into()])).await.unwrap();
+            assert_eq!(d.error_code, CLUSTER_AUTHORIZATION_FAILED);
+            assert_eq!(d.results.iter().map(|r| r.error_code).collect::<Vec<_>>(), [CLUSTER_AUTHORIZATION_FAILED]);
+
+            rt.sleep(TICK * 20).await;
+            assert_eq!(mechanisms_of(&rt, &mut alice, "mallory").await.0, RESOURCE_NOT_FOUND, "nothing was written");
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "carol", "carol-pw").await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_user_named_twice_answers_92() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let u = |user: &str, hash| testing::scram_upsertion(user, hash, "pw", b"salt", 4096);
+            // Twice by upsertions of two mechanisms, by a deletion and an upsertion, and three times; the rest
+            // of the request is carried out.
+            let upsertions = vec![
+                u("jo", ScramHash::Sha512),
+                u("jo", ScramHash::Sha256),
+                u("kim", ScramHash::Sha512),
+                u("lu", ScramHash::Sha512),
+                u("lu", ScramHash::Sha512),
+                u("lu", ScramHash::Sha512),
+                u("max", ScramHash::Sha512),
+            ];
+            let deletions = vec![testing::scram_deletion("kim", SHA_512)];
+            let a = alice.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
+            let s = |u: &str, c: i16| (u.to_string(), c);
+            assert_eq!(
+                alter_codes(&a),
+                [s("jo", DUPLICATE_RESOURCE), s("kim", DUPLICATE_RESOURCE), s("lu", DUPLICATE_RESOURCE), s("max", 0)]
+            );
+            rt.sleep(TICK * 20).await;
+            for user in ["jo", "kim", "lu"] {
+                assert_eq!(mechanisms_of(&rt, &mut alice, user).await.0, RESOURCE_NOT_FOUND, "{user}: nothing written");
+            }
+            let d = alice.describe_user_scram_credentials(Some(vec!["max".into(), "max".into()])).await.unwrap();
+            assert_eq!(described(&d).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("max", 92)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn credentials_are_not_written_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let nodes = cluster(&rt, |_| lotse_server::version::Versions {
+                release: "0.4.2".into(),
+                oldest: of(0, 3),
+                newest: of(0, 4),
+            })
+            .await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            for node in [leader, other] {
+                let addr = format!("n{node}:9092");
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                let upsertions = vec![
+                    testing::scram_upsertion("erin", ScramHash::Sha512, "other", b"salt", 4096),
+                    testing::scram_upsertion("new", ScramHash::Sha512, "pw", b"salt", 4096),
+                    testing::scram_upsertion("bad", ScramHash::Sha512, "pw", b"salt", 1),
+                ];
+                let deletions = vec![testing::scram_deletion("frank", SHA_512)];
+                let a = alice.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
+                let s = |u: &str, c: i16| (u.to_string(), c);
+                assert_eq!(
+                    alter_codes(&a),
+                    [
+                        s("bad", UNACCEPTABLE_CREDENTIAL),
+                        s("erin", UNSUPPORTED_VERSION),
+                        s("frank", UNSUPPORTED_VERSION),
+                        s("new", UNSUPPORTED_VERSION)
+                    ],
+                    "n{node}"
+                );
+                // A read needs no new format: SCRAM-SHA-512's alone at 0.4.
+                let mut d = Vec::new();
+                for _ in 0..100 {
+                    d = described(&alice.describe_user_scram_credentials(Some(vec!["erin".into()])).await.unwrap());
+                    if d.first().is_some_and(|r| r.1 == 0) {
+                        break;
+                    }
+                    rt.sleep(TICK * 10).await;
+                }
+                assert_eq!(d, [("erin".to_string(), 0, vec![(SHA_512, 4096)])], "n{node}");
+            }
+            let users = root.describe_users().await.unwrap();
+            assert!(!users.iter().any(|u| u.name == "new"), "nothing was written");
+            assert!(users.iter().any(|u| u.name == "erin"));
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn credential_changes_are_audited_without_secrets() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::PRODUCER, tenant)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw");
+            let salt = b"audited-salt-of-nina";
+            let up = |hash| testing::scram_upsertion("nina", hash, "nina-pw", salt, 4096);
+            for hash in [ScramHash::Sha512, ScramHash::Sha256] {
+                let a = alice.alter_user_scram_credentials(Vec::new(), vec![up(hash)]).await.unwrap();
+                assert_eq!(alter_codes(&a), [("nina".to_string(), 0)]);
+            }
+            let gone = alice.alter_user_scram_credentials(vec![testing::scram_deletion("nina", SHA_256)], Vec::new());
+            assert_eq!(alter_codes(&gone.await.unwrap()), [("nina".to_string(), 0)]);
+            let mut bob = acl_admin(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw");
+            let refused = bob.alter_user_scram_credentials(Vec::new(), vec![up(ScramHash::Sha512)]).await.unwrap();
+            assert_eq!(alter_codes(&refused), [("nina".to_string(), CLUSTER_AUTHORIZATION_FAILED)]);
+            let refused = bob.describe_user_scram_credentials(None).await.unwrap();
+            assert_eq!(refused.error_code, CLUSTER_AUTHORIZATION_FAILED);
+
+            let changes = |log: &[lotse_proto::AuditRecord]| -> Vec<lotse_proto::AuditRecord> {
+                log.iter()
+                    .filter(|r| r.kind == "change" && r.principal == "user:alice" && r.resource == "nina")
+                    .cloned()
+                    .collect()
+            };
+            let denied = |log: &[lotse_proto::AuditRecord], action: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied" && r.principal == "user:bob" && r.action == action && r.peer.starts_with("c1")
+                })
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                changes(log).len() == 3 && denied(log, "AlterUser") && denied(log, "DescribeUsers")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "three changes by alice and bob's two refusals: {log:?}");
+            let secrets: Vec<String> = [
+                salt.to_vec(),
+                ScramHash::Sha512.salted_password("nina-pw", salt, 4096),
+                ScramCredential::new(ScramHash::Sha512, "nina-pw", salt, 4096).stored_key,
+                ScramCredential::new(ScramHash::Sha512, "nina-pw", salt, 4096).server_key,
+                ScramCredential::new(ScramHash::Sha256, "nina-pw", salt, 4096).stored_key,
+            ]
+            .iter()
+            .flat_map(|s| {
+                use base64::Engine as _;
+                let hex: String = s.iter().map(|b| format!("{b:02x}")).collect();
+                [hex, base64::engine::general_purpose::STANDARD.encode(s), String::from_utf8_lossy(s).into_owned()]
+            })
+            .collect();
+            for r in changes(&log) {
+                assert_eq!(r.action, "set_user");
+                let text = format!("{} {}", r.before, r.after);
+                assert!(text.contains("SCRAM-SHA-"), "the change names its mechanism: {text}");
+                for s in &secrets {
+                    assert!(!text.contains(s.as_str()), "a secret in the audit log: {text}");
+                }
+            }
+            stop(node).await;
+        })
+    });
+}
+
+/// Writes go to the metadata leader from any node, as the principal (ADR 0152).
+#[test]
+fn credential_alters_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let addr = format!("n{other}:9092");
+            let mut alice = acl_admin(&rt, "k", &addr, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "olga", ScramHash::Sha512, "olga-pw").await, 0);
+            assert_eq!(upsert(&mut alice, "olga", ScramHash::Sha256, "olga-pw").await, 0);
+            let mut seen = (0, Vec::new());
+            for _ in 0..100 {
+                seen = mechanisms_of(&rt, &mut alice, "olga").await;
+                if seen.1.len() == 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(seen, (0, vec![(SHA_256, 4096), (SHA_512, 4096)]), "node {other} serves what {leader} wrote");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// The metadata leader checks the cluster version itself (ADR 0157), not only the node that took the Kafka request:
+/// that node's view may be ahead of a new leader's. A native `AlterUser` of one mechanism while 0.4 is in force is
+/// refused and writes nothing.
+#[test]
+fn the_metadata_leader_writes_no_single_mechanism_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            use lotse_proto::{AlterUserRequest, ErrorCode, Request, Response, ScramCredentialData};
+            let old = lotse_server::version::Versions { newest: of(0, 4), ..Default::default() };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let c = ScramCredential::new(ScramHash::Sha512, "pw", b"salt", 4096);
+            let req = Request::AlterUser(AlterUserRequest {
+                user: "pia".into(),
+                credential: Some(ScramCredentialData {
+                    iterations: c.iterations,
+                    salt: c.salt.into(),
+                    stored_key: c.stored_key.into(),
+                    server_key: c.server_key.into(),
+                }),
+                credential_256: None,
+                mechanism_only: Some(SHA_512 as u8),
+            });
+            let conn = native_conn(&rt, "nat", "n1:9000").await;
+            conn.send(lotse_proto::encode_request(1, &req)).await.unwrap();
+            let frame = conn.recv().await.unwrap().expect("an answer");
+            match lotse_proto::decode_response(frame, req.api_key()).unwrap().1 {
+                Response::Admin(a) => assert_eq!(a.error, ErrorCode::UNSUPPORTED_VERSION, "{a:?}"),
+                other => panic!("an admin answer: {other:?}"),
+            }
+            rt.sleep(TICK * 20).await;
+            assert!(!root.describe_users().await.unwrap().iter().any(|u| u.name == "pia"), "nothing was written");
+            stop(node).await;
+        })
+    });
+}

@@ -48,7 +48,12 @@ fn an_auditor_reads_metadata_but_changes_nothing() {
     }
     assert!(!a.audits_cluster(&mon));
     let changes = [
-        Request::AlterUser(AlterUserRequest { user: "x".into(), credential: None, credential_256: None }),
+        Request::AlterUser(AlterUserRequest {
+            user: "x".into(),
+            credential: None,
+            credential_256: None,
+            mechanism_only: None,
+        }),
         Request::AlterRoleBindings(AlterRoleBindingsRequest { add: vec![], remove: vec![] }),
         Request::CreateTenant(CreateTenantRequest { name: "t".into() }),
         Request::RevokeSessions(RevokeSessionsRequest { subject_kind: 0, subject: "x".into(), before_ms: 0 }),
@@ -396,7 +401,12 @@ mod acls {
             Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![] }),
             Request::DeleteAcls(DeleteAclsRequest { tenant: "shop".into(), filters: vec![] }),
             Request::AlterRoleBindings(AlterRoleBindingsRequest { add: vec![], remove: vec![] }),
-            Request::AlterUser(AlterUserRequest { user: "x".into(), credential: None, credential_256: None }),
+            Request::AlterUser(AlterUserRequest {
+                user: "x".into(),
+                credential: None,
+                credential_256: None,
+                mechanism_only: None,
+            }),
             Request::CreateTenant(CreateTenantRequest { name: "t".into() }),
             Request::AlterQuota(AlterQuotaRequest { tenant: "shop".into(), prefix: "o".into(), bytes: None }),
             Request::AlterQuota(AlterQuotaRequest { tenant: "shop".into(), prefix: String::new(), bytes: None }),

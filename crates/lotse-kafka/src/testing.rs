@@ -21,16 +21,19 @@ use bytes::{BufMut, Bytes, BytesMut};
 use lotse_auth::scram::{ScramClient, ScramHash};
 use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 
+use crate::messages::alter_user_scram_credentials_request::{ScramCredentialDeletion, ScramCredentialUpsertion};
 use crate::messages::create_acls_request::AclCreation;
 use crate::messages::delete_acls_request::DeleteAclsFilter;
+use crate::messages::describe_user_scram_credentials_request::UserName;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
-    CreateAclsRequest, CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest,
-    DescribeAclsResponse, FetchRequest, FetchResponse, InitProducerIdRequest, InitProducerIdResponse, MetadataRequest,
-    MetadataResponse, ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
-    SaslHandshakeRequest, SaslHandshakeResponse,
+    AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse, CreateAclsRequest, CreateAclsResponse,
+    DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest, DescribeAclsResponse,
+    DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse, FetchRequest, FetchResponse,
+    InitProducerIdRequest, InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
+    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
 
@@ -539,6 +542,28 @@ impl<R: Runtime> Client<R> {
         self.admin(DeleteAclsRequest::API_KEY, version, version >= DeleteAclsRequest::FLEXIBLE_FROM, &req).await
     }
 
+    /// Kafka's `DescribeUserScramCredentials` (version 0) of `users`, every user for `None`, sent as
+    /// [`Client::create_acls`] is.
+    pub async fn describe_user_scram_credentials(
+        &mut self,
+        users: Option<Vec<String>>,
+    ) -> Result<DescribeUserScramCredentialsResponse, KafkaError> {
+        let users = users.map(|u| u.into_iter().map(|name| UserName { name, ..Default::default() }).collect());
+        let req = DescribeUserScramCredentialsRequest { users, ..Default::default() };
+        self.admin(DescribeUserScramCredentialsRequest::API_KEY, 0, true, &req).await
+    }
+
+    /// Kafka's `AlterUserScramCredentials` (version 0) of `deletions` and `upsertions`, sent as
+    /// [`Client::create_acls`] is; [`scram_upsertion`] makes an upsertion as Kafka's admin client does.
+    pub async fn alter_user_scram_credentials(
+        &mut self,
+        deletions: Vec<ScramCredentialDeletion>,
+        upsertions: Vec<ScramCredentialUpsertion>,
+    ) -> Result<AlterUserScramCredentialsResponse, KafkaError> {
+        let req = AlterUserScramCredentialsRequest { deletions, upsertions, ..Default::default() };
+        self.admin(AlterUserScramCredentialsRequest::API_KEY, 0, true, &req).await
+    }
+
     /// One admin request to the brokers in turn until one answers or `retry_for` runs out.
     async fn admin<Q: Encode, A: Decode>(
         &mut self,
@@ -1012,4 +1037,36 @@ fn batches_of(mut b: &[u8]) -> Result<Vec<ReadBatch>, KafkaError> {
         });
     }
     Ok(out)
+}
+
+/// Kafka's SCRAM mechanism numbers (`ScramMechanism.type`): `SCRAM-SHA-256` is 1, `SCRAM-SHA-512` 2.
+pub fn scram_mechanism(hash: ScramHash) -> i8 {
+    match hash {
+        ScramHash::Sha256 => 1,
+        ScramHash::Sha512 => 2,
+    }
+}
+
+/// An upsertion of `user`'s credential of `hash` as Kafka's admin client makes it: the password salted on the
+/// client with `salt` and `iterations`, never the password itself.
+pub fn scram_upsertion(
+    user: &str,
+    hash: ScramHash,
+    password: &str,
+    salt: &[u8],
+    iterations: i32,
+) -> ScramCredentialUpsertion {
+    ScramCredentialUpsertion {
+        name: user.to_string(),
+        mechanism: scram_mechanism(hash),
+        iterations,
+        salt: Bytes::copy_from_slice(salt),
+        salted_password: Bytes::from(hash.salted_password(password, salt, iterations.max(1) as u32)),
+        ..Default::default()
+    }
+}
+
+/// A deletion of `user`'s credential of Kafka's mechanism number `mechanism`.
+pub fn scram_deletion(user: &str, mechanism: i8) -> ScramCredentialDeletion {
+    ScramCredentialDeletion { name: user.to_string(), mechanism, ..Default::default() }
 }

@@ -4042,7 +4042,7 @@ fn a_read_at_zero_is_served_by_a_current_follower() {
         // Every zone read of the metadata group is served the same way.
         let reads = [
             Request::DescribeNodes(lotse_proto::DescribeNodesRequest { applied_at_least: None }),
-            Request::DescribeUsers(lotse_proto::DescribeUsersRequest),
+            Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
             Request::DescribeTokens(lotse_proto::DescribeTokensRequest { owner: None }),
             Request::DescribeCertificates(lotse_proto::DescribeCertificatesRequest),
             Request::DescribeCertificateRequests(lotse_proto::DescribeCertificateRequestsRequest),
@@ -4121,7 +4121,7 @@ fn a_follower_behind_refuses_before_it_judges_access() {
             assert_ne!(error_of(&r).0, ErrorCode::NOT_LEADER, "{read:?}");
         }
         // This user may not list users.
-        let read = Request::DescribeUsers(lotse_proto::DescribeUsersRequest);
+        let read = Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default());
         let r = zone_ask(&mut five, 2, &view, read, at(G, applied), user).await;
         assert!(matches!(r, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "{r:?}");
     });
@@ -4132,7 +4132,7 @@ fn metadata_zone_reads(id: u64) -> [Request; 9] {
     [
         describe_configs(id),
         Request::DescribeNodes(lotse_proto::DescribeNodesRequest { applied_at_least: None }),
-        Request::DescribeUsers(lotse_proto::DescribeUsersRequest),
+        Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
         Request::DescribeTokens(lotse_proto::DescribeTokensRequest { owner: None }),
         Request::DescribeCertificates(lotse_proto::DescribeCertificatesRequest),
         Request::DescribeCertificateRequests(lotse_proto::DescribeCertificateRequestsRequest),

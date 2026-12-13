@@ -339,13 +339,25 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         credential_256: Option<ScramCredentialData>,
     ) -> Result<(), ClientError> {
         let credential_256 = credential_256.map(Box::new);
-        self.alter_user(AlterUserRequest { user: user.into(), credential: Some(credential), credential_256 }).await
+        self.alter_user(AlterUserRequest {
+            user: user.into(),
+            credential: Some(credential),
+            credential_256,
+            mechanism_only: None,
+        })
+        .await
     }
 
     /// Removes `user`'s SCRAM credential. Sessions it opened end at the
     /// latest when the node's maximum session time is up.
     pub async fn delete_user(&self, user: &str) -> Result<(), ClientError> {
-        self.alter_user(AlterUserRequest { user: user.into(), credential: None, credential_256: None }).await
+        self.alter_user(AlterUserRequest {
+            user: user.into(),
+            credential: None,
+            credential_256: None,
+            mechanism_only: None,
+        })
+        .await
     }
 
     async fn alter_user(&self, req: AlterUserRequest) -> Result<(), ClientError> {
@@ -988,7 +1000,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
 
     /// The users with a SCRAM credential, configured and set at runtime.
     pub async fn describe_users(&self) -> Result<Vec<UserEntry>, ClientError> {
-        let req = Request::DescribeUsers(DescribeUsersRequest);
+        let req = Request::DescribeUsers(DescribeUsersRequest::default());
         self.retrying(|| async {
             match self.call_admin_read(&req).await? {
                 Response::DescribeUsers(d) => {

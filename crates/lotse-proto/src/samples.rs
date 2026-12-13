@@ -283,9 +283,16 @@ pub fn requests() -> Vec<Request> {
             // until the SDKs write it (ADR 0157); `lotse-proto`'s tests
             // cover it.
             credential_256: None,
+            // Tag 1 too (ADR 0157), which only nodes send.
+            mechanism_only: None,
         }),
-        Request::AlterUser(AlterUserRequest { user: "bob".into(), credential: None, credential_256: None }),
-        Request::DescribeUsers(DescribeUsersRequest),
+        Request::AlterUser(AlterUserRequest {
+            user: "bob".into(),
+            credential: None,
+            credential_256: None,
+            mechanism_only: None,
+        }),
+        Request::DescribeUsers(DescribeUsersRequest::default()),
         Request::CreateTenant(CreateTenantRequest { name: "shop".into() }),
         Request::DeleteTenant(DeleteTenantRequest { name: "shop".into() }),
         Request::DescribeTenants(DescribeTenantsRequest),

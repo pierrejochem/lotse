@@ -225,12 +225,14 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(29), Some((1, 3)), "DescribeAcls");
     assert_eq!(range(30), Some((1, 3)), "CreateAcls");
     assert_eq!(range(31), Some((1, 3)), "DeleteAcls");
+    assert_eq!(range(50), Some((0, 0)), "DescribeUserScramCredentials");
+    assert_eq!(range(51), Some((0, 0)), "AlterUserScramCredentials");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
         [
             0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33,
-            36, 37, 42, 44, 47, 60, 68, 69
+            36, 37, 42, 44, 47, 50, 51, 60, 68, 69
         ],
         "only what is answered, in key order"
     );

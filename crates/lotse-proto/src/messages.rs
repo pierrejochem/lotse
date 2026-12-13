@@ -3405,6 +3405,8 @@ impl ScramCredentialData {
 
 /// `AlterUserRequest` tag: the SCRAM-SHA-256 credential (ADR 0157).
 const TAG_CREDENTIAL_256: u64 = 0;
+/// `AlterUserRequest` tag: change one mechanism's credential only (ADR 0157).
+const TAG_MECHANISM_ONLY: u64 = 1;
 
 /// Sets or removes a user's SCRAM credentials (admin). Answered with
 /// [`AdminResponse`].
@@ -3420,6 +3422,14 @@ pub struct AlterUserRequest {
     /// it from cluster version 0.5, and drops it before. Boxed: every
     /// request is as large as the largest.
     pub credential_256: Option<Box<ScramCredentialData>>,
+    /// Tag 1: change only the credential of this SCRAM mechanism, by
+    /// Kafka's number (1 SCRAM-SHA-256, 2 SCRAM-SHA-512), and keep the
+    /// other as it is (ADR 0157): set it from `credential` (SHA-512) or
+    /// `credential_256` (SHA-256), or remove it when that is absent; the
+    /// other field must be absent. A node takes it from cluster version
+    /// 0.5; a node of an earlier release does not know the tag and would
+    /// read the request as removing the user, so nothing sends it before.
+    pub mechanism_only: Option<u8>,
 }
 
 impl AlterUserRequest {
@@ -3438,6 +3448,11 @@ impl AlterUserRequest {
             c.put(&mut v);
             tags.push((TAG_CREDENTIAL_256, v.finish()));
         }
+        if let Some(m) = self.mechanism_only {
+            let mut v = Writer::new();
+            v.u8(m);
+            tags.push((TAG_MECHANISM_ONLY, v.finish()));
+        }
         w.tags(&tags);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
@@ -3447,29 +3462,45 @@ impl AlterUserRequest {
             1 => Some(ScramCredentialData::get(r)?),
             _ => return Err(DecodeError::Malformed("credential flag is neither 0 nor 1")),
         };
-        let mut credential_256 = None;
+        let (mut credential_256, mut mechanism_only) = (None, None);
         for (tag, value) in r.tags()? {
             if tag == TAG_CREDENTIAL_256 {
                 let mut v = Reader::new(value);
                 credential_256 = Some(Box::new(ScramCredentialData::get(&mut v)?));
                 v.finish()?;
+            } else if tag == TAG_MECHANISM_ONLY {
+                let mut v = Reader::new(value);
+                mechanism_only = Some(v.u8()?);
+                v.finish()?;
             }
         }
-        Ok(AlterUserRequest { user, credential, credential_256 })
+        Ok(AlterUserRequest { user, credential, credential_256, mechanism_only })
     }
 }
 
+/// `DescribeUsersRequest` tag: an entry per mechanism (ADR 0157).
+const TAG_EACH_MECHANISM: u64 = 0;
+
 /// Lists the users with a SCRAM credential (admin).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DescribeUsersRequest;
+pub struct DescribeUsersRequest {
+    /// Tag 0: an entry for each mechanism a user has a credential of,
+    /// `SCRAM-SHA-256` beside `SCRAM-SHA-512` (ADR 0157); without it, one
+    /// entry per user, SCRAM-SHA-512's, as before.
+    pub each_mechanism: bool,
+}
 
 impl DescribeUsersRequest {
     pub(crate) fn put(&self, w: &mut Writer) {
-        w.no_tags();
+        if self.each_mechanism {
+            w.tags(&[(TAG_EACH_MECHANISM, Bytes::new())]);
+        } else {
+            w.no_tags();
+        }
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        r.tags()?;
-        Ok(DescribeUsersRequest)
+        let each_mechanism = r.tags()?.iter().any(|(tag, _)| *tag == TAG_EACH_MECHANISM);
+        Ok(DescribeUsersRequest { each_mechanism })
     }
 }
 
@@ -3478,7 +3509,8 @@ impl DescribeUsersRequest {
 pub struct UserEntry {
     /// The user name.
     pub name: String,
-    /// `SCRAM-SHA-512`.
+    /// `SCRAM-SHA-512`, or `SCRAM-SHA-256` for an entry of its own when
+    /// [`DescribeUsersRequest::each_mechanism`] asked for one.
     pub mechanism: String,
     /// The credential's iterations.
     pub iterations: u32,

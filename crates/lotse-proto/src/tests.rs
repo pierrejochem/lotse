@@ -94,7 +94,12 @@ fn an_alter_user_s_sha256_credential_is_tag_0_and_absent_without_one() {
         server_key: Bytes::from(vec![fill + 1; len]),
     };
     let alter = |credential_256| {
-        Request::AlterUser(AlterUserRequest { user: "alice".into(), credential: Some(data(64, 1)), credential_256 })
+        Request::AlterUser(AlterUserRequest {
+            user: "alice".into(),
+            credential: Some(data(64, 1)),
+            credential_256,
+            mechanism_only: None,
+        })
     };
     let plain = encode_request(1, &alter(None));
     assert_eq!(plain.last(), Some(&0), "no tags without it");
@@ -103,6 +108,32 @@ fn an_alter_user_s_sha256_credential_is_tag_0_and_absent_without_one() {
     // One tag: count 1 and tag 0 as zigzag varints, then its bytes.
     assert_eq!(&both[plain.len() - 1..plain.len() + 1], &[2, 0]);
     for req in [alter(None), alter(Some(Box::new(data(32, 7))))] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
+/// `AlterUser`'s tag 1 `mechanism_only` and `DescribeUsers`' tag 0
+/// `each_mechanism` (ADR 0157): absent, each request is written exactly as
+/// before.
+#[test]
+fn an_alter_of_one_mechanism_is_tag_1_and_a_describe_of_each_mechanism_tag_0() {
+    let only = |mechanism_only| {
+        Request::AlterUser(AlterUserRequest {
+            user: "alice".into(),
+            credential: None,
+            credential_256: None,
+            mechanism_only,
+        })
+    };
+    let before = encode_request(1, &only(None));
+    assert_eq!(before.last(), Some(&0), "no tags without it");
+    let tagged = encode_request(1, &only(Some(1)));
+    // One tag: count 1 and tag 1 as zigzag varints, its length (u32) and its byte.
+    assert_eq!(&tagged[before.len() - 1..], &[2, 2, 1, 0, 0, 0, 1]);
+    let all = Request::DescribeUsers(DescribeUsersRequest::default());
+    let each = Request::DescribeUsers(DescribeUsersRequest { each_mechanism: true });
+    assert_eq!(encode_request(1, &all).last(), Some(&0));
+    for req in [only(None), only(Some(1)), only(Some(2)), all, each] {
         assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
     }
 }

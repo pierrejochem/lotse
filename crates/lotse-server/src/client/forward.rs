@@ -37,7 +37,7 @@ pub(crate) type Then = Box<dyn FnOnce(Response) + Send>;
 
 /// Whether `request` may be forwarded: the admin writes a Kafka client
 /// sends that only the metadata leader carries out, Kafka ACLs among them
-/// (ADR 0156).
+/// (ADR 0156), and a change of one SCRAM mechanism (ADR 0157).
 pub(crate) fn forwardable(request: &Request) -> bool {
     matches!(
         request,
@@ -47,7 +47,7 @@ pub(crate) fn forwardable(request: &Request) -> bool {
             | Request::AlterConfigs(_)
             | Request::CreateAcls(_)
             | Request::DeleteAcls(_)
-    )
+    ) || matches!(request, Request::AlterUser(r) if r.mechanism_only.is_some())
 }
 
 /// The answer to a write that could not be forwarded, or whose answer did

@@ -79,7 +79,10 @@ impl ScramHash {
         }
     }
 
-    fn salted_password(self, password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
+    /// `Hi(password, salt, iterations)`: PBKDF2 with HMAC of this hash, the
+    /// salted password a Kafka admin client derives and sends in
+    /// `AlterUserScramCredentials`.
+    pub fn salted_password(self, password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
         let mut out = vec![0u8; self.key_len()];
         match self {
             ScramHash::Sha256 => pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut out),

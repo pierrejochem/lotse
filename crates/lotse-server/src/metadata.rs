@@ -263,6 +263,16 @@ pub(crate) enum Change {
     /// Kafka ACLs removed from a tenant (ADR 0156); one not there is
     /// skipped. Written only from cluster version 0.5.
     RemoveAcls { tenant: String, acls: Vec<Acl> },
+    /// One of a user's SCRAM credentials set, or removed with `None`, the
+    /// other kept as it is when this applies (ADR 0157), as Kafka's
+    /// `AlterUserScramCredentials` changes one mechanism. SCRAM-SHA-256's
+    /// is held only beside SCRAM-SHA-512's: setting it for a user without
+    /// one, or removing SCRAM-SHA-512's while it stays, does nothing (the
+    /// metadata leader refuses both before it writes, so only a change
+    /// that came between its check and this does); removing the last one
+    /// removes the user, as `SetUser` with `None` does. Written only from
+    /// cluster version 0.5.
+    AlterScram { user: String, hash: ScramHash, credential: Option<ScramCredential> },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -817,6 +827,14 @@ impl MetadataState {
         self.users.get(user)?.get(hash)
     }
 
+    /// Removes a runtime user's credentials, and the tokens that act as them.
+    fn remove_user(&mut self, user: &str) {
+        self.users.remove(user);
+        // A token acts as its owner; without the user it must not outlive
+        // them.
+        self.tokens.retain(|_, t| t.owner != user);
+    }
+
     /// `tenant`'s Kafka ACLs (ADR 0156): none for a tenant without any, or
     /// one that does not exist.
     pub(crate) fn acls_of(&self, tenant: &str) -> &Acls {
@@ -1125,12 +1143,17 @@ impl MetadataState {
             Change::SetUser { user, credential: Some(c), credential_256 } => {
                 self.users.insert(user, UserCredentials { sha512: c, sha256: credential_256 });
             }
-            Change::SetUser { user, credential: None, .. } => {
-                self.users.remove(&user);
-                // A token acts as its owner; without the user it must not
-                // outlive them.
-                self.tokens.retain(|_, t| t.owner != user);
-            }
+            Change::SetUser { user, credential: None, .. } => self.remove_user(&user),
+            Change::AlterScram { user, hash, credential } => match (hash, credential, self.users.get_mut(&user)) {
+                (ScramHash::Sha512, Some(c), Some(u)) => u.sha512 = c,
+                (ScramHash::Sha512, Some(c), None) => {
+                    self.users.insert(user, UserCredentials { sha512: c, sha256: None });
+                }
+                (ScramHash::Sha256, c, Some(u)) => u.sha256 = c,
+                (ScramHash::Sha512, None, Some(u)) if u.sha256.is_none() => self.remove_user(&user),
+                // SCRAM-SHA-256's alone, which cannot be held.
+                (ScramHash::Sha256, _, None) | (ScramHash::Sha512, None, _) => {}
+            },
             Change::CreateTenant { name, incarnated } => {
                 self.deleted_tenants.remove(&name);
                 if incarnated {
@@ -2563,6 +2586,16 @@ fn change_bytes(change: &Change) -> Bytes {
             put_str(&mut b, tenant);
             put_acls(&mut b, acls.iter());
         }
+        Change::AlterScram { user, hash, credential } => {
+            b.put_u8(48);
+            put_str(&mut b, user);
+            // Kafka's mechanism numbers: 1 SCRAM-SHA-256, 2 SCRAM-SHA-512.
+            b.put_u8(scram_code(*hash));
+            b.put_u8(u8::from(credential.is_some()));
+            if let Some(c) = credential {
+                put_credential(&mut b, c);
+            }
+        }
         Change::Reassign { group, voters } => {
             b.put_u8(26);
             b.put_u64_le(*group);
@@ -3055,6 +3088,17 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
         }
         46 => Change::AddAcls { tenant: get_str(b)?, acls: get_acls(b)? },
         47 => Change::RemoveAcls { tenant: get_str(b)?, acls: get_acls(b)? },
+        48 => {
+            let user = get_str(b)?;
+            need(b, 2)?;
+            let hash = scram_hash(b.get_u8()).ok_or("unknown SCRAM mechanism")?;
+            let credential = match b.get_u8() {
+                0 => None,
+                1 => Some(get_credential(b)?),
+                _ => return Err("bad credential flag".into()),
+            };
+            Change::AlterScram { user, hash, credential }
+        }
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
@@ -3306,6 +3350,24 @@ fn get_role_bindings(b: &mut &[u8]) -> Result<Vec<RoleBinding>, String> {
             Ok(RoleBinding { subject, role, tenant: get_str(b)?, prefix: get_str(b)? })
         })
         .collect()
+}
+
+/// Kafka's number for the SCRAM mechanism on `hash` (`ScramMechanism.type`).
+pub(crate) fn scram_code(hash: ScramHash) -> u8 {
+    match hash {
+        ScramHash::Sha256 => 1,
+        ScramHash::Sha512 => 2,
+    }
+}
+
+/// The hash of Kafka's SCRAM mechanism number `code`; `None` for `UNKNOWN`
+/// (0) and any other.
+pub(crate) fn scram_hash(code: u8) -> Option<ScramHash> {
+    match code {
+        1 => Some(ScramHash::Sha256),
+        2 => Some(ScramHash::Sha512),
+        _ => None,
+    }
 }
 
 fn put_credential(b: &mut BytesMut, c: &ScramCredential) {

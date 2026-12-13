@@ -1060,7 +1060,7 @@ impl Clients {
             Request::DescribeConfigs(req) => self.describe_configs(outbox, id, req, at_least, view, groups),
             Request::DescribeMetrics(_) => self.describe_metrics(&outbox, id, view, groups, &principal),
             Request::AlterUser(req) => self.alter_user(outbox, id, req, view, groups),
-            Request::DescribeUsers(_) => self.describe_users(outbox, id, at_least, view, groups),
+            Request::DescribeUsers(req) => self.describe_users(outbox, id, req, at_least, view, groups),
             Request::CreateTenant(req) => self.create_tenant(outbox, id, req, view, groups),
             Request::DeleteTenant(req) => self.delete_tenant(outbox, id, req, view, groups),
             Request::DescribeTenants(_) => self.describe_tenants(&outbox, id, at_least, view, groups, &principal),

@@ -431,6 +431,23 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             json!({ "acls": state.acls_of(tenant).acls.len() }),
             json!({ "remove": acls.iter().map(acl).collect::<Vec<_>>() }),
         ),
+        // Which mechanisms the user holds and which one changes, with its
+        // iterations: never a salt or a key.
+        Change::AlterScram { user, hash, credential } => {
+            let held = |u: &crate::metadata::UserCredentials| {
+                let mut held = vec![lotse_auth::scram::ScramHash::Sha512.mechanism()];
+                if u.sha256.is_some() {
+                    held.insert(0, lotse_auth::scram::ScramHash::Sha256.mechanism());
+                }
+                json!({ "mechanisms": held })
+            };
+            let was = state.users.get(user).map_or(Value::Null, held);
+            let now = match credential {
+                Some(c) => json!({ "mechanism": hash.mechanism(), "credential": "set", "iterations": c.iterations }),
+                None => json!({ "mechanism": hash.mechanism(), "credential": "removed" }),
+            };
+            d("", "set_user", user.clone(), was, now)
+        }
         Change::Attributed { change, .. } => describe(state, change),
         Change::AuditCopied { index } => d("", "audit_copied", String::new(), Value::Null, json!({ "index": index })),
     }

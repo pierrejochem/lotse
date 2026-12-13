@@ -1709,3 +1709,42 @@ fn sha256_credentials_are_not_snapshotted_before_0_5() {
     assert!(decoded.user_credential("alice", ScramHash::Sha256).is_none());
     assert!(decoded.user_credential("alice", ScramHash::Sha512).is_some());
 }
+
+fn alter_scram(user: &str, hash: lotse_auth::scram::ScramHash, password: Option<&str>) -> Change {
+    let credential = password.map(|p| ScramCredential::new(hash, p, b"salt-of-one-mechanism", 4096));
+    Change::AlterScram { user: user.into(), hash, credential }
+}
+
+/// ADR 0157: a change of one mechanism keeps the other as it is when it
+/// applies, so two of them for one user both hold whichever the leader
+/// checked first; SCRAM-SHA-256's alone is never held.
+#[test]
+fn a_change_of_one_mechanism_keeps_the_other_when_it_applies() {
+    use lotse_auth::scram::ScramHash::{Sha256, Sha512};
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    for change in [alter_scram("a", Sha256, Some("pw")), alter_scram("a", Sha512, None)] {
+        assert_eq!(decode_change(&payload(&change)).unwrap(), change, "the record and back");
+    }
+    // SCRAM-SHA-256's for a user without SCRAM-SHA-512's does nothing.
+    s.apply(1, &payload(&alter_scram("a", Sha256, Some("pw")))).unwrap();
+    assert!(!s.users.contains_key("a"));
+    s.apply(2, &payload(&alter_scram("a", Sha512, Some("pw512")))).unwrap();
+    s.apply(3, &payload(&alter_scram("a", Sha256, Some("pw256")))).unwrap();
+    let a = &s.users["a"];
+    assert!(a.sha512.matches_password(Sha512, "pw512") && a.sha256.as_ref().unwrap().matches_password(Sha256, "pw256"));
+    // A new SCRAM-SHA-512 keeps SCRAM-SHA-256's.
+    s.apply(4, &payload(&alter_scram("a", Sha512, Some("other")))).unwrap();
+    assert!(s.users["a"].sha256.is_some() && s.users["a"].sha512.matches_password(Sha512, "other"));
+    // SCRAM-SHA-512's does not go while SCRAM-SHA-256's stays.
+    s.apply(5, &payload(&alter_scram("a", Sha512, None))).unwrap();
+    assert!(s.users["a"].sha256.is_some());
+    s.apply(6, &payload(&alter_scram("a", Sha256, None))).unwrap();
+    assert!(s.users["a"].sha256.is_none() && s.users.contains_key("a"));
+    // The last one going removes the user, as `SetUser` with `None` does.
+    s.apply(7, &payload(&alter_scram("a", Sha512, None))).unwrap();
+    assert!(!s.users.contains_key("a"));
+    // Removing what is not there does nothing.
+    s.apply(8, &payload(&alter_scram("a", Sha512, None))).unwrap();
+    s.apply(9, &payload(&alter_scram("a", Sha256, None))).unwrap();
+    assert!(!s.users.contains_key("a"));
+}
