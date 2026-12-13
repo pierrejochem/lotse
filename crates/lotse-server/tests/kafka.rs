@@ -16890,3 +16890,116 @@ fn without_delete_rights_the_answer_is_29() {
         })
     });
 }
+
+#[test]
+fn a_delete_is_in_the_audit_log_with_the_start_before_and_after() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            audit_on(&rt, &root).await;
+            assert_eq!(delete_records(&conn, 10, 2, "orders", 0, at[4]).await.error_code, 0);
+            // Nothing written: nothing to record.
+            assert_eq!(delete_records(&conn, 11, 2, "orders", 0, at[2]).await.error_code, 0);
+            assert_eq!(root.delete_records("orders", 0, Some(at[6] as u64)).await.unwrap(), at[6] as u64);
+            let deletes = |log: &[lotse_proto::AuditRecord]| -> Vec<(String, String, String, String, String)> {
+                log.iter()
+                    .filter(|r| r.kind == "change" && r.action == "DeleteRecords")
+                    .map(|r| {
+                        let peer = r.peer.split(':').next().unwrap_or_default().to_string();
+                        (r.principal.clone(), r.tenant.clone(), r.resource.clone(), r.after.clone(), peer)
+                    })
+                    .collect()
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if deletes(&log).len() >= 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let tenant = lotse_server::DEFAULT_TENANT.to_string();
+            let after = |o: i64| format!("{{\"log_start\":{o},\"partition\":0}}");
+            assert_eq!(
+                deletes(&log),
+                [
+                    ("user:alice".into(), tenant.clone(), "orders".into(), after(at[4]), "c1".into()),
+                    ("user:alice".into(), tenant, "orders".into(), after(at[6]), "admin".into()),
+                ],
+                "{log:?}"
+            );
+            let first = log.iter().find(|r| r.action == "DeleteRecords").unwrap();
+            assert_eq!(first.before, "{\"log_start\":0,\"partition\":0}");
+            assert_eq!(first.mechanism.as_deref(), Some("scram"));
+            stop(node).await;
+        })
+    });
+}
+
+/// A delete covered only by a log-start batch its leader holds but has not committed is not acknowledged: that
+/// batch may never commit (ADR 0161). The leader is cut off from its followers, takes a delete it cannot commit,
+/// then a delete below it; neither is answered as written, and once a new leader has the partition the start is
+/// where it was.
+#[test]
+fn a_delete_below_an_uncommitted_start_is_not_acknowledged() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "cut", &voters).await;
+            let mut at = Vec::new();
+            for i in 0..6 {
+                at.push(root.produce("cut", 0, native_batch(&[(1_000 + i, None, b"v")])).await.unwrap() as i64);
+            }
+            let mut leader = None;
+            for _ in 0..300 {
+                leader = leader_of(&nodes, &voters, g).map(|(l, _)| l);
+                if leader.is_some() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let leader = leader.expect("the partition has a leader");
+            let conn = kafka_as(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let before = earliest(&conn, 5, "cut").await;
+            // Cut off from every other node, it still leads for an election timeout.
+            for other in (1..=NODES).filter(|n| *n != leader) {
+                rt.net().block(&format!("n{leader}"), &format!("n{other}"));
+            }
+            let req = |offset: i64| DeleteRecordsRequest {
+                topics: vec![DeleteRecordsTopic {
+                    name: "cut".into(),
+                    partitions: vec![DeleteRecordsPartition { partition_index: 0, offset, ..Default::default() }],
+                    ..Default::default()
+                }],
+                timeout_ms: 500,
+                ..Default::default()
+            };
+            send(&conn, 21, 2, 10, 2, &req(at[4])).await;
+            send(&conn, 21, 2, 11, 2, &req(at[2])).await;
+            let first: DeleteRecordsResponse = answer(&conn, 10, 2, true).await;
+            let second: DeleteRecordsResponse = answer(&conn, 11, 2, true).await;
+            for (name, r) in [("the cut-off delete", &first), ("the delete below it", &second)] {
+                let p = &r.topics[0].partitions[0];
+                assert_ne!(p.error_code, 0, "{name} was acknowledged: {r:?}");
+            }
+            rt.net().heal();
+            // Another voter leads, the uncommitted batches are gone, and the start is where it was.
+            let mut start = None;
+            for _ in 0..600 {
+                if let Some((l, _)) = leader_of(&nodes, &voters, g)
+                    && l != leader
+                    && let Ok(s) = root.list_offset("cut", 0, lotse_client::OffsetAt::Earliest).await
+                {
+                    start = Some(s as i64);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(start, Some(before), "the start fell back to where it was");
+            stop_all(nodes).await;
+        })
+    });
+}

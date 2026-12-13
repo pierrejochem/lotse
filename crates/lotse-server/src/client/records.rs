@@ -7,11 +7,20 @@
 //! The leader takes the request only once it has applied an entry of its own
 //! term: before that its commit index, the high watermark a delete may reach,
 //! can lag offsets already read. An offset above the high watermark is
-//! refused with `OFFSET_OUT_OF_RANGE`; one at or below the log start writes
-//! nothing and answers the start, as Kafka's `maybeIncrementLogStartOffset`
-//! leaves a start that is already further. A stream that only compacts keeps
-//! its records by key, not by offset, and is refused, as Kafka refuses a
-//! topic whose `cleanup.policy` lacks `delete`.
+//! refused with `OFFSET_OUT_OF_RANGE`; one at or below the applied start
+//! writes nothing and answers that start, as Kafka's
+//! `maybeIncrementLogStartOffset` leaves a start that is already further. A
+//! start only a batch not yet applied holds is no such start: that batch may
+//! never commit, so the request writes a batch of its own and waits for it,
+//! and is never acknowledged by a start that can still fall back. A stream
+//! that only compacts keeps its records by key, not by offset, and is
+//! refused, as Kafka refuses a topic whose `cleanup.policy` lacks `delete`.
+//!
+//! Every delete answered as written is in the audit log (ADR 0149): the
+//! batch is a write of the partition's group, which the metadata pump does
+//! not see, so the node records it as its own event of kind `change`, as it
+//! records sign-ins and denials, naming the principal, the tenant, the
+//! stream, the partition and the start before and after.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,8 +44,23 @@ pub(super) struct PendingDelete {
     correlation_id: u32,
     deadline: Instant,
     response: DeleteRecordsResponse,
-    /// `(resource, partition, group, last, term)` of each batch proposed.
-    waiting: Vec<(usize, usize, GroupId, u64, u64)>,
+    /// Each batch proposed.
+    waiting: Vec<Waiting>,
+    /// Who asked, for the audit log.
+    actor: crate::audit::Actor,
+}
+
+/// One log-start batch a `DeleteRecords` waits for.
+struct Waiting {
+    resource: usize,
+    partition: usize,
+    group: GroupId,
+    last: u64,
+    term: u64,
+    /// The stream's name and tenant, for the audit log.
+    stream: (String, String),
+    /// The applied start when the batch was proposed.
+    before: u64,
 }
 
 impl Clients {
@@ -92,14 +116,32 @@ impl Clients {
                             };
                             match offset {
                                 None => out.error = ErrorCode::OFFSET_OUT_OF_RANGE,
-                                // Already further: nothing to write.
-                                Some(o) if o <= replica.log_start() => out.low_watermark = replica.log_start(),
+                                // Already further, as applied: nothing to write. A start only
+                                // a batch not yet applied holds may fall back; a batch of its
+                                // own, applied after that one, settles it.
+                                Some(o) if o <= replica.applied_log_start() => {
+                                    out.low_watermark = replica.applied_log_start()
+                                }
                                 Some(o) => {
+                                    let before = replica.applied_log_start();
                                     let batch = lotse_record::log_start_batch(o).expect("one record");
                                     match replica.propose_internal(batch) {
                                         Ok(proposed) => {
-                                            let term = proposed.term.expect("a new entry");
-                                            waiting.push((ri, pi, g, proposed.last, term));
+                                            let stream = view
+                                                .access
+                                                .resources
+                                                .get(&res.resource_id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            waiting.push(Waiting {
+                                                resource: ri,
+                                                partition: pi,
+                                                group: g,
+                                                last: proposed.last,
+                                                term: proposed.term.expect("a new entry"),
+                                                stream,
+                                                before,
+                                            });
                                         }
                                         Err(ProposeError::NotLeader(_)) => {
                                             out.error = ErrorCode::NOT_LEADER;
@@ -122,8 +164,9 @@ impl Clients {
             deadline: view.now + Duration::from_millis(u64::from(req.timeout_ms)),
             response,
             waiting,
+            actor: self.acting.clone(),
         };
-        if let Some(p) = settle_delete(pending, view.now, groups) {
+        if let Some(p) = settle_delete(pending, (view.now, view.unix_ms), groups, &self.audit_sink) {
             self.deletes.push(p);
         }
     }
@@ -131,31 +174,43 @@ impl Clients {
     /// Answers the `DeleteRecords` whose batches applied or timed out.
     pub(super) fn settle_deletes<R: Runtime, S: StateMachine>(
         &mut self,
-        now: Instant,
+        view: &ClusterView<'_>,
         groups: &BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let deletes = std::mem::take(&mut self.deletes);
-        self.deletes = deletes.into_iter().filter_map(|p| settle_delete(p, now, groups)).collect();
+        let now = (view.now, view.unix_ms);
+        self.deletes = deletes.into_iter().filter_map(|p| settle_delete(p, now, groups, &self.audit_sink)).collect();
     }
 }
 
 /// Decides what can be decided; answers and returns `None` once nothing is
 /// left to wait for. A batch is done once this replica applied it: the low
-/// watermark is then the start it raised.
+/// watermark is then the applied start it raised, and the delete goes to the
+/// audit log.
 fn settle_delete<R: Runtime, S: StateMachine>(
     mut p: PendingDelete,
-    now: Instant,
+    (now, unix_ms): (Instant, u64),
     groups: &BTreeMap<GroupId, Replica<R, S>>,
+    audit: &crate::audit::Sink,
 ) -> Option<PendingDelete> {
     let timed_out = now >= p.deadline;
-    p.waiting.retain(|&(ri, pi, g, last, term)| {
-        let out = &mut p.response.resources[ri].partitions[pi];
-        let Some(replica) = groups.get(&g) else {
+    let (outbox, actor) = (&p.outbox, &p.actor);
+    p.waiting.retain(|w| {
+        let out = &mut p.response.resources[w.resource].partitions[w.partition];
+        let Some(replica) = groups.get(&w.group) else {
             out.error = ErrorCode::UNKNOWN_RESOURCE;
             return false;
         };
-        match outcome(replica.raft_ref(), last, term) {
-            Some(ErrorCode::NONE) if replica.applied() >= last => out.low_watermark = replica.log_start(),
+        match outcome(replica.raft_ref(), w.last, w.term) {
+            Some(ErrorCode::NONE) if replica.applied() >= w.last => {
+                out.low_watermark = replica.applied_log_start();
+                let mut e = crate::audit::node_event(crate::audit::Kind::Change, actor.clone(), unix_ms, &outbox.peer);
+                e.action = "DeleteRecords".into();
+                (e.resource, e.tenant) = w.stream.clone();
+                e.before = serde_json::json!({ "partition": out.partition, "log_start": w.before }).to_string();
+                e.after = serde_json::json!({ "partition": out.partition, "log_start": out.low_watermark }).to_string();
+                audit.record(e);
+            }
             Some(ErrorCode::NONE) | None if !timed_out => return true,
             Some(ErrorCode::NONE) | None => out.error = ErrorCode::REQUEST_TIMED_OUT,
             Some(code) => {

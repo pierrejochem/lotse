@@ -1423,7 +1423,7 @@ impl Clients {
         self.inits = inits.into_iter().filter_map(|p| settle_init(p, view.now, groups)).collect();
         let markers = std::mem::take(&mut self.markers);
         self.markers = markers.into_iter().filter_map(|p| settle_markers(p, view.now, groups)).collect();
-        self.settle_deletes(view.now, groups);
+        self.settle_deletes(view, groups);
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
         self.classic_round(view, groups);

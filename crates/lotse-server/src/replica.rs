@@ -698,8 +698,9 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     }
 
     /// The physical start or the applied logical start, whichever is
-    /// higher: what retention may cut below.
-    fn applied_log_start(&self) -> u64 {
+    /// higher: what retention may cut below, and the start a delete is
+    /// acknowledged by, as it can no longer fall back.
+    pub(crate) fn applied_log_start(&self) -> u64 {
         self.log.start_offset().max(self.state.txns.log_start())
     }
 
