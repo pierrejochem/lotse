@@ -1,12 +1,14 @@
 //! Kafka's client quota requests (ADR 0158): `DescribeClientQuotas` and `AlterClientQuotas`, checked as Kafka
 //! checks them and run as the native `DescribeLimits` and `AlterRate` of ADR 0148 in the listener's tenant.
 //!
-//! Lotse limits by principal, not by client id or address: the one entity taken is `user`, alone, a name or the
-//! default. A named user's `producer_byte_rate` and `consumer_byte_rate` are that user's byte rates in and out of
-//! the tenant, in bytes per second; the default user is the tenant's own rate, which covers the whole tenant's
-//! traffic on a node rather than each user's (ADR 0158 says why). An entity of type `client-id` or `ip`, a user
-//! combined with a client id, and any other key (`request_percentage`, `controller_mutation_rate`,
-//! `connection_creation_rate`) are `INVALID_REQUEST`, naming what Lotse does not take.
+//! Lotse limits by principal, not by client id or address: the one entity taken is a named `user`, alone. Its
+//! `producer_byte_rate` and `consumer_byte_rate` are that user's byte rates in and out of the tenant, in bytes per
+//! second. The default user, an entity of type `client-id` or `ip`, a user combined with a client id, and any other
+//! key (`request_percentage`, `controller_mutation_rate`, `connection_creation_rate`) are `INVALID_REQUEST`, naming
+//! what Lotse does not take. Lotse has no per-user default: Kafka's default is each user's own limit, replaced by a
+//! quota of their own, while the tenant's own rate is one meter for everyone in the tenant on a node, which applies
+//! beside each user's; it is set natively by a cluster admin and never described here as the default user
+//! (ADR 0158).
 //!
 //! Kafka asks `ALTER_CONFIGS` on the Cluster resource for an alter and `DESCRIBE_CONFIGS` for a describe. Rates are
 //! set by admins of the whole tenant and cluster admins (ADR 0148), so here those are asked by role and never by an
@@ -15,11 +17,13 @@
 //! in the listener's tenant.
 //!
 //! Each alter entry is validated as Kafka's `ClientQuotaControlManager` validates it, then judged as the metadata
-//! leader judges an `AlterRate` ([`alter_rate_change`]) against this node's applied state: the default user is a
-//! cluster admin's, a rate a cluster admin set only a cluster admin changes, and while cluster version 0.2 is in
-//! force every entry is `UNSUPPORTED_VERSION` and nothing is sent. `validate_only` stops there. Otherwise each user
-//! is one native `AlterRate` forwarded to the metadata leader (ADR 0152), which judges it again. An `AlterRate`
-//! sets both directions at once: a direction the entry leaves alone is taken from this node's applied state.
+//! leader judges an `AlterRate` ([`alter_rate_change`]) against this node's applied state: a rate a cluster admin
+//! set only a cluster admin changes, and while cluster version 0.2 is in force every entry is `UNSUPPORTED_VERSION`
+//! and nothing is sent. `validate_only` stops there. Otherwise each user is one native `AlterRate` forwarded to the
+//! metadata leader (ADR 0152), which judges it again. From cluster version 0.5 it names the directions it changes
+//! (tag 0), and the leader writes them so that the other is kept as it is when the change applies; before 0.5 a
+//! node does not send the tag, and a direction the entry leaves alone is taken from this node's applied state, so
+//! a change of it in flight can be undone (a known gap).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +46,7 @@ use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, refusal
 use crate::client::limits::{alter_rate_change, lists_rates};
 use crate::metadata::MetadataState;
 use crate::replica::StateMachine;
+use crate::version::KAFKA_SINCE;
 
 /// Kafka's entity types (`ClientQuotaEntity`).
 const USER: &str = "user";
@@ -203,10 +208,10 @@ impl DescribeQuotasCtx {
         let entries = rates
             .iter()
             .filter(|r| r.tenant == self.tenant)
+            // The tenant's own rate is not Kafka's default user, and IdP groups have no entity: neither is shown.
             .filter_map(|r| match &r.subject {
-                None => Some((None, r)),
                 Some(s) if !s.group => Some((Some(s.name.as_str()), r)),
-                Some(_) => None,
+                _ => None,
             })
             .filter(|(user, _)| self.filter.matches(*user))
             .map(|(user, r)| {
@@ -264,9 +269,9 @@ struct Ops {
     out_bps: Option<Option<u64>>,
 }
 
-/// The user an entry names, `None` for the default, validated as Kafka's `validateEntity` validates it and then
-/// as Lotse takes it: a user alone.
-fn entity(entry: &AlterEntry) -> Result<Option<String>, Outcome> {
+/// The user an entry names, validated as Kafka's `validateEntity` validates it and then as Lotse takes it: a
+/// named user alone.
+fn entity(entry: &AlterEntry) -> Result<String, Outcome> {
     if entry.entity.is_empty() {
         return Err(invalid("Invalid empty client quota entity"));
     }
@@ -289,7 +294,12 @@ fn entity(entry: &AlterEntry) -> Result<Option<String>, Outcome> {
         ));
     }
     match types.into_iter().collect::<Vec<_>>().as_slice() {
-        [(USER, name)] => Ok(name.map(str::to_string)),
+        [(USER, Some(name))] => Ok(name.to_string()),
+        [(USER, None)] => Err(invalid(
+            "Lotse has no default user quota: each user is limited by their own rate. The tenant-wide rate, one \
+             limit for all users of the tenant together on a node, is set natively by a cluster admin (AlterRate, \
+             set_rate)",
+        )),
         _ => Err(invalid(
             "Lotse limits by principal: it takes quotas of a user alone, not of a client id or an IP address",
         )),
@@ -346,11 +356,12 @@ fn echoed(entry: &AlterEntry) -> Vec<AlteredEntity> {
 pub(super) fn alter<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: AlterClientQuotasRequest) -> Plan {
     let header = at.header.clone();
     let tenant = at.listener.tenant.clone();
-    let rate = |user: Option<String>, in_bps, out_bps| AlterRateRequest {
+    let rate = |user: Option<String>, in_bps, out_bps, directions| AlterRateRequest {
         tenant: tenant.clone(),
         subject: subject_of(user.as_deref()),
         in_bps,
         out_bps,
+        directions,
     };
     let result = |entry: &AlterEntry, (error_code, error_message): Outcome| AlteredEntry {
         error_code,
@@ -358,8 +369,10 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: A
         entity: echoed(entry),
         ..Default::default()
     };
-    // Whether the principal sets user rates in the tenant at all, as the native request asks it.
-    let probe = Request::AlterRate(rate(Some(String::new()), None, None));
+    // Whether the principal sets user rates in the tenant at all, as the native request asks it. The access check
+    // of an `AlterRate` for a user looks at the tenant alone, never the name, so an empty one stands for any user;
+    // it is never sent, only checked and, refused, audited.
+    let probe = Request::AlterRate(rate(Some(String::new()), None, None, None));
     if let Err(why) = at.view.access.check(at.principal, at.host, &probe) {
         let why = wire::fit(why);
         let entries =
@@ -375,7 +388,7 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: A
     };
 
     // A user named in more than one entry is refused in each: which one would win is not said.
-    let mut named: BTreeMap<Option<String>, usize> = BTreeMap::new();
+    let mut named: BTreeMap<String, usize> = BTreeMap::new();
     for e in &r.entries {
         if let Ok(user) = entity(e) {
             *named.entry(user).or_default() += 1;
@@ -398,11 +411,17 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: A
                 continue;
             }
         };
-        // A direction the entry leaves alone keeps what this node has applied.
-        let held = state.rates.get(&(tenant.clone(), user.clone().map(Subject::User)));
-        let in_bps = ops.in_bps.unwrap_or_else(|| held.and_then(|h| h.in_bps));
-        let out_bps = ops.out_bps.unwrap_or_else(|| held.and_then(|h| h.out_bps));
-        let req = rate(user, in_bps, out_bps);
+        let directions = u8::from(ops.in_bps.is_some()) | u8::from(ops.out_bps.is_some()) << 1;
+        let req = if directions != 0 && state.writes(KAFKA_SINCE) {
+            // The leader keeps the direction not named as it is when the change applies (ADR 0158).
+            rate(Some(user), ops.in_bps.flatten(), ops.out_bps.flatten(), Some(directions))
+        } else {
+            // Before 0.5 the tag is not sent: a direction the entry leaves alone keeps what this node has applied.
+            let held = state.rates.get(&(tenant.clone(), Some(Subject::User(user.clone()))));
+            let in_bps = ops.in_bps.unwrap_or_else(|| held.and_then(|h| h.in_bps));
+            let out_bps = ops.out_bps.unwrap_or_else(|| held.and_then(|h| h.out_bps));
+            rate(Some(user), in_bps, out_bps, None)
+        };
         // Judged as the metadata leader judges it: the version in force, the role, a rate a cluster admin set.
         match alter_rate_change(at.view.access, state, at.principal, &req) {
             Err((error, why)) => {
@@ -411,7 +430,8 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: A
                 }
                 outcomes.push(Some((quota_code(error), Some(wire::fit(why)))));
             }
-            Ok(_) if r.validate_only => outcomes.push(Some((code::NONE, None))),
+            // An entry with no operation changes nothing: judged, and not sent.
+            Ok(_) if r.validate_only || directions == 0 => outcomes.push(Some((code::NONE, None))),
             Ok(_) => {
                 sends.push((i, req));
                 outcomes.push(None);

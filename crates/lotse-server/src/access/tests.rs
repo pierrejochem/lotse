@@ -415,6 +415,7 @@ mod acls {
                 subject: Some(SubjectRef { group: false, name: "x".into() }),
                 in_bps: None,
                 out_bps: None,
+                directions: None,
             }),
             Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: None }),
             Request::DescribeUsers(Default::default()),

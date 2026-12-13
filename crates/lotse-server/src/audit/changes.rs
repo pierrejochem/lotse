@@ -367,6 +367,13 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             let name = s.as_ref().map(subject_name).unwrap_or_default();
             d(tenant, "set_rate", name, was, json!({ "in_bps": in_bps, "out_bps": out_bps }))
         }
+        Change::AlterRate { tenant, subject: s, directions, in_bps, out_bps, .. } => {
+            let held = state.rates.get(&(tenant.clone(), s.clone()));
+            let was = held.map_or(Value::Null, |r| json!({ "in_bps": r.in_bps, "out_bps": r.out_bps }));
+            let (in_bps, out_bps) = crate::metadata::merged_rate(held, *directions, *in_bps, *out_bps);
+            let name = s.as_ref().map(subject_name).unwrap_or_default();
+            d(tenant, "set_rate", name, was, json!({ "in_bps": in_bps, "out_bps": out_bps }))
+        }
         Change::SetConnectionLimit { subject: s, max } => {
             let was = state.connection_limits.get(s).map_or(Value::Null, |m| json!({ "max": m }));
             let name = s.as_ref().map(subject_name).unwrap_or_default();

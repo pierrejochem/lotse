@@ -333,7 +333,8 @@ impl Clients {
             }
         };
         if !forwardable(&inner) {
-            let why = "only CreateStream, DeleteResource, CreatePartitions and AlterConfigs are forwarded";
+            let why = "only CreateStream, DeleteResource, CreatePartitions, AlterConfigs, CreateAcls, DeleteAcls, \
+                       AlterUser of named mechanisms and AlterRate are forwarded";
             refuse(ErrorCode::INVALID_REQUEST, why);
             return Ok(());
         }

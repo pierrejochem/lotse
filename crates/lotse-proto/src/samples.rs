@@ -428,12 +428,14 @@ pub fn requests() -> Vec<Request> {
             subject: None,
             in_bps: Some(1 << 20),
             out_bps: None,
+            directions: None,
         }),
         Request::AlterRate(AlterRateRequest {
             tenant: "shop".into(),
             subject: Some(SubjectRef { group: true, name: "ops".into() }),
             in_bps: Some(1_000),
             out_bps: Some(2_000),
+            directions: None,
         }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest {

@@ -1042,6 +1042,29 @@ fn connection_limit_is_retriable() {
     assert_eq!(ErrorCode::CONNECTION_LIMIT.name(), "CONNECTION_LIMIT");
 }
 
+/// `AlterRate`'s tag 0 `directions` (ADR 0158): absent, the request is
+/// written exactly as before.
+#[test]
+fn an_alter_of_one_direction_is_tag_0() {
+    let only = |directions| {
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(7),
+            out_bps: None,
+            directions,
+        })
+    };
+    let before = encode_request(1, &only(None));
+    assert_eq!(before.last(), Some(&0), "no tags without it");
+    let tagged = encode_request(1, &only(Some(1)));
+    // One tag: count 1 and tag 0 as zigzag varints, its length (u32) and its byte.
+    assert_eq!(&tagged[before.len() - 1..], &[2, 0, 1, 0, 0, 0, 1]);
+    for req in [only(None), only(Some(1)), only(Some(2)), only(Some(3))] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
 /// Rates and connection limits (ADR 0148) round-trip; their samples join
 /// the conformance vectors with the SDKs that decode them.
 #[test]
@@ -1054,8 +1077,15 @@ fn limit_requests_and_answers_round_trip() {
             subject: None,
             in_bps: Some(1 << 20),
             out_bps: None,
+            directions: None,
         }),
-        Request::AlterRate(AlterRateRequest { tenant: "shop".into(), subject: ops(), in_bps: None, out_bps: Some(5) }),
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: ops(),
+            in_bps: None,
+            out_bps: Some(5),
+            directions: None,
+        }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: ada(), max: None }),
         Request::DescribeLimits(DescribeLimitsRequest { tenant: None }),

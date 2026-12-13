@@ -151,6 +151,7 @@ fn only_listed_requests_are_forwarded() {
             subject: None,
             in_bps: Some(1),
             out_bps: None,
+            directions: None,
         }),
     ] {
         assert!(forwardable(&listed), "{listed:?}");

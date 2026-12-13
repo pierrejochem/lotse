@@ -273,6 +273,23 @@ pub(crate) enum Change {
     /// removes the user, as `SetUser` with `None` does. Written only from
     /// cluster version 0.5.
     AlterScram { user: String, hash: ScramHash, credential: Option<ScramCredential> },
+    /// The byte rate of a tenant or of a user or IdP group in it in the
+    /// directions named (1 in, 2 out, 3 both), set from `in_bps` and
+    /// `out_bps` or removed when absent, the other kept as it is when this
+    /// applies (ADR 0158), as Kafka's `AlterClientQuotas` changes one quota
+    /// key; no direction left removes the rate. Does nothing for a deleted
+    /// tenant, for a rate a cluster admin set when this was not written by
+    /// one, or for a new subject over a tenant's cap (the metadata leader
+    /// refuses each before it writes, so only a change that came between
+    /// its check and this does). Written only from cluster version 0.5.
+    AlterRate {
+        tenant: String,
+        subject: Option<Subject>,
+        directions: u8,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+        by_cluster_admin: bool,
+    },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -1285,6 +1302,27 @@ impl MetadataState {
                 let held = self.rates.keys().filter(|(t, s)| *t == key.0 && s.is_some()).count();
                 // Checked when proposed; only a race gets here.
                 if new_subject && held >= MAX_SUBJECT_RATES {
+                    return Ok(());
+                }
+                self.rates.insert(key, Rate { in_bps, out_bps, by_cluster_admin });
+            }
+            Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin } => {
+                if self.deleted_tenants.contains(&tenant) {
+                    return Ok(());
+                }
+                let key = (tenant, subject);
+                let held = self.rates.get(&key);
+                if held.is_some_and(|r| r.by_cluster_admin) && !by_cluster_admin {
+                    return Ok(());
+                }
+                let (in_bps, out_bps) = merged_rate(held, directions, in_bps, out_bps);
+                if in_bps.is_none() && out_bps.is_none() {
+                    self.rates.remove(&key);
+                    return Ok(());
+                }
+                let new_subject = key.1.is_some() && held.is_none();
+                let count = self.rates.keys().filter(|(t, s)| *t == key.0 && s.is_some()).count();
+                if new_subject && count >= MAX_SUBJECT_RATES {
                     return Ok(());
                 }
                 self.rates.insert(key, Rate { in_bps, out_bps, by_cluster_admin });
@@ -2451,6 +2489,13 @@ fn change_bytes(change: &Change) -> Bytes {
             put_opt_subject(&mut b, subject.as_ref());
             put_rate(&mut b, *in_bps, *out_bps, *by_cluster_admin);
         }
+        Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin } => {
+            b.put_u8(49);
+            put_str(&mut b, tenant);
+            put_opt_subject(&mut b, subject.as_ref());
+            b.put_u8(*directions);
+            put_rate(&mut b, *in_bps, *out_bps, *by_cluster_admin);
+        }
         Change::SetConnectionLimit { subject, max } => {
             b.put_u8(41);
             put_opt_subject(&mut b, subject.as_ref());
@@ -3099,6 +3144,17 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             };
             Change::AlterScram { user, hash, credential }
         }
+        49 => {
+            let tenant = get_str(b)?;
+            let subject = get_opt_subject(b)?;
+            need(b, 1)?;
+            let directions = b.get_u8();
+            if !(1..=3).contains(&directions) {
+                return Err("bad rate directions".into());
+            }
+            let (in_bps, out_bps, by_cluster_admin) = get_rate(b)?;
+            Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin }
+        }
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
@@ -3293,6 +3349,19 @@ fn get_opt_subject(b: &mut &[u8]) -> Result<Option<Subject>, String> {
         return Ok(None);
     }
     get_subject(b).map(Some)
+}
+
+/// The rate `held` becomes when the `directions` named (1 in, 2 out) are set
+/// to `in_bps` and `out_bps` and the others kept (ADR 0158).
+pub(crate) fn merged_rate(
+    held: Option<&Rate>,
+    directions: u8,
+    in_bps: Option<u64>,
+    out_bps: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let in_bps = if directions & 1 != 0 { in_bps } else { held.and_then(|r| r.in_bps) };
+    let out_bps = if directions & 2 != 0 { out_bps } else { held.and_then(|r| r.out_bps) };
+    (in_bps, out_bps)
 }
 
 /// A rate: flags (1 in, 2 out, 4 set by a cluster admin), then each

@@ -5619,7 +5619,19 @@ pub struct AlterRateRequest {
     /// Fetched and delivered bytes per second; absent for no limit. Both
     /// absent removes the rate.
     pub out_bps: Option<u64>,
+    /// Tag 0: change only these directions, added (1 in, 2 out, 3 both),
+    /// and keep the other as it is when the change applies (ADR 0158): each
+    /// set from `in_bps` or `out_bps`, or removed when that is absent; a
+    /// direction not named must be absent. Without it both are set, as
+    /// before. Send it only while cluster version 0.5 is in force: a node
+    /// takes it from then, and a node of an earlier release does not know
+    /// the tag and would read the request as removing the other direction.
+    /// Only a node sends it, for Kafka.
+    pub directions: Option<u8>,
 }
+
+/// `AlterRateRequest` tag: the directions it changes (ADR 0158).
+const TAG_DIRECTIONS: u64 = 0;
 
 impl AlterRateRequest {
     pub(crate) fn put(&self, w: &mut Writer) {
@@ -5627,16 +5639,30 @@ impl AlterRateRequest {
         put_opt_subject(w, self.subject.as_ref());
         put_opt_u64(w, self.in_bps);
         put_opt_u64(w, self.out_bps);
-        w.no_tags();
+        match self.directions {
+            Some(d) => {
+                let mut v = Writer::new();
+                v.u8(d);
+                w.tags(&[(TAG_DIRECTIONS, v.finish())]);
+            }
+            None => w.no_tags(),
+        }
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        let req = AlterRateRequest {
+        let mut req = AlterRateRequest {
             tenant: r.string()?,
             subject: get_opt_subject(r)?,
             in_bps: get_opt_u64(r)?,
             out_bps: get_opt_u64(r)?,
+            directions: None,
         };
-        r.tags()?;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_DIRECTIONS {
+                let mut v = Reader::new(value);
+                req.directions = Some(v.u8()?);
+                v.finish()?;
+            }
+        }
         Ok(req)
     }
 }

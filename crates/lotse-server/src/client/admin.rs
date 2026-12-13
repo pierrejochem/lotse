@@ -172,6 +172,17 @@ pub(crate) enum AdminThen {
     /// in the log can leave it without effect (SCRAM-SHA-256's is never
     /// held alone), and it is then refused, not answered success.
     ScramAltered { user: String, set: Vec<(ScramHash, Option<ScramCredential>)> },
+    /// A rate's directions named set (`Some`) or removed (`None`), the other
+    /// kept (ADR 0158). It holds only if the rate is so once the record
+    /// applied ([`super::limits::rate_held`]), and is then refused, not
+    /// answered success.
+    RateAltered {
+        tenant: String,
+        subject: Option<lotse_auth::roles::Subject>,
+        directions: u8,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+    },
 }
 
 impl AdminThen {
@@ -186,6 +197,7 @@ impl AdminThen {
             | AdminThen::Turn { .. }
             | AdminThen::AclsAdded { .. }
             | AdminThen::ScramAltered { .. }
+            | AdminThen::RateAltered { .. }
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
             AdminThen::Token { id, expires_at_ms } => super::tokens::created(code, None, h, *id, *expires_at_ms),
@@ -1825,6 +1837,14 @@ impl Clients {
                         {
                             let why = "the change did nothing when it applied: a change of the user ahead of it \
                                        left SCRAM-SHA-256's alone or replaced it; look at the user and send it again";
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(why), None)
+                        }
+                        AdminThen::RateAltered { tenant, subject, directions, in_bps, out_bps }
+                            if !super::limits::rate_held(state, tenant, subject, *directions, *in_bps, *out_bps) =>
+                        {
+                            let why = "the change did nothing when it applied: a change ahead of it deleted the \
+                                       tenant, set the rate as a cluster admin or filled the tenant's rates; look at \
+                                       the rate and send it again";
                             admin_response(ErrorCode::INVALID_REQUEST, Some(why), None)
                         }
                         AdminThen::Deleted { resource_id } if state.queues.contains_key(resource_id) => {

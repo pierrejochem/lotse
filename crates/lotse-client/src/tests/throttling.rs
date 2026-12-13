@@ -202,7 +202,8 @@ fn alter_and_describe_limits_reach_a_node() {
                     tenant: "shop".into(),
                     subject: ops,
                     in_bps: Some(1_000),
-                    out_bps: None
+                    out_bps: None,
+                    directions: None
                 }),
                 Request::AlterConnectionLimit(lotse_proto::AlterConnectionLimitRequest {
                     subject: None,

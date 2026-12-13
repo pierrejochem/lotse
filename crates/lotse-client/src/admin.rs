@@ -653,8 +653,13 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         in_bps: Option<u64>,
         out_bps: Option<u64>,
     ) -> Result<(), ClientError> {
-        let req =
-            lotse_proto::AlterRateRequest { tenant: tenant.into(), subject: subject.map(subject_ref), in_bps, out_bps };
+        let req = lotse_proto::AlterRateRequest {
+            tenant: tenant.into(),
+            subject: subject.map(subject_ref),
+            in_bps,
+            out_bps,
+            directions: None,
+        };
         self.admin_change(Request::AlterRate(req)).await
     }
 
