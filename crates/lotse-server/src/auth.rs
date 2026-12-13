@@ -536,6 +536,22 @@ impl<R: Clock + Http + Clone> Auth<R> {
         self.tokens.lock().expect("tokens lock").get(&id).cloned()
     }
 
+    /// The SCRAM credential of `hash` a Kafka client signs in with as
+    /// delegation token `name` (ADR 0159), `name` the token's id in decimal
+    /// as Lotse wrote it: only while tokens sign in, the metadata group as
+    /// last applied holds the token, it has not expired at `now_ms` and it
+    /// was made for Kafka. Anything else is no credential, and the exchange
+    /// fails at the proof as a wrong password does.
+    pub(crate) fn token_credential(&self, name: &str, hash: ScramHash, now_ms: u64) -> Option<ScramCredential> {
+        if !self.cfg.tokens {
+            return None;
+        }
+        let id = token_id(name)?;
+        let tokens = self.tokens.lock().expect("tokens lock");
+        let t = tokens.get(&id).filter(|t| t.expires_at_ms > now_ms)?;
+        t.scram.as_ref().map(|s| s.get(hash).clone())
+    }
+
     /// Publishes the runtime users the metadata group applied.
     pub(crate) fn set_users(&self, users: &BTreeMap<String, UserCredentials>) {
         let mut u = self.users.lock().expect("users lock");
@@ -684,3 +700,11 @@ impl<R: Clock + Http> Oidc<R> {
 
 #[cfg(test)]
 mod tests;
+
+/// The token id a Kafka client names as its SCRAM user (ADR 0159): the
+/// decimal digits Lotse wrote it with and nothing else, so one id has one
+/// name (no sign, no leading zero).
+pub(crate) fn token_id(name: &str) -> Option<u64> {
+    let id: u64 = name.parse().ok()?;
+    (id.to_string() == name).then_some(id)
+}

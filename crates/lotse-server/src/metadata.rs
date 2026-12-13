@@ -211,6 +211,12 @@ pub(crate) enum Change {
     /// change applies at, so every replica derives the same one; tokens
     /// that expired before `created_at_ms` are dropped. Proposed only once
     /// the cluster version allows it.
+    ///
+    /// A Kafka delegation token (ADR 0159) carries its SCRAM credentials in
+    /// `scram` and its own `id`, which the node that drew the secret chose
+    /// (at least 2^63): it is kept under that id, and is without effect if
+    /// a token holds the id already. Written as tag 50, only from cluster
+    /// version 0.5.
     CreateToken {
         id: u64,
         name: String,
@@ -219,6 +225,7 @@ pub(crate) enum Change {
         created_at_ms: u64,
         expires_at_ms: u64,
         created_by: String,
+        scram: Option<Box<TokenScram>>,
     },
     /// An access token was revoked; one that is not there stays absent.
     RevokeToken { id: u64 },
@@ -779,7 +786,34 @@ pub(crate) struct StoredToken {
     pub(crate) expires_at_ms: u64,
     /// Who asked for it: the owner, or a cluster admin for them.
     pub(crate) created_by: String,
+    /// A Kafka delegation token's SCRAM credentials (ADR 0159); `None` for
+    /// a token made natively, which signs in natively only.
+    pub(crate) scram: Option<Box<TokenScram>>,
 }
+
+/// A Kafka delegation token's SCRAM credentials (ADR 0159), derived from
+/// its text with a random salt each: neither is the secret, and neither
+/// signs anyone in without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenScram {
+    pub(crate) sha256: ScramCredential,
+    pub(crate) sha512: ScramCredential,
+}
+
+impl TokenScram {
+    /// The credential for the mechanism built on `hash`.
+    pub(crate) fn get(&self, hash: ScramHash) -> &ScramCredential {
+        match hash {
+            ScramHash::Sha256 => &self.sha256,
+            ScramHash::Sha512 => &self.sha512,
+        }
+    }
+}
+
+/// The lowest id of a Kafka delegation token (ADR 0159): the node that
+/// draws its secret draws its id at or above it, where no record's index
+/// reaches.
+pub(crate) const KAFKA_TOKEN_IDS: u64 = 1 << 63;
 
 /// A node's release and the cluster versions it runs with (ADR 0127).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1387,9 +1421,14 @@ impl MetadataState {
                     self.renewed.insert(cert, RenewedCert { principal, not_after_ms, renews });
                 }
             }
-            Change::CreateToken { id: _, name, owner, hash, created_at_ms, expires_at_ms, created_by } => {
+            Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by, scram } => {
                 self.tokens.retain(|_, t| t.expires_at_ms > created_at_ms);
-                self.tokens.insert(index, StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by });
+                // A Kafka token keeps the id its text names, and never
+                // replaces a token: a second record with the id does nothing.
+                let id = if scram.is_some() { id } else { index };
+                if let std::collections::btree_map::Entry::Vacant(e) = self.tokens.entry(id) {
+                    e.insert(StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by, scram });
+                }
             }
             Change::RevokeToken { id } => {
                 self.tokens.remove(&id);
@@ -1687,7 +1726,8 @@ impl MetadataState {
         // same), rates and connection limits (ADR 0148, the same), the audit
         // copy (ADR 0149, the same), streams' stored Kafka configs (ADR 0150,
         // the same), Kafka ACLs (ADR 0156, the same), users' SCRAM-SHA-256
-        // credentials (ADR 0157, the same). A later section needs
+        // credentials (ADR 0157, the same), Kafka delegation tokens' SCRAM
+        // credentials (ADR 0159, the same). A later section needs
         // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
@@ -1712,7 +1752,11 @@ impl MetadataState {
             .collect();
         let sha256: Vec<(&String, &ScramCredential)> =
             self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
-        let sections = if !sha256.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let token_scram: Vec<(&u64, &TokenScram)> =
+            self.tokens.iter().filter_map(|(id, t)| Some((id, t.scram.as_deref()?))).collect();
+        let sections = if !token_scram.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            27
+        } else if !sha256.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             26
         } else if !self.acls.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             25
@@ -1989,6 +2033,14 @@ impl MetadataState {
                 put_credential(&mut b, c);
             }
         }
+        if sections >= 27 {
+            b.put_u32_le(token_scram.len() as u32);
+            for (id, c) in token_scram {
+                b.put_u64_le(*id);
+                put_credential(&mut b, &c.sha256);
+                put_credential(&mut b, &c.sha512);
+            }
+        }
         b.freeze()
     }
 
@@ -2254,7 +2306,8 @@ impl MetadataState {
                 b.copy_to_slice(&mut hash);
                 let (created_at_ms, expires_at_ms) = (b.get_u64_le(), b.get_u64_le());
                 let created_by = get_str(b)?;
-                s.tokens.insert(id, StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by });
+                let t = StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by, scram: None };
+                s.tokens.insert(id, t);
             }
         }
         if b.has_remaining() {
@@ -2314,6 +2367,15 @@ impl MetadataState {
                 let name = get_str(b)?;
                 let c = get_credential(b)?;
                 s.users.get_mut(&name).ok_or("a SHA-256 credential of a user without one")?.sha256 = Some(c);
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                need(b, 8)?;
+                let id = b.get_u64_le();
+                let c = TokenScram { sha256: get_credential(b)?, sha512: get_credential(b)? };
+                s.tokens.get_mut(&id).ok_or("SCRAM credentials of a token that is not there")?.scram =
+                    Some(Box::new(c));
             }
         }
         if b.has_remaining() {
@@ -2559,8 +2621,10 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(34);
             b.put_u8(u8::from(*held));
         }
-        Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by } => {
-            b.put_u8(35);
+        Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by, scram } => {
+            // A Kafka token's is a new format (ADR 0159): tag 50, the same
+            // fields, then its two credentials.
+            b.put_u8(if scram.is_some() { 50 } else { 35 });
             b.put_u64_le(*id);
             put_str(&mut b, name);
             put_str(&mut b, owner);
@@ -2568,6 +2632,10 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u64_le(*created_at_ms);
             b.put_u64_le(*expires_at_ms);
             put_str(&mut b, created_by);
+            if let Some(c) = scram {
+                put_credential(&mut b, &c.sha256);
+                put_credential(&mut b, &c.sha512);
+            }
         }
         Change::RevokeToken { id } => {
             b.put_u8(36);
@@ -3023,7 +3091,7 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             need(b, 1)?;
             Change::HoldTurns { held: b.get_u8() != 0 }
         }
-        35 => {
+        tag @ (35 | 50) => {
             need(b, 8)?;
             let id = b.get_u64_le();
             let name = get_str(b)?;
@@ -3032,7 +3100,13 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             let mut hash = [0u8; 32];
             b.copy_to_slice(&mut hash);
             let (created_at_ms, expires_at_ms) = (b.get_u64_le(), b.get_u64_le());
-            Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by: get_str(b)? }
+            let created_by = get_str(b)?;
+            let scram = if tag == 50 {
+                Some(Box::new(TokenScram { sha256: get_credential(b)?, sha512: get_credential(b)? }))
+            } else {
+                None
+            };
+            Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by, scram }
         }
         36 => {
             need(b, 8)?;

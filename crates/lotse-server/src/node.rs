@@ -1698,6 +1698,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         let rt = rt.clone();
         move || rt.next_u64()
     }));
+    clients.secret = Some(Box::new({
+        let rt = rt.clone();
+        move |buf: &mut [u8]| rt.fill_secret(buf)
+    }));
     // The coordinator writes markers through the native protocol, like a client.
     let marker_client = Arc::new(lotse_client::Client::new(
         rt.clone(),
@@ -1955,6 +1959,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 quotas_full: &quotas_full,
                 quota_usage: quota_usage.as_deref(),
                 limits: &known.limits,
+                tokens: auth.cfg.tokens,
             },
             now: rt.now(),
             unix_ms: rt.unix_time().as_millis() as u64,

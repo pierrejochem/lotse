@@ -204,6 +204,10 @@ apis! {
     AlterUserScramCredentials(AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse),
     DescribeClientQuotas(DescribeClientQuotasRequest, DescribeClientQuotasResponse),
     AlterClientQuotas(AlterClientQuotasRequest, AlterClientQuotasResponse),
+    CreateDelegationToken(CreateDelegationTokenRequest, CreateDelegationTokenResponse),
+    RenewDelegationToken(RenewDelegationTokenRequest, RenewDelegationTokenResponse),
+    ExpireDelegationToken(ExpireDelegationTokenRequest, ExpireDelegationTokenResponse),
+    DescribeDelegationToken(DescribeDelegationTokenRequest, DescribeDelegationTokenResponse),
 }
 
 /// Reads a request frame of a signed-in client.

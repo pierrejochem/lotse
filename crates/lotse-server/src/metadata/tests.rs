@@ -1008,6 +1008,7 @@ fn token_change(name: &str, owner: &str, created_at_ms: u64, expires_at_ms: u64)
         created_at_ms,
         expires_at_ms,
         created_by: owner.into(),
+        scram: None,
     }
 }
 
@@ -1067,6 +1068,7 @@ fn stored(owner: &str, expires_at_ms: u64) -> crate::metadata::StoredToken {
         created_at_ms: 0,
         expires_at_ms,
         created_by: owner.into(),
+        scram: None,
     }
 }
 
@@ -1747,4 +1749,79 @@ fn a_change_of_one_mechanism_keeps_the_other_when_it_applies() {
     s.apply(8, &payload(&alter_scram("a", Sha512, None))).unwrap();
     s.apply(9, &payload(&alter_scram("a", Sha256, None))).unwrap();
     assert!(!s.users.contains_key("a"));
+}
+
+/// A Kafka delegation token's change (ADR 0159): its own id and credentials.
+fn kafka_token_change(id: u64, owner: &str, hash: [u8; 32], created_at_ms: u64, expires_at_ms: u64) -> Change {
+    use lotse_auth::scram::ScramHash;
+    let text = format!("text-of-{id}");
+    Change::CreateToken {
+        id,
+        name: "kafka".into(),
+        owner: owner.into(),
+        hash,
+        created_at_ms,
+        expires_at_ms,
+        created_by: owner.into(),
+        scram: Some(Box::new(crate::metadata::TokenScram {
+            sha256: ScramCredential::new(ScramHash::Sha256, &text, b"salt-256", 4096),
+            sha512: ScramCredential::new(ScramHash::Sha512, &text, b"salt-512", 4096),
+        })),
+    }
+}
+
+#[test]
+fn a_kafka_token_keeps_its_id_and_never_replaces_a_token() {
+    use crate::metadata::KAFKA_TOKEN_IDS;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    let id = KAFKA_TOKEN_IDS | 5;
+    s.apply(10, &payload(&kafka_token_change(id, "alice", [1; 32], 1_000, 5_000))).unwrap();
+    let t = s.live_token(id, 2_000).expect("kept under the id it names, not the index");
+    assert!(s.live_token(10, 2_000).is_none());
+    assert_eq!((t.owner.as_str(), t.hash), ("alice", [1; 32]));
+    let scram = t.scram.as_ref().expect("its credentials are kept");
+    assert!(scram.sha256.matches_password(lotse_auth::scram::ScramHash::Sha256, &format!("text-of-{id}")));
+    // A second record of the id does nothing, whoever's it is.
+    s.apply(11, &payload(&kafka_token_change(id, "mallory", [2; 32], 1_500, 9_000))).unwrap();
+    let t = s.live_token(id, 2_000).unwrap();
+    assert_eq!((t.owner.as_str(), t.hash, t.expires_at_ms), ("alice", [1; 32], 5_000));
+    // A native token beside it still takes its index.
+    s.apply(12, &payload(&token_change("ci", "bob", 1_500, 9_000))).unwrap();
+    assert!(s.live_token(12, 2_000).is_some_and(|t| t.scram.is_none()));
+    s.apply(13, &payload(&Change::RevokeToken { id })).unwrap();
+    assert!(s.live_token(id, 2_000).is_none());
+}
+
+#[test]
+fn a_kafka_token_record_is_tag_50_and_round_trips() {
+    let change = kafka_token_change(KAFKA_TOKEN_IDS_OF_TEST, "alice", [3; 32], 1, 2);
+    let bytes = super::change_bytes(&change);
+    // A version byte, then the tag.
+    assert_eq!(bytes[1], 50);
+    assert_eq!(super::decode_change(&bytes).unwrap(), change);
+    let native = token_change("ci", "alice", 1, 2);
+    let native = super::change_bytes(&native);
+    assert_eq!(native[1], 35, "a native token's record is as before");
+}
+
+const KAFKA_TOKEN_IDS_OF_TEST: u64 = crate::metadata::KAFKA_TOKEN_IDS + 77;
+
+#[test]
+fn kafka_tokens_survive_a_snapshot_and_native_ones_add_no_section() {
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&token_change("ci", "alice", 1_000, 5_000))).unwrap();
+    let native_only = s.encode();
+    let id = KAFKA_TOKEN_IDS_OF_TEST;
+    s.apply(3, &payload(&kafka_token_change(id, "bob", [4; 32], 1_000, 6_000))).unwrap();
+    let with_kafka = s.encode();
+    assert!(with_kafka.len() > native_only.len());
+    let decoded = MetadataState::decode(&with_kafka).unwrap();
+    assert_eq!(decoded, s);
+    assert!(decoded.tokens[&id].scram.is_some() && decoded.tokens[&2].scram.is_none());
+    for cut in 1..64 {
+        assert!(
+            MetadataState::decode(&with_kafka[..with_kafka.len() - cut]).is_ok_and(|d| d != s)
+                || MetadataState::decode(&with_kafka[..with_kafka.len() - cut]).is_err()
+        );
+    }
 }

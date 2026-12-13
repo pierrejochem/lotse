@@ -170,6 +170,13 @@ impl SimDisk {
         Ok(())
     }
 
+    /// Whether any file holds `needle`, synced or not: for tests that a
+    /// secret is never written.
+    pub fn holds(&self, needle: &[u8]) -> bool {
+        let s = self.state.lock().expect("disk lock");
+        !needle.is_empty() && s.files.values().any(|f| f.data.windows(needle.len()).any(|w| w == needle))
+    }
+
     /// Current length of a file, for assertions.
     pub fn file_len(&self, path: &Path) -> Option<usize> {
         self.state.lock().expect("disk lock").files.get(path).map(|f| f.data.len())

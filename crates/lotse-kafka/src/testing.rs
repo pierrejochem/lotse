@@ -24,19 +24,24 @@ use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 use crate::messages::alter_client_quotas_request::EntryData as QuotaEntry;
 use crate::messages::alter_user_scram_credentials_request::{ScramCredentialDeletion, ScramCredentialUpsertion};
 use crate::messages::create_acls_request::AclCreation;
+use crate::messages::create_delegation_token_request::CreatableRenewers;
 use crate::messages::delete_acls_request::DeleteAclsFilter;
 use crate::messages::describe_client_quotas_request::ComponentData;
+use crate::messages::describe_delegation_token_request::DescribeDelegationTokenOwner;
 use crate::messages::describe_user_scram_credentials_request::UserName;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
     AlterClientQuotasRequest, AlterClientQuotasResponse, AlterUserScramCredentialsRequest,
-    AlterUserScramCredentialsResponse, CreateAclsRequest, CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse,
-    DescribeAclsRequest, DescribeAclsResponse, DescribeClientQuotasRequest, DescribeClientQuotasResponse,
-    DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse, FetchRequest, FetchResponse,
-    InitProducerIdRequest, InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
-    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    AlterUserScramCredentialsResponse, CreateAclsRequest, CreateAclsResponse, CreateDelegationTokenRequest,
+    CreateDelegationTokenResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest, DescribeAclsResponse,
+    DescribeClientQuotasRequest, DescribeClientQuotasResponse, DescribeDelegationTokenRequest,
+    DescribeDelegationTokenResponse, DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse,
+    ExpireDelegationTokenRequest, ExpireDelegationTokenResponse, FetchRequest, FetchResponse, InitProducerIdRequest,
+    InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
+    RenewDelegationTokenRequest, RenewDelegationTokenResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
+    SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
 
@@ -167,6 +172,9 @@ pub struct Config {
     pub backoff: Duration,
     /// A produce's `timeout_ms`: how long the leader waits for enough copies.
     pub produce_timeout: Duration,
+    /// Sign in with a delegation token: `user` is the token's id, `password` its HMAC in base64, and the first
+    /// SCRAM message carries `tokenauth=true`.
+    pub token_auth: bool,
 }
 
 impl Config {
@@ -180,6 +188,7 @@ impl Config {
             retry_for: Duration::from_millis(2_000),
             backoff: Duration::from_millis(20),
             produce_timeout: Duration::from_millis(600),
+            token_auth: false,
         }
     }
 }
@@ -567,6 +576,91 @@ impl<R: Runtime> Client<R> {
         self.admin(AlterUserScramCredentialsRequest::API_KEY, 0, true, &req).await
     }
 
+    /// Kafka's `CreateDelegationToken` at `version` (1 to 3) for `owner` (Kafka's principal type and name; from
+    /// version 3, `None` for the client itself), with `renewers` and `max_lifetime_ms`, sent as
+    /// [`Client::create_acls`] is.
+    pub async fn create_delegation_token(
+        &mut self,
+        version: i16,
+        owner: Option<(&str, &str)>,
+        renewers: Vec<(&str, &str)>,
+        max_lifetime_ms: i64,
+    ) -> Result<CreateDelegationTokenResponse, KafkaError> {
+        // Before version 3 the owner fields are not sent and keep their defaults.
+        let blank = CreateDelegationTokenRequest::default();
+        let (owner_principal_type, owner_principal_name) = match owner {
+            Some((t, n)) => (Some(t.to_string()), Some(n.to_string())),
+            None if version >= 3 => (None, None),
+            None => (blank.owner_principal_type, blank.owner_principal_name),
+        };
+        let req = CreateDelegationTokenRequest {
+            owner_principal_type,
+            owner_principal_name,
+            renewers: renewers
+                .into_iter()
+                .map(|(t, n)| CreatableRenewers {
+                    principal_type: t.into(),
+                    principal_name: n.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            max_lifetime_ms,
+            ..Default::default()
+        };
+        let flexible = version >= CreateDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(CreateDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `RenewDelegationToken` at `version` (1 or 2) of the token whose HMAC is `hmac`.
+    pub async fn renew_delegation_token(
+        &mut self,
+        version: i16,
+        hmac: &[u8],
+        renew_period_ms: i64,
+    ) -> Result<RenewDelegationTokenResponse, KafkaError> {
+        let req =
+            RenewDelegationTokenRequest { hmac: Bytes::copy_from_slice(hmac), renew_period_ms, ..Default::default() };
+        let flexible = version >= RenewDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(RenewDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `ExpireDelegationToken` at `version` (1 or 2) of the token whose HMAC is `hmac`.
+    pub async fn expire_delegation_token(
+        &mut self,
+        version: i16,
+        hmac: &[u8],
+        expiry_time_period_ms: i64,
+    ) -> Result<ExpireDelegationTokenResponse, KafkaError> {
+        let req = ExpireDelegationTokenRequest {
+            hmac: Bytes::copy_from_slice(hmac),
+            expiry_time_period_ms,
+            ..Default::default()
+        };
+        let flexible = version >= ExpireDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(ExpireDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `DescribeDelegationToken` at `version` (1 to 3) of `owners` (Kafka's principal type and name),
+    /// every owner for `None`.
+    pub async fn describe_delegation_token(
+        &mut self,
+        version: i16,
+        owners: Option<Vec<(&str, &str)>>,
+    ) -> Result<DescribeDelegationTokenResponse, KafkaError> {
+        let owners = owners.map(|o| {
+            o.into_iter()
+                .map(|(t, n)| DescribeDelegationTokenOwner {
+                    principal_type: t.into(),
+                    principal_name: n.into(),
+                    ..Default::default()
+                })
+                .collect()
+        });
+        let req = DescribeDelegationTokenRequest { owners, ..Default::default() };
+        let flexible = version >= DescribeDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(DescribeDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
     /// Kafka's `DescribeClientQuotas` of `components` at `version` (0 or 1), sent as [`Client::create_acls`] is.
     pub async fn describe_client_quotas(
         &mut self,
@@ -748,7 +842,9 @@ impl<R: Runtime> Client<R> {
         let conn = within(&rt, self.config.request_timeout, rt.connect(addr, Link::Client)).await?.ok()?;
         let nonce = format!("{:016x}{:016x}", rt.next_u64(), rt.next_u64());
         let (user, password) = (self.config.user.clone(), self.config.password.clone());
-        let signed = within(&rt, self.config.request_timeout, sign_in(&conn, &user, &password, &nonce)).await?;
+        let token = self.config.token_auth;
+        let signing = sign_in_as(&conn, ScramHash::Sha512, &user, &password, &nonce, token);
+        let signed = within(&rt, self.config.request_timeout, signing).await?;
         matches!(signed, Ok(r) if r.error_code == code::NONE).then_some(conn)
     }
 }
@@ -830,6 +926,19 @@ pub async fn sign_in_with<C: Conn>(
     password: &str,
     nonce: &str,
 ) -> Result<SaslAuthenticateResponse, KafkaError> {
+    sign_in_as(conn, hash, user, password, nonce, false).await
+}
+
+/// Signs in on `conn` as [`sign_in_with`] does; with `token`, as a Kafka client signs in with a delegation token:
+/// `user` the token's id, `password` its HMAC in base64, and `tokenauth=true` in the first message.
+pub async fn sign_in_as<C: Conn>(
+    conn: &C,
+    hash: ScramHash,
+    user: &str,
+    password: &str,
+    nonce: &str,
+    token: bool,
+) -> Result<SaslAuthenticateResponse, KafkaError> {
     async fn ask<C: Conn, A: Decode>(
         conn: &C,
         frame: Bytes,
@@ -847,6 +956,9 @@ pub async fn sign_in_with<C: Conn>(
         return Err(KafkaError::Refused { code: hs.error_code, maybe_written: false });
     }
     let mut client = ScramClient::new(hash, user, password, nonce);
+    if token {
+        client = client.with_token_auth();
+    }
     let first = SaslAuthenticateRequest { auth_bytes: client.first().into(), ..Default::default() };
     let server_first: SaslAuthenticateResponse = ask(conn, encode_request(36, 2, 2, true, &first), 2, 2, true).await?;
     if server_first.error_code != code::NONE {

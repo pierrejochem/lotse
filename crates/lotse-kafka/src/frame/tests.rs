@@ -232,12 +232,16 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(51), Some((0, 0)), "AlterUserScramCredentials");
     assert_eq!(range(48), Some((0, 1)), "DescribeClientQuotas");
     assert_eq!(range(49), Some((0, 1)), "AlterClientQuotas");
+    assert_eq!(range(38), Some((1, 3)), "CreateDelegationToken");
+    assert_eq!(range(39), Some((1, 2)), "RenewDelegationToken");
+    assert_eq!(range(40), Some((1, 2)), "ExpireDelegationToken");
+    assert_eq!(range(41), Some((1, 3)), "DescribeDelegationToken");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
         [
             0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33,
-            36, 37, 42, 44, 47, 48, 49, 50, 51, 60, 68, 69
+            36, 37, 38, 39, 40, 41, 42, 44, 47, 48, 49, 50, 51, 60, 68, 69
         ],
         "only what is answered, in key order"
     );

@@ -830,6 +830,9 @@ pub(crate) fn preferred_replica(
     voters.iter().copied().filter(|v| *v != leader && in_zone(v) && current(*v)).min()
 }
 
+/// Fills a buffer with bytes nobody can predict ([`lotse_rt::Rng::fill_secret`]).
+pub(crate) type SecretSource = dyn Fn(&mut [u8]) + Send + Sync;
+
 /// Requests in flight.
 #[derive(Default)]
 pub(crate) struct Clients {
@@ -896,6 +899,13 @@ pub(crate) struct Clients {
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    /// The runtime's source of secrets ([`lotse_rt::Rng::fill_secret`]),
+    /// for the secret and id of a Kafka delegation token (ADR 0159); set by
+    /// the node.
+    pub(crate) secret: Option<Box<SecretSource>>,
+    /// The node's budget of the SCRAM derivations a Kafka delegation token
+    /// takes (ADR 0159), as PLAIN's bounds its sign-ins (ADR 0157).
+    pub(crate) token_derivations: std::sync::Mutex<crate::auth::PlainBudget>,
     /// Each group's leader as the leaders report it (ADR 0151), for the
     /// groups Kafka's `Metadata` names and this node does not host; fed by
     /// the node.

@@ -599,11 +599,30 @@ fn token_messages_round_trip() {
         owner: "alice".into(),
         lifetime: 2,
         secret_hash: Bytes::from(vec![0xab; 32]),
+        kafka: None,
     });
+    let cred = |n: u8| ScramCredentialData {
+        iterations: 4096,
+        salt: Bytes::from(vec![n; 16]),
+        stored_key: Bytes::from(vec![n + 1; 32]),
+        server_key: Bytes::from(vec![n + 2; 32]),
+    };
+    let kafka = Request::CreateToken(CreateTokenRequest {
+        name: "kafka".into(),
+        owner: "alice".into(),
+        lifetime: 1,
+        secret_hash: Bytes::from(vec![0xcd; 32]),
+        kafka: Some(Box::new(KafkaTokenData { id: (1 << 63) | 7, sha256: cred(1), sha512: cred(9) })),
+    });
+    // Without the tag a request is written as before it existed.
+    let Request::CreateToken(plain) = &create else { unreachable!() };
+    let mut w = crate::codec::Writer::new();
+    plain.put(&mut w);
+    assert_eq!(w.finish().last(), Some(&0), "no tagged fields");
     let list_all = Request::DescribeTokens(DescribeTokensRequest { owner: None });
     let list_one = Request::DescribeTokens(DescribeTokensRequest { owner: Some("alice".into()) });
     let revoke = Request::RevokeToken(RevokeTokenRequest { id: u64::MAX - 1 });
-    for (i, req) in [create, list_all, list_one, revoke].into_iter().enumerate() {
+    for (i, req) in [create, kafka, list_all, list_one, revoke].into_iter().enumerate() {
         let key = req.api_key();
         assert!([ApiKey::CREATE_TOKEN, ApiKey::DESCRIBE_TOKENS, ApiKey::REVOKE_TOKEN].contains(&key));
         let (header, back) = decode_request(encode_request(i as u32, &req)).unwrap();

@@ -412,13 +412,15 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             json!({ "cert": cert(renews) }),
             json!({ "cert": cert(c), "not_before_ms": not_before_ms, "not_after_ms": not_after_ms }),
         ),
-        Change::CreateToken { id, name, owner, expires_at_ms, created_by, .. } => d(
-            "",
-            "create_token",
-            owner.clone(),
-            Value::Null,
-            json!({ "id": id, "name": name, "expires_at_ms": expires_at_ms, "created_by": created_by }),
-        ),
+        Change::CreateToken { id, name, owner, expires_at_ms, created_by, scram, .. } => {
+            let mut after = json!({ "id": id, "name": name, "expires_at_ms": expires_at_ms, "created_by": created_by });
+            // A Kafka delegation token (ADR 0159) says it signs in with
+            // SCRAM, never with what: no salt, no key.
+            if scram.is_some() {
+                after["scram"] = json!(["SCRAM-SHA-256", "SCRAM-SHA-512"]);
+            }
+            d("", "create_token", owner.clone(), Value::Null, after)
+        }
         Change::RevokeToken { id } => {
             let was = state.tokens.get(id).map_or(Value::Null, |t| json!({ "name": t.name, "owner": t.owner }));
             let owner = state.tokens.get(id).map(|t| t.owner.clone()).unwrap_or_default();

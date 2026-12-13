@@ -415,6 +415,7 @@ pub fn requests() -> Vec<Request> {
             owner: "alice".into(),
             lifetime: 2,
             secret_hash: Bytes::from(vec![0xab; 32]),
+            kafka: None,
         }),
         Request::DescribeTokens(DescribeTokensRequest { owner: None }),
         Request::DescribeTokens(DescribeTokensRequest { owner: Some("alice".into()) }),

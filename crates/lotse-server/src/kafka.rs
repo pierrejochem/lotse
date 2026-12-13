@@ -435,7 +435,11 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::DescribeUserScramCredentials(_)
         | KafkaRequest::AlterUserScramCredentials(_)
         | KafkaRequest::DescribeClientQuotas(_)
-        | KafkaRequest::AlterClientQuotas(_) => None,
+        | KafkaRequest::AlterClientQuotas(_)
+        | KafkaRequest::CreateDelegationToken(_)
+        | KafkaRequest::RenewDelegationToken(_)
+        | KafkaRequest::ExpireDelegationToken(_)
+        | KafkaRequest::DescribeDelegationToken(_) => None,
     }
 }
 

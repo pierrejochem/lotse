@@ -26,12 +26,20 @@ enum Sasl {
     Idle,
     /// `SaslHandshake` chose a mechanism; its first message comes next.
     Chosen(&'static str),
-    /// SCRAM's first round is done, with the mechanism built on this hash.
-    Scram(Box<ScramServer>, ScramHash),
+    /// SCRAM's first round is done, with the mechanism built on this hash;
+    /// `true` for a Kafka client signing in with a delegation token (the
+    /// extension `tokenauth=true`, ADR 0159).
+    Scram(Box<ScramServer>, ScramHash, bool),
 }
 
 fn is_scram(mechanism: &str) -> bool {
     ScramHash::from_mechanism(mechanism).is_some()
+}
+
+/// The audit log's name of a SCRAM login: `token` for a Kafka delegation
+/// token's (ADR 0159), as for a token's native sign-in, else the mechanism's.
+fn login_audit_name(hash: ScramHash, token: bool) -> &'static str {
+    if token { "token" } else { scram_audit_name(hash) }
 }
 
 /// The audit log's name of a SCRAM mechanism: `scram` for SHA-512, as
@@ -218,7 +226,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                     Sasl::Chosen(m) if is_scram(m) => {
                         (crate::audit::scram_name(bytes), ScramHash::from_mechanism(m).map(scram_audit_name))
                     }
-                    Sasl::Scram(_, hash) => (self.tried.clone(), Some(scram_audit_name(*hash))),
+                    Sasl::Scram(_, hash, token) => (self.tried.clone(), Some(login_audit_name(*hash, *token))),
                     Sasl::Chosen(m) if *m == plain::MECHANISM => (plain_name(bytes), Some("plain")),
                     Sasl::Chosen(m) if *m == token::MECHANISM => (None, Some("token")),
                     Sasl::Chosen(_) => (None, Some("oauth")),
@@ -365,7 +373,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 self.tried = crate::audit::scram_name(&req.auth_bytes);
                 ScramHash::from_mechanism(m).map(scram_audit_name)
             }
-            Sasl::Scram(_, hash) => Some(scram_audit_name(*hash)),
+            Sasl::Scram(_, hash, token) => Some(login_audit_name(*hash, *token)),
             Sasl::Chosen(m) if *m == plain::MECHANISM => {
                 self.tried = plain_name(&req.auth_bytes);
                 Some("plain")
@@ -409,15 +417,40 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 // none for SHA-256, fails at the proof as a wrong password does (ADR 0157).
                 let mut server = ScramServer::new(hash);
                 let auth = self.auth.clone();
-                match server.first(&req.auth_bytes, |u| auth.credential(u, hash), &nonce(rt)) {
+                // A Kafka client with a delegation token (ADR 0159) names
+                // the token's id and proves its text: only on a Kafka
+                // listener, and a token that is unknown, expired, revoked or
+                // not made for Kafka has no credential, so it fails at the
+                // proof as a wrong password does, along the same path.
+                let (kafka, now_ms) = (self.kafka, unix_ms(rt));
+                let mut token = false;
+                let lookup = |u: &str, t: bool| {
+                    token = t;
+                    match t {
+                        true if kafka => auth.token_credential(u, hash, now_ms),
+                        true => None,
+                        false => auth.credential(u, hash),
+                    }
+                };
+                match server.first_with_token(&req.auth_bytes, lookup, &nonce(rt)) {
                     Ok(first) => {
-                        self.sasl = Sasl::Scram(Box::new(server), hash);
+                        self.sasl = Sasl::Scram(Box::new(server), hash, token);
                         Step { response: answer(ErrorCode::NONE, None, first.into(), 0), close: false }
                     }
                     Err(_) => failed("authentication failed"),
                 }
             }
-            Sasl::Scram(mut server, hash) => match server.last(&req.auth_bytes) {
+            Sasl::Scram(mut server, _, true) => {
+                let step = match server.last(&req.auth_bytes) {
+                    Ok((name, last)) => self.with_scram_token(rt, &name, last.into()),
+                    Err(_) => failed("authentication failed"),
+                };
+                if step.response.error != ErrorCode::CONNECTION_LIMIT {
+                    self.auth.token_sign_ins.count(!step.close);
+                }
+                step
+            }
+            Sasl::Scram(mut server, hash, false) => match server.last(&req.auth_bytes) {
                 Ok((name, last)) => {
                     let since = unix_ms(rt);
                     let how = match hash {
@@ -531,6 +564,32 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             return failed(TOKEN_FAILED);
         }
         self.token_ends = Some(rt.now() + left);
+        step
+    }
+
+    /// A Kafka client proved a delegation token's text over SCRAM (ADR
+    /// 0159), naming the token's id: the session acts as the token's owner
+    /// as one signed in with the text natively does ([`Session::with_token`]),
+    /// as long as the token lives. Looked up again: the token may have gone
+    /// or expired since the first message; then it fails as a wrong password
+    /// does.
+    fn with_scram_token(&mut self, rt: &R, name: &str, last: Bytes) -> Step {
+        let now_ms = unix_ms(rt);
+        let found = crate::auth::token_id(name).and_then(|id| {
+            let stored = self.auth.token(id)?;
+            (self.auth.cfg.tokens && stored.expires_at_ms > now_ms && stored.scram.is_some()).then_some((id, stored))
+        });
+        let Some((id, stored)) = found else { return failed("authentication failed") };
+        let left = Duration::from_millis(stored.expires_at_ms - now_ms);
+        let how = session_mechanism::TOKEN;
+        let step =
+            self.established(rt, how, stored.owner, Vec::new(), Some(left), stored.created_at_ms, last, Some(id));
+        if step.close && step.response.error != ErrorCode::CONNECTION_LIMIT {
+            return failed("authentication failed");
+        }
+        if !step.close {
+            self.token_ends = Some(rt.now() + left);
+        }
         step
     }
 

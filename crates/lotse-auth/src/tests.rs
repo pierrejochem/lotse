@@ -847,3 +847,83 @@ fn iterations_above_the_plain_cap_are_refused() {
     assert!(over.matches_password(ScramHash::Sha512, "s3cret"), "a valid SCRAM credential");
     assert!(!plain::verify(Some(over), "s3cret"), "but above PLAIN's cap");
 }
+
+#[test]
+fn tokenauth_is_seen_by_the_lookup_and_signs_in_only_with_the_token_s_credential() {
+    for hash in [ScramHash::Sha256, ScramHash::Sha512] {
+        let token = ScramCredential::new(hash, "token-hmac", b"token-salt", MIN_ITERATIONS);
+        let user = ScramCredential::new(hash, "user-pw", b"user-salt", MIN_ITERATIONS);
+        let run = |as_token: bool, password: &str| {
+            let mut c = ScramClient::new(hash, "42", password, "cn");
+            if as_token {
+                c = c.with_token_auth();
+            }
+            let first_msg = c.first();
+            assert_eq!(String::from_utf8_lossy(&first_msg).ends_with(",tokenauth=true"), as_token);
+            let mut s = ScramServer::new(hash);
+            let mut asked = None;
+            let first = s
+                .first_with_token(
+                    &first_msg,
+                    |u, t| {
+                        asked = Some((u.to_string(), t));
+                        Some(if t { token.clone() } else { user.clone() })
+                    },
+                    "sn",
+                )
+                .unwrap();
+            assert_eq!(asked, Some(("42".to_string(), as_token)));
+            s.last(&c.respond(&first).unwrap()).map(|(who, _)| who)
+        };
+        assert_eq!(run(true, "token-hmac"), Ok("42".into()));
+        assert_eq!(run(true, "user-pw"), Err(ScramError::Failed), "a token login never takes the user's password");
+        assert_eq!(run(false, "user-pw"), Ok("42".into()));
+        assert_eq!(run(false, "token-hmac"), Err(ScramError::Failed), "a user login never takes the token's");
+    }
+}
+
+#[test]
+fn first_never_looks_a_token_login_up() {
+    let mut c = ScramClient::new(ScramHash::Sha512, "alice", "s3cret", "cn").with_token_auth();
+    let mut s = ScramServer::new(ScramHash::Sha512);
+    let mut looked = false;
+    let first = s
+        .first(
+            &c.first(),
+            |_| {
+                looked = true;
+                Some(cred("s3cret"))
+            },
+            "sn",
+        )
+        .unwrap();
+    assert!(!looked);
+    assert_eq!(s.last(&c.respond(&first).unwrap()), Err(ScramError::Failed));
+}
+
+#[test]
+fn only_tokenauth_true_asks_for_a_token_and_the_last_one_decides() {
+    let asks = |extensions: &str| {
+        let msg = format!("n,,n=7,r=cn{extensions}");
+        let mut s = ScramServer::new(ScramHash::Sha512);
+        let mut token = None;
+        s.first_with_token(
+            msg.as_bytes(),
+            |_, t| {
+                token = Some(t);
+                None
+            },
+            "sn",
+        )
+        .unwrap();
+        token.unwrap()
+    };
+    assert!(!asks(""));
+    assert!(asks(",tokenauth=true"));
+    assert!(asks(",tokenauth=TRUE"), "case-insensitive, as Kafka's");
+    assert!(!asks(",tokenauth=false"));
+    assert!(!asks(",tokenauth=yes"));
+    assert!(!asks(",tokenauth"));
+    assert!(!asks(",tokenauth=true,tokenauth=false"));
+    assert!(asks(",other=1,tokenauth=true"));
+}

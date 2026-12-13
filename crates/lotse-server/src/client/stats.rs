@@ -80,6 +80,9 @@ pub(crate) struct NodeView<'a> {
     /// Byte rates and connection limits as this node applied them
     /// (ADR 0148).
     pub(crate) limits: &'a crate::throttle::Limits,
+    /// Whether access tokens sign in (`[auth] tokens`, ADR 0133): Kafka's
+    /// delegation token requests are refused while they do not (ADR 0159).
+    pub(crate) tokens: bool,
 }
 
 static NO_LIMITS: crate::throttle::Limits = crate::throttle::Limits::NONE;
@@ -119,6 +122,7 @@ impl Default for NodeView<'_> {
             quotas_full: &NO_FULL_QUOTAS,
             quota_usage: None,
             limits: &NO_LIMITS,
+            tokens: true,
         }
     }
 }

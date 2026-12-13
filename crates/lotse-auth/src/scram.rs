@@ -99,6 +99,10 @@ pub const MIN_ITERATIONS: u32 = 4096;
 /// costs the broker.
 pub const MAX_ITERATIONS: u32 = 1 << 20;
 
+/// The SCRAM extension by which a Kafka client signs in with a delegation
+/// token: `tokenauth=true` in its first message.
+pub const TOKEN_AUTH: &str = "tokenauth";
+
 /// What the broker keeps for one user and hash. Which hash it is for is not
 /// part of it: the holder knows, and [`ScramCredential::is_valid`] checks the
 /// keys' length against it.
@@ -250,11 +254,30 @@ impl ScramServer {
     /// wrong password does. Its salt is made up from the name and the
     /// mechanism with no secret, so anyone who knows this algorithm can
     /// compute it and tell from the salt that the user has no credential of
-    /// this hash (a known gap, `docs/status.md`).
+    /// this hash (a known gap, `docs/status.md`). A client that asks for
+    /// token authentication (`tokenauth=true`) is never looked up here: it
+    /// is answered as an unknown user; [`ScramServer::first_with_token`]
+    /// looks it up.
     pub fn first(
         &mut self,
         msg: &[u8],
         lookup: impl FnOnce(&str) -> Option<ScramCredential>,
+        server_nonce: &str,
+    ) -> Result<Vec<u8>, ScramError> {
+        self.first_with_token(msg, |user, token| if token { None } else { lookup(user) }, server_nonce)
+    }
+
+    /// [`ScramServer::first`], with `lookup` told whether the client asked
+    /// for token authentication with the extension `tokenauth=true`, as
+    /// Kafka's clients sign in with a delegation token: the name is then the
+    /// token's id and the credential the token's. Such a client and a user
+    /// of the same name are different logins: `lookup` keeps them apart.
+    /// The extension is part of the client's first message and so of the
+    /// signed exchange: it cannot be added or dropped on the way.
+    pub fn first_with_token(
+        &mut self,
+        msg: &[u8],
+        lookup: impl FnOnce(&str, bool) -> Option<ScramCredential>,
         server_nonce: &str,
     ) -> Result<Vec<u8>, ScramError> {
         if !matches!(self.state, ServerState::Start) {
@@ -270,15 +293,23 @@ impl ScramServer {
         if user.is_empty() || !valid_nonce(client_nonce) || !valid_nonce(server_nonce) {
             return Err(ScramError::Malformed("empty user name or bad nonce"));
         }
+        // Extensions follow the nonce (RFC 5802 section 5.1, Kafka's
+        // `ScramExtensions`): the last `tokenauth` decides, as Kafka reads
+        // them into a map. Anything else is ignored, as before.
+        let token = parts
+            .filter_map(|p| p.split_once('='))
+            .rfind(|(key, _)| *key == TOKEN_AUTH)
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true"));
         // A credential of another hash has keys of another length: it is no
         // credential here, never one to check a proof against.
         let hash = self.hash;
-        let credential = lookup(&user).filter(|c| c.is_valid(hash));
+        let credential = lookup(&user, token).filter(|c| c.is_valid(hash));
         // An unknown user gets a salt that depends only on the name and the
         // mechanism, so two attempts look alike, and the two mechanisms'
         // salts differ as a real user's do. Unkeyed, it is computable from
         // the name: comparing against it reveals that the user lacks this
-        // credential (docs/status.md).
+        // credential (docs/status.md). A token id that is unknown, expired
+        // or revoked gets the same made-up salt as a user of that name.
         let (salt, iterations) = match &credential {
             Some(c) => (c.salt.clone(), c.iterations),
             None => {
@@ -345,6 +376,8 @@ pub struct ScramClient {
     user: String,
     password: String,
     nonce: String,
+    /// Asks for token authentication (`tokenauth=true`).
+    token: bool,
     state: ClientState,
 }
 
@@ -364,13 +397,26 @@ impl ScramClient {
             user: user.into(),
             password: password.into(),
             nonce: nonce.into(),
+            token: false,
             state: ClientState::Start,
         }
     }
 
+    /// Asks for token authentication, as a Kafka client signing in with a
+    /// delegation token does: the extension `tokenauth=true` follows the
+    /// nonce in the first message, `user` is the token's id and the password
+    /// the token's HMAC in base64.
+    pub fn with_token_auth(mut self) -> ScramClient {
+        self.token = true;
+        self
+    }
+
     /// The client's first message.
     pub fn first(&mut self) -> Vec<u8> {
-        let bare = format!("n={},r={}", escape(&self.user), self.nonce);
+        let mut bare = format!("n={},r={}", escape(&self.user), self.nonce);
+        if self.token {
+            bare.push_str(&format!(",{TOKEN_AUTH}=true"));
+        }
         let msg = format!("n,,{bare}");
         self.state = ClientState::SentFirst { bare };
         msg.into_bytes()

@@ -156,8 +156,11 @@ pub(crate) enum AdminThen {
     /// first.
     Turn { node: lotse_raft::NodeId },
     /// An access token (ADR 0133): its id is the record's index, and the
-    /// answer carries it with the expiry.
-    Token { id: u64, expires_at_ms: u64 },
+    /// answer carries it with the expiry. A Kafka delegation token (ADR
+    /// 0159) names its own id and the hash it was made with: it holds only
+    /// if the state keeps that token once the record applied, as a token
+    /// that held the id already leaves the record without effect.
+    Token { id: u64, expires_at_ms: u64, kept: Option<[u8; 32]> },
     /// Kafka ACLs removed (ADR 0156): the answer names, per filter, the
     /// entries it matched when the record was proposed.
     AclsDeleted { results: Vec<Vec<lotse_proto::AclBinding>> },
@@ -200,7 +203,7 @@ impl AdminThen {
             | AdminThen::RateAltered { .. }
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
-            AdminThen::Token { id, expires_at_ms } => super::tokens::created(code, None, h, *id, *expires_at_ms),
+            AdminThen::Token { id, expires_at_ms, .. } => super::tokens::created(code, None, h, *id, *expires_at_ms),
             AdminThen::AclsDeleted { results } => super::acls::deleted(code, None, h, results),
         }
     }
@@ -608,7 +611,9 @@ impl Clients {
                         AdminThen::Created { name, tenant, id: metadata::resource_id(last) }
                     }
                     // A token's id is the index its record applies at.
-                    AdminThen::Token { expires_at_ms, .. } => AdminThen::Token { id: last, expires_at_ms },
+                    AdminThen::Token { expires_at_ms, kept: None, .. } => {
+                        AdminThen::Token { id: last, expires_at_ms, kept: None }
+                    }
                     t => t,
                 };
                 self.admin_writes.push(AdminWrite { reply, deadline: now + WRITE_TIMEOUT, last, term, then });
@@ -1818,6 +1823,12 @@ impl Clients {
                         AdminThen::Renewed { cert, .. } if !state.renewed.contains_key(cert) => {
                             let why = "a later renewal of the same certificate replaced this one; renew again";
                             renewed_response(ErrorCode::INVALID_REQUEST, Some(why), None, &[], 0)
+                        }
+                        AdminThen::Token { id, kept: Some(hash), .. }
+                            if !state.tokens.get(id).is_some_and(|t| t.hash == *hash) =>
+                        {
+                            let why = "a token with this id came first; ask again for a new one";
+                            super::tokens::created(ErrorCode::INVALID_REQUEST, Some(why), None, 0, 0)
                         }
                         AdminThen::Turn { node } if !state.turn.is_some_and(|t| t.node == *node) => {
                             let why = super::upgrade::turn_refused(state, *node)

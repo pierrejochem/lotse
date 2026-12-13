@@ -37,8 +37,9 @@ pub(crate) type Then = Box<dyn FnOnce(Response) + Send>;
 
 /// Whether `request` may be forwarded: the admin writes a Kafka client
 /// sends that only the metadata leader carries out, Kafka ACLs among them
-/// (ADR 0156), a change of one SCRAM mechanism (ADR 0157) and a byte rate
-/// a client quota sets (ADR 0158).
+/// (ADR 0156), a change of one SCRAM mechanism (ADR 0157), a byte rate
+/// a client quota sets (ADR 0158), and a Kafka delegation token made or
+/// expired (ADR 0159).
 pub(crate) fn forwardable(request: &Request) -> bool {
     matches!(
         request,
@@ -49,7 +50,9 @@ pub(crate) fn forwardable(request: &Request) -> bool {
             | Request::CreateAcls(_)
             | Request::DeleteAcls(_)
             | Request::AlterRate(_)
+            | Request::RevokeToken(_)
     ) || matches!(request, Request::AlterUser(r) if r.mechanisms.is_some())
+        || matches!(request, Request::CreateToken(r) if r.kafka.is_some())
 }
 
 /// The answer to a write that could not be forwarded, or whose answer did
@@ -334,7 +337,8 @@ impl Clients {
         };
         if !forwardable(&inner) {
             let why = "only CreateStream, DeleteResource, CreatePartitions, AlterConfigs, CreateAcls, DeleteAcls, \
-                       AlterUser of named mechanisms and AlterRate are forwarded";
+                       AlterUser of named mechanisms, AlterRate, CreateToken of a Kafka token and RevokeToken are \
+                       forwarded";
             refuse(ErrorCode::INVALID_REQUEST, why);
             return Ok(());
         }

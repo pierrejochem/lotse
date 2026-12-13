@@ -499,6 +499,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             owner: owner.unwrap_or_default().into(),
             lifetime: lifetime.code(),
             secret_hash: Bytes::copy_from_slice(&token.hash()),
+            kafka: None,
         });
         let r = self
             .retrying(|| async {

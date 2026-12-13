@@ -12934,6 +12934,7 @@ mod k {
     pub const TOPIC: i8 = 2;
     pub const GROUP: i8 = 3;
     pub const CLUSTER: i8 = 4;
+    pub const DELEGATION_TOKEN: i8 = 6;
     pub const MATCH: i8 = 2;
     pub const LITERAL: i8 = 3;
     pub const PREFIXED: i8 = 4;
@@ -14694,6 +14695,768 @@ fn the_metadata_leader_writes_no_single_direction_while_0_4_is_in_force() {
             let one = user_quota(Some("bob"), &[("producer_byte_rate", Some(30.0))]);
             assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![one], false).await.unwrap()), [0]);
             assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(30), Some(20))));
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's delegation tokens on access tokens (ADR 0159).
+
+use lotse_kafka::messages::{
+    CreateDelegationTokenRequest, CreateDelegationTokenResponse, DescribeDelegationTokenRequest,
+    ExpireDelegationTokenRequest, RenewDelegationTokenRequest,
+};
+
+const TOKEN_AUTH_DISABLED: i16 = 61;
+const TOKEN_NOT_FOUND: i16 = 62;
+const TOKEN_OWNER_MISMATCH: i16 = 63;
+const TOKEN_REQUEST_NOT_ALLOWED: i16 = 64;
+const TOKEN_AUTHORIZATION_FAILED: i16 = 65;
+const TOKEN_EXPIRED: i16 = 66;
+const INVALID_PRINCIPAL_TYPE: i16 = 67;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A delegation token's SCRAM password as Kafka's clients make it: its HMAC in base64 with padding.
+fn token_password(hmac: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(hmac)
+}
+
+/// Creates a delegation token through `admin` for itself, version 3; the answer, checked to be a success.
+async fn delegation_token(
+    admin: &mut testing::Client<SimRuntime>,
+    max_lifetime_ms: i64,
+) -> CreateDelegationTokenResponse {
+    let c = admin.create_delegation_token(3, None, Vec::new(), max_lifetime_ms).await.unwrap();
+    assert_eq!(c.error_code, 0, "{c:?}");
+    c
+}
+
+/// A Kafka sign-in with a delegation token over SCRAM of `hash` on a new connection from `host`: the last answer,
+/// and the connection.
+async fn token_sign_in(
+    rt: &SimRuntime,
+    host: &str,
+    hash: ScramHash,
+    token_id: &str,
+    password: &str,
+) -> (SaslAuthenticateResponse, SimConn) {
+    let conn = connect(rt, host).await;
+    let r = testing::sign_in_as(&conn, hash, token_id, password, "fixed-client-nonce", true)
+        .await
+        .expect("SCRAM is offered and answered");
+    (r, conn)
+}
+
+/// What a delegation token's sign-in that fails answers: the code, the message, and whether the connection closed.
+async fn token_refused(rt: &SimRuntime, host: &str, token_id: &str, password: &str) -> (i16, Option<String>, bool) {
+    let (r, conn) = token_sign_in(rt, host, ScramHash::Sha512, token_id, password).await;
+    (r.error_code, r.error_message, closed(rt, &conn).await)
+}
+
+/// A Kafka admin client signed in with a delegation token.
+fn token_admin(rt: &SimRuntime, host: &str, c: &CreateDelegationTokenResponse) -> testing::Client<SimRuntime> {
+    let config = testing::Config {
+        token_auth: true,
+        ..testing::Config::new(vec![KAFKA_ADDR.to_string()], &c.token_id, &token_password(&c.hmac))
+    };
+    testing::Client::connect(rt.node(host), config)
+}
+
+/// A native client signed in with an access token's text.
+fn native_token(rt: &SimRuntime, host: &str, text: &str) -> Client<SimRuntime> {
+    Client::new(
+        rt.node(host),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Token(text.into())),
+            ..ClientConfig::new(vec!["n1:9000".into()])
+        },
+    )
+}
+
+#[test]
+fn delegation_token_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(CreateDelegationTokenRequest::API_KEY), Some((1, 3)));
+    assert_eq!(range(RenewDelegationTokenRequest::API_KEY), Some((1, 2)));
+    assert_eq!(range(ExpireDelegationTokenRequest::API_KEY), Some((1, 2)));
+    assert_eq!(range(DescribeDelegationTokenRequest::API_KEY), Some((1, 3)));
+}
+
+#[test]
+fn a_delegation_token_is_a_native_access_token_with_the_next_lifetime() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // 40 days asks for 90; the expiry is the native token's.
+            let c = delegation_token(&mut alice, 40 * DAY_MS).await;
+            assert_eq!(c.expiry_timestamp_ms - c.issue_timestamp_ms, 90 * DAY_MS);
+            assert_eq!(c.max_timestamp_ms, c.expiry_timestamp_ms, "lifetimes are fixed");
+            assert_eq!((c.principal_type.as_str(), c.principal_name.as_str()), ("User", "alice"));
+            assert_eq!(
+                (c.token_requester_principal_type.as_str(), c.token_requester_principal_name.as_str()),
+                ("User", "alice")
+            );
+            let id: u64 = c.token_id.parse().expect("the id in decimal");
+            assert!(id >= 1 << 63, "a Kafka token's id is drawn at or above 2^63: {id}");
+            let listed = root.describe_tokens(None).await.unwrap();
+            let t = listed.iter().find(|t| t.id == id).expect("the native request lists it");
+            assert_eq!((t.owner.as_str(), t.expires_at_ms as i64), ("alice", c.expiry_timestamp_ms));
+            assert_eq!(t.created_at_ms as i64, c.issue_timestamp_ms);
+
+            // -1, 0 and anything up to 7 days are 7 days; versions 1 and 2 have no owner fields.
+            for (version, asked) in [(1, -1), (2, 0), (3, 7 * DAY_MS)] {
+                let c = alice.create_delegation_token(version, None, Vec::new(), asked).await.unwrap();
+                assert_eq!(c.error_code, 0, "v{version}");
+                assert_eq!(c.expiry_timestamp_ms - c.issue_timestamp_ms, 7 * DAY_MS, "v{version} {asked}");
+            }
+            let c = alice.create_delegation_token(3, None, Vec::new(), 365 * DAY_MS).await.unwrap();
+            assert_eq!(c.expiry_timestamp_ms - c.issue_timestamp_ms, 365 * DAY_MS);
+            // Over a year is refused, and so are principals that are not users.
+            let over = alice.create_delegation_token(3, None, Vec::new(), 365 * DAY_MS + 1).await.unwrap();
+            assert_eq!(over.error_code, INVALID_REQUEST);
+            assert!(over.hmac.is_empty() && over.token_id.is_empty());
+            let group = alice.create_delegation_token(3, Some(("Group", "ops")), Vec::new(), -1).await.unwrap();
+            assert_eq!(group.error_code, INVALID_PRINCIPAL_TYPE);
+            let renewer = alice.create_delegation_token(3, None, vec![("Group", "ops")], -1).await.unwrap();
+            assert_eq!(renewer.error_code, INVALID_PRINCIPAL_TYPE);
+            let ok = alice.create_delegation_token(3, None, vec![("User", "bob")], -1).await.unwrap();
+            assert_eq!(ok.error_code, 0, "user renewers are taken, and not kept");
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), 6, "nothing more was made");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn the_hmac_is_the_text_a_native_client_signs_in_with() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            let text = String::from_utf8(c.hmac.to_vec()).expect("the HMAC is the token's text");
+            let parsed = lotse_auth::token::Token::parse(&text).expect("a token's text");
+            assert_eq!(parsed.id.to_string(), c.token_id);
+            rt.sleep(TICK * 20).await;
+            // LOTSE-TOKEN with it acts as bob, the owner.
+            let native = native_token(&rt, "c1", &text);
+            let mine = native.describe_tokens(None).await.expect("signed in with the text");
+            assert_eq!(mine.iter().map(|t| (t.id, t.owner.as_str())).collect::<Vec<_>>(), [(parsed.id, "bob")]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_client_signs_in_with_scram_and_the_token() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            let password = token_password(&c.hmac);
+            rt.sleep(TICK * 20).await;
+            for (i, hash) in [ScramHash::Sha256, ScramHash::Sha512].into_iter().enumerate() {
+                let (r, conn) = token_sign_in(&rt, &format!("t{i}"), hash, &c.token_id, &password).await;
+                assert_eq!(r.error_code, 0, "{hash:?}: {r:?}");
+                assert!(r.session_lifetime_ms > 0);
+                // The same connection serves requests.
+                send(&conn, 3, 12, 9, 9, &metadata_request()).await;
+                let m: MetadataResponse = answer(&conn, 9, 12, true).await;
+                assert!(!m.brokers.is_empty());
+            }
+            // Only with the token's password, and only as a token login: the same name and password as a user's
+            // login, the user's own password as a token's, the text itself, and a wrong password all fail alike.
+            let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
+            assert_eq!(wrong.0, SASL_AUTHENTICATION_FAILED);
+            assert!(wrong.2, "the connection closes");
+            let text = String::from_utf8(c.hmac.to_vec()).unwrap();
+            assert_eq!(token_refused(&rt, "w2", &c.token_id, &text).await, wrong, "the text unencoded");
+            assert_eq!(token_refused(&rt, "w3", "bob", "bob-pw").await, wrong, "a user's password as a token");
+            let conn = connect(&rt, "w4").await;
+            let as_user = scram(&conn, &c.token_id, &password).await;
+            assert_eq!(
+                (as_user.error_code, as_user.error_message, closed(&rt, &conn).await),
+                wrong,
+                "a token's id and password as a user's login"
+            );
+            // The sessions act as bob, signed in with a token.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                let tokens = log
+                    .iter()
+                    .filter(|r| {
+                        r.kind == "sign_in" && r.principal == "user:bob" && r.mechanism.as_deref() == Some("token")
+                    })
+                    .count();
+                if tokens >= 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(
+                log.iter()
+                    .filter(|r| r.kind == "sign_in"
+                        && r.principal == "user:bob"
+                        && r.mechanism.as_deref() == Some("token"))
+                    .count()
+                    >= 2,
+                "{log:?}"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_token_session_cannot_create_tokens() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            // Alice is a cluster admin, and still: nothing a token's session asks about tokens is done.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let c = delegation_token(&mut alice, -1).await;
+            rt.sleep(TICK * 20).await;
+            let mut over_token = token_admin(&rt, "t1", &c);
+            let made = over_token.create_delegation_token(3, None, Vec::new(), -1).await.unwrap();
+            assert_eq!(made.error_code, TOKEN_REQUEST_NOT_ALLOWED);
+            assert!(made.hmac.is_empty());
+            let for_bob = over_token.create_delegation_token(3, Some(("User", "bob")), Vec::new(), -1).await.unwrap();
+            assert_eq!(for_bob.error_code, TOKEN_REQUEST_NOT_ALLOWED);
+            assert_eq!(
+                over_token.describe_delegation_token(3, None).await.unwrap().error_code,
+                TOKEN_REQUEST_NOT_ALLOWED
+            );
+            assert_eq!(
+                over_token.renew_delegation_token(2, &c.hmac, 1).await.unwrap().error_code,
+                TOKEN_REQUEST_NOT_ALLOWED
+            );
+            assert_eq!(
+                over_token.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code,
+                TOKEN_REQUEST_NOT_ALLOWED
+            );
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), 1, "only the first token");
+            // And natively: a session signed in with the text cannot create tokens either (ADR 0133).
+            let native = native_token(&rt, "t2", std::str::from_utf8(&c.hmac).unwrap());
+            assert!(native.create_token("next", None, lotse_auth::token::Lifetime::Week).await.is_err());
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), 1);
+            // The refusals are audited as alice's, signed in with a token.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.kind == "denied" && r.action == "CreateToken" && r.principal == "user:alice") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(
+                log.iter().any(|r| r.kind == "denied"
+                    && r.action == "CreateToken"
+                    && r.principal == "user:alice"
+                    && r.mechanism.as_deref() == Some("token")),
+                "{log:?}"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_expired_or_revoked_token_cannot_sign_in() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let revoked = delegation_token(&mut bob, -1).await;
+            let longer = delegation_token(&mut bob, 30 * DAY_MS).await;
+            let expiring = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let wrong = token_refused(&rt, "w1", &longer.token_id, "not-the-hmac").await;
+            assert_eq!(wrong.0, SASL_AUTHENTICATION_FAILED);
+            let unknown = (1u64 << 63) | 12_345;
+            assert_eq!(
+                token_refused(&rt, "w2", &unknown.to_string(), &token_password(&longer.hmac)).await,
+                wrong,
+                "an unknown id fails as a wrong password does"
+            );
+            // A session of the token ends when it is revoked; a new one is refused as a wrong password is.
+            let (r, open) =
+                token_sign_in(&rt, "s1", ScramHash::Sha512, &revoked.token_id, &token_password(&revoked.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            root.revoke_token(revoked.token_id.parse().unwrap()).await.unwrap();
+            assert!(closed(&rt, &open).await, "the revoked token's connection closes");
+            assert_eq!(token_refused(&rt, "s2", &revoked.token_id, &token_password(&revoked.hmac)).await, wrong);
+            // Expired: a week on, the week's token fails alike, also for a session made before.
+            let (r, open) =
+                token_sign_in(&rt, "e1", ScramHash::Sha256, &expiring.token_id, &token_password(&expiring.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            assert!(closed(&rt, &open).await, "the expired token's connection closes");
+            assert_eq!(token_refused(&rt, "e2", &expiring.token_id, &token_password(&expiring.hmac)).await, wrong);
+            let (r, _) =
+                token_sign_in(&rt, "e3", ScramHash::Sha256, &expiring.token_id, &token_password(&expiring.hmac)).await;
+            assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED, "by either mechanism");
+            // The month's token still signs in.
+            let (r, _) =
+                token_sign_in(&rt, "l1", ScramHash::Sha512, &longer.token_id, &token_password(&longer.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            // Revoking the owner's sessions ends the token's too (ADR 0070).
+            root.revoke_sessions("bob", false).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            assert_eq!(
+                token_refused(&rt, "l2", &longer.token_id, &token_password(&longer.hmac)).await.0,
+                SASL_AUTHENTICATION_FAILED
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn renew_answers_the_current_expiry_and_extends_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            for version in [1, 2] {
+                let r = bob.renew_delegation_token(version, &c.hmac, 30 * DAY_MS).await.unwrap();
+                assert_eq!((r.error_code, r.expiry_timestamp_ms), (0, c.expiry_timestamp_ms), "v{version}");
+            }
+            let id: u64 = c.token_id.parse().unwrap();
+            let t = root.describe_tokens(Some("bob")).await.unwrap().into_iter().find(|t| t.id == id).unwrap();
+            assert_eq!(t.expires_at_ms as i64, c.expiry_timestamp_ms, "nothing was extended");
+            // Another HMAC, one that is not a token's text, and a native token's text are not found.
+            let mut other = c.hmac.to_vec();
+            let last = other.len() - 2;
+            other[last] = if other[last] == b'A' { b'B' } else { b'A' };
+            assert_eq!(bob.renew_delegation_token(2, &other, 1).await.unwrap().error_code, TOKEN_NOT_FOUND);
+            assert_eq!(bob.renew_delegation_token(2, b"garbage", 1).await.unwrap().error_code, TOKEN_NOT_FOUND);
+            let native = root.create_token("ci", Some("bob"), lotse_auth::token::Lifetime::Week).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let r = bob.renew_delegation_token(2, native.text.as_bytes(), 1).await.unwrap();
+            assert_eq!(r.error_code, TOKEN_NOT_FOUND, "a native token is not Kafka's");
+            // Another's token: a mismatch.
+            let mut carol = acl_admin(&rt, "k2", KAFKA_ADDR, "carol", "carol-pw");
+            assert_eq!(carol.renew_delegation_token(2, &c.hmac, 1).await.unwrap().error_code, TOKEN_OWNER_MISMATCH);
+            // Expired: a week on.
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            assert_eq!(bob.renew_delegation_token(2, &c.hmac, 1).await.unwrap().error_code, TOKEN_EXPIRED);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn expire_with_a_negative_period_revokes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let id: u64 = c.token_id.parse().unwrap();
+            // A period of 0 or more changes nothing.
+            for period in [0, 1_000, 30 * DAY_MS] {
+                let e = bob.expire_delegation_token(2, &c.hmac, period).await.unwrap();
+                assert_eq!((e.error_code, e.expiry_timestamp_ms), (0, c.expiry_timestamp_ms), "{period}");
+            }
+            // Carol may not; alice, a cluster admin, may.
+            let mut carol = acl_admin(&rt, "k2", KAFKA_ADDR, "carol", "carol-pw");
+            assert_eq!(carol.expire_delegation_token(1, &c.hmac, -1).await.unwrap().error_code, TOKEN_OWNER_MISMATCH);
+            assert!(root.describe_tokens(Some("bob")).await.unwrap().iter().any(|t| t.id == id), "still there");
+            let e = bob.expire_delegation_token(1, &c.hmac, -1).await.unwrap();
+            assert_eq!(e.error_code, 0);
+            assert!(e.expiry_timestamp_ms <= c.expiry_timestamp_ms && e.expiry_timestamp_ms >= c.issue_timestamp_ms);
+            assert!(!root.describe_tokens(Some("bob")).await.unwrap().iter().any(|t| t.id == id), "revoked");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(
+                token_refused(&rt, "s1", &c.token_id, &token_password(&c.hmac)).await.0,
+                SASL_AUTHENTICATION_FAILED
+            );
+            assert_eq!(bob.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, TOKEN_NOT_FOUND);
+            // A cluster admin expires anyone's.
+            let d = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k3", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(alice.expire_delegation_token(2, &d.hmac, -1).await.unwrap().error_code, 0);
+            // Carol's mismatch is audited as a denied revoke.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.kind == "denied" && r.action == "RevokeToken" && r.principal == "user:carol") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(log.iter().any(|r| r.kind == "denied" && r.action == "RevokeToken" && r.principal == "user:carol"));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describing_others_tokens_needs_a_role() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k1", KAFKA_ADDR, "alice", "alice-pw");
+            let mut bob = acl_admin(&rt, "k2", KAFKA_ADDR, "bob", "bob-pw");
+            let alices = delegation_token(&mut alice, -1).await;
+            // A cluster admin makes one for bob; bob makes one himself; a native token is not Kafka's.
+            let for_bob = alice.create_delegation_token(3, Some(("User", "bob")), Vec::new(), -1).await.unwrap();
+            assert_eq!((for_bob.error_code, for_bob.principal_name.as_str()), (0, "bob"));
+            assert_eq!(for_bob.token_requester_principal_name, "alice");
+            let bobs = delegation_token(&mut bob, -1).await;
+            root.create_token("native", Some("bob"), lotse_auth::token::Lifetime::Week).await.unwrap();
+            // Bob may not make one for carol: by role, and an ACL does not change that.
+            let refused = bob.create_delegation_token(3, Some(("User", "carol")), Vec::new(), -1).await.unwrap();
+            assert_eq!(refused.error_code, TOKEN_AUTHORIZATION_FAILED);
+            assert!(refused.hmac.is_empty());
+            let all = acl_creation_for_tokens();
+            assert_eq!(codes(&alice.create_acls(3, all).await.unwrap()), [0, 0]);
+            rt.sleep(TICK * 20).await;
+            let still = bob.create_delegation_token(3, Some(("User", "carol")), Vec::new(), -1).await.unwrap();
+            assert_eq!(still.error_code, TOKEN_AUTHORIZATION_FAILED, "an ACL never makes a token for another");
+            rt.sleep(TICK * 20).await;
+
+            let ids = |d: &lotse_kafka::messages::DescribeDelegationTokenResponse| {
+                assert_eq!(d.error_code, 0);
+                assert!(d.tokens.iter().all(|t| t.hmac.is_empty()), "no HMAC: the cluster keeps none");
+                let mut ids: Vec<String> = d.tokens.iter().map(|t| t.token_id.clone()).collect();
+                ids.sort();
+                ids
+            };
+            let sorted = |mut v: Vec<String>| {
+                v.sort();
+                v
+            };
+            let both_bobs = sorted(vec![for_bob.token_id.clone(), bobs.token_id.clone()]);
+            let every = sorted(vec![alices.token_id.clone(), for_bob.token_id.clone(), bobs.token_id.clone()]);
+            // Bob sees his own; even asking for alice's he sees none of hers.
+            assert_eq!(ids(&bob.describe_delegation_token(3, None).await.unwrap()), both_bobs);
+            assert!(ids(&bob.describe_delegation_token(1, Some(vec![("User", "alice")])).await.unwrap()).is_empty());
+            // A cluster admin sees every Kafka token, and filters by owner.
+            assert_eq!(ids(&alice.describe_delegation_token(3, None).await.unwrap()), every);
+            assert_eq!(ids(&alice.describe_delegation_token(2, Some(vec![("User", "bob")])).await.unwrap()), both_bobs);
+            assert!(ids(&alice.describe_delegation_token(3, Some(vec![("Group", "bob")])).await.unwrap()).is_empty());
+            assert!(ids(&alice.describe_delegation_token(3, Some(Vec::new())).await.unwrap()).is_empty());
+            let d = alice.describe_delegation_token(3, Some(vec![("User", "alice")])).await.unwrap();
+            let t = &d.tokens[0];
+            assert_eq!((t.principal_name.as_str(), t.token_requester_principal_name.as_str()), ("alice", "alice"));
+            assert_eq!(
+                (t.issue_timestamp, t.expiry_timestamp),
+                (alices.issue_timestamp_ms, alices.expiry_timestamp_ms)
+            );
+            // The refusal is audited.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.kind == "denied" && r.action == "CreateToken" && r.principal == "user:bob") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(log.iter().any(|r| r.kind == "denied" && r.action == "CreateToken" && r.principal == "user:bob"));
+            stop(node).await;
+        })
+    });
+}
+
+/// ACLs that allow bob everything on every delegation token and the cluster: they make no token for anyone.
+fn acl_creation_for_tokens() -> Vec<AclCreation> {
+    vec![
+        creation(k::DELEGATION_TOKEN, "*", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+        creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+    ]
+}
+
+#[test]
+fn tokens_without_scram_credentials_sign_in_natively_only() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let native = root.create_token("ci", None, lotse_auth::token::Lifetime::Week).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let password = token_password(native.text.as_bytes());
+            for hash in [ScramHash::Sha512, ScramHash::Sha256] {
+                let (r, conn) = token_sign_in(&rt, "c1", hash, &native.id.to_string(), &password).await;
+                assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED, "{hash:?}");
+                assert!(closed(&rt, &conn).await);
+            }
+            let wrong = token_refused(&rt, "c2", &((1u64 << 63) | 1).to_string(), "x").await;
+            assert_eq!(token_refused(&rt, "c3", &native.id.to_string(), &password).await, wrong, "as a wrong password");
+            let signed = native_token(&rt, "c4", &native.text);
+            assert!(signed.describe_tokens(None).await.is_ok(), "LOTSE-TOKEN still signs in with it");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn no_token_secret_is_ever_stored_or_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let (r, _) = token_sign_in(&rt, "t1", ScramHash::Sha256, &c.token_id, &token_password(&c.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            let refused = token_refused(&rt, "t2", &c.token_id, "wrong").await;
+            assert_eq!(refused.0, SASL_AUTHENTICATION_FAILED);
+            let mut carol = acl_admin(&rt, "k2", KAFKA_ADDR, "carol", "carol-pw");
+            assert_eq!(carol.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, TOKEN_OWNER_MISMATCH);
+            assert_eq!(bob.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, 0);
+
+            let text = String::from_utf8(c.hmac.to_vec()).unwrap();
+            let token = lotse_auth::token::Token::parse(&text).unwrap();
+            let secret = token.secret.to_vec();
+            let forms: Vec<Vec<u8>> = {
+                use base64::Engine as _;
+                let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                let b64url = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                vec![
+                    secret.clone(),
+                    text.clone().into_bytes(),
+                    b64(text.as_bytes()).into_bytes(),
+                    b64url(&secret).into_bytes(),
+                    b64(&secret).into_bytes(),
+                    hex(&secret).into_bytes(),
+                    hex(text.as_bytes()).into_bytes(),
+                ]
+            };
+            // Nothing written to the node's disk, its metadata log and snapshots among it, holds the secret.
+            for (i, f) in forms.iter().enumerate() {
+                assert!(!rt.disk().holds(f), "form {i} of the secret is on disk");
+            }
+            // Nor the audit log: every record, whatever it is.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                let created = log.iter().any(|r| r.action == "create_token" && r.resource == "bob");
+                let revoked = log.iter().any(|r| r.action == "revoke_token" && r.resource == "bob");
+                let denied = log.iter().any(|r| r.kind == "denied" && r.principal == "user:carol");
+                if created && revoked && denied {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let created = log.iter().find(|r| r.action == "create_token" && r.resource == "bob").expect("audited");
+            assert!(created.after.contains("SCRAM-SHA-256"), "it names how it signs in: {}", created.after);
+            let all = format!("{log:?}");
+            for (i, f) in forms.iter().enumerate() {
+                let f = String::from_utf8_lossy(f);
+                assert!(!all.contains(f.as_ref()), "form {i} of the secret is in the audit log");
+            }
+            // Nor any listing.
+            let listed = format!("{:?}", root.describe_tokens(None).await.unwrap());
+            assert!(!listed.contains(&text));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn tokens_are_refused_with_35_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let nodes = cluster(&rt, |_| lotse_server::version::Versions {
+                release: "0.4.2".into(),
+                oldest: of(0, 3),
+                newest: of(0, 4),
+            })
+            .await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            for node in [leader, other] {
+                let addr = format!("n{node}:9092");
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                let c = alice.create_delegation_token(3, None, Vec::new(), -1).await.unwrap();
+                assert_eq!(c.error_code, UNSUPPORTED_VERSION, "n{node}");
+                assert!(c.hmac.is_empty());
+                // Reads need no new format.
+                let d = alice.describe_delegation_token(3, None).await.unwrap();
+                assert_eq!((d.error_code, d.tokens.len()), (0, 0), "n{node}");
+            }
+            assert!(root.describe_tokens(None).await.unwrap().is_empty(), "nothing was written");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// Writes go to the metadata leader from any node (ADR 0152), and the token signs in on every node.
+#[test]
+fn delegation_tokens_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
+            let c = delegation_token(&mut alice, -1).await;
+            rt.sleep(TICK * 50).await;
+            for node in 1..=NODES {
+                let conn = rt.node(&format!("t{node}")).connect(&format!("n{node}:9092"), Link::Client).await.unwrap();
+                let r = testing::sign_in_as(&conn, ScramHash::Sha512, &c.token_id, &token_password(&c.hmac), "n", true)
+                    .await
+                    .unwrap();
+                assert_eq!(r.error_code, 0, "n{node}");
+            }
+            let mut renewed = None;
+            for _ in 0..100 {
+                let r = alice.renew_delegation_token(2, &c.hmac, 1).await.unwrap();
+                if r.error_code == 0 {
+                    renewed = Some(r.expiry_timestamp_ms);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(renewed, Some(c.expiry_timestamp_ms));
+            assert_eq!(alice.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, 0);
+            assert!(root.describe_tokens(None).await.unwrap().is_empty());
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn token_requests_are_refused_while_tokens_are_off() {
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+            let config = NodeConfig { auth: AuthConfig { tokens: false, ..config.auth }, ..config };
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            kafka_groups_on(&rt, &root).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(
+                alice.create_delegation_token(3, None, Vec::new(), -1).await.unwrap().error_code,
+                TOKEN_AUTH_DISABLED
+            );
+            assert_eq!(alice.describe_delegation_token(3, None).await.unwrap().error_code, TOKEN_AUTH_DISABLED);
+            assert_eq!(alice.renew_delegation_token(2, b"x", 1).await.unwrap().error_code, TOKEN_AUTH_DISABLED);
+            assert_eq!(alice.expire_delegation_token(2, b"x", -1).await.unwrap().error_code, TOKEN_AUTH_DISABLED);
+            stop(node).await;
+        })
+    });
+}
+
+/// Each create costs two derivations in the main loop: a node takes 32 at once and then 32 a second, and refuses the
+/// rest with `THROTTLING_QUOTA_EXCEEDED`, making nothing.
+#[test]
+fn token_creations_are_bounded_per_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let conn = kafka_as(&rt, "k", KAFKA_ADDR, "alice", "alice-pw").await;
+            let req = CreateDelegationTokenRequest { max_lifetime_ms: -1, ..Default::default() };
+            // Sent at once, in one round.
+            for i in 0..40 {
+                send(&conn, CreateDelegationTokenRequest::API_KEY, 3, 100 + i, 2, &req).await;
+            }
+            let mut codes = Vec::new();
+            for i in 0..40 {
+                let c: CreateDelegationTokenResponse = answer(&conn, 100 + i, 3, true).await;
+                codes.push(c.error_code);
+            }
+            let made = codes.iter().filter(|c| **c == 0).count();
+            assert!((32..40).contains(&made), "{codes:?}");
+            assert!(codes.iter().all(|c| *c == 0 || *c == 89), "{codes:?}");
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), made, "a refusal makes nothing");
+            // A second on, there is room again.
+            rt.sleep(Duration::from_secs(2)).await;
+            send(&conn, CreateDelegationTokenRequest::API_KEY, 3, 200, 2, &req).await;
+            let c: CreateDelegationTokenResponse = answer(&conn, 200, 3, true).await;
+            assert_eq!(c.error_code, 0);
+            stop(node).await;
+        })
+    });
+}
+
+/// The first two steps of a SCRAM-SHA-512 token sign-in on a new connection from `host`: the connection, the
+/// client in the middle of the exchange, and the salt the node's first answer named.
+async fn token_first_step(
+    rt: &SimRuntime,
+    host: &str,
+    token_id: &str,
+    password: &str,
+) -> (SimConn, lotse_auth::scram::ScramClient, String, Bytes) {
+    let conn = connect(rt, host).await;
+    let hs = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+    send(&conn, 17, 1, 1, i16::MAX, &hs).await;
+    let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+    assert_eq!(hs.error_code, 0);
+    let mut client = lotse_auth::scram::ScramClient::new(ScramHash::Sha512, token_id, password, "fixed-client-nonce")
+        .with_token_auth();
+    let first = SaslAuthenticateRequest { auth_bytes: client.first().into(), ..Default::default() };
+    send(&conn, 36, 2, 2, 2, &first).await;
+    let first: SaslAuthenticateResponse = answer(&conn, 2, 2, true).await;
+    assert_eq!(first.error_code, 0, "the first step never refuses");
+    let text = String::from_utf8(first.auth_bytes.to_vec()).unwrap();
+    let salt = text.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt").to_string();
+    (conn, client, salt, first.auth_bytes)
+}
+
+/// An expired token gets the made-up salt of an unknown name, not its own: its credential is not looked up.
+#[test]
+fn an_expired_token_is_answered_as_an_unknown_name() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let password = token_password(&c.hmac);
+            let (_, _, live, _) = token_first_step(&rt, "f1", &c.token_id, &password).await;
+            let made_up = {
+                use base64::Engine as _;
+                use sha2::Digest as _;
+                let seed = format!("lotse unknown user {}", c.token_id);
+                base64::engine::general_purpose::STANDARD.encode(&sha2::Sha512::digest(seed)[..16])
+            };
+            assert_ne!(live, made_up, "a live token's salt is its own");
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            let (_, _, expired, _) = token_first_step(&rt, "f2", &c.token_id, &password).await;
+            assert_eq!(expired, made_up, "an expired token's is made up, as an unknown name's");
+            stop(node).await;
+        })
+    });
+}
+
+/// A token that expires between SCRAM's two steps fails at the proof as a wrong password does.
+#[test]
+fn a_token_that_expires_during_the_exchange_fails() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let password = token_password(&c.hmac);
+            let (conn, mut client, _, first) = token_first_step(&rt, "f1", &c.token_id, &password).await;
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            let last =
+                SaslAuthenticateRequest { auth_bytes: client.respond(&first).unwrap().into(), ..Default::default() };
+            send(&conn, 36, 2, 3, 2, &last).await;
+            let last: SaslAuthenticateResponse = answer(&conn, 3, 2, true).await;
+            let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
+            assert_eq!((last.error_code, last.error_message, closed(&rt, &conn).await), wrong);
             stop(node).await;
         })
     });

@@ -5305,6 +5305,30 @@ pub struct CreateTokenRequest {
     /// SHA-256 of the secret (32 bytes); the server checks the length, the
     /// codec does not.
     pub secret_hash: Bytes,
+    /// Tag 0: a Kafka delegation token (ADR 0159): the id the node that drew
+    /// the secret chose for it and the token's SCRAM credentials, derived
+    /// from its text. Sent only by a node, only while cluster version 0.5
+    /// is in force; a node of an earlier release does not know the tag.
+    /// Boxed: every request is as large as the largest.
+    pub kafka: Option<Box<KafkaTokenData>>,
+}
+
+/// [`CreateTokenRequest`]'s tag of a Kafka delegation token.
+const TAG_KAFKA_TOKEN: u64 = 0;
+
+/// What a Kafka delegation token adds to an access token (ADR 0159): an id
+/// chosen before the record is written, because its SCRAM password, the
+/// token's text, names the id, and the SCRAM credentials of that password.
+/// Never the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaTokenData {
+    /// The token's id, at least 2^63, so it never meets an id a record's
+    /// index gives.
+    pub id: u64,
+    /// The SCRAM-SHA-256 credential.
+    pub sha256: ScramCredentialData,
+    /// The SCRAM-SHA-512 credential.
+    pub sha512: ScramCredentialData,
 }
 
 impl CreateTokenRequest {
@@ -5313,13 +5337,29 @@ impl CreateTokenRequest {
         w.string(&self.owner);
         w.u8(self.lifetime);
         w.bytes(&self.secret_hash);
-        w.no_tags();
+        let mut tags = Vec::new();
+        if let Some(k) = &self.kafka {
+            let mut v = Writer::new();
+            v.u64(k.id);
+            k.sha256.put(&mut v);
+            k.sha512.put(&mut v);
+            tags.push((TAG_KAFKA_TOKEN, v.finish()));
+        }
+        w.tags(&tags);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        let req =
-            CreateTokenRequest { name: r.string()?, owner: r.string()?, lifetime: r.u8()?, secret_hash: r.bytes()? };
-        r.tags()?;
-        Ok(req)
+        let (name, owner, lifetime, secret_hash) = (r.string()?, r.string()?, r.u8()?, r.bytes()?);
+        let mut kafka = None;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_KAFKA_TOKEN {
+                let mut v = Reader::new(value);
+                let id = v.u64()?;
+                let (sha256, sha512) = (ScramCredentialData::get(&mut v)?, ScramCredentialData::get(&mut v)?);
+                v.finish()?;
+                kafka = Some(Box::new(KafkaTokenData { id, sha256, sha512 }));
+            }
+        }
+        Ok(CreateTokenRequest { name, owner, lifetime, secret_hash, kafka })
     }
 }
 

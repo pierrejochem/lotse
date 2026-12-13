@@ -365,6 +365,8 @@ pub(crate) enum KafkaCtx {
     DescribeUserScram(users::DescribeUsersCtx),
     /// `DescribeClientQuotas`.
     DescribeClientQuotas(quotas::DescribeQuotasCtx),
+    /// `DescribeDelegationToken`.
+    DescribeTokens(tokens::DescribeTokensCtx),
 }
 
 impl KafkaCtx {
@@ -388,6 +390,9 @@ impl KafkaCtx {
             }
             KafkaCtx::DescribeClientQuotas(c) => {
                 (c.header().clone(), KafkaResponse::DescribeClientQuotas(c.answer(response)))
+            }
+            KafkaCtx::DescribeTokens(c) => {
+                (c.header().clone(), KafkaResponse::DescribeDelegationToken(c.answer(response)))
             }
         };
         Reply::Frame(frame::encode_response(&header, &kafka))
@@ -440,6 +445,8 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     header: RequestHeader,
     listener: Arc<KafkaListener>,
     principal: &'a Principal,
+    /// How its session signed in, [`lotse_proto::session_mechanism`].
+    mechanism: u8,
     /// The client's address as Kafka ACLs name it (ADR 0156).
     host: &'a str,
     view: &'a ClusterView<'a>,
@@ -452,6 +459,10 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     fetch_sessions: &'a SharedSessions,
     /// The runtime's random source, for session ids; none in unit tests.
     random: Option<&'a (dyn Fn() -> u64 + Send + Sync)>,
+    /// The runtime's source of secrets, for a delegation token's (ADR 0159); none in unit tests.
+    secret: Option<&'a super::SecretSource>,
+    /// The node's budget of a delegation token's SCRAM derivations (ADR 0159).
+    token_derivations: &'a Mutex<crate::auth::PlainBudget>,
 }
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
@@ -485,6 +496,7 @@ impl Clients {
             header,
             listener,
             principal: &principal,
+            mechanism,
             host: crate::access::acl_host(&outbox.peer),
             view,
             groups: &*groups,
@@ -492,6 +504,8 @@ impl Clients {
             leaders: &self.leaders,
             fetch_sessions: &self.fetch_sessions,
             random: self.random.as_deref(),
+            secret: self.secret.as_deref(),
+            token_derivations: &self.token_derivations,
         };
         let plan = match request {
             KafkaRequest::Produce(p) => produce::produce(at, p),
@@ -531,6 +545,10 @@ impl Clients {
             KafkaRequest::AlterUserScramCredentials(r) => users::alter(at, r),
             KafkaRequest::DescribeClientQuotas(r) => quotas::describe(at, r),
             KafkaRequest::AlterClientQuotas(r) => quotas::alter(at, r),
+            KafkaRequest::CreateDelegationToken(r) => tokens::create(at, r),
+            KafkaRequest::RenewDelegationToken(r) => tokens::renew(at, r),
+            KafkaRequest::ExpireDelegationToken(r) => tokens::expire(at, r),
+            KafkaRequest::DescribeDelegationToken(r) => tokens::describe(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -1153,6 +1171,7 @@ mod produce;
 mod producer_id;
 mod quotas;
 pub(crate) mod sessions;
+pub(crate) mod tokens;
 pub(super) mod topics;
 pub(super) mod txn;
 mod users;
