@@ -5308,7 +5308,8 @@ pub struct CreateTokenRequest {
     /// Tag 0: a Kafka delegation token (ADR 0159): the id the node that drew
     /// the secret chose for it and the token's SCRAM credentials, derived
     /// from its text. Sent only by a node, only while cluster version 0.5
-    /// is in force; a node of an earlier release does not know the tag.
+    /// is in force; a node of an earlier release does not know the tag. A
+    /// client's own request with it is refused with `INVALID_REQUEST`.
     /// Boxed: every request is as large as the largest.
     pub kafka: Option<Box<KafkaTokenData>>,
 }

@@ -273,6 +273,20 @@ pub(crate) struct PlainBudget {
 }
 
 impl PlainBudget {
+    /// A turn at `now` only if it needs no wait: `true` books it, `false`
+    /// books nothing, so a refused request does not push later ones back
+    /// (ADR 0159).
+    pub(crate) fn take_at_once(&mut self, now: Instant) -> bool {
+        let interval = Duration::from_secs(1) / PLAIN_PER_SECOND;
+        let tolerance = interval * (PLAIN_BURST - 1);
+        let next = self.next.map_or(now, |n| n.max(now));
+        if !next.saturating_duration_since(now + tolerance).is_zero() {
+            return false;
+        }
+        self.next = Some(next + interval);
+        true
+    }
+
     /// The turn of an attempt asking at `now`: how long it waits, or `None`
     /// when that would be longer than [`PLAIN_MAX_WAIT`], which takes no
     /// turn.

@@ -156,8 +156,7 @@ pub(super) fn create<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: 
     }
     // The node's budget of derivations, taken only once everything else passed: two PBKDF2 derivations of 4,096
     // iterations run in the main loop.
-    let turn = at.token_derivations.lock().expect("token derivations lock").reserve(at.view.now);
-    if turn.is_none_or(|wait| !wait.is_zero()) {
+    if !at.token_derivations.lock().expect("token derivations lock").take_at_once(at.view.now) {
         return refused(code::THROTTLING_QUOTA_EXCEEDED, Vec::new());
     }
     let Some(fill) = at.secret else { return refused(code::UNKNOWN_SERVER_ERROR, Vec::new()) };
@@ -309,6 +308,7 @@ pub(super) fn describe<R: Runtime, S: StateMachine>(
 fn presented<R: Runtime, S: StateMachine>(
     at: &Translating<'_, R, S>,
     hmac: &[u8],
+    stand_in: fn(u64, &StoredToken) -> Request,
 ) -> Result<(u64, StoredToken), (i16, Vec<Request>)> {
     let token = std::str::from_utf8(hmac).ok().and_then(Token::parse).filter(|t| t.id >= KAFKA_TOKEN_IDS);
     let Some(token) = token else { return Err((NOT_FOUND, Vec::new())) };
@@ -322,9 +322,31 @@ fn presented<R: Runtime, S: StateMachine>(
     }
     let mine = super::super::tokens::owns(at.principal, &stored.owner) || at.view.access.cluster_admin(at.principal);
     if !mine {
-        return Err((OWNER_MISMATCH, vec![Request::RevokeToken(RevokeTokenRequest { id: token.id })]));
+        return Err((OWNER_MISMATCH, vec![stand_in(token.id, stored)]));
     }
     Ok((token.id, stored.clone()))
+}
+
+/// The native request a refused renewal is audited as: a renewal only reads a token, so a `DescribeTokens`, of the
+/// owner's tokens once the token is known.
+fn describe_of(owner: &str) -> Request {
+    Request::DescribeTokens(DescribeTokensRequest { owner: Some(owner.to_string()) })
+}
+
+/// What a renewal refused before its token is looked up is audited as: a `DescribeTokens` of no owner in
+/// particular, since the HMAC is not judged then.
+fn renew_stand_in(_hmac: &[u8]) -> Request {
+    Request::DescribeTokens(DescribeTokensRequest { owner: None })
+}
+
+/// What an expiry refused before its token is looked up is audited as: the `RevokeToken` of the id the HMAC names
+/// when it is a token's text (not checked against its hash, never the text itself), else a `DescribeTokens`, since
+/// no token is named.
+fn expire_stand_in(hmac: &[u8]) -> Request {
+    match std::str::from_utf8(hmac).ok().and_then(Token::parse) {
+        Some(t) => Request::RevokeToken(RevokeTokenRequest { id: t.id }),
+        None => renew_stand_in(hmac),
+    }
 }
 
 /// `RenewDelegationToken`, versions 1 and 2: lifetimes are fixed (ADR 0133), so it changes nothing and answers the
@@ -338,9 +360,9 @@ pub(super) fn renew<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: R
         return answer(AUTH_DISABLED, -1, Vec::new());
     }
     if over_a_token(&at) {
-        return answer(REQUEST_NOT_ALLOWED, -1, vec![Request::RevokeToken(RevokeTokenRequest { id: 0 })]);
+        return answer(REQUEST_NOT_ALLOWED, -1, vec![renew_stand_in(&r.hmac)]);
     }
-    match presented(&at, &r.hmac) {
+    match presented(&at, &r.hmac, |_, stored| describe_of(&stored.owner)) {
         Ok((_, stored)) => answer(code::NONE, i64::try_from(stored.expires_at_ms).unwrap_or(i64::MAX), Vec::new()),
         Err((error_code, denied)) => answer(error_code, -1, denied),
     }
@@ -358,9 +380,9 @@ pub(super) fn expire<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: 
         return answer(AUTH_DISABLED, -1, Vec::new());
     }
     if over_a_token(&at) {
-        return answer(REQUEST_NOT_ALLOWED, -1, vec![Request::RevokeToken(RevokeTokenRequest { id: 0 })]);
+        return answer(REQUEST_NOT_ALLOWED, -1, vec![expire_stand_in(&r.hmac)]);
     }
-    let (id, stored) = match presented(&at, &r.hmac) {
+    let (id, stored) = match presented(&at, &r.hmac, |id, _| Request::RevokeToken(RevokeTokenRequest { id })) {
         Ok(found) => found,
         Err((error_code, denied)) => return answer(error_code, -1, denied),
     };

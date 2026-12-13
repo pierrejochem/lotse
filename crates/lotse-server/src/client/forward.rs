@@ -399,7 +399,12 @@ impl Clients {
     }
 }
 
-/// A native request as `principal`, answered into `outbox`.
+/// A native request as `principal`, answered into `outbox`. Only a node's
+/// own translation of a Kafka request reaches here, on this node or
+/// through a `Forward` that only member nodes may send: it is
+/// [`Dialect::Translated`], so what only a node may write (a Kafka
+/// delegation token's credentials, ADR 0159) is taken from it and never
+/// from a client's own request.
 fn native(outbox: Arc<Outbox>, id: u32, request: Request, principal: Principal, mechanism: u8) -> ClientRequest {
     ClientRequest {
         outbox,
@@ -408,7 +413,7 @@ fn native(outbox: Arc<Outbox>, id: u32, request: Request, principal: Principal, 
         principal,
         mechanism,
         read_at_least: Vec::new(),
-        dialect: Dialect::Native,
+        dialect: Dialect::Translated { acks_all: true, member: None, txn_version: None },
     }
 }
 

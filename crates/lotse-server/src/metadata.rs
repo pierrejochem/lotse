@@ -1426,6 +1426,11 @@ impl MetadataState {
                 // A Kafka token keeps the id its text names, and never
                 // replaces a token: a second record with the id does nothing.
                 let id = if scram.is_some() { id } else { index };
+                // A Kafka token's id is never one an index could give: a
+                // record that says otherwise does nothing.
+                if scram.is_some() && id < KAFKA_TOKEN_IDS {
+                    return Ok(());
+                }
                 if let std::collections::btree_map::Entry::Vacant(e) = self.tokens.entry(id) {
                     e.insert(StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by, scram });
                 }

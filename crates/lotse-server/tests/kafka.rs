@@ -14949,18 +14949,25 @@ fn a_token_session_cannot_create_tokens() {
             let mut log = Vec::new();
             for _ in 0..300 {
                 log = audit_log(&root).await;
-                if log.iter().any(|r| r.kind == "denied" && r.action == "CreateToken" && r.principal == "user:alice") {
+                let by_alice = |action: &str| {
+                    log.iter().any(|r| r.kind == "denied" && r.action == action && r.principal == "user:alice")
+                };
+                if by_alice("CreateToken") && by_alice("DescribeTokens") && by_alice("RevokeToken") {
                     break;
                 }
                 rt.sleep(TICK * 10).await;
             }
-            assert!(
-                log.iter().any(|r| r.kind == "denied"
-                    && r.action == "CreateToken"
-                    && r.principal == "user:alice"
-                    && r.mechanism.as_deref() == Some("token")),
-                "{log:?}"
-            );
+            let denied = |action: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.action == action
+                        && r.principal == "user:alice"
+                        && r.mechanism.as_deref() == Some("token")
+                })
+            };
+            assert!(denied("CreateToken"), "{log:?}");
+            // The renewal as the read it is, the expiry as the revoke of the token its HMAC names.
+            assert!(denied("DescribeTokens") && denied("RevokeToken"), "{log:?}");
             stop(node).await;
         })
     });
@@ -15457,6 +15464,121 @@ fn a_token_that_expires_during_the_exchange_fails() {
             let last: SaslAuthenticateResponse = answer(&conn, 3, 2, true).await;
             let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
             assert_eq!((last.error_code, last.error_message, closed(&rt, &conn).await), wrong);
+            stop(node).await;
+        })
+    });
+}
+
+/// A SCRAM-SHA-512 sign-in on a native connection from `host` (port 9000), with `tokenauth=true` when `token`:
+/// the outcome and the salt of the node's first answer.
+async fn native_scram(
+    rt: &SimRuntime,
+    host: &str,
+    user: &str,
+    password: &str,
+    token: bool,
+) -> (lotse_proto::ErrorCode, String) {
+    use lotse_proto::{ErrorCode, Request, Response};
+    let conn = rt.node(host).connect("n1:9000", Link::Client).await.unwrap();
+    let call = |id: u32, req: Request| {
+        let conn = &conn;
+        async move {
+            conn.send(lotse_proto::encode_request(id, &req)).await.unwrap();
+            let frame = conn.recv().await.unwrap().expect("an answer");
+            lotse_proto::decode_response(frame, req.api_key()).unwrap().1
+        }
+    };
+    let hs = Request::SaslHandshake(lotse_proto::SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
+    assert!(matches!(call(1, hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
+    let mut c = lotse_auth::scram::ScramClient::new(ScramHash::Sha512, user, password, "rawclientnonce");
+    if token {
+        c = c.with_token_auth();
+    }
+    let step = |b: Vec<u8>| Request::SaslAuthenticate(lotse_proto::SaslAuthenticateRequest { auth_bytes: b.into() });
+    let Response::SaslAuthenticate(first) = call(2, step(c.first())).await else { panic!("not an answer") };
+    assert_eq!(first.error, ErrorCode::NONE, "the first step never refuses");
+    let text = String::from_utf8(first.auth_bytes.to_vec()).unwrap();
+    let salt = text.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt").to_string();
+    let Response::SaslAuthenticate(last) = call(3, step(c.respond(&first.auth_bytes).unwrap())).await else {
+        panic!("not an answer")
+    };
+    (last.error, salt)
+}
+
+/// The made-up salt a SCRAM-SHA-512 first answer gives a name without a credential (ADR 0157's known gap).
+fn made_up_salt(name: &str) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    base64::engine::general_purpose::STANDARD.encode(&sha2::Sha512::digest(format!("lotse unknown user {name}"))[..16])
+}
+
+/// A native listener takes no token over SCRAM: `LOTSE-TOKEN` is its way.
+#[test]
+fn a_native_listener_signs_no_token_in_over_scram() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let (code, salt) = native_scram(&rt, "t1", &c.token_id, &token_password(&c.hmac), true).await;
+            assert_eq!(code, lotse_proto::ErrorCode::AUTHENTICATION_FAILED);
+            assert_eq!(salt, made_up_salt(&c.token_id), "not even the token's salt");
+            let native = native_token(&rt, "t2", std::str::from_utf8(&c.hmac).unwrap());
+            assert!(native.describe_tokens(None).await.is_ok(), "LOTSE-TOKEN takes its text");
+            stop(node).await;
+        })
+    });
+}
+
+/// User names are any string, so a user may be named as a token's id. Their password never signs anyone in as the
+/// token's owner: not as a token login on either listener, and a user login is that user.
+#[test]
+fn a_user_named_as_a_token_id_never_signs_in_as_its_owner() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            root.set_user_password(&c.token_id, "user-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            // Native listener, token login with the user's password: refused, the user's credential not looked up.
+            let (code, salt) = native_scram(&rt, "n1c", &c.token_id, "user-pw", true).await;
+            assert_eq!(code, lotse_proto::ErrorCode::AUTHENTICATION_FAILED);
+            assert_eq!(salt, made_up_salt(&c.token_id), "a token login on a native listener looks nothing up");
+            // The same user's own login works there, as that user.
+            assert_eq!(native_scram(&rt, "n2c", &c.token_id, "user-pw", false).await.0, lotse_proto::ErrorCode::NONE);
+            // Kafka listener: a token login with the user's password fails as a wrong password does.
+            let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
+            assert_eq!(token_refused(&rt, "k1", &c.token_id, "user-pw").await, wrong);
+            // A user login with it signs in as the user named so, not as bob.
+            let conn = connect(&rt, "k2").await;
+            assert_eq!(scram(&conn, &c.token_id, "user-pw").await.error_code, 0);
+            // And the token's own login is bob's.
+            let (r, _) = token_sign_in(&rt, "k3", ScramHash::Sha512, &c.token_id, &token_password(&c.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            let user = format!("user:{}", c.token_id);
+            let signed = |log: &[lotse_proto::AuditRecord], who: &str, how: &str, peer: &str| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in"
+                        && r.principal == who
+                        && r.mechanism.as_deref() == Some(how)
+                        && r.peer.starts_with(peer)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if signed(&log, &user, "scram", "k2") && signed(&log, "user:bob", "token", "k3") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(signed(&log, &user, "scram", "k2"), "the user login is the user's: {log:?}");
+            assert!(signed(&log, "user:bob", "token", "k3"));
+            for host in ["n1c", "n2c", "k1", "k2"] {
+                assert!(!signed(&log, "user:bob", "token", host), "{host} signed in as bob");
+            }
             stop(node).await;
         })
     });

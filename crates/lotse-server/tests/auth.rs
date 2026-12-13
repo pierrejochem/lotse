@@ -2383,8 +2383,8 @@ fn a_renewed_certificate_cannot_send_forward() {
     });
 }
 
-// Kafka's delegation tokens (ADR 0159): the native side. A node sends the
-// tag; here a raw client does, as only a node may need to.
+// Kafka's delegation tokens (ADR 0159): the native side. Only a node sends
+// a Kafka token's tag; here a raw client tries to.
 
 /// The Kafka part of a token whose secret is 32 bytes of `seed`: `id` and the
 /// SCRAM credentials of its text in base64, as a node derives them.
@@ -2424,25 +2424,10 @@ impl AsUser {
     }
 }
 
-/// SCRAM-SHA-512 on a native connection asking for token authentication.
-async fn scram_token_login(rt: &SimRuntime, conn: &lotse_sim::SimConn, id: u64, password: &str) -> ErrorCode {
-    let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
-    assert!(matches!(call(rt, conn, 10, &hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
-    let mut c = ScramClient::new(ScramHash::Sha512, &id.to_string(), password, "rawclientnonce").with_token_auth();
-    let step = |b: Vec<u8>| Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(b) });
-    let Response::SaslAuthenticate(first) = call(rt, conn, 11, &step(c.first())).await else { panic!("not an answer") };
-    if first.error != ErrorCode::NONE {
-        return first.error;
-    }
-    let Response::SaslAuthenticate(last) = call(rt, conn, 12, &step(c.respond(&first.auth_bytes).unwrap())).await
-    else {
-        panic!("not an answer")
-    };
-    last.error
-}
-
+/// ADR 0159: a Kafka delegation token's id and credentials come only from a node that drew its secret. A client
+/// that sends them itself is refused, whatever else it sends, and nothing is written.
 #[test]
-fn the_leader_takes_a_kafka_token_only_with_a_free_id_of_its_own_range() {
+fn a_native_client_cannot_send_a_kafka_token() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let nodes = token_cluster(&rt).await;
@@ -2450,70 +2435,13 @@ fn the_leader_takes_a_kafka_token_only_with_a_free_id_of_its_own_range() {
             cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
             let mut alice = AsUser::new("alice", "alice-pw");
             let id = (1u64 << 63) | 42;
-            // An id a record's index could give is refused.
-            assert_eq!(alice.create_kafka(&rt, kafka_part(42, 1), 1).await.0, ErrorCode::INVALID_REQUEST);
-            // A credential that is not well-formed is refused.
-            let mut bad = kafka_part(id, 1);
-            bad.sha256.salt = Bytes::new();
-            assert_eq!(alice.create_kafka(&rt, bad, 1).await.0, ErrorCode::INVALID_REQUEST);
-            let mut bad = kafka_part(id, 1);
-            bad.sha512.stored_key = Bytes::from_static(b"short");
-            assert_eq!(alice.create_kafka(&rt, bad, 1).await.0, ErrorCode::INVALID_REQUEST);
-            // Kept under its own id.
-            assert_eq!(alice.create_kafka(&rt, kafka_part(id, 1), 1).await, (ErrorCode::NONE, id));
-            // A second token of the id is refused and replaces nothing: the first one's text still signs in.
-            assert_eq!(alice.create_kafka(&rt, kafka_part(id, 2), 2).await.0, ErrorCode::INVALID_REQUEST);
-            let mut bob = AsUser::new("bob", "bob-pw");
-            assert_eq!(bob.create_kafka(&rt, kafka_part(id, 3), 3).await.0, ErrorCode::INVALID_REQUEST);
-            let (_conn, r) = signed_in(&rt, "r1", 1, &token_text(id, 1)).await;
-            assert_eq!(r.error, ErrorCode::NONE, "the first token's text still signs in");
-            assert!(refused(&rt, "r2", &token_text(id, 2)).await, "the second's does not");
-            let listed = alice.list(&rt, None).await;
-            assert_eq!(listed.iter().filter(|t| t.id == id).count(), 1);
-            assert_eq!(listed.iter().find(|t| t.id == id).unwrap().owner, "alice");
-            stop(nodes).await;
-        });
-    });
-}
-
-#[test]
-fn a_native_listener_signs_no_token_in_over_scram() {
-    lotse_sim::check_few_seeds(2, |seed| {
-        Sim::new(seed).run(|rt| async move {
-            let nodes = token_cluster(&rt).await;
-            let admin = client(&rt, "tv", scram("admin", "admin-pw"));
-            cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
-            let mut alice = AsUser::new("alice", "alice-pw");
-            let id = (1u64 << 63) | 7;
-            assert_eq!(alice.create_kafka(&rt, kafka_part(id, 5), 5).await, (ErrorCode::NONE, id));
-            let (_conn, r) = signed_in(&rt, "t1", 1, &token_text(id, 5)).await;
-            assert_eq!(r.error, ErrorCode::NONE, "LOTSE-TOKEN takes its text");
-            use base64::Engine as _;
-            let password = base64::engine::general_purpose::STANDARD.encode(token_text(id, 5));
-            let conn = raw(&rt, "t2").await;
-            assert_eq!(scram_token_login(&rt, &conn, id, &password).await, ErrorCode::AUTHENTICATION_FAILED);
-            assert!(conn_closed(&rt, &conn).await);
-            // Nor as a user of that name.
-            let conn = raw(&rt, "t3").await;
-            assert_eq!(login(&rt, &conn, &id.to_string(), &password).await, Err(ErrorCode::AUTHENTICATION_FAILED));
-            stop(nodes).await;
-        });
-    });
-}
-
-#[test]
-fn the_leader_writes_no_kafka_token_while_0_4_is_in_force() {
-    lotse_sim::check_few_seeds(2, |seed| {
-        Sim::new(seed).run(|rt| async move {
-            use lotse_proto::cluster_version::of;
-            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
-            let nodes = cluster_on(&rt, auth(), old).await;
-            setup_token_users(&rt).await;
-            let mut alice = AsUser::new("alice", "alice-pw");
-            let id = (1u64 << 63) | 9;
-            assert_eq!(alice.create_kafka(&rt, kafka_part(id, 1), 1).await.0, ErrorCode::UNSUPPORTED_VERSION);
+            assert_eq!(alice.create_kafka(&rt, kafka_part(id, 1), 1).await.0, ErrorCode::INVALID_REQUEST);
+            // A cluster admin too.
+            let mut root = AsUser::new("admin", "admin-pw");
+            assert_eq!(root.create_kafka(&rt, kafka_part(id + 1, 2), 2).await.0, ErrorCode::INVALID_REQUEST);
             assert!(alice.list(&rt, None).await.is_empty(), "nothing was written");
-            // A native token is still made.
+            assert!(refused(&rt, "r1", &token_text(id, 1)).await, "no token signs in");
+            // Without the tag the same client makes a token as before.
             assert_eq!(alice.create(&rt, "", "ci", 1).await.error, ErrorCode::NONE);
             stop(nodes).await;
         });

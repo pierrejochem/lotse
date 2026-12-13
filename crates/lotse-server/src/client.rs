@@ -980,6 +980,8 @@ impl Clients {
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
         // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150); a KIP-848 member's
         // heartbeat carries what the native request has no room for (ADR 0154).
+        // What only a node may ask for, it asks for in a translated request.
+        let translated = matches!(dialect, Dialect::Translated { .. });
         let (acks_all, kafka_member, txn_version) = match dialect {
             Dialect::Translated { acks_all, member, txn_version } => (acks_all, member.map(|m| *m), txn_version),
             _ => (true, None, None),
@@ -1100,7 +1102,9 @@ impl Clients {
             Request::ReportVersion(req) => self.report_version(outbox, id, req, &principal, view, groups),
             Request::AlterUpgrade(req) => self.alter_upgrade(outbox, id, req, view, groups),
             Request::DescribeUpgrade(_) => self.describe_upgrade(&outbox, id, at_least, view, groups),
-            Request::CreateToken(req) => self.create_token(outbox, id, req, (&principal, mechanism), view, groups),
+            Request::CreateToken(req) => {
+                self.create_token(outbox, id, req, (&principal, mechanism, translated), view, groups)
+            }
             Request::DescribeTokens(req) => self.describe_tokens(&outbox, id, req, &principal, at_least, view, groups),
             Request::RevokeToken(req) => self.revoke_token(outbox, id, req, &principal, view, groups),
             Request::AlterQuota(req) => self.alter_quota(outbox, id, req, &principal, view, groups),

@@ -1790,6 +1790,11 @@ fn a_kafka_token_keeps_its_id_and_never_replaces_a_token() {
     assert!(s.live_token(12, 2_000).is_some_and(|t| t.scram.is_none()));
     s.apply(13, &payload(&Change::RevokeToken { id })).unwrap();
     assert!(s.live_token(id, 2_000).is_none());
+    // A Kafka token's record with an id an index could give does nothing.
+    let before = s.tokens.clone();
+    s.apply(14, &payload(&kafka_token_change(12, "mallory", [5; 32], 1_500, 9_000))).unwrap();
+    s.apply(15, &payload(&kafka_token_change(KAFKA_TOKEN_IDS - 1, "mallory", [5; 32], 1_500, 9_000))).unwrap();
+    assert_eq!(s.tokens, before);
 }
 
 #[test]
@@ -1818,10 +1823,17 @@ fn kafka_tokens_survive_a_snapshot_and_native_ones_add_no_section() {
     let decoded = MetadataState::decode(&with_kafka).unwrap();
     assert_eq!(decoded, s);
     assert!(decoded.tokens[&id].scram.is_some() && decoded.tokens[&2].scram.is_none());
-    for cut in 1..64 {
-        assert!(
-            MetadataState::decode(&with_kafka[..with_kafka.len() - cut]).is_ok_and(|d| d != s)
-                || MetadataState::decode(&with_kafka[..with_kafka.len() - cut]).is_err()
-        );
+    // The section of the credentials is the last: a count, then the id and both credentials (iterations, then
+    // salt, stored key and server key with their lengths). Any cut into it does not read; cut off whole, the
+    // rest is the state without the credentials.
+    let credential = |key: usize| 4 + (4 + 8) + (4 + key) + (4 + key);
+    let section = 4 + 8 + credential(32) + credential(64);
+    for cut in 1..section {
+        assert!(MetadataState::decode(&with_kafka[..with_kafka.len() - cut]).is_err(), "cut {cut} reads");
     }
+    let mut stripped = s.clone();
+    for t in stripped.tokens.values_mut() {
+        t.scram = None;
+    }
+    assert_eq!(MetadataState::decode(&with_kafka[..with_kafka.len() - section]).unwrap(), stripped);
 }

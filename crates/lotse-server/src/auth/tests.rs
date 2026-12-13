@@ -94,3 +94,21 @@ fn the_plain_budget_lets_a_burst_through_then_spaces_and_refuses() {
     }
     assert_eq!(b.reserve(t2), Some(step));
 }
+
+/// ADR 0159: a delegation token's derivations take a turn only when none is waited for, and a refusal books
+/// nothing, so a flood held back does not hold back later requests.
+#[test]
+fn a_turn_at_once_is_taken_only_when_free_and_a_refusal_books_nothing() {
+    let t0 = Instant::from_nanos(1_000_000_000);
+    let mut b = PlainBudget::default();
+    for i in 0..32 {
+        assert!(b.take_at_once(t0), "attempt {i} of the burst");
+    }
+    for _ in 0..1_000 {
+        assert!(!b.take_at_once(t0), "the 33rd waits, so it is refused");
+    }
+    // One turn later exactly one is free again, however many were refused meanwhile.
+    let step = Duration::from_secs(1) / 32;
+    assert!(b.take_at_once(t0 + step));
+    assert!(!b.take_at_once(t0 + step));
+}

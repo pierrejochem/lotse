@@ -574,6 +574,12 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// or expired since the first message; then it fails as a wrong password
     /// does.
     fn with_scram_token(&mut self, rt: &R, name: &str, last: Bytes) -> Step {
+        // Only a Kafka listener looks a token login up; here as well, so a
+        // proof checked against anything else never becomes a token's
+        // session, whatever the first step found.
+        if !self.kafka {
+            return failed("authentication failed");
+        }
         let now_ms = unix_ms(rt);
         let found = crate::auth::token_id(name).and_then(|id| {
             let stored = self.auth.token(id)?;

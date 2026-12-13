@@ -139,19 +139,27 @@ fn allowed(state: &MetadataState) -> bool {
 
 impl Clients {
     /// `CreateToken`: checks the request and the owner, then proposes the
-    /// token; answered with its id once applied. `session` is who asks and
-    /// how they signed in.
+    /// token; answered with its id once applied. `session` is who asks, how
+    /// they signed in, and whether a node translated the request from a
+    /// Kafka client's (only then may it carry tag 0, ADR 0159).
     pub(super) fn create_token<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
         req: CreateTokenRequest,
-        session: (&Principal, u8),
+        session: (&Principal, u8, bool),
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let (who, mechanism) = session;
+        let (who, mechanism, translated) = session;
         let refuse = |code: ErrorCode, why: &str| outbox.push(id, &created(code, Some(why), None, 0, 0));
+        // A Kafka delegation token's id and credentials come only from a
+        // node that drew its secret (ADR 0159): from a client they could be
+        // anything, not derived from the token's text, and no budget would
+        // bound them. Refused before anything else is judged.
+        if req.kafka.is_some() && !translated {
+            return refuse(ErrorCode::INVALID_REQUEST, "only a node sends a Kafka delegation token's credentials");
+        }
         if mechanism == session_mechanism::TOKEN {
             return refuse(ErrorCode::UNAUTHORIZED, "a session signed in with a token cannot create tokens");
         }
@@ -276,3 +284,6 @@ impl Clients {
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }
 }
+
+#[cfg(test)]
+mod tests;
