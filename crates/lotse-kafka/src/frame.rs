@@ -202,6 +202,8 @@ apis! {
     DeleteAcls(DeleteAclsRequest, DeleteAclsResponse),
     DescribeUserScramCredentials(DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse),
     AlterUserScramCredentials(AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse),
+    DescribeClientQuotas(DescribeClientQuotasRequest, DescribeClientQuotasResponse),
+    AlterClientQuotas(AlterClientQuotasRequest, AlterClientQuotasResponse),
 }
 
 /// Reads a request frame of a signed-in client.

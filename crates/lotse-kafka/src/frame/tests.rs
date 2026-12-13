@@ -66,7 +66,7 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 23] = [
+    let cases: [(i16, (i16, i16), Body); 25] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
         (1, (4, 18), |v| body_of(&FetchRequest::default(), v)),
         (2, (1, 11), |v| body_of(&crate::messages::ListOffsetsRequest::default(), v)),
@@ -90,6 +90,8 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         (29, (1, 3), |v| body_of(&crate::messages::DescribeAclsRequest::default(), v)),
         (30, (1, 3), |v| body_of(&crate::messages::CreateAclsRequest::default(), v)),
         (31, (1, 3), |v| body_of(&crate::messages::DeleteAclsRequest::default(), v)),
+        (48, (0, 1), |v| body_of(&crate::messages::DescribeClientQuotasRequest::default(), v)),
+        (49, (0, 1), |v| body_of(&crate::messages::AlterClientQuotasRequest::default(), v)),
     ];
     for (key, (lowest, highest), body) in cases {
         for version in [lowest, highest] {
@@ -110,6 +112,7 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
                 32 => version >= 4,
                 44 => version >= 1,
                 29..=31 => version >= 2,
+                48 | 49 => version >= 1,
                 _ => true,
             };
             let bytes = frame(key, version, 1, Some("c"), flexible, &body(version));
@@ -227,12 +230,14 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(31), Some((1, 3)), "DeleteAcls");
     assert_eq!(range(50), Some((0, 0)), "DescribeUserScramCredentials");
     assert_eq!(range(51), Some((0, 0)), "AlterUserScramCredentials");
+    assert_eq!(range(48), Some((0, 1)), "DescribeClientQuotas");
+    assert_eq!(range(49), Some((0, 1)), "AlterClientQuotas");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
         [
             0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33,
-            36, 37, 42, 44, 47, 50, 51, 60, 68, 69
+            36, 37, 42, 44, 47, 48, 49, 50, 51, 60, 68, 69
         ],
         "only what is answered, in key order"
     );

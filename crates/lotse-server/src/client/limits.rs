@@ -125,6 +125,13 @@ pub(crate) fn alter_connection_limit_change(
     Ok(Change::SetConnectionLimit { subject: key, max: req.max })
 }
 
+/// Whether `who` may see every rate of `tenant`, those naming other users and groups too: a cluster admin or
+/// viewer, or an admin of the whole tenant, by role (ADR 0148). Kafka's `DescribeClientQuotas` asks the same
+/// (ADR 0158).
+pub(crate) fn lists_rates(access: &Access, who: &Principal, tenant: &str) -> bool {
+    access.sees_cluster(who) || access.role_allows(who, Operation::Admin, tenant, "")
+}
+
 /// The answer to a `DescribeLimits` from `who`: the rates of the tenants it
 /// may see, and the connection limits, all of them for a cluster admin or
 /// viewer, else the default and those of its own name and groups. A rate
@@ -150,7 +157,7 @@ pub(crate) fn describe_limits_answer(
         (Some(Subject::Group(g)), Principal::User { groups, .. }) => groups.contains(g),
         _ => false,
     };
-    let lists = |t: &str| whole || access.role_allows(who, Operation::Admin, t, "");
+    let lists = |t: &str| lists_rates(access, who, t);
     let rates = state
         .rates
         .iter()

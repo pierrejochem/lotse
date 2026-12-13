@@ -21,16 +21,19 @@ use bytes::{BufMut, Bytes, BytesMut};
 use lotse_auth::scram::{ScramClient, ScramHash};
 use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 
+use crate::messages::alter_client_quotas_request::EntryData as QuotaEntry;
 use crate::messages::alter_user_scram_credentials_request::{ScramCredentialDeletion, ScramCredentialUpsertion};
 use crate::messages::create_acls_request::AclCreation;
 use crate::messages::delete_acls_request::DeleteAclsFilter;
+use crate::messages::describe_client_quotas_request::ComponentData;
 use crate::messages::describe_user_scram_credentials_request::UserName;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
-    AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse, CreateAclsRequest, CreateAclsResponse,
-    DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest, DescribeAclsResponse,
+    AlterClientQuotasRequest, AlterClientQuotasResponse, AlterUserScramCredentialsRequest,
+    AlterUserScramCredentialsResponse, CreateAclsRequest, CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse,
+    DescribeAclsRequest, DescribeAclsResponse, DescribeClientQuotasRequest, DescribeClientQuotasResponse,
     DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse, FetchRequest, FetchResponse,
     InitProducerIdRequest, InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
     SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
@@ -564,6 +567,31 @@ impl<R: Runtime> Client<R> {
         self.admin(AlterUserScramCredentialsRequest::API_KEY, 0, true, &req).await
     }
 
+    /// Kafka's `DescribeClientQuotas` of `components` at `version` (0 or 1), sent as [`Client::create_acls`] is.
+    pub async fn describe_client_quotas(
+        &mut self,
+        version: i16,
+        components: Vec<ComponentData>,
+        strict: bool,
+    ) -> Result<DescribeClientQuotasResponse, KafkaError> {
+        let req = DescribeClientQuotasRequest { components, strict, ..Default::default() };
+        let flexible = version >= DescribeClientQuotasRequest::FLEXIBLE_FROM;
+        self.admin(DescribeClientQuotasRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `AlterClientQuotas` of `entries` at `version` (0 or 1), sent as [`Client::create_acls`] is;
+    /// [`quota_entry`] makes an entry.
+    pub async fn alter_client_quotas(
+        &mut self,
+        version: i16,
+        entries: Vec<QuotaEntry>,
+        validate_only: bool,
+    ) -> Result<AlterClientQuotasResponse, KafkaError> {
+        let req = AlterClientQuotasRequest { entries, validate_only, ..Default::default() };
+        let flexible = version >= AlterClientQuotasRequest::FLEXIBLE_FROM;
+        self.admin(AlterClientQuotasRequest::API_KEY, version, flexible, &req).await
+    }
+
     /// One admin request to the brokers in turn until one answers or `retry_for` runs out.
     async fn admin<Q: Encode, A: Decode>(
         &mut self,
@@ -1044,6 +1072,42 @@ pub fn scram_mechanism(hash: ScramHash) -> i8 {
     match hash {
         ScramHash::Sha256 => 1,
         ScramHash::Sha512 => 2,
+    }
+}
+
+/// An `AlterClientQuotas` entry for `entity`, pairs of type and name (`None` the default), with `ops`: a key and
+/// `Some(value)` to set it or `None` to remove it.
+pub fn quota_entry(entity: &[(&str, Option<&str>)], ops: &[(&str, Option<f64>)]) -> QuotaEntry {
+    use crate::messages::alter_client_quotas_request::{EntityData, OpData};
+    QuotaEntry {
+        entity: entity
+            .iter()
+            .map(|(t, n)| EntityData {
+                entity_type: (*t).to_string(),
+                entity_name: n.map(str::to_string),
+                ..Default::default()
+            })
+            .collect(),
+        ops: ops
+            .iter()
+            .map(|(key, value)| OpData {
+                key: (*key).to_string(),
+                value: value.unwrap_or(0.0),
+                remove: value.is_none(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// A `DescribeClientQuotas` filter component: `match_type` 0 exact (with `name`), 1 the default, 2 any name.
+pub fn quota_component(entity_type: &str, match_type: i8, name: Option<&str>) -> ComponentData {
+    ComponentData {
+        entity_type: entity_type.to_string(),
+        match_type,
+        r#match: name.map(str::to_string),
+        ..Default::default()
     }
 }
 

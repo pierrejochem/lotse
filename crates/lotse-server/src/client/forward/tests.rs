@@ -146,6 +146,12 @@ fn only_listed_requests_are_forwarded() {
         Request::AlterConfigs(lotse_proto::AlterConfigsRequest { resource_id: 7, set: Vec::new(), delete: Vec::new() }),
         Request::CreateAcls(lotse_proto::CreateAclsRequest { tenant: "shop".into(), acls: Vec::new() }),
         Request::DeleteAcls(lotse_proto::DeleteAclsRequest { tenant: "shop".into(), filters: Vec::new() }),
+        Request::AlterRate(lotse_proto::AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(1),
+            out_bps: None,
+        }),
     ] {
         assert!(forwardable(&listed), "{listed:?}");
     }
@@ -164,6 +170,7 @@ fn only_listed_requests_are_forwarded() {
                 before_ms: 0,
             }),
             Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
+            Request::AlterConnectionLimit(lotse_proto::AlterConnectionLimitRequest { subject: None, max: Some(1) }),
         ];
         for inner in &unlisted {
             assert!(!forwardable(inner), "{inner:?}");

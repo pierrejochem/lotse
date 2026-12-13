@@ -14110,3 +14110,499 @@ fn the_metadata_leader_writes_no_single_mechanism_while_0_4_is_in_force() {
         })
     });
 }
+
+// Kafka's client quotas (ADR 0158): `DescribeClientQuotas` and `AlterClientQuotas` on the byte rates of ADR 0148.
+
+use lotse_auth::roles::Subject;
+use lotse_kafka::messages::alter_client_quotas_request::EntryData as QuotaEntry;
+use lotse_kafka::messages::{AlterClientQuotasResponse, DescribeClientQuotasResponse};
+
+/// Kafka's filter match types.
+const EXACT: i8 = 0;
+const DEFAULT: i8 = 1;
+const SPECIFIED: i8 = 2;
+
+/// An entry setting (`Some`) or removing (`None`) quotas of user `name`, the default user for `None`.
+fn user_quota(name: Option<&str>, ops: &[(&str, Option<f64>)]) -> QuotaEntry {
+    testing::quota_entry(&[("user", name)], ops)
+}
+
+fn quota_codes(a: &AlterClientQuotasResponse) -> Vec<i16> {
+    a.entries.iter().map(|e| e.error_code).collect()
+}
+
+/// A described entry: the user (`None` the default) and its values, sorted.
+type QuotaRow = (Option<String>, Vec<(String, f64)>);
+
+fn quota_rows(d: &DescribeClientQuotasResponse) -> Vec<QuotaRow> {
+    let mut rows: Vec<QuotaRow> = d
+        .entries
+        .iter()
+        .flatten()
+        .map(|e| {
+            assert_eq!(e.entity.len(), 1, "{e:?}");
+            assert_eq!(e.entity[0].entity_type, "user");
+            let mut values: Vec<(String, f64)> = e.values.iter().map(|v| (v.key.clone(), v.value)).collect();
+            values.sort_by(|a, b| a.0.cmp(&b.0));
+            (e.entity[0].entity_name.clone(), values)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn row(user: Option<&str>, values: &[(&str, f64)]) -> QuotaRow {
+    (user.map(str::to_string), values.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+}
+
+/// The native rate of `user` (`None` the tenant's own) in the default tenant: in and out.
+async fn native_rate(root: &Client<SimRuntime>, user: Option<&str>) -> Option<(Option<u64>, Option<u64>)> {
+    let d = root.describe_limits(Some(lotse_server::DEFAULT_TENANT)).await.unwrap();
+    d.rates
+        .iter()
+        .find(|r| match (&r.subject, user) {
+            (None, None) => true,
+            (Some(s), Some(u)) => !s.group && s.name == u,
+            _ => false,
+        })
+        .map(|r| (r.in_bps, r.out_bps))
+}
+
+#[test]
+fn client_quota_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(48), Some((0, 1)), "DescribeClientQuotas");
+    assert_eq!(range(49), Some((0, 1)), "AlterClientQuotas");
+}
+
+#[test]
+fn a_producer_byte_rate_for_a_user_is_the_native_rate_in() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // Version 0 is not flexible, version 1 is: both are read and answered.
+            let set = alice.alter_client_quotas(
+                0,
+                vec![user_quota(Some("bob"), &[("producer_byte_rate", Some(1000.0))])],
+                false,
+            );
+            let a = set.await.unwrap();
+            assert_eq!(quota_codes(&a), [0], "{a:?}");
+            assert_eq!(a.entries[0].entity[0].entity_name.as_deref(), Some("bob"), "the entity is echoed");
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(1000), None)));
+            let a = alice
+                .alter_client_quotas(1, vec![user_quota(Some("bob"), &[("producer_byte_rate", Some(4096.0))])], false)
+                .await
+                .unwrap();
+            assert_eq!(quota_codes(&a), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(4096), None)));
+            // Set natively, read through Kafka.
+            root.alter_rate(lotse_server::DEFAULT_TENANT, Some(Subject::User("carol".into())), Some(77), None)
+                .await
+                .unwrap();
+            for version in [0, 1] {
+                let d = alice.describe_client_quotas(version, Vec::new(), false).await.unwrap();
+                assert_eq!(d.error_code, 0, "{d:?}");
+                let expected = [
+                    row(Some("bob"), &[("producer_byte_rate", 4096.0)]),
+                    row(Some("carol"), &[("producer_byte_rate", 77.0)]),
+                ];
+                assert_eq!(quota_rows(&d), expected, "v{version}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_consumer_byte_rate_is_the_rate_out() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let out = user_quota(Some("bob"), &[("consumer_byte_rate", Some(2000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![out], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((None, Some(2000))));
+            // One direction changed alone keeps the other.
+            let r#in = user_quota(Some("bob"), &[("producer_byte_rate", Some(1000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![r#in], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(1000), Some(2000))));
+            let out = user_quota(Some("bob"), &[("consumer_byte_rate", Some(3000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![out], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(1000), Some(3000))), "and the other way");
+            let both =
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(10.0)), ("consumer_byte_rate", Some(20.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![both], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(10), Some(20))));
+            let d = alice.describe_client_quotas(1, vec![testing::quota_component("user", EXACT, Some("bob"))], true);
+            let expected = [row(Some("bob"), &[("consumer_byte_rate", 20.0), ("producer_byte_rate", 10.0)])];
+            assert_eq!(quota_rows(&d.await.unwrap()), expected);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn the_default_user_entity_is_the_tenants_default_rate() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("carol", role::TENANT_ADMIN, tenant)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let default =
+                user_quota(None, &[("producer_byte_rate", Some(5000.0)), ("consumer_byte_rate", Some(6000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![default], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, None).await, Some((Some(5000), Some(6000))), "the tenant's own rate");
+            let d = alice.describe_client_quotas(1, vec![testing::quota_component("user", DEFAULT, None)], true);
+            let expected = [row(None, &[("consumer_byte_rate", 6000.0), ("producer_byte_rate", 5000.0)])];
+            assert_eq!(quota_rows(&d.await.unwrap()), expected);
+
+            // The tenant's own rate is a cluster admin's (ADR 0148): an admin of the tenant sets users' rates only.
+            let mut carol = acl_admin(&rt, "c", KAFKA_ADDR, "carol", "carol-pw");
+            let entries = vec![
+                user_quota(None, &[("producer_byte_rate", None)]),
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(9.0))]),
+            ];
+            let a = carol.alter_client_quotas(1, entries, false).await.unwrap();
+            assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED, 0], "{a:?}");
+            assert_eq!(native_rate(&root, None).await, Some((Some(5000), Some(6000))), "unchanged");
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(9), None)));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_strict_returns_exact_entities_only() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let entries = vec![
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(1.0))]),
+                user_quota(Some("carol"), &[("consumer_byte_rate", Some(2.0))]),
+                user_quota(None, &[("producer_byte_rate", Some(3.0))]),
+            ];
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, entries, false).await.unwrap()), [0, 0, 0]);
+            // An IdP group's rate has no Kafka entity: never described.
+            root.alter_rate(tenant, Some(Subject::Group("ops".into())), Some(4), None).await.unwrap();
+            let bob = row(Some("bob"), &[("producer_byte_rate", 1.0)]);
+            let carol = row(Some("carol"), &[("consumer_byte_rate", 2.0)]);
+            let default = row(None, &[("producer_byte_rate", 3.0)]);
+            let c = testing::quota_component;
+            let cases: Vec<(Vec<_>, bool, Vec<QuotaRow>)> = vec![
+                (vec![c("user", EXACT, Some("bob"))], true, vec![bob.clone()]),
+                (vec![c("user", EXACT, Some("bob"))], false, vec![bob.clone()]),
+                (vec![c("user", DEFAULT, None)], true, vec![default.clone()]),
+                (vec![c("user", SPECIFIED, None)], true, vec![default.clone(), bob.clone(), carol.clone()]),
+                (vec![], false, vec![default.clone(), bob.clone(), carol.clone()]),
+                // Strict with no components names entities of no type: none.
+                (vec![], true, vec![]),
+                (vec![c("client-id", SPECIFIED, None)], false, vec![]),
+                // Non-strict, every type named must be the entity's: a user entity has no client id.
+                (vec![c("user", EXACT, Some("bob")), c("client-id", SPECIFIED, None)], false, vec![]),
+                (vec![c("user", EXACT, Some("nobody"))], true, vec![]),
+            ];
+            for (components, strict, expected) in cases {
+                let d = alice.describe_client_quotas(1, components.clone(), strict).await.unwrap();
+                assert_eq!(d.error_code, 0, "{components:?} {d:?}");
+                assert_eq!(quota_rows(&d), expected, "{components:?} strict {strict}");
+            }
+            let refused: Vec<(Vec<_>, i16)> = vec![
+                (vec![c("user", SPECIFIED, None), c("user", EXACT, Some("bob"))], INVALID_REQUEST),
+                (vec![c("ip", SPECIFIED, None), c("user", SPECIFIED, None)], INVALID_REQUEST),
+                (vec![c("user", EXACT, None)], INVALID_REQUEST),
+                (vec![c("user", DEFAULT, Some("bob"))], INVALID_REQUEST),
+                (vec![c("", SPECIFIED, None)], INVALID_REQUEST),
+                (vec![c("topic", SPECIFIED, None)], UNSUPPORTED_VERSION),
+                (vec![c("user", 7, None)], UNSUPPORTED_VERSION),
+            ];
+            for (components, code) in refused {
+                let d = alice.describe_client_quotas(1, components.clone(), false).await.unwrap();
+                assert_eq!((d.error_code, d.entries.is_none()), (code, true), "{components:?} {d:?}");
+                assert!(d.error_message.is_some());
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_removed_quota_removes_the_rate() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let both =
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(10.0)), ("consumer_byte_rate", Some(20.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![both], false).await.unwrap()), [0]);
+            let remove_in = user_quota(Some("bob"), &[("producer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![remove_in], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((None, Some(20))));
+            let remove_out = user_quota(Some("bob"), &[("consumer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![remove_out], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, None, "no direction left: the rate is gone");
+            assert!(quota_rows(&alice.describe_client_quotas(1, Vec::new(), false).await.unwrap()).is_empty());
+            // Removing what is not there is no error, as in Kafka.
+            let again = user_quota(Some("bob"), &[("consumer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![again], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, None);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_client_id_entity_answers_42_and_changes_nothing_else_of_the_request() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let rate = [("producer_byte_rate", Some(100.0))];
+            let entries = vec![
+                testing::quota_entry(&[("client-id", Some("app"))], &rate),
+                user_quota(Some("bob"), &rate),
+                testing::quota_entry(&[("user", Some("carol")), ("client-id", Some("app"))], &rate),
+                testing::quota_entry(&[("ip", Some("10.0.0.1"))], &[("connection_creation_rate", Some(5.0))]),
+                user_quota(Some("dave"), &[("connection_creation_rate", Some(5.0))]),
+                user_quota(Some("erin"), &[("request_percentage", Some(50.0))]),
+                user_quota(Some("frank"), &[("no_such_key", Some(1.0))]),
+                user_quota(Some("gina"), &[("producer_byte_rate", Some(1.5))]),
+                user_quota(Some("hal"), &[("producer_byte_rate", Some(0.0))]),
+                user_quota(Some(""), &rate),
+                testing::quota_entry(&[], &rate),
+                testing::quota_entry(&[("topic", Some("t"))], &rate),
+                // One valid change and one refused in the same entry: the entry changes nothing.
+                user_quota(Some("ivy"), &[("producer_byte_rate", Some(5.0)), ("request_percentage", Some(5.0))]),
+            ];
+            let a = alice.alter_client_quotas(1, entries, false).await.unwrap();
+            let mut expected = vec![INVALID_REQUEST; 13];
+            expected[1] = 0;
+            assert_eq!(quota_codes(&a), expected, "{a:?}");
+            assert!(a.entries.iter().filter(|e| e.error_code != 0).all(|e| e.error_message.is_some()));
+            let named = a.entries[0].error_message.as_deref().unwrap();
+            assert!(named.contains("client id"), "names what Lotse does not take: {named}");
+            let named = a.entries[4].error_message.as_deref().unwrap();
+            assert!(named.contains("connection_creation_rate"), "{named}");
+
+            let rates = root.describe_limits(Some(lotse_server::DEFAULT_TENANT)).await.unwrap().rates;
+            let users: Vec<&str> = rates.iter().filter_map(|r| r.subject.as_ref().map(|s| s.name.as_str())).collect();
+            assert_eq!(users, ["bob"], "only the valid entry wrote: {rates:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn validate_only_writes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("carol", role::TENANT_ADMIN, tenant)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let entries = vec![
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(100.0))]),
+                user_quota(None, &[("consumer_byte_rate", Some(100.0))]),
+                testing::quota_entry(&[("client-id", Some("app"))], &[("producer_byte_rate", Some(100.0))]),
+            ];
+            let a = alice.alter_client_quotas(1, entries.clone(), true).await.unwrap();
+            assert_eq!(quota_codes(&a), [0, 0, INVALID_REQUEST]);
+            // Validated as the write is judged: a tenant admin may not set the tenant's own rate.
+            let mut carol = acl_admin(&rt, "c", KAFKA_ADDR, "carol", "carol-pw");
+            let a = carol.alter_client_quotas(1, entries, true).await.unwrap();
+            assert_eq!(quota_codes(&a), [0, CLUSTER_AUTHORIZATION_FAILED, INVALID_REQUEST]);
+            rt.sleep(TICK * 20).await;
+            assert!(root.describe_limits(Some(tenant)).await.unwrap().rates.is_empty(), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_throttled_users_produce_answer_carries_throttle_time_ms() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::PRODUCER, tenant)], Vec::new()).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // 1 KB/s in for bob alone.
+            let rate = user_quota(Some("bob"), &[("producer_byte_rate", Some(1000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![rate], false).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+
+            // alice is not limited: her answers carry no throttle time.
+            let big = vec![b'x'; 2000];
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for id in 10..20 {
+                let r = produce(&conn, id, 9, &produce_to("orders", 0, Some(one(&big)), -1, 5000)).await;
+                assert_eq!((only(&r).error_code, r.throttle_time_ms), (0, 0), "alice has no rate");
+            }
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "bob", "bob-pw").await;
+            let mut throttled = 0;
+            for id in 20..80 {
+                let r = produce(&conn, id, 9, &produce_to("orders", 0, Some(one(&big)), -1, 5000)).await;
+                assert_eq!(only(&r).error_code, 0, "being over a rate is never an error");
+                if r.throttle_time_ms > 0 {
+                    throttled = r.throttle_time_ms;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(throttled > 0, "bob's answer over his rate says how long to pause");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn only_admins_alter_quotas() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(
+                vec![
+                    user_binding("bob", role::PRODUCER, tenant),
+                    user_binding("carol", role::TENANT_ADMIN, tenant),
+                    user_binding("dave", role::CLUSTER_VIEWER, tenant),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            // An ACL never makes an admin: bob may do everything on the Cluster by ACL, and still may not.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![all]).await.unwrap()), [0]);
+            let set = user_quota(Some("erin"), &[("producer_byte_rate", Some(100.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![set], false).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+
+            let entries = || {
+                vec![
+                    user_quota(Some("bob"), &[("producer_byte_rate", Some(1.0))]),
+                    testing::quota_entry(&[("client-id", Some("app"))], &[("producer_byte_rate", Some(1.0))]),
+                ]
+            };
+            for (user, password) in [("bob", "bob-pw"), ("dave", "dave-pw")] {
+                let mut them = acl_admin(&rt, user, KAFKA_ADDR, user, password);
+                let a = them.alter_client_quotas(1, entries(), false).await.unwrap();
+                assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED; 2], "{user}: refused as a whole");
+                let a = them.alter_client_quotas(1, entries(), true).await.unwrap();
+                assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED; 2], "{user} validates");
+            }
+            let mut bob = acl_admin(&rt, "b2", KAFKA_ADDR, "bob", "bob-pw");
+            let d = bob.describe_client_quotas(1, Vec::new(), false).await.unwrap();
+            assert_eq!((d.error_code, d.entries.is_none()), (CLUSTER_AUTHORIZATION_FAILED, true), "{d:?}");
+            // A cluster viewer reads every rate natively too (ADR 0148), and so through Kafka.
+            let mut dave = acl_admin(&rt, "d2", KAFKA_ADDR, "dave", "dave-pw");
+            let d = dave.describe_client_quotas(1, Vec::new(), false).await.unwrap();
+            assert_eq!(quota_rows(&d), [row(Some("erin"), &[("producer_byte_rate", 100.0)])]);
+            assert_eq!(native_rate(&root, Some("bob")).await, None, "nothing was written");
+
+            // An admin of the whole tenant, by role, sets and reads users' rates.
+            let mut carol = acl_admin(&rt, "c", KAFKA_ADDR, "carol", "carol-pw");
+            let a = carol.alter_client_quotas(1, entries(), false).await.unwrap();
+            assert_eq!(quota_codes(&a), [0, INVALID_REQUEST]);
+            assert_eq!(carol.describe_client_quotas(1, Vec::new(), false).await.unwrap().entries.unwrap().len(), 2);
+            // A rate a cluster admin set only a cluster admin changes.
+            let erin = user_quota(Some("erin"), &[("producer_byte_rate", Some(5.0))]);
+            let a = carol.alter_client_quotas(1, vec![erin], false).await.unwrap();
+            assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED]);
+            assert_eq!(native_rate(&root, Some("erin")).await, Some((Some(100), None)));
+
+            let has = |log: &[lotse_proto::AuditRecord], who: &str, action: &str, host: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == who
+                        && r.action == action
+                        && r.tenant == tenant
+                        && r.peer.starts_with(host)
+                })
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                has(log, "user:bob", "AlterRate", "bob")
+                    && has(log, "user:bob", "DescribeLimits", "b2")
+                    && has(log, "user:carol", "AlterRate", "c")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "the refusals are recorded: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn quota_changes_need_cluster_version_0_3_and_answer_35_before() {
+    use lotse_proto::cluster_version::of;
+    let at =
+        |release: &str, oldest, newest| lotse_server::version::Versions { release: release.into(), oldest, newest };
+    // The native rates are a format of 0.3 (ADR 0148): 0.2 refuses them, 0.4 and 0.5 take them. Below 0.5 a node
+    // forwards no admin write (ADR 0152), so only the metadata leader takes one there.
+    for versions in [at("0.2.3", of(0, 1), of(0, 2)), at("0.4.2", of(0, 3), of(0, 4)), Default::default()] {
+        lotse_sim::check_few_seeds(2, |seed| {
+            let versions = versions.clone();
+            Sim::new(seed).run(|rt| async move {
+                let newest = versions.newest;
+                let nodes = cluster(&rt, |_| versions.clone()).await;
+                let root = cluster_admin(&rt);
+                cluster_version_is(&rt, &root, newest).await;
+                let leader = metadata_leader(&rt, &nodes).await;
+                let other = (1..=NODES).find(|n| *n != leader).unwrap();
+                let mut taken = Vec::new();
+                for node in [leader, other] {
+                    let addr = format!("n{node}:9092");
+                    let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                    let user = format!("u{node}");
+                    let entries = vec![
+                        user_quota(Some(&user), &[("producer_byte_rate", Some(100.0))]),
+                        testing::quota_entry(&[("client-id", Some("app"))], &[("producer_byte_rate", Some(1.0))]),
+                    ];
+                    let a = alice.alter_client_quotas(1, entries, false).await.unwrap();
+                    let expected = if newest < of(0, 3) {
+                        UNSUPPORTED_VERSION
+                    } else if node == leader || newest >= of(0, 5) {
+                        taken.push(user);
+                        0
+                    } else {
+                        LEADER_NOT_AVAILABLE
+                    };
+                    assert_eq!(quota_codes(&a), [expected, INVALID_REQUEST], "n{node} at {newest:#x}: {a:?}");
+                    // A read needs no new format: answered either way.
+                    let d = alice.describe_client_quotas(1, Vec::new(), false).await.unwrap();
+                    assert_eq!(d.error_code, 0, "n{node}");
+                    // A non-admin is refused for access first.
+                    let mut bob = acl_admin(&rt, &format!("b{node}"), &addr, "bob", "bob-pw");
+                    let one = user_quota(Some("bob"), &[("producer_byte_rate", Some(1.0))]);
+                    let a = bob.alter_client_quotas(1, vec![one], false).await.unwrap();
+                    assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED]);
+                }
+                let rates = root.describe_limits(None).await.unwrap().rates;
+                let mut users: Vec<String> = rates.iter().filter_map(|r| r.subject.clone().map(|s| s.name)).collect();
+                users.sort();
+                taken.sort();
+                assert_eq!(users, taken, "only what was taken was written, at {newest:#x}");
+                stop_all(nodes).await;
+            })
+        });
+    }
+}

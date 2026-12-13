@@ -433,7 +433,9 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::CreateAcls(_)
         | KafkaRequest::DeleteAcls(_)
         | KafkaRequest::DescribeUserScramCredentials(_)
-        | KafkaRequest::AlterUserScramCredentials(_) => None,
+        | KafkaRequest::AlterUserScramCredentials(_)
+        | KafkaRequest::DescribeClientQuotas(_)
+        | KafkaRequest::AlterClientQuotas(_) => None,
     }
 }
 

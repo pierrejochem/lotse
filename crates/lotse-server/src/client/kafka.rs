@@ -363,6 +363,8 @@ pub(crate) enum KafkaCtx {
     DescribeAcls(acls::DescribeAclsCtx),
     /// `DescribeUserScramCredentials`.
     DescribeUserScram(users::DescribeUsersCtx),
+    /// `DescribeClientQuotas`.
+    DescribeClientQuotas(quotas::DescribeQuotasCtx),
 }
 
 impl KafkaCtx {
@@ -383,6 +385,9 @@ impl KafkaCtx {
             KafkaCtx::DescribeAcls(c) => (c.header().clone(), KafkaResponse::DescribeAcls(c.answer(response))),
             KafkaCtx::DescribeUserScram(c) => {
                 (c.header().clone(), KafkaResponse::DescribeUserScramCredentials(c.answer(response)))
+            }
+            KafkaCtx::DescribeClientQuotas(c) => {
+                (c.header().clone(), KafkaResponse::DescribeClientQuotas(c.answer(response)))
             }
         };
         Reply::Frame(frame::encode_response(&header, &kafka))
@@ -524,6 +529,8 @@ impl Clients {
             KafkaRequest::DeleteAcls(r) => acls::delete_acls(at, r),
             KafkaRequest::DescribeUserScramCredentials(r) => users::describe(at, r),
             KafkaRequest::AlterUserScramCredentials(r) => users::alter(at, r),
+            KafkaRequest::DescribeClientQuotas(r) => quotas::describe(at, r),
+            KafkaRequest::AlterClientQuotas(r) => quotas::alter(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -1144,6 +1151,7 @@ mod groups;
 mod offsets;
 mod produce;
 mod producer_id;
+mod quotas;
 pub(crate) mod sessions;
 pub(super) mod topics;
 pub(super) mod txn;
