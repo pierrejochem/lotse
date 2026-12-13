@@ -550,6 +550,37 @@ fn a_native_listener_does_not_offer_sha256() {
     });
 }
 
+/// PLAIN is for Kafka clients over TLS (ADR 0157): a native listener neither
+/// names nor chooses it, and a PLAIN message signs nobody in there.
+#[test]
+fn plain_is_not_offered_on_a_native_listener() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let conn = raw(&rt, "r1").await;
+            let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "PLAIN".into() });
+            match call(&rt, &conn, 1, &hs).await {
+                Response::SaslHandshake(r) => {
+                    assert_eq!(r.error, ErrorCode::UNSUPPORTED_SASL_MECHANISM);
+                    assert_eq!(
+                        r.mechanisms,
+                        ["SCRAM-SHA-512", "OAUTHBEARER", "LOTSE-TOKEN"].map(String::from).to_vec()
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            let plain = Request::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from_static(b"\0admin\0admin-pw"),
+            });
+            match call(&rt, &conn, 2, &plain).await {
+                Response::SaslAuthenticate(r) => assert_eq!(r.error, ErrorCode::AUTHENTICATION_FAILED),
+                other => panic!("{other:?}"),
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
 #[test]
 fn nodes_authenticate_to_each_other_by_certificate() {
     lotse_sim::check_few_seeds(5, |seed| {

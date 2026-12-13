@@ -809,8 +809,10 @@ impl MetadataState {
 
     /// `user`'s runtime credential for the SCRAM mechanism built on `hash`:
     /// none for a user without one, as one whose password was set before
-    /// cluster version 0.5 has none for SHA-256 (ADR 0157).
-    #[cfg_attr(not(test), expect(dead_code, reason = "SASL PLAIN reads it next (ADR 0157)"))]
+    /// cluster version 0.5 has none for SHA-256 (ADR 0157). Sessions read
+    /// the node's copy of the users instead (`Auth::credential`, which
+    /// SASL PLAIN uses too), as they run outside the main loop.
+    #[cfg(test)]
     pub(crate) fn user_credential(&self, user: &str, hash: ScramHash) -> Option<&ScramCredential> {
         self.users.get(user)?.get(hash)
     }

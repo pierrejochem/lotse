@@ -787,3 +787,48 @@ mod acl_tests {
         assert!(any(&acls(vec![allow, topic("orders", Literal, "User:alice", Op::Read, Deny)])), "another op's deny");
     }
 }
+
+mod plain_tests {
+    use crate::plain;
+    use crate::scram::{MAX_ITERATIONS, MIN_ITERATIONS, ScramCredential, ScramHash};
+
+    #[test]
+    fn a_plain_message_names_the_authorization_id_the_user_and_the_password() {
+        let m = plain::Message::parse(b"\0alice\0s3cret").unwrap();
+        assert_eq!((m.authzid.as_str(), m.user.as_str(), m.password.as_str()), ("", "alice", "s3cret"));
+        assert_eq!(m.authorized(), Some("alice"));
+        let m = plain::Message::parse(b"alice\0alice\0s3cret").unwrap();
+        assert_eq!(m.authorized(), Some("alice"), "an authorization id naming the user is the user");
+        let m = plain::Message::parse(b"bob\0alice\0s3cret").unwrap();
+        assert_eq!(m.authorized(), None, "another authorization id is refused, as in Kafka's PlainSaslServer");
+        for bad in [&b"alice\0s3cret"[..], b"\0\0s3cret", b"\0alice\0", b"\0alice\0pw\0extra", b"\0al\xffice\0pw", b""]
+        {
+            assert!(plain::Message::parse(bad).is_none(), "{bad:?} is refused");
+        }
+    }
+
+    #[test]
+    fn plain_checks_the_password_against_the_scram_credential() {
+        let c = ScramCredential::new(ScramHash::Sha512, "s3cret", b"0123456789abcdef", MIN_ITERATIONS);
+        assert!(c.matches_password(ScramHash::Sha512, "s3cret"));
+        assert!(!c.matches_password(ScramHash::Sha512, "s3creT"));
+        assert!(!c.matches_password(ScramHash::Sha256, "s3cret"), "a SHA-512 credential is no SHA-256 one");
+        assert!(plain::verify(Some(c.clone()), "s3cret"));
+        assert!(!plain::verify(Some(c), "wrong"));
+        assert!(!plain::verify(None, "s3cret"), "an unknown user never signs in");
+    }
+
+    /// A stored credential is trusted only within the iteration bounds: one
+    /// above `MAX_ITERATIONS` is refused even with the right password, and
+    /// costs no derivation of that length.
+    #[test]
+    fn iterations_above_the_maximum_are_still_refused() {
+        let over = ScramCredential::new(ScramHash::Sha512, "s3cret", b"0123456789abcdef", MAX_ITERATIONS + 1);
+        assert!(!over.matches_password(ScramHash::Sha512, "s3cret"));
+        assert!(!plain::verify(Some(over), "s3cret"));
+        let under = ScramCredential::new(ScramHash::Sha512, "s3cret", b"0123456789abcdef", MIN_ITERATIONS - 1);
+        assert!(!under.matches_password(ScramHash::Sha512, "s3cret"));
+        let at = ScramCredential::new(ScramHash::Sha512, "s3cret", b"0123456789abcdef", MAX_ITERATIONS);
+        assert!(at.matches_password(ScramHash::Sha512, "s3cret"), "the maximum itself is trusted");
+    }
+}

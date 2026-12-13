@@ -135,6 +135,19 @@ impl ScramCredential {
         }
     }
 
+    /// Whether `password` is the one this credential of `hash` was derived
+    /// from, for SASL PLAIN (ADR 0157): the salted password derived with the
+    /// credential's salt and iterations, its stored key compared in constant
+    /// time. A credential that is not valid for `hash` never matches, and one
+    /// with more than [`MAX_ITERATIONS`] costs no derivation of that length.
+    pub fn matches_password(&self, hash: ScramHash, password: &str) -> bool {
+        if !self.is_valid(hash) {
+            return false;
+        }
+        let derived = ScramCredential::new(hash, password, &self.salt, self.iterations);
+        ct_eq(&derived.stored_key, &self.stored_key)
+    }
+
     /// Whether the credential is well-formed for `hash`: keys of the hash's
     /// length, a salt, and an iteration count within bounds.
     pub fn is_valid(&self, hash: ScramHash) -> bool {

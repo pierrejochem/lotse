@@ -1,7 +1,7 @@
 //! Who one connection acts as, and how it gets there: a certificate, SASL
 //! SCRAM-SHA-512, SASL OAUTHBEARER or an access token (`LOTSE-TOKEN`, ADR
-//! 0133), on a Kafka listener SCRAM-SHA-256 too (ADR 0157), and
-//! authenticating again before the session ends.
+//! 0133), on a Kafka listener SCRAM-SHA-256 and, over TLS, PLAIN too (ADR
+//! 0157), and authenticating again before the session ends.
 //!
 //! All of this runs in the connection's own task. The main loop only ever
 //! sees requests together with the principal they act as.
@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::oauth;
 use lotse_auth::scram::{self, ScramHash, ScramServer};
 use lotse_auth::token::{self, Token};
+use lotse_auth::{oauth, plain};
 use lotse_proto::{
     ErrorCode, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
     session_mechanism,
@@ -49,6 +49,9 @@ pub(crate) struct Session<R> {
     /// The connection came through a Kafka listener: it offers what Kafka
     /// clients speak, SCRAM-SHA-256 among it (ADR 0157).
     kafka: bool,
+    /// The connection speaks TLS: only then is PLAIN, which sends the
+    /// password itself, offered or taken (ADR 0157).
+    tls: bool,
     principal: Option<Principal>,
     /// The certificate the connection showed, if a cluster admin may revoke
     /// it (ADR 0090).
@@ -89,14 +92,19 @@ pub(crate) struct Session<R> {
     /// when the connection came (ADR 0148): its first request is refused
     /// with `CONNECTION_LIMIT` and the connection closes.
     over_limit: bool,
-    /// The name a SCRAM sign-in tried, for the audit log's record of a
-    /// refusal (ADR 0149).
+    /// The name a SCRAM or PLAIN sign-in tried, for the audit log's record
+    /// of a refusal (ADR 0149).
     tried: Option<String>,
 }
 
 /// What every failed token sign-in says, whatever the reason, so a guesser
 /// learns nothing (ADR 0133).
 const TOKEN_FAILED: &str = "authentication failed";
+
+/// What every failed PLAIN sign-in says, for a wrong password, an unknown
+/// user and a malformed message alike, so the answer does not say whether
+/// the user exists (ADR 0157).
+const PLAIN_FAILED: &str = "authentication failed";
 
 impl<R> Drop for Session<R> {
     fn drop(&mut self) {
@@ -113,7 +121,7 @@ pub(crate) struct Step {
 
 impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// A session for a connection whose other end proved `identity`;
-    /// `kafka` for one through a Kafka listener.
+    /// `kafka` for one through a Kafka listener, `tls` for one over TLS.
     pub(crate) fn new(
         auth: Arc<Auth<R>>,
         identity: Option<PeerIdentity>,
@@ -121,6 +129,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         peer: String,
         now_ms: u64,
         kafka: bool,
+        tls: bool,
     ) -> Session<R> {
         // Node certificates are revoked in the CRL file only (ADR 0090).
         let cert = cert.filter(|_| !matches!(identity, Some(PeerIdentity::Node(_))));
@@ -142,6 +151,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         let mut session = Session {
             auth,
             kafka,
+            tls,
             principal,
             cert,
             cert_name,
@@ -205,6 +215,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                         (crate::audit::scram_name(bytes), ScramHash::from_mechanism(m).map(scram_audit_name))
                     }
                     Sasl::Scram(_, hash) => (self.tried.clone(), Some(scram_audit_name(*hash))),
+                    Sasl::Chosen(m) if *m == plain::MECHANISM => (plain_name(bytes), Some("plain")),
                     Sasl::Chosen(m) if *m == token::MECHANISM => (None, Some("token")),
                     Sasl::Chosen(_) => (None, Some("oauth")),
                     Sasl::Idle => (None, None),
@@ -319,11 +330,13 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     }
 
     pub(crate) fn handshake(&mut self, req: &SaslHandshakeRequest) -> SaslHandshakeResponse {
-        let mechanisms = self.auth.cfg.mechanisms_for(self.kafka);
+        let mechanisms = self.auth.cfg.mechanisms_for(self.kafka, self.tls);
         let chosen = match req.mechanism.as_str() {
             scram::MECHANISM if self.auth.cfg.scram => Some(scram::MECHANISM),
             // Kafka clients' alone (ADR 0157): a native listener never takes it.
             scram::MECHANISM_256 if self.auth.cfg.scram && self.kafka => Some(scram::MECHANISM_256),
+            // The password itself travels: over TLS on a Kafka listener only (ADR 0157).
+            plain::MECHANISM if self.auth.cfg.offers_plain(self.kafka, self.tls) => Some(plain::MECHANISM),
             oauth::MECHANISM if self.auth.cfg.oidc.is_some() => Some(oauth::MECHANISM),
             token::MECHANISM if self.auth.cfg.tokens => Some(token::MECHANISM),
             _ => None,
@@ -349,6 +362,10 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 ScramHash::from_mechanism(m).map(scram_audit_name)
             }
             Sasl::Scram(_, hash) => Some(scram_audit_name(*hash)),
+            Sasl::Chosen(m) if *m == plain::MECHANISM => {
+                self.tried = plain_name(&req.auth_bytes);
+                Some("plain")
+            }
             Sasl::Chosen(m) if *m == token::MECHANISM => Some("token"),
             Sasl::Chosen(_) => Some("oauth"),
             Sasl::Idle => None,
@@ -407,6 +424,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 }
                 Err(_) => failed("authentication failed"),
             },
+            Sasl::Chosen(plain::MECHANISM) => self.with_plain(rt, &req.auth_bytes),
             Sasl::Chosen(token::MECHANISM) => {
                 let step = self.with_token(rt, &req.auth_bytes);
                 // A connection-limit refusal is counted as a refusal, not
@@ -434,6 +452,31 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 }
             }
         }
+    }
+
+    /// Signs in with SASL PLAIN (ADR 0157): the password checked against
+    /// the user's SCRAM-SHA-512 credential, one PBKDF2 derivation an
+    /// attempt, an unknown user's against a stand-in at the same cost. The
+    /// new connections an address may open bound the attempts (ADR 0148).
+    fn with_plain(&mut self, rt: &R, bytes: &[u8]) -> Step {
+        // The handshake chose PLAIN only here; checked again, as it is what
+        // keeps a password off a connection without TLS.
+        if !self.auth.cfg.offers_plain(self.kafka, self.tls) {
+            return failed(PLAIN_FAILED);
+        }
+        let Some(message) = plain::Message::parse(bytes) else { return failed(PLAIN_FAILED) };
+        // As Kafka's PlainSaslServer: a session acts only as the user who
+        // signed in. Checked before the password, so its own message says
+        // nothing about the password or the user.
+        let Some(user) = message.authorized() else {
+            return failed("authentication failed: the authorization id must be empty or name the user");
+        };
+        if !plain::verify(self.auth.credential(user, ScramHash::Sha512), &message.password) {
+            return failed(PLAIN_FAILED);
+        }
+        let since = unix_ms(rt);
+        let name = user.to_owned();
+        self.established(rt, session_mechanism::PLAIN, name, Vec::new(), None, since, Bytes::new(), None)
     }
 
     /// Signs in with an access token's text (ADR 0133): the session acts
@@ -537,6 +580,15 @@ fn answer(error: ErrorCode, why: Option<&str>, auth_bytes: Bytes, ms: u64) -> Sa
 
 fn failed(why: &str) -> Step {
     Step { response: answer(ErrorCode::AUTHENTICATION_FAILED, Some(why), Bytes::new(), 0), close: true }
+}
+
+/// The user a PLAIN message (`authzid NUL user NUL password`) tries, for a
+/// refused sign-in's record: never the password.
+fn plain_name(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut parts = text.split('\0');
+    parts.next()?;
+    parts.next().filter(|u| !u.is_empty()).map(str::to_owned)
 }
 
 /// A fresh server nonce: 24 secret bytes, hex.

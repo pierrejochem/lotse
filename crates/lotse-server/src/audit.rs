@@ -725,6 +725,7 @@ pub(crate) fn mechanism_name(m: u8) -> Option<String> {
         s::CERTIFICATE => Some("certificate"),
         s::SCRAM_SHA_512 => Some("scram"),
         s::SCRAM_SHA_256 => Some("scram-sha-256"),
+        s::PLAIN => Some("plain"),
         s::OAUTHBEARER => Some("oauth"),
         s::TOKEN => Some("token"),
         _ => None,

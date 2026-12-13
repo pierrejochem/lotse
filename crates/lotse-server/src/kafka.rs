@@ -29,9 +29,13 @@ mod code {
 }
 
 /// The SASL mechanisms Kafka clients sign in with, of those a node offers. `LOTSE-TOKEN` is Lotse's own;
-/// SCRAM-SHA-256 is offered on Kafka listeners alone (ADR 0157).
-const MECHANISMS: [&str; 3] =
-    [lotse_auth::scram::MECHANISM, lotse_auth::scram::MECHANISM_256, lotse_auth::oauth::MECHANISM];
+/// SCRAM-SHA-256 and PLAIN are offered on Kafka listeners alone, PLAIN only over TLS (ADR 0157).
+const MECHANISMS: [&str; 4] = [
+    lotse_auth::scram::MECHANISM,
+    lotse_auth::scram::MECHANISM_256,
+    lotse_auth::plain::MECHANISM,
+    lotse_auth::oauth::MECHANISM,
+];
 
 /// A node's Kafka listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]

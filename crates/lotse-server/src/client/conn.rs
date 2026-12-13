@@ -54,7 +54,11 @@ impl<R: Runtime> Connection<R> {
         kafka: Option<Arc<crate::kafka::KafkaListener>>,
     ) -> Connection<R> {
         let now_ms = unix_ms(&rt);
-        let session = Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms, kafka.is_some());
+        // A runtime that verifies peers speaks TLS on every connection; one
+        // that does not is plain TCP, allowed only on loopback (ADR 0037).
+        let tls = rt.verifies_peers();
+        let session =
+            Session::new(auth, conn.peer_identity(), conn.peer_cert(), peer.clone(), now_ms, kafka.is_some(), tls);
         // The inventory learns of the certificate now, and again every so
         // often while the connection lives (ADR 0091).
         session.note_cert(now_ms);

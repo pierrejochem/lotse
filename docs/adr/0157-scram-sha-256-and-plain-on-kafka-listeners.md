@@ -25,8 +25,12 @@ A SCRAM credential is bound to its hash: a SHA-256 credential cannot be derived 
 
 ### PLAIN
 
-- SASL PLAIN is offered on Kafka listeners only, and only on a connection over TLS: the password travels in the message. It is checked against the stored SCRAM-SHA-512 credential: the node derives the salted password from the presented password with the credential's salt and iterations and compares the derived stored key in constant time. The authorization identity must be empty or name the user, as Kafka's `PlainSaslServer`. A failure answers `SASL_AUTHENTICATION_FAILED` (58) without saying whether the user exists.
-- `session_mechanism::PLAIN` is `6`, reserved with this decision; PLAIN itself is built in the next task of part 4.
+- SASL PLAIN is offered on Kafka listeners only, and only on a connection over TLS: the password travels in the message. A connection is over TLS when the node's runtime verifies peers (`Net::verifies_peers`); without it, as for plain TCP on loopback, PLAIN is neither named in `SaslHandshake`'s list nor chosen, and the session refuses a PLAIN message even so. Native listeners never offer it. It needs SCRAM switched on (`[auth] scram`), as it checks the SCRAM credential.
+- It is checked against the stored SCRAM-SHA-512 credential, which every user has (configured users and users set before 0.5 too), so it needs no new storage and no cluster version: the node derives the salted password from the presented password with the credential's salt and iterations (PBKDF2-HMAC-SHA-512, `ScramCredential::matches_password`) and compares the derived stored key in constant time. A credential whose iterations lie outside `MIN_ITERATIONS` to `MAX_ITERATIONS` is not trusted and never matches, so a stored count cannot make a sign-in cost more than a SCRAM one.
+- The message is read as Kafka's `PlainSaslServer` reads it: three UTF-8 parts split by NUL, user and password not empty. The authorization identity must be empty or name the user; any other is refused. Kafka checks it after the password; Lotse checks it first, so the refusal for it, which has a message of its own, says nothing about the password.
+- A wrong password, an unknown user and a malformed message answer `SASL_AUTHENTICATION_FAILED` (58) with the same message, and the connection closes. An unknown user's password is derived against a stand-in credential at `MIN_ITERATIONS`, which is what a password set through the client or the console uses, so the work done is comparable too (a user whose credential has more iterations takes longer whichever password is sent). PLAIN has no salt exchange, so it adds nothing to the computable SCRAM salt of the known gap: PLAIN itself does not tell whether a user exists, while SCRAM's first step still does.
+- One PBKDF2 derivation an attempt is the cost; the new connections an address may open per second bound the attempts ([ADR 0148](0148-throttling-byte-rates-and-connection-limits.md)), as each failure closes the connection.
+- `DescribeSessions` names the mechanism `6` (`session_mechanism::PLAIN`); the audit log names it `plain`, a refusal naming the user tried and never the password.
 
 ### Formats
 
@@ -36,10 +40,12 @@ A SCRAM credential is bound to its hash: a SHA-256 credential cannot be derived 
 | `SetUser` credential flag 2 (SHA-512 then SHA-256) | metadata tag 7 | cluster version 0.5 |
 | users' SHA-256 credentials | metadata snapshot section 26 | cluster version 0.5 |
 | session mechanisms 5 and 6 | `DescribeSessions` | release 0.5 |
+| PLAIN | none: checked against the SCRAM-SHA-512 credential | release 0.5, any cluster version |
 
 ## Consequences
 
-- Kafka clients configured for SCRAM-SHA-256 sign in once their user's password was set from 0.5. After an upgrade, users set before need their password set again for SCRAM-SHA-256; until then they sign in with SCRAM-SHA-512 or (once built) PLAIN.
+- Kafka clients configured for SCRAM-SHA-256 sign in once their user's password was set from 0.5. After an upgrade, users set before need their password set again for SCRAM-SHA-256; until then they sign in with SCRAM-SHA-512 or PLAIN.
+- A Kafka listener on plain TCP (loopback only) offers no PLAIN: clients there use SCRAM.
 - Setting a password costs the client a second PBKDF2 derivation.
 - The SDKs (Java, Kotlin, C#, Node.js) still send SHA-512's credential alone: a password they set does not sign in with SCRAM-SHA-256 until they send the tag too. The golden vectors leave the tag out until they do.
 - `lotse mcp` gains no tools: signing in is not something an agent asks a cluster to do, and setting a password already goes through the client, which sends both credentials.

@@ -4884,8 +4884,7 @@ pub mod session_mechanism {
     pub const TOKEN: u8 = 4;
     /// SASL SCRAM-SHA-256, on a Kafka listener only (ADR 0157).
     pub const SCRAM_SHA_256: u8 = 5;
-    /// SASL PLAIN, on a Kafka listener only; reserved, not yet offered
-    /// (ADR 0157).
+    /// SASL PLAIN, on a Kafka listener over TLS only (ADR 0157).
     pub const PLAIN: u8 = 6;
 }
 

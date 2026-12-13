@@ -22,7 +22,7 @@ use lotse_kafka::messages::{
     ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, FetchRequest,
     FetchResponse, InitProducerIdRequest, InitProducerIdResponse, ListOffsetsRequest, ListOffsetsResponse,
     MetadataRequest, MetadataResponse, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, ProduceRequest,
-    ProduceResponse, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use lotse_kafka::testing;
 use lotse_kafka::wire::{Decode, Encode};
@@ -306,8 +306,8 @@ fn sasl_scram_sha_512_signs_in_over_kafka() {
             assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
             assert_eq!(
                 hs.mechanisms,
-                ["SCRAM-SHA-512", "SCRAM-SHA-256"].map(String::from).to_vec(),
-                "SCRAM only: OAUTHBEARER is not set up"
+                ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN"].map(String::from).to_vec(),
+                "SCRAM and PLAIN, over TLS: OAUTHBEARER is not set up"
             );
             assert!(closed(&rt, &conn).await, "a mechanism the node does not offer closes the connection, as in Kafka");
 
@@ -363,7 +363,7 @@ async fn raise_to_0_5(rt: &SimRuntime, root: &Client<SimRuntime>) {
 }
 
 #[test]
-fn a_kafka_listener_offers_sha256_sha512_and_oauthbearer_but_not_plain_yet() {
+fn a_kafka_listener_offers_sha512_sha256_plain_and_oauthbearer() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             rt.net().verify_peers(true);
@@ -373,20 +373,20 @@ fn a_kafka_listener_offers_sha256_sha512_and_oauthbearer_but_not_plain_yet() {
             let config = NodeConfig { auth: AuthConfig { oidc: Some(oidc), ..config.auth }, ..config };
             let node = Node::start(host, config, |_| Nothing).await.unwrap();
             rt.sleep(TICK * 50).await;
-            // PLAIN comes with its own task: not offered yet, and asking for it closes the connection.
+            // Lotse's own LOTSE-TOKEN is neither named nor chosen, and asking for it closes the connection.
             let conn = connect(&rt, "c1").await;
-            let hs = SaslHandshakeRequest { mechanism: "PLAIN".into(), ..Default::default() };
+            let hs = SaslHandshakeRequest { mechanism: "LOTSE-TOKEN".into(), ..Default::default() };
             send(&conn, 17, 1, 1, i16::MAX, &hs).await;
             let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
             assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
             assert_eq!(
                 hs.mechanisms,
-                ["SCRAM-SHA-512", "SCRAM-SHA-256", "OAUTHBEARER"].map(String::from).to_vec(),
-                "no LOTSE-TOKEN, which is Lotse's own, and no PLAIN yet"
+                ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN", "OAUTHBEARER"].map(String::from).to_vec(),
+                "no LOTSE-TOKEN, which is Lotse's own"
             );
             assert!(closed(&rt, &conn).await);
             // Each one offered is chosen.
-            for (i, m) in ["SCRAM-SHA-512", "SCRAM-SHA-256", "OAUTHBEARER"].into_iter().enumerate() {
+            for (i, m) in ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN", "OAUTHBEARER"].into_iter().enumerate() {
                 let conn = connect(&rt, &format!("c{}", i + 2)).await;
                 send(&conn, 17, 1, 1, i16::MAX, &SaslHandshakeRequest { mechanism: m.into(), ..Default::default() })
                     .await;
@@ -455,6 +455,215 @@ fn a_kafka_client_signs_in_with_scram_sha_256() {
     });
 }
 
+/// Asks for SASL PLAIN on `conn` with Kafka's `SaslHandshake` v1: its answer.
+async fn plain_handshake(conn: &SimConn) -> SaslHandshakeResponse {
+    let hs = SaslHandshakeRequest { mechanism: "PLAIN".into(), ..Default::default() };
+    send(conn, 17, 1, 1, i16::MAX, &hs).await;
+    answer(conn, 1, 1, false).await
+}
+
+/// Sends one `SaslAuthenticate` v2 carrying `bytes`: its answer.
+async fn sasl_authenticate(conn: &SimConn, correlation_id: i32, bytes: &[u8]) -> SaslAuthenticateResponse {
+    let req = SaslAuthenticateRequest { auth_bytes: Bytes::copy_from_slice(bytes), ..Default::default() };
+    send(conn, 36, 2, correlation_id, 2, &req).await;
+    answer(conn, correlation_id, 2, true).await
+}
+
+/// SASL PLAIN's one message: `authzid NUL user NUL password` (RFC 4616).
+fn plain_message(authzid: &str, user: &str, password: &str) -> Vec<u8> {
+    format!("{authzid}\0{user}\0{password}").into_bytes()
+}
+
+/// Signs in on `conn` with SASL PLAIN (ADR 0157): the handshake must choose it.
+async fn plain(conn: &SimConn, authzid: &str, user: &str, password: &str) -> SaslAuthenticateResponse {
+    let hs = plain_handshake(conn).await;
+    assert_eq!(hs.error_code, 0, "PLAIN is chosen: {:?}", hs.mechanisms);
+    sasl_authenticate(conn, 2, &plain_message(authzid, user, password)).await
+}
+
+/// What a PLAIN sign-in on a new connection from `host` answers: the code, the message, and whether the
+/// connection closed after it.
+async fn plain_outcome(
+    rt: &SimRuntime,
+    host: &str,
+    authzid: &str,
+    user: &str,
+    pw: &str,
+) -> (i16, Option<String>, bool) {
+    let conn = connect(rt, host).await;
+    let r = plain(&conn, authzid, user, pw).await;
+    let closed = if r.error_code == 0 { false } else { closed(rt, &conn).await };
+    (r.error_code, r.error_message, closed)
+}
+
+#[test]
+fn plain_signs_in_with_the_scram_password() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            // A user of the node's file: its SCRAM-SHA-512 credential is what PLAIN checks.
+            let conn = connect(&rt, "c1").await;
+            let signed = plain(&conn, "", "alice", "alice-pw").await;
+            assert_eq!(signed.error_code, 0, "{:?}", signed.error_message);
+            let max = i64::try_from(MAX_SESSION.as_millis()).unwrap();
+            assert_eq!(signed.session_lifetime_ms, max, "the session lasts what the node allows");
+            assert!(signed.auth_bytes.is_empty(), "PLAIN's server sends nothing back");
+            send(&conn, 3, 12, 4, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 4, 12, true).await;
+            assert!(!closed(&rt, &conn).await, "signed in, the connection serves requests");
+
+            // An authorization id naming the user is the user.
+            assert_eq!(plain_outcome(&rt, "c2", "alice", "alice", "alice-pw").await.0, 0);
+
+            // A runtime user signs in with the password set through the client.
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let erin_conn = connect(&rt, "c3").await;
+            assert_eq!(plain(&erin_conn, "", "erin", "erin-pw").await.error_code, 0);
+
+            // The session, open while its connection is, says how it signed in.
+            let sessions = root.node_sessions().await.unwrap();
+            let erin: Vec<u8> = sessions
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().ok())
+                .flat_map(|r| &r.sessions)
+                .filter(|e| e.name == "erin")
+                .map(|e| e.mechanism)
+                .collect();
+            assert_eq!(erin, vec![lotse_proto::session_mechanism::PLAIN]);
+            drop(erin_conn);
+            stop(node).await;
+        })
+    });
+}
+
+/// Review focus 4 (ADR 0157): PLAIN carries the password itself, so a Kafka listener without TLS neither names it
+/// nor takes it, and a PLAIN message sent anyway signs nobody in.
+#[test]
+fn plain_is_not_offered_or_accepted_on_a_plain_tcp_connection() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // No peer verification: connections are plain TCP, as on loopback without TLS. A node there cannot
+            // require authentication (nodes prove themselves with certificates), but it still signs clients in.
+            rt.net().verify_peers(false);
+            let host = rt.node("n1");
+            let config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+            let config = NodeConfig { auth: AuthConfig { required: false, mtls: false, ..config.auth }, ..config };
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+
+            let conn = connect(&rt, "c1").await;
+            let hs = plain_handshake(&conn).await;
+            assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM, "PLAIN is not chosen without TLS");
+            assert_eq!(
+                hs.mechanisms,
+                ["SCRAM-SHA-512", "SCRAM-SHA-256"].map(String::from).to_vec(),
+                "nor named among the mechanisms"
+            );
+            assert!(closed(&rt, &conn).await, "asking for it closes the connection, as any mechanism not offered");
+
+            // A PLAIN message without a handshake that chose PLAIN signs nobody in.
+            let conn = connect(&rt, "c2").await;
+            let r = sasl_authenticate(&conn, 1, &plain_message("", "alice", "alice-pw")).await;
+            assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED);
+            assert!(closed(&rt, &conn).await);
+            // Nor after a handshake that chose another mechanism.
+            let conn = connect(&rt, "c3").await;
+            let hs = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+            send(&conn, 17, 1, 1, i16::MAX, &hs).await;
+            let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+            assert_eq!(hs.error_code, 0);
+            let r = sasl_authenticate(&conn, 2, &plain_message("", "alice", "alice-pw")).await;
+            assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED);
+            assert!(closed(&rt, &conn).await);
+
+            // SCRAM, which never sends the password, still signs in on this connection.
+            let conn = connect(&rt, "c4").await;
+            assert_eq!(scram(&conn, "alice", "alice-pw").await.error_code, 0);
+            stop(node).await;
+        })
+    });
+}
+
+/// Review focus 4 (ADR 0157): a wrong password, an unknown user and a malformed message answer the same
+/// `SASL_AUTHENTICATION_FAILED` with the same message, and each closes the connection.
+#[test]
+fn a_wrong_password_and_an_unknown_user_give_the_same_58() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let wrong = plain_outcome(&rt, "c1", "", "alice", "not-the-password").await;
+            assert_eq!(wrong.0, SASL_AUTHENTICATION_FAILED);
+            assert!(wrong.2, "the connection closes");
+            assert_eq!(plain_outcome(&rt, "c2", "", "nobody", "alice-pw").await, wrong, "an unknown user");
+            assert_eq!(plain_outcome(&rt, "c3", "", "alice", "").await, wrong, "an empty password");
+            let conn = connect(&rt, "c4").await;
+            assert_eq!(plain_handshake(&conn).await.error_code, 0);
+            let r = sasl_authenticate(&conn, 2, b"alice-pw").await;
+            assert_eq!((r.error_code, r.error_message, closed(&rt, &conn).await), wrong, "a malformed message");
+            stop(node).await;
+        })
+    });
+}
+
+/// As Kafka's `PlainSaslServer`: the authorization id is empty or the user's own name.
+#[test]
+fn a_different_authorization_id_is_refused() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let (code, _, closed) = plain_outcome(&rt, "c1", "bob", "alice", "alice-pw").await;
+            assert_eq!((code, closed), (SASL_AUTHENTICATION_FAILED, true), "alice cannot act as bob");
+            let (code, _, closed) = plain_outcome(&rt, "c2", "alice", "bob", "alice-pw").await;
+            assert_eq!((code, closed), (SASL_AUTHENTICATION_FAILED, true), "nor bob as alice with her password");
+            assert_eq!(plain_outcome(&rt, "c3", "", "alice", "alice-pw").await.0, 0);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn plain_sign_ins_and_refusals_are_audited_with_mechanism_plain() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            assert_eq!(plain_outcome(&rt, "c1", "", "bob", "bob-pw").await.0, 0);
+            assert_eq!(plain_outcome(&rt, "c2", "", "carol", "wrong").await.0, SASL_AUTHENTICATION_FAILED);
+            let signed_in = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in"
+                        && r.principal == "user:bob"
+                        && r.peer.starts_with("c1")
+                        && r.mechanism.as_deref() == Some("plain")
+                })
+            };
+            let refused = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in_refused"
+                        && r.principal == "carol"
+                        && r.peer.starts_with("c2")
+                        && r.mechanism.as_deref() == Some("plain")
+                        && r.outcome == Some(lotse_proto::ErrorCode::AUTHENTICATION_FAILED.0)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if signed_in(&log) && refused(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(signed_in(&log), "the sign-in is audited as plain: {log:?}");
+            assert!(refused(&log), "and the refusal, naming the user tried: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
 /// Review focus 3 (ADR 0157): a password set while 0.4 was in force has no SHA-256 credential. SCRAM-SHA-256 then
 /// fails exactly as a wrong password does, SHA-512 works, and setting the password again gives both.
 #[test]
@@ -474,6 +683,7 @@ fn a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_
             raise_to_0_5(&rt, &root).await;
             let conn = connect(&rt, "c1").await;
             assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0, "SCRAM-SHA-512 works");
+            assert_eq!(plain_outcome(&rt, "c5", "", "erin", "erin-pw").await.0, 0, "and PLAIN, against it");
 
             let right = refused_256(&rt, "c2", "erin", "erin-pw").await;
             let wrong = refused_256(&rt, "c3", "erin", "not-the-password").await;

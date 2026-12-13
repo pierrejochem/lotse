@@ -144,18 +144,23 @@ impl AuthConfig {
     /// The SASL mechanisms enabled on a native listener, in the order
     /// offered.
     pub fn mechanisms(&self) -> Vec<String> {
-        self.mechanisms_for(false)
+        self.mechanisms_for(false, false)
     }
 
     /// The SASL mechanisms enabled on a Kafka listener (`kafka`) or a native
-    /// one, in the order offered: SCRAM-SHA-256 only on a Kafka listener
-    /// (ADR 0157). The Kafka listener names only those Kafka clients speak.
-    pub(crate) fn mechanisms_for(&self, kafka: bool) -> Vec<String> {
+    /// one, in the order offered: SCRAM-SHA-256 only on a Kafka listener,
+    /// PLAIN only there and only on a connection over TLS (`tls`), as it
+    /// carries the password itself (ADR 0157). The Kafka listener names only
+    /// those Kafka clients speak.
+    pub(crate) fn mechanisms_for(&self, kafka: bool, tls: bool) -> Vec<String> {
         let mut m = Vec::new();
         if self.scram {
             m.push(lotse_auth::scram::MECHANISM.to_owned());
             if kafka {
                 m.push(lotse_auth::scram::MECHANISM_256.to_owned());
+            }
+            if self.offers_plain(kafka, tls) {
+                m.push(lotse_auth::plain::MECHANISM.to_owned());
             }
         }
         if self.oidc.is_some() {
@@ -165,6 +170,15 @@ impl AuthConfig {
             m.push(lotse_auth::token::MECHANISM.to_owned());
         }
         m
+    }
+}
+
+impl AuthConfig {
+    /// Whether SASL PLAIN is offered and taken: with SCRAM, whose SHA-512
+    /// credential it is checked against, on a Kafka listener, over TLS
+    /// (ADR 0157).
+    pub(crate) fn offers_plain(&self, kafka: bool, tls: bool) -> bool {
+        self.scram && kafka && tls
     }
 }
 
