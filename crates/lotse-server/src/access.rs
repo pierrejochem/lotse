@@ -751,7 +751,7 @@ impl Access {
 
     /// Whether `p` may manage `tenant`'s Kafka ACLs: a cluster admin, or an
     /// admin of the whole tenant, by a role and never by an ACL (ADR 0156).
-    fn manages_acls(&self, p: &Principal, tenant: &str) -> Result<(), String> {
+    pub(crate) fn manages_acls(&self, p: &Principal, tenant: &str) -> Result<(), String> {
         let admin = self.role_allows(p, Operation::ClusterAdmin, "", "")
             || (self.tenants.contains_key(tenant) && self.role_allows(p, Operation::Admin, tenant, ""));
         if admin { Ok(()) } else { Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs")) }

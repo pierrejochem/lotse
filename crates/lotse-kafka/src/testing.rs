@@ -21,13 +21,16 @@ use bytes::{BufMut, Bytes, BytesMut};
 use lotse_auth::scram::ScramClient;
 use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 
+use crate::messages::create_acls_request::AclCreation;
+use crate::messages::delete_acls_request::DeleteAclsFilter;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
-    FetchRequest, FetchResponse, InitProducerIdRequest, InitProducerIdResponse, MetadataRequest, MetadataResponse,
-    ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
-    SaslHandshakeResponse,
+    CreateAclsRequest, CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest,
+    DescribeAclsResponse, FetchRequest, FetchResponse, InitProducerIdRequest, InitProducerIdResponse, MetadataRequest,
+    MetadataResponse, ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
+    SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
 
@@ -502,6 +505,60 @@ impl<R: Runtime> Client<R> {
         if !self.topics.iter().any(|t| t == topic) {
             self.topics.push(topic.to_string());
         }
+    }
+
+    /// Kafka's `CreateAcls` of `creations` at `version` (1 to 3), as an admin client sends it: to any broker, again
+    /// to the next one after a lost answer until one answers or `retry_for` runs out. The answer as it came, a code
+    /// per creation. Sending a create again is safe: an ACL created twice is one ACL.
+    pub async fn create_acls(
+        &mut self,
+        version: i16,
+        creations: Vec<AclCreation>,
+    ) -> Result<CreateAclsResponse, KafkaError> {
+        let req = CreateAclsRequest { creations, ..Default::default() };
+        self.admin(CreateAclsRequest::API_KEY, version, version >= CreateAclsRequest::FLEXIBLE_FROM, &req).await
+    }
+
+    /// Kafka's `DescribeAcls` of `filter` at `version` (1 to 3), sent as [`Client::create_acls`] is.
+    pub async fn describe_acls(
+        &mut self,
+        version: i16,
+        filter: DescribeAclsRequest,
+    ) -> Result<DescribeAclsResponse, KafkaError> {
+        self.admin(DescribeAclsRequest::API_KEY, version, version >= DescribeAclsRequest::FLEXIBLE_FROM, &filter).await
+    }
+
+    /// Kafka's `DeleteAcls` of `filters` at `version` (1 to 3), sent as [`Client::create_acls`] is; an answer to a
+    /// delete sent again after a lost one names only what that second delete removed.
+    pub async fn delete_acls(
+        &mut self,
+        version: i16,
+        filters: Vec<DeleteAclsFilter>,
+    ) -> Result<DeleteAclsResponse, KafkaError> {
+        let req = DeleteAclsRequest { filters, ..Default::default() };
+        self.admin(DeleteAclsRequest::API_KEY, version, version >= DeleteAclsRequest::FLEXIBLE_FROM, &req).await
+    }
+
+    /// One admin request to the brokers in turn until one answers or `retry_for` runs out.
+    async fn admin<Q: Encode, A: Decode>(
+        &mut self,
+        api_key: i16,
+        version: i16,
+        flexible: bool,
+        body: &Q,
+    ) -> Result<A, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        let mut maybe_written = false;
+        while self.rt.now() < deadline {
+            let addr = self.next_broker();
+            match self.call::<_, A>(&addr, api_key, version, flexible, body).await {
+                Ok(answer) => return Ok(answer),
+                Err(Miss::Lost) => maybe_written = true,
+                Err(Miss::NotSent) => {}
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last: None, maybe_written })
     }
 
     /// The producer id, asked for when the client holds none.

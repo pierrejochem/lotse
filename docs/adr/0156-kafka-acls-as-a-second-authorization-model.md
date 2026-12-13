@@ -73,6 +73,10 @@ An ACL's host is the address the connection came from, `Conn`'s peer without its
 
 A refusal is audited as a denial as before ([ADR 0149](0149-an-audit-log-in-a-replicated-hash-chained-group.md)). When an ACL deny refused it, the event's `before` names that entry as JSON, as a change names an ACL; the record format is unchanged.
 
+### Kafka's ACL requests
+
+Kafka's `CreateAcls`, `DescribeAcls` and `DeleteAcls` (versions 1 to 3; version 0, which knows no pattern types, is not offered) act on the listener's tenant and run as the native requests. Kafka's `ALTER` (create, delete) and `DESCRIBE` (describe) on the Cluster mean `manages_acls`: without it the whole request is refused with `CLUSTER_AUTHORIZATION_FAILED` and audited. Then each creation and each filter is answered on its own, as Kafka answers the checks it makes per creation: one no ACL can hold, or no filter can be, `INVALID_REQUEST` with why, also for an `UNKNOWN` or `ANY` value, which Kafka's broker refuses for the whole request already when parsing it; while cluster version 0.4 is in force `UNSUPPORTED_VERSION`; the rest go to the metadata leader as one native write. A literal name holding `*` other than the name `*` is no valid ACL, natively too (added with the Kafka requests): it would read as a pattern and cover only the name spelled with it.
+
 ## Consequences
 
 - One rule for every protocol: a Kafka tool's ACLs also govern native clients and the SDKs, and a role binding also lets a Kafka client in.

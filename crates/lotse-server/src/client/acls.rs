@@ -32,7 +32,7 @@ type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
 
 type Refusal = (ErrorCode, String);
 
-fn too_early() -> Refusal {
+pub(crate) fn too_early() -> Refusal {
     let why = format!(
         "Kafka ACLs need cluster version {}; raise it with `lotse upgrade finalize`",
         crate::version::display(KAFKA_SINCE)
@@ -59,7 +59,9 @@ pub(crate) fn binding(a: &Acl) -> AclBinding {
 
 /// The entry a request names, if every field is one an entry may hold
 /// ([`Acl::is_valid`]): no filter value such as `ANY`, no principal other
-/// than `User:` or `Group:` with a name, no `Group:*`.
+/// than `User:` or `Group:` with a name, no `Group:*`, and no `*` in a
+/// literal name but the name `*` itself, which would read as a pattern and
+/// cover only the name spelled with it.
 pub(crate) fn entry(b: &AclBinding) -> Result<Acl, String> {
     let bad = |what: &str, code: u8| format!("an ACL cannot hold {what} {code}");
     let a = Acl {
@@ -71,6 +73,13 @@ pub(crate) fn entry(b: &AclBinding) -> Result<Acl, String> {
         operation: AclOperation::from_code(b.operation).ok_or_else(|| bad("operation", b.operation))?,
         permission: Permission::from_code(b.permission).ok_or_else(|| bad("permission", b.permission))?,
     };
+    if a.pattern == PatternType::Literal && a.resource_name != "*" && a.resource_name.contains('*') {
+        return Err(format!(
+            "a literal name holds no wildcard but the name \"*\" itself: {:?}; for every name starting with a \
+             prefix, give the prefix with pattern type Prefixed",
+            a.resource_name
+        ));
+    }
     if !a.is_valid() {
         return Err(format!(
             "not a valid ACL: {a:?}; a principal is User:<name>, User:* or Group:<name>, a name is 1 to 4,096 bytes \

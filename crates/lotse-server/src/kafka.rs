@@ -422,7 +422,10 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::DescribeGroups(_)
         | KafkaRequest::ConsumerGroupDescribe(_)
         | KafkaRequest::DeleteGroups(_)
-        | KafkaRequest::OffsetDelete(_) => None,
+        | KafkaRequest::OffsetDelete(_)
+        | KafkaRequest::DescribeAcls(_)
+        | KafkaRequest::CreateAcls(_)
+        | KafkaRequest::DeleteAcls(_) => None,
     }
 }
 

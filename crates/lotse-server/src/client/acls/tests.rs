@@ -44,8 +44,17 @@ fn an_entry_converts_both_ways_and_filter_values_are_no_entry() {
         AclBinding { principal: "Group:*".into(), ..b.clone() },
         AclBinding { principal: "alice".into(), ..b.clone() },
         AclBinding { resource_name: String::new(), ..b.clone() },
+        AclBinding { resource_name: "ord*".into(), ..b.clone() },
+        AclBinding { resource_name: "**".into(), ..b.clone() },
     ] {
         assert!(entry(&bad).is_err(), "{bad:?}");
+    }
+    // `*` alone is every name of its type; a prefixed name is a prefix, `*` in it no wildcard.
+    for good in [
+        AclBinding { resource_name: "*".into(), ..b.clone() },
+        AclBinding { resource_name: "ord*".into(), pattern: PatternType::Prefixed.code(), ..b.clone() },
+    ] {
+        assert!(entry(&good).is_ok(), "{good:?}");
     }
 }
 

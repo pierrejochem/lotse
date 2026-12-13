@@ -12425,3 +12425,588 @@ mod transactions_simulation {
         check_seeds(10, |seed| Sim::new(seed).run(move |rt| run(rt, seed)));
     }
 }
+
+// Kafka's ACL requests (ADR 0156): `CreateAcls`, `DescribeAcls` and `DeleteAcls`, answered as Kafka's
+// `KafkaApis` answers them, for the listener's tenant, by an admin of it by role only.
+
+use lotse_kafka::messages::create_acls_request::AclCreation;
+use lotse_kafka::messages::delete_acls_request::DeleteAclsFilter;
+use lotse_kafka::messages::{
+    CreateAclsRequest, CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest,
+    DescribeAclsResponse,
+};
+
+/// Kafka's numbers for ACL fields (`ResourceType`, `PatternType`, `AclOperation`, `AclPermissionType`).
+mod k {
+    pub const UNKNOWN: i8 = 0;
+    pub const ANY: i8 = 1;
+    pub const TOPIC: i8 = 2;
+    pub const GROUP: i8 = 3;
+    pub const CLUSTER: i8 = 4;
+    pub const MATCH: i8 = 2;
+    pub const LITERAL: i8 = 3;
+    pub const PREFIXED: i8 = 4;
+    pub const ALL: i8 = 2;
+    pub const READ: i8 = 3;
+    pub const WRITE: i8 = 4;
+    pub const DESCRIBE: i8 = 8;
+    pub const DENY: i8 = 2;
+    pub const ALLOW: i8 = 3;
+}
+
+/// An ACL as a describe names it: resource type, name, pattern type, principal, host, operation, permission.
+type AclRow = (i8, String, i8, String, String, i8, i8);
+
+fn creation(resource_type: i8, name: &str, pattern: i8, principal: &str, operation: i8, permission: i8) -> AclCreation {
+    AclCreation {
+        resource_type,
+        resource_name: name.into(),
+        resource_pattern_type: pattern,
+        principal: principal.into(),
+        host: "*".into(),
+        operation,
+        permission_type: permission,
+        ..Default::default()
+    }
+}
+
+fn row_of(c: &AclCreation) -> AclRow {
+    (
+        c.resource_type,
+        c.resource_name.clone(),
+        c.resource_pattern_type,
+        c.principal.clone(),
+        c.host.clone(),
+        c.operation,
+        c.permission_type,
+    )
+}
+
+/// A filter that matches every ACL.
+fn any_acl() -> DescribeAclsRequest {
+    DescribeAclsRequest {
+        resource_type_filter: k::ANY,
+        resource_name_filter: None,
+        pattern_type_filter: k::ANY,
+        principal_filter: None,
+        host_filter: None,
+        operation: k::ANY,
+        permission_type: k::ANY,
+        ..Default::default()
+    }
+}
+
+fn deleting(f: &DescribeAclsRequest) -> DeleteAclsFilter {
+    DeleteAclsFilter {
+        resource_type_filter: f.resource_type_filter,
+        resource_name_filter: f.resource_name_filter.clone(),
+        pattern_type_filter: f.pattern_type_filter,
+        principal_filter: f.principal_filter.clone(),
+        host_filter: f.host_filter.clone(),
+        operation: f.operation,
+        permission_type: f.permission_type,
+        ..Default::default()
+    }
+}
+
+/// The ACLs of a describe, sorted.
+fn rows(d: &DescribeAclsResponse) -> Vec<AclRow> {
+    let mut out: Vec<AclRow> = d
+        .resources
+        .iter()
+        .flat_map(|r| {
+            r.acls.iter().map(|a| {
+                (
+                    r.resource_type,
+                    r.resource_name.clone(),
+                    r.pattern_type,
+                    a.principal.clone(),
+                    a.host.clone(),
+                    a.operation,
+                    a.permission_type,
+                )
+            })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Per filter of a delete, its code and the ACLs it removed, sorted.
+fn removed(d: &DeleteAclsResponse) -> Vec<(i16, Vec<AclRow>)> {
+    d.filter_results
+        .iter()
+        .map(|f| {
+            assert!(f.matching_acls.iter().all(|m| m.error_code == 0), "{f:?}");
+            let mut acls: Vec<AclRow> = f
+                .matching_acls
+                .iter()
+                .map(|m| {
+                    (
+                        m.resource_type,
+                        m.resource_name.clone(),
+                        m.pattern_type,
+                        m.principal.clone(),
+                        m.host.clone(),
+                        m.operation,
+                        m.permission_type,
+                    )
+                })
+                .collect();
+            acls.sort();
+            (f.error_code, acls)
+        })
+        .collect()
+}
+
+fn codes(c: &CreateAclsResponse) -> Vec<i16> {
+    c.results.iter().map(|r| r.error_code).collect()
+}
+
+/// A Kafka admin client on `host` for the listener at `addr`, signed in as `user`.
+fn acl_admin(rt: &SimRuntime, host: &str, addr: &str, user: &str, password: &str) -> testing::Client<SimRuntime> {
+    testing::Client::connect(rt.node(host), testing::Config::new(vec![addr.to_string()], user, password))
+}
+
+/// One node for the default tenant at cluster version 0.5, and a native client as alice.
+async fn acl_node(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>) {
+    let node = node(rt, lotse_server::DEFAULT_TENANT).await;
+    let root = native(rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+    kafka_groups_on(rt, &root).await;
+    (node, root)
+}
+
+/// Four ACLs of different kinds: bob reads topic `orders`, carol writes it, bob may not describe topics starting
+/// with `pay`, bob reads group `g`.
+fn four_acls() -> Vec<AclCreation> {
+    vec![
+        creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+        creation(k::TOPIC, "orders", k::LITERAL, "User:carol", k::WRITE, k::ALLOW),
+        creation(k::TOPIC, "pay", k::PREFIXED, "User:bob", k::DESCRIBE, k::DENY),
+        creation(k::GROUP, "g", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+    ]
+}
+
+#[test]
+fn acl_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(CreateAclsRequest::API_KEY), Some((1, 3)));
+    assert_eq!(range(DescribeAclsRequest::API_KEY), Some((1, 3)));
+    assert_eq!(range(DeleteAclsRequest::API_KEY), Some((1, 3)));
+}
+
+#[test]
+fn create_then_describe_returns_the_acl() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            // Version 1 is not flexible, version 3 is: both are read and answered.
+            let created = alice.create_acls(1, vec![read.clone()]).await.unwrap();
+            assert_eq!(codes(&created), [0]);
+            let group = creation(k::GROUP, "g", k::PREFIXED, "Group:ops", k::ALL, k::DENY);
+            let created = alice.create_acls(3, vec![group.clone()]).await.unwrap();
+            assert_eq!(codes(&created), [0]);
+            // Created again: still one ACL.
+            assert_eq!(codes(&alice.create_acls(3, vec![read.clone()]).await.unwrap()), [0]);
+
+            let mut expected = vec![row_of(&read), row_of(&group)];
+            expected.sort();
+            for version in [1, 2, 3] {
+                let described = alice.describe_acls(version, any_acl()).await.unwrap();
+                assert_eq!(described.error_code, 0, "{described:?}");
+                assert_eq!(rows(&described), expected, "v{version}");
+                // One entry per resource pattern, its ACLs under it.
+                assert_eq!(described.resources.len(), 2, "{described:?}");
+            }
+            let native_view = root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap();
+            assert_eq!(native_view.len(), 2, "the native request sees the same entries: {native_view:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_filters_by_resource_principal_operation_and_pattern() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = four_acls();
+            assert_eq!(codes(&alice.create_acls(3, all.clone()).await.unwrap()), [0, 0, 0, 0]);
+            let pick = |idx: &[usize]| {
+                let mut v: Vec<AclRow> = idx.iter().map(|i| row_of(&all[*i])).collect();
+                v.sort();
+                v
+            };
+            let cases: Vec<(DescribeAclsRequest, Vec<AclRow>)> = vec![
+                (any_acl(), pick(&[0, 1, 2, 3])),
+                (DescribeAclsRequest { resource_type_filter: k::TOPIC, ..any_acl() }, pick(&[0, 1, 2])),
+                (DescribeAclsRequest { resource_type_filter: k::CLUSTER, ..any_acl() }, pick(&[])),
+                (DescribeAclsRequest { principal_filter: Some("User:carol".into()), ..any_acl() }, pick(&[1])),
+                (DescribeAclsRequest { operation: k::READ, ..any_acl() }, pick(&[0, 3])),
+                (DescribeAclsRequest { pattern_type_filter: k::PREFIXED, ..any_acl() }, pick(&[2])),
+                (DescribeAclsRequest { pattern_type_filter: k::LITERAL, ..any_acl() }, pick(&[0, 1, 3])),
+                (DescribeAclsRequest { resource_name_filter: Some("orders".into()), ..any_acl() }, pick(&[0, 1])),
+                (DescribeAclsRequest { permission_type: k::DENY, ..any_acl() }, pick(&[2])),
+                (DescribeAclsRequest { host_filter: Some("10.0.0.1".into()), ..any_acl() }, pick(&[])),
+                (
+                    DescribeAclsRequest {
+                        resource_type_filter: k::TOPIC,
+                        principal_filter: Some("User:bob".into()),
+                        operation: k::READ,
+                        ..any_acl()
+                    },
+                    pick(&[0]),
+                ),
+            ];
+            for (filter, expected) in cases {
+                let d = alice.describe_acls(3, filter.clone()).await.unwrap();
+                assert_eq!(d.error_code, 0, "{filter:?}: {d:?}");
+                assert_eq!(rows(&d), expected, "{filter:?}");
+            }
+            // A filter value no ACL can have is refused as Kafka refuses it.
+            let unknown = alice.describe_acls(3, DescribeAclsRequest { operation: k::UNKNOWN, ..any_acl() }).await;
+            assert_eq!(unknown.unwrap().error_code, INVALID_REQUEST);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_returns_the_matching_acls_per_filter() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = four_acls();
+            assert_eq!(codes(&alice.create_acls(3, all.clone()).await.unwrap()), [0, 0, 0, 0]);
+            let row = |i: usize| row_of(&all[i]);
+            let sorted = |mut v: Vec<AclRow>| {
+                v.sort();
+                v
+            };
+            let filters = vec![
+                deleting(&DescribeAclsRequest { principal_filter: Some("User:bob".into()), ..any_acl() }),
+                // Overlaps the first: an ACL two filters match is named for each.
+                deleting(&DescribeAclsRequest { resource_type_filter: k::TOPIC, ..any_acl() }),
+                deleting(&DescribeAclsRequest { resource_name_filter: Some("nothing".into()), ..any_acl() }),
+            ];
+            let deleted = alice.delete_acls(3, filters).await.unwrap();
+            assert_eq!(
+                removed(&deleted),
+                vec![
+                    (0, sorted(vec![row(0), row(2), row(3)])),
+                    (0, sorted(vec![row(0), row(1), row(2)])),
+                    (0, Vec::new()),
+                ]
+            );
+            assert!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()).is_empty(), "every ACL is gone");
+            assert!(root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap().is_empty());
+            // A delete at version 1 that matches nothing answers each filter with nothing.
+            let none = alice.delete_acls(1, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(removed(&none), vec![(0, Vec::new())]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_match_filter_returns_literal_star_and_prefix_matches() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let acls = vec![
+                creation(k::TOPIC, "orders-eu", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "*", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders-", k::PREFIXED, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "pay", k::PREFIXED, "User:bob", k::READ, k::ALLOW),
+                creation(k::GROUP, "*", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+            ];
+            assert_eq!(codes(&alice.create_acls(3, acls.clone()).await.unwrap()), [0; 6]);
+            let mut covering: Vec<AclRow> = acls[..3].iter().map(row_of).collect();
+            covering.sort();
+            let matching = DescribeAclsRequest {
+                resource_type_filter: k::TOPIC,
+                resource_name_filter: Some("orders-eu".into()),
+                pattern_type_filter: k::MATCH,
+                ..any_acl()
+            };
+            let d = alice.describe_acls(3, matching.clone()).await.unwrap();
+            assert_eq!((d.error_code, rows(&d)), (0, covering.clone()));
+            let gone = alice.delete_acls(3, vec![deleting(&matching)]).await.unwrap();
+            assert_eq!(removed(&gone), vec![(0, covering)]);
+            let mut left: Vec<AclRow> = acls[3..].iter().map(row_of).collect();
+            left.sort();
+            assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), left);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_invalid_acl_answers_42_and_creates_nothing_else_of_the_request() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let first = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            let last = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            let invalid = vec![
+                creation(k::ANY, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::UNKNOWN, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::MATCH, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::ANY, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "ord*", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "Role:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::ANY, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::UNKNOWN, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ANY),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::UNKNOWN),
+                creation(k::CLUSTER, "my-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+            ];
+            let mut request = vec![first.clone()];
+            request.extend(invalid.iter().cloned());
+            request.push(last.clone());
+            let answer = alice.create_acls(3, request).await.unwrap();
+            let mut expected = vec![0];
+            expected.extend(std::iter::repeat_n(INVALID_REQUEST, invalid.len()));
+            expected.push(0);
+            assert_eq!(codes(&answer), expected, "{answer:?}");
+            assert!(
+                answer
+                    .results
+                    .iter()
+                    .filter(|r| r.error_code != 0)
+                    .all(|r| r.error_message.as_ref().is_some_and(|m| !m.is_empty())),
+                "each refusal says why: {answer:?}"
+            );
+            // Kafka answers per creation: the valid ones are created, nothing of the invalid ones.
+            let mut created = vec![row_of(&first), row_of(&last)];
+            created.sort();
+            assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), created);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_non_admin_gets_31_for_all_three() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(
+                vec![
+                    user_binding("bob", role::PRODUCER, tenant),
+                    user_binding("carol", role::TENANT_ADMIN, tenant),
+                    user_binding("dave", role::CLUSTER_VIEWER, tenant),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // An ACL allowing everything on the Cluster resource makes no admin (ADR 0156).
+            let everything = vec![
+                creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+                creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:dave", k::ALL, k::ALLOW),
+            ];
+            assert_eq!(codes(&alice.create_acls(3, everything).await.unwrap()), [0, 0]);
+            rt.sleep(TICK * 20).await;
+            let before = rows(&alice.describe_acls(3, any_acl()).await.unwrap());
+
+            for (user, password) in [("bob", "bob-pw"), ("dave", "dave-pw")] {
+                let mut them = acl_admin(&rt, user, KAFKA_ADDR, user, password);
+                let topic = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                let created = them.create_acls(3, vec![topic.clone(), topic]).await.unwrap();
+                assert_eq!(codes(&created), [CLUSTER_AUTHORIZATION_FAILED; 2], "{user} creates");
+                let described = them.describe_acls(3, any_acl()).await.unwrap();
+                assert_eq!(described.error_code, CLUSTER_AUTHORIZATION_FAILED, "{user} describes");
+                assert!(described.resources.is_empty(), "{user} sees no ACL");
+                let deleted = them.delete_acls(3, vec![deleting(&any_acl()), deleting(&any_acl())]).await.unwrap();
+                let refusals: Vec<i16> = deleted.filter_results.iter().map(|f| f.error_code).collect();
+                assert_eq!(refusals, [CLUSTER_AUTHORIZATION_FAILED; 2], "{user} deletes");
+                assert!(deleted.filter_results.iter().all(|f| f.matching_acls.is_empty()));
+            }
+            assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), before, "nothing changed");
+
+            // An admin of the whole tenant, by role, manages its ACLs.
+            let mut carol = acl_admin(&rt, "carol", KAFKA_ADDR, "carol", "carol-pw");
+            let topic = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            assert_eq!(codes(&carol.create_acls(3, vec![topic]).await.unwrap()), [0]);
+            assert_eq!(carol.describe_acls(3, any_acl()).await.unwrap().resources.len(), 2);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acls_are_per_listener_tenant() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            kafka_groups_on(&rt, &root).await;
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            root.alter_role_bindings(vec![user_binding("carol", role::TENANT_ADMIN, "billing")], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut payments = acl_admin(&rt, "k", "n1:9092", "alice", "alice-pw");
+            let mut billing = acl_admin(&rt, "k", "n1:9093", "alice", "alice-pw");
+            let p = creation(k::TOPIC, "invoices", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            let b = creation(k::TOPIC, "invoices", k::LITERAL, "User:bob", k::WRITE, k::ALLOW);
+            assert_eq!(codes(&payments.create_acls(3, vec![p.clone()]).await.unwrap()), [0]);
+            assert_eq!(codes(&billing.create_acls(3, vec![b.clone()]).await.unwrap()), [0]);
+
+            assert_eq!(rows(&payments.describe_acls(3, any_acl()).await.unwrap()), [row_of(&p)]);
+            assert_eq!(rows(&billing.describe_acls(3, any_acl()).await.unwrap()), [row_of(&b)]);
+            let native_payments = root.describe_acls("payments", Default::default()).await.unwrap();
+            assert_eq!(native_payments.len(), 1, "{native_payments:?}");
+            // A delete through one listener removes nothing of the other tenant's.
+            let gone = billing.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(removed(&gone), vec![(0, vec![row_of(&b)])]);
+            assert_eq!(rows(&payments.describe_acls(3, any_acl()).await.unwrap()), [row_of(&p)]);
+            assert!(root.describe_acls("billing", Default::default()).await.unwrap().is_empty());
+
+            // An admin of one tenant manages its ACLs, and only through its listener.
+            let mut carol_billing = acl_admin(&rt, "c", "n1:9093", "carol", "carol-pw");
+            let mut carol_payments = acl_admin(&rt, "c", "n1:9092", "carol", "carol-pw");
+            assert_eq!(codes(&carol_billing.create_acls(3, vec![b.clone()]).await.unwrap()), [0]);
+            let refused = carol_payments.create_acls(3, vec![b.clone()]).await.unwrap();
+            assert_eq!(codes(&refused), [CLUSTER_AUTHORIZATION_FAILED]);
+            let refused = carol_payments.describe_acls(3, any_acl()).await.unwrap();
+            assert_eq!(refused.error_code, CLUSTER_AUTHORIZATION_FAILED);
+            assert_eq!(rows(&payments.describe_acls(3, any_acl()).await.unwrap()), [row_of(&p)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acls_are_refused_with_35_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let nodes = cluster(&rt, |_| lotse_server::version::Versions {
+                release: "0.4.2".into(),
+                oldest: of(0, 3),
+                newest: of(0, 4),
+            })
+            .await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            // The leader, and a node that would forward: the same answer from both, not a forward refused.
+            for node in [leader, other] {
+                let addr = format!("n{node}:9092");
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                let invalid = creation(k::ANY, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                let created = alice.create_acls(3, vec![read.clone(), invalid, read]).await.unwrap();
+                assert_eq!(codes(&created), [UNSUPPORTED_VERSION, INVALID_REQUEST, UNSUPPORTED_VERSION], "n{node}");
+                let deleted = alice.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+                let refusals: Vec<i16> = deleted.filter_results.iter().map(|f| f.error_code).collect();
+                assert_eq!(refusals, [UNSUPPORTED_VERSION], "n{node}");
+                // A read needs no new format: answered, with nothing to show.
+                let described = alice.describe_acls(3, any_acl()).await.unwrap();
+                assert_eq!((described.error_code, described.resources.len()), (0, 0), "n{node}");
+                // A non-admin is still refused for access first.
+                let mut bob = acl_admin(&rt, &format!("b{node}"), &addr, "bob", "bob-pw");
+                let one = creation(k::TOPIC, "o", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                assert_eq!(codes(&bob.create_acls(3, vec![one]).await.unwrap()), [CLUSTER_AUTHORIZATION_FAILED]);
+            }
+            assert!(root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap().is_empty());
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn acl_denials_and_changes_are_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::PRODUCER, tenant)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut bob = acl_admin(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw");
+            let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            assert_eq!(codes(&bob.create_acls(3, vec![read.clone()]).await.unwrap()), [CLUSTER_AUTHORIZATION_FAILED]);
+            assert_eq!(bob.describe_acls(3, any_acl()).await.unwrap().error_code, CLUSTER_AUTHORIZATION_FAILED);
+            let deleted = bob.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(deleted.filter_results[0].error_code, CLUSTER_AUTHORIZATION_FAILED);
+            let mut alice = acl_admin(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(codes(&alice.create_acls(3, vec![read]).await.unwrap()), [0]);
+            assert_eq!(removed(&alice.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap())[0].1.len(), 1);
+
+            let has = |log: &[lotse_proto::AuditRecord], kind: &str, who: &str, action: &str, host: &str| {
+                log.iter().any(|r| {
+                    r.kind == kind
+                        && r.principal == who
+                        && r.action == action
+                        && r.tenant == tenant
+                        && r.peer.starts_with(host)
+                })
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                has(log, "denied", "user:bob", "CreateAcls", "c1")
+                    && has(log, "denied", "user:bob", "DescribeAcls", "c1")
+                    && has(log, "denied", "user:bob", "DeleteAcls", "c1")
+                    // A change names no peer: it is copied from the metadata log.
+                    && has(log, "change", "user:alice", "add_acls", "")
+                    && has(log, "change", "user:alice", "remove_acls", "")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "the refusals and the changes are recorded with who, what and from where: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acl_writes_and_reads_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            // Forwarded to the metadata leader as the principal (ADR 0152).
+            let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
+            let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![read.clone()]).await.unwrap()), [0]);
+            let mut seen = Vec::new();
+            for _ in 0..100 {
+                seen = rows(&alice.describe_acls(3, any_acl()).await.unwrap());
+                if !seen.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(seen, [row_of(&read)], "node {other} serves what leader {leader} wrote");
+            let gone = alice.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(removed(&gone), vec![(0, vec![row_of(&read)])]);
+            assert!(root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap().is_empty());
+            stop_all(nodes).await;
+        })
+    });
+}

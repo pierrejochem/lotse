@@ -356,6 +356,8 @@ pub(crate) enum KafkaCtx {
     OffsetDelete(group_admin::OffsetDeleteCtx),
     /// A transaction request ([`txn`]).
     Txn(txn::TxnCtx),
+    /// `DescribeAcls`.
+    DescribeAcls(acls::DescribeAclsCtx),
 }
 
 impl KafkaCtx {
@@ -373,6 +375,7 @@ impl KafkaCtx {
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
+            KafkaCtx::DescribeAcls(c) => (c.header().clone(), KafkaResponse::DescribeAcls(c.answer(response))),
         };
         Reply::Frame(frame::encode_response(&header, &kafka))
     }
@@ -508,6 +511,9 @@ impl Clients {
             KafkaRequest::DescribeConfigs(r) => topics::describe_configs(at, r),
             KafkaRequest::AlterConfigs(r) => topics::alter_configs(at, r),
             KafkaRequest::IncrementalAlterConfigs(r) => topics::incremental_alter_configs(at, r),
+            KafkaRequest::CreateAcls(r) => acls::create_acls(at, r),
+            KafkaRequest::DescribeAcls(r) => acls::describe_acls(at, r),
+            KafkaRequest::DeleteAcls(r) => acls::delete_acls(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -1120,6 +1126,7 @@ impl DescribeClusterCtx {
     }
 }
 
+mod acls;
 pub(super) mod classic;
 mod fetch;
 mod group_admin;
