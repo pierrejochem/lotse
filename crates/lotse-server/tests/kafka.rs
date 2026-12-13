@@ -664,6 +664,78 @@ fn plain_sign_ins_and_refusals_are_audited_with_mechanism_plain() {
     });
 }
 
+/// PLAIN derives on the node, so the node bounds the work for all connections together (ADR 0157): a burst of
+/// attempts at once is let through 32 at a time, then 32 a second, each waiting at most 5 s for its turn, and the
+/// rest are refused with the same 58 as a wrong password. Wrong passwords and unknown users take turns alike.
+#[test]
+fn plain_attempts_beyond_the_node_wide_budget_wait_or_are_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            // 250 attempts from 250 hosts at once, so no address limit applies.
+            let started = rt.now();
+            let mut attempts = Vec::new();
+            for i in 0..250 {
+                let rt2 = rt.clone();
+                attempts.push(rt.spawn(async move {
+                    let conn = connect(&rt2, &format!("p{i}")).await;
+                    let r = plain(&conn, "", "alice", "alice-pw").await;
+                    (r.error_code, r.error_message, rt2.now().saturating_duration_since(started))
+                }));
+            }
+            let mut signed = Vec::new();
+            let mut refused = Vec::new();
+            for a in attempts {
+                let (code, message, took) = a.await;
+                if code == 0 { signed.push(took) } else { refused.push((code, message, took)) }
+            }
+            // 32 at once and 32 a second for 5 s: about 192 sign in, the rest are refused.
+            assert!((150..=200).contains(&signed.len()), "{} signed in", signed.len());
+            assert!(!refused.is_empty(), "the attempts beyond 5 s of turns are refused");
+            let wrong = plain_outcome(&rt, "w1", "", "alice", "not-the-password").await;
+            for (code, message, took) in &refused {
+                assert_eq!((*code, message), (wrong.0, &wrong.1), "refused as a wrong password is");
+                assert!(*took < Duration::from_secs(1), "at once, not after waiting: {took:?}");
+            }
+            let last = signed.iter().max().unwrap();
+            assert!(*last >= Duration::from_secs(4), "the later ones waited their turn: {last:?}");
+            assert!(*last <= Duration::from_secs(7), "each at most 5 s: {last:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// Re-authenticating with PLAIN derives on the node too, so one connection cannot loop it (ADR 0157): a PLAIN
+/// attempt on a signed-in connection before half its session has passed is refused with 58 and closes it; Kafka
+/// clients re-authenticate near the session's end.
+#[test]
+fn a_connection_cannot_loop_plain_re_authentication() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = connect(&rt, "c1").await;
+            assert_eq!(plain(&conn, "", "alice", "alice-pw").await.error_code, 0);
+            rt.sleep(Duration::from_secs(1)).await;
+            let again = plain(&conn, "", "alice", "alice-pw").await;
+            assert_eq!(again.error_code, SASL_AUTHENTICATION_FAILED, "too early: {:?}", again.error_message);
+            assert!(closed(&rt, &conn).await, "and the connection closes");
+
+            // Past half the session (60 s), re-authentication works, again and again at that pace.
+            let conn = connect(&rt, "c2").await;
+            assert_eq!(plain(&conn, "", "alice", "alice-pw").await.error_code, 0);
+            for _ in 0..2 {
+                rt.sleep(MAX_SESSION / 2 + Duration::from_secs(1)).await;
+                let r = plain(&conn, "", "alice", "alice-pw").await;
+                assert_eq!(r.error_code, 0, "{:?}", r.error_message);
+                assert_eq!(r.session_lifetime_ms, i64::try_from(MAX_SESSION.as_millis()).unwrap());
+            }
+            send(&conn, 3, 12, 9, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 9, 12, true).await;
+            stop(node).await;
+        })
+    });
+}
+
 /// Review focus 3 (ADR 0157): a password set while 0.4 was in force has no SHA-256 credential. SCRAM-SHA-256 then
 /// fails exactly as a wrong password does, SHA-512 works, and setting the password again gives both.
 #[test]

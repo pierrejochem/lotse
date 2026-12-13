@@ -832,3 +832,18 @@ mod plain_tests {
         assert!(at.matches_password(ScramHash::Sha512, "s3cret"), "the maximum itself is trusted");
     }
 }
+
+/// PLAIN trusts a stored credential only up to 16,384 iterations, four times
+/// the 4,096 the client and console use, as the node pays for the
+/// derivation (ADR 0157): above it the right password fails like any
+/// other PLAIN failure, and the user signs in with SCRAM instead.
+#[test]
+fn iterations_above_the_plain_cap_are_refused() {
+    use crate::plain;
+    let salt = b"0123456789abcdef";
+    let at = ScramCredential::new(ScramHash::Sha512, "s3cret", salt, 16_384);
+    assert!(plain::verify(Some(at), "s3cret"), "the cap itself is trusted");
+    let over = ScramCredential::new(ScramHash::Sha512, "s3cret", salt, 16_385);
+    assert!(over.matches_password(ScramHash::Sha512, "s3cret"), "a valid SCRAM credential");
+    assert!(!plain::verify(Some(over), "s3cret"), "but above PLAIN's cap");
+}

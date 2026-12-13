@@ -48,6 +48,12 @@ impl Message {
     }
 }
 
+/// Most iterations PLAIN trusts a stored credential with: four times the
+/// 4,096 the client and the console use. PLAIN, unlike SCRAM, derives on
+/// the broker, so this bounds what one attempt costs it; a user whose
+/// credential has more signs in with SCRAM (ADR 0157).
+pub const MAX_ITERATIONS: u32 = 16_384;
+
 /// The salt of the stand-in credential an unknown user's password is
 /// checked against. It is never shown to anyone: PLAIN has no salt
 /// exchange, so it does not add to the computable SCRAM salt of
@@ -55,12 +61,15 @@ impl Message {
 const STAND_IN_SALT: &[u8; 16] = b"lotse plain none";
 
 /// Whether `password` is the one `credential`, the user's SCRAM-SHA-512
-/// credential, was derived from. A user without one (`None`), or with one
-/// not valid for SHA-512, is checked against a stand-in at the fewest
-/// iterations, the cost of a usual credential, and never matches, so the
-/// work done does not say whether the user exists.
+/// credential, was derived from. A user without one (`None`), with one not
+/// valid for SHA-512, or with more than [`MAX_ITERATIONS`], is checked
+/// against a stand-in at the fewest iterations and never matches: the work
+/// is that of a credential at the usual count, so it does not tell such a
+/// user from one with a usual credential, though a credential with more
+/// iterations (up to the cap) takes longer whatever password is sent.
 pub fn verify(credential: Option<ScramCredential>, password: &str) -> bool {
-    match credential.filter(|c| c.is_valid(ScramHash::Sha512)) {
+    let trusted = |c: &ScramCredential| c.is_valid(ScramHash::Sha512) && c.iterations <= MAX_ITERATIONS;
+    match credential.filter(trusted) {
         Some(c) => c.matches_password(ScramHash::Sha512, password),
         None => {
             let len = ScramHash::Sha512.key_len();

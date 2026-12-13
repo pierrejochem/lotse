@@ -92,6 +92,9 @@ pub(crate) struct Session<R> {
     /// when the connection came (ADR 0148): its first request is refused
     /// with `CONNECTION_LIMIT` and the connection closes.
     over_limit: bool,
+    /// The earliest a signed-in connection may authenticate again with
+    /// PLAIN: half its session after it signed in (ADR 0157).
+    reauth_after: Option<Instant>,
     /// The name a SCRAM or PLAIN sign-in tried, for the audit log's record
     /// of a refusal (ADR 0149).
     tried: Option<String>,
@@ -168,6 +171,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             token_id: None,
             token_ends: None,
             over_limit: false,
+            reauth_after: None,
             tried: None,
         };
         // A certificate names its principal at once: counted before this
@@ -424,7 +428,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 }
                 Err(_) => failed("authentication failed"),
             },
-            Sasl::Chosen(plain::MECHANISM) => self.with_plain(rt, &req.auth_bytes),
+            Sasl::Chosen(plain::MECHANISM) => self.with_plain(rt, &req.auth_bytes).await,
             Sasl::Chosen(token::MECHANISM) => {
                 let step = self.with_token(rt, &req.auth_bytes);
                 // A connection-limit refusal is counted as a refusal, not
@@ -455,12 +459,16 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     }
 
     /// Signs in with SASL PLAIN (ADR 0157): the password checked against
-    /// the user's SCRAM-SHA-512 credential, one PBKDF2 derivation an
-    /// attempt, an unknown user's against a stand-in at the same cost. The
-    /// new connections an address may open bound the attempts (ADR 0148).
-    fn with_plain(&mut self, rt: &R, bytes: &[u8]) -> Step {
-        // The handshake chose PLAIN only here; checked again, as it is what
-        // keeps a password off a connection without TLS.
+    /// the user's SCRAM-SHA-512 credential, one PBKDF2 derivation of up to
+    /// `plain::MAX_ITERATIONS` an attempt, an unknown user's against a
+    /// stand-in at the usual count. The node runs it, where SCRAM leaves the
+    /// derivation to the client, so the node's budget gives each attempt a
+    /// turn (`Auth::plain_turn`) and a connection re-authenticates only
+    /// after half its session.
+    async fn with_plain(&mut self, rt: &R, bytes: &[u8]) -> Step {
+        // The handshake chose PLAIN only on a Kafka listener over TLS, so no
+        // test reaches this: defence in depth, as it is what keeps a
+        // password off a connection without TLS.
         if !self.auth.cfg.offers_plain(self.kafka, self.tls) {
             return failed(PLAIN_FAILED);
         }
@@ -471,6 +479,19 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         let Some(user) = message.authorized() else {
             return failed("authentication failed: the authorization id must be empty or name the user");
         };
+        // Kafka clients re-authenticate near the session's end: earlier, a
+        // connection would only be looping derivations. Refused before any
+        // work and whoever the user is.
+        if self.reauth_after.is_some_and(|t| rt.now() < t) {
+            return failed(PLAIN_FAILED);
+        }
+        // The node's budget, taken before the user is looked up, so a wait
+        // or a refusal says nothing about the user.
+        match self.auth.plain_turn(rt.now()) {
+            None => return failed(PLAIN_FAILED),
+            Some(wait) if !wait.is_zero() => rt.sleep(wait).await,
+            Some(_) => {}
+        }
         if !plain::verify(self.auth.credential(user, ScramHash::Sha512), &message.password) {
             return failed(PLAIN_FAILED);
         }
@@ -564,6 +585,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         self.expires_ms = unix_ms(rt).saturating_add(ms);
         self.token_id = token_id;
         self.token_ends = None;
+        self.reauth_after = Some(rt.now() + lifetime / 2);
         self.auth.sessions.update(self.slot, self.open());
         Step { response: answer(ErrorCode::NONE, None, bytes, ms), close: false }
     }

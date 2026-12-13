@@ -248,9 +248,52 @@ impl std::fmt::Display for Principal {
     }
 }
 
+/// PLAIN derivations a node starts at once before the rest wait their turn
+/// (ADR 0157).
+const PLAIN_BURST: u32 = 32;
+/// PLAIN derivations a node starts a second after its burst: at 16,384
+/// iterations, PLAIN's cap, a derivation takes about 9 ms on one core, so
+/// this bounds PLAIN to about a third of a core (ADR 0157).
+const PLAIN_PER_SECOND: u32 = 32;
+/// Longest an attempt waits for its turn; one that would wait longer is
+/// refused at once as a wrong password is (ADR 0157).
+const PLAIN_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// The node-wide budget of SASL PLAIN derivations (ADR 0157), a generic
+/// cell rate: [`PLAIN_BURST`] at once, then one every 1/[`PLAIN_PER_SECOND`]
+/// s, each attempt given its turn in order of asking. Unlike SCRAM, PLAIN
+/// makes the node run PBKDF2, and the limit on new connections per address
+/// (ADR 0148) bounds neither many addresses nor one connection's
+/// re-authentications.
+#[derive(Debug, Default)]
+pub(crate) struct PlainBudget {
+    /// When the turn after the last one given would start with no burst
+    /// left; `None` before the first.
+    next: Option<Instant>,
+}
+
+impl PlainBudget {
+    /// The turn of an attempt asking at `now`: how long it waits, or `None`
+    /// when that would be longer than [`PLAIN_MAX_WAIT`], which takes no
+    /// turn.
+    pub(crate) fn reserve(&mut self, now: Instant) -> Option<Duration> {
+        let interval = Duration::from_secs(1) / PLAIN_PER_SECOND;
+        let tolerance = interval * (PLAIN_BURST - 1);
+        let next = self.next.map_or(now, |n| n.max(now));
+        let wait = next.saturating_duration_since(now + tolerance);
+        if wait > PLAIN_MAX_WAIT {
+            return None;
+        }
+        self.next = Some(next + interval);
+        Some(wait)
+    }
+}
+
 /// What every connection task of a node shares.
 pub(crate) struct Auth<R> {
     pub(crate) cfg: AuthConfig,
+    /// The node's budget of PLAIN derivations (ADR 0157).
+    plain_budget: Mutex<PlainBudget>,
     /// Runtime SCRAM users, as the metadata group last applied them.
     users: Mutex<BTreeMap<String, UserCredentials>>,
     /// Revoked sessions as the metadata group last applied them (ADR
@@ -394,6 +437,7 @@ impl<R: Clock + Http + Clone> Auth<R> {
         let tenants = Self::configured_tenants(&cfg);
         Arc::new(Auth {
             cfg,
+            plain_budget: Mutex::new(PlainBudget::default()),
             users: Mutex::new(BTreeMap::new()),
             revocations: Mutex::new((BTreeMap::new(), Signal::default())),
             certs: Mutex::new(BTreeSet::new()),
@@ -577,6 +621,13 @@ impl<R: Clock + Http + Clone> Auth<R> {
             return (hash == ScramHash::Sha512).then(|| c.clone());
         }
         self.users.lock().expect("users lock").get(user).and_then(|u| u.get(hash).cloned())
+    }
+
+    /// A turn for one PLAIN derivation asked for at `now`: how long to wait
+    /// for it, or `None` when the node's budget is spent for longer than an
+    /// attempt waits (ADR 0157).
+    pub(crate) fn plain_turn(&self, now: Instant) -> Option<Duration> {
+        self.plain_budget.lock().expect("plain budget lock").reserve(now)
     }
 
     /// Checks a bearer token.
