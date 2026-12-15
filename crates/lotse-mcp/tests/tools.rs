@@ -6,7 +6,8 @@
 //! broker's, as a tool result; `read_stream` stops at 100 records or 1 MiB
 //! of record data; keys and values that are not UTF-8 come back as base64;
 //! the destructive tools do nothing unless `confirm` names the resource;
-//! invalid arguments are tool errors, never panics.
+//! invalid arguments are tool errors, never panics; ACLs and deleted records
+//! go through the tools as the principal, who needs the role for them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ impl StateMachine for Nothing {
 }
 
 const TICK: Duration = Duration::from_millis(10);
-const USERS: [&str; 3] = ["root", "ta", "v"];
+const USERS: [&str; 4] = ["root", "ta", "v", "c"];
 
 fn config(id: NodeId) -> NodeConfig {
     let peers: BTreeMap<NodeId, String> = (1..=3).map(|i| (i, format!("n{i}:7000"))).collect();
@@ -777,6 +778,261 @@ fn describe_audit_reads_as_the_principal() {
             assert_eq!(e["principal"], "user:root");
             assert!(found["next"].as_u64().is_some(), "{found}");
             fails(&tools(&rt, "v", "default"), "describe_audit", json!({}), "UNAUTHORIZED").await;
+            stop(nodes).await;
+        });
+    });
+}
+
+/// Waits until the cluster runs at version 0.5, which ACLs and deleted
+/// records need, as reported through the tools.
+async fn at_0_5(rt: &SimRuntime, root: &Tools<SimRuntime>) {
+    let deadline = rt.now() + Duration::from_secs(60);
+    loop {
+        let up = root.call("describe_upgrade", json!({})).await;
+        if up.structured["cluster_version"].as_str() == Some("0.5") {
+            return;
+        }
+        assert!(rt.now() < deadline, "no cluster version 0.5: {}", up.structured);
+        rt.sleep(TICK * 20).await;
+    }
+}
+
+/// Tenants `shop` and `lab`; in `shop` the tenant admin `ta`, the viewer `v`
+/// and the consumer `c`. Returns the tools as `root`, a cluster admin.
+async fn acl_tenants(rt: &SimRuntime) -> Tools<SimRuntime> {
+    let root = tools(rt, "root", "shop");
+    at_0_5(rt, &root).await;
+    let admin = Client::new(
+        rt.node("c-setup"),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Scram { user: "root".into(), password: "root-pw".into() }),
+            ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+        },
+    );
+    admin.create_tenant("shop").await.unwrap();
+    admin.create_tenant("lab").await.unwrap();
+    let bind = |who: &str, role| RoleBindingData {
+        subject_kind: subject_kind::USER,
+        subject: who.into(),
+        role,
+        tenant: "shop".into(),
+        prefix: String::new(),
+    };
+    admin
+        .alter_role_bindings(
+            vec![bind("ta", role::TENANT_ADMIN), bind("v", role::VIEWER), bind("c", role::CONSUMER)],
+            vec![],
+        )
+        .await
+        .unwrap();
+    settle(rt).await;
+    root
+}
+
+fn acl(tenant: &str, principal: &str, name: &str, operation: &str, permission: &str) -> Value {
+    json!({
+        "tenant": tenant,
+        "resource_type": "topic",
+        "resource_name": name,
+        "principal": principal,
+        "operation": operation,
+        "permission": permission,
+    })
+}
+
+/// The ACLs `describe_acls` lists for `args`, each as `principal operation
+/// permission name`.
+async fn listed(t: &Tools<SimRuntime>, args: Value) -> Vec<String> {
+    let d = ok(t, "describe_acls", args).await;
+    d["acls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            format!(
+                "{} {} {} {}",
+                a["principal"].as_str().unwrap(),
+                a["operation"].as_str().unwrap(),
+                a["permission"].as_str().unwrap(),
+                a["resource_name"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn describe_acls_lists_the_tenants_acls() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            ok(&root, "create_acl", acl("shop", "User:alice", "orders", "read", "allow")).await;
+            ok(&root, "create_acl", acl("shop", "User:bob", "pay", "write", "deny")).await;
+            ok(&root, "create_acl", acl("lab", "User:alice", "orders", "read", "allow")).await;
+            settle(&rt).await;
+            let mut all = listed(&root, json!({"tenant": "shop"})).await;
+            all.sort();
+            assert_eq!(all, ["User:alice read allow orders", "User:bob write deny pay"], "shop's only");
+            assert_eq!(listed(&root, json!({"tenant": "lab"})).await, ["User:alice read allow orders"]);
+            let bob = listed(&root, json!({"tenant": "shop", "principal": "User:bob"})).await;
+            assert_eq!(bob, ["User:bob write deny pay"], "a filter narrows it");
+            let denies = listed(&root, json!({"tenant": "shop", "permission": "deny"})).await;
+            assert_eq!(denies, ["User:bob write deny pay"]);
+            let d = ok(&root, "describe_acls", json!({"tenant": "shop", "principal": "User:alice"})).await;
+            assert_eq!(
+                d["acls"][0],
+                json!({"resource_type": "topic", "resource_name": "orders", "pattern": "literal",
+                       "principal": "User:alice", "host": "*", "operation": "read", "permission": "allow"}),
+                "every field by name"
+            );
+            // The tenant admin of shop reads shop's, not lab's; a viewer neither.
+            assert_eq!(listed(&tools(&rt, "ta", "shop"), json!({"tenant": "shop"})).await.len(), 2);
+            fails(&tools(&rt, "ta", "shop"), "describe_acls", json!({"tenant": "lab"}), "UNAUTHORIZED").await;
+            fails(&tools(&rt, "v", "shop"), "describe_acls", json!({"tenant": "shop"}), "UNAUTHORIZED").await;
+            fails(&root, "describe_acls", json!({"tenant": "shop", "operation": "peek"}), "INVALID_ARGUMENT").await;
+            fails(&root, "describe_acls", json!({"tenant": "shop", "pattern": "match"}), "INVALID_ARGUMENT").await;
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn create_acl_then_describe() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            let ta = tools(&rt, "ta", "shop");
+            ok(&ta, "create_stream", json!({"name": "orders", "partitions": 1, "replication": 3})).await;
+            ok(&ta, "produce", json!({"name": "orders", "records": [{"value": "a"}]})).await;
+            // The tenant admin makes a deny for themselves, with a prefix: their own writes are refused after it.
+            let deny = json!({
+                "tenant": "shop", "resource_type": "topic", "resource_name": "ord", "pattern": "prefixed",
+                "principal": "User:ta", "operation": "write", "permission": "deny",
+            });
+            let made = ok(&ta, "create_acl", deny).await;
+            assert_eq!(made["acl"]["pattern"], "prefixed", "{made}");
+            assert_eq!(made["acl"]["host"], "*", "the default host: {made}");
+            assert_eq!(listed(&root, json!({"tenant": "shop"})).await, ["User:ta write deny ord"]);
+            settle(&rt).await;
+            fails(&ta, "produce", json!({"name": "orders", "records": [{"value": "b"}]}), "UNAUTHORIZED").await;
+            // The same entry again changes nothing.
+            ok(&root, "create_acl", acl("shop", "User:v", "orders", "write", "allow")).await;
+            ok(&root, "create_acl", acl("shop", "User:v", "orders", "write", "allow")).await;
+            assert_eq!(listed(&root, json!({"tenant": "shop", "principal": "User:v"})).await.len(), 1);
+            // An entry that could never match is refused by the broker, a name the tool does not know by the tool.
+            fails(&root, "create_acl", acl("shop", "Group:*", "orders", "read", "allow"), "INVALID_REQUEST").await;
+            fails(&root, "create_acl", acl("shop", "User:v", "orders", "read", "maybe"), "INVALID_ARGUMENT").await;
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn a_consumer_cannot_create_an_acl() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            let c = tools(&rt, "c", "shop");
+            let refused =
+                fails(&c, "create_acl", acl("shop", "User:c", "orders", "all", "allow"), "UNAUTHORIZED").await;
+            assert!(refused.text.len() > "UNAUTHORIZED: ".len(), "the broker's reason: {}", refused.text);
+            fails(&c, "describe_acls", json!({"tenant": "shop"}), "UNAUTHORIZED").await;
+            ok(&root, "create_acl", acl("shop", "User:c", "orders", "read", "allow")).await;
+            let gone = json!({"tenant": "shop", "principal": "User:c", "resource_type": "topic",
+                              "resource_name": "orders", "confirm": "User:c orders"});
+            fails(&c, "delete_acls", gone, "UNAUTHORIZED").await;
+            settle(&rt).await;
+            assert_eq!(listed(&root, json!({"tenant": "shop"})).await, ["User:c read allow orders"], "nothing changed");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn delete_acls_needs_confirm_naming_the_principal() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            ok(&root, "create_acl", acl("shop", "User:alice", "orders", "read", "allow")).await;
+            ok(&root, "create_acl", acl("shop", "User:alice", "orders", "write", "allow")).await;
+            ok(&root, "create_acl", acl("shop", "User:alice", "pay", "read", "allow")).await;
+            ok(&root, "create_acl", acl("shop", "User:bob", "orders", "read", "allow")).await;
+            let alice = |confirm: Option<&str>| {
+                let mut a = json!({"tenant": "shop", "principal": "User:alice", "resource_type": "topic",
+                                   "resource_name": "orders"});
+                if let Some(c) = confirm {
+                    a["confirm"] = json!(c);
+                }
+                a
+            };
+            fails(&root, "delete_acls", alice(None), "INVALID_ARGUMENT").await;
+            for wrong in
+                ["User:alice", "orders", "User:bob orders", "User:alice pay", "user:alice orders", "User:alice  orders"]
+            {
+                fails(&root, "delete_acls", alice(Some(wrong)), "CONFIRMATION_MISMATCH").await;
+            }
+            settle(&rt).await;
+            assert_eq!(listed(&root, json!({"tenant": "shop"})).await.len(), 4, "nothing removed");
+            // With the principal and the name, alice's two entries on orders go; her entry on pay and bob's stay.
+            let removed = ok(&root, "delete_acls", alice(Some("User:alice orders"))).await;
+            assert_eq!(removed["removed"].as_array().unwrap().len(), 2, "{removed}");
+            let mut left = listed(&root, json!({"tenant": "shop"})).await;
+            left.sort();
+            assert_eq!(left, ["User:alice read allow pay", "User:bob read allow orders"]);
+            // A narrower delete: only an operation that is not there, nothing removed.
+            let mut write = alice(Some("User:alice pay"));
+            write["resource_name"] = json!("pay");
+            write["operation"] = json!("write");
+            let none = ok(&root, "delete_acls", write).await;
+            assert_eq!(none["removed"], json!([]), "{none}");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn delete_records_needs_confirm_naming_the_stream() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            let ta = tools(&rt, "ta", "shop");
+            ok(&ta, "create_stream", json!({"name": "events", "partitions": 1, "replication": 3})).await;
+            let three: Vec<Value> = (0..3).map(|i| json!({"value": format!("e{i}")})).collect();
+            ok(&ta, "produce", json!({"name": "events", "records": three})).await;
+            let offsets = ok(&ta, "list_offsets", json!({"stream": "events", "partition": 0})).await;
+            let latest = offsets["partitions"][0]["latest"].as_u64().unwrap();
+            let earliest = offsets["partitions"][0]["earliest"].as_u64().unwrap();
+
+            fails(&ta, "delete_records", json!({"stream": "events", "partition": 0}), "INVALID_ARGUMENT").await;
+            for wrong in ["event", "Events", "shop", "0"] {
+                let args = json!({"stream": "events", "partition": 0, "confirm": wrong});
+                fails(&ta, "delete_records", args, "CONFIRMATION_MISMATCH").await;
+            }
+            let read = ok(&ta, "read_stream", json!({"stream": "events", "partition": 0, "offset": earliest})).await;
+            assert_eq!(read["records"].as_array().unwrap().len(), 3, "nothing deleted: {read}");
+            // A viewer may not; past the high watermark is refused.
+            let v = tools(&rt, "v", "shop");
+            fails(
+                &v,
+                "delete_records",
+                json!({"stream": "events", "partition": 0, "confirm": "events"}),
+                "UNAUTHORIZED",
+            )
+            .await;
+            let past = json!({"stream": "events", "partition": 0, "offset": latest + 1, "confirm": "events"});
+            fails(&ta, "delete_records", past, "OFFSET_OUT_OF_RANGE").await;
+
+            let deleted =
+                ok(&ta, "delete_records", json!({"stream": "events", "partition": 0, "confirm": "events"})).await;
+            assert_eq!(deleted["log_start"], latest, "everything committed: {deleted}");
+            let after = ok(&ta, "list_offsets", json!({"stream": "events", "partition": 0})).await;
+            assert_eq!(after["partitions"][0]["earliest"], latest, "the log starts there: {after}");
+            let _ = root;
             stop(nodes).await;
         });
     });

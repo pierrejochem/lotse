@@ -1166,6 +1166,188 @@ public abstract record Request
     }
 
     /// <summary>
+    /// <c>DeleteGroups</c> (77): deletes consumer groups that have no members, each with its committed offsets (ADR
+    /// 0154). Needs the consumer role on every group and cluster version 0.5. Answered with
+    /// <see cref="Response.DeleteGroups"/>.
+    /// </summary>
+    /// <param name="GroupIds">The groups.</param>
+    /// <param name="Tenant">The tenant the group ids live in (sent as a tag, absent for <c>default</c>).</param>
+    public sealed record DeleteGroups(IReadOnlyList<string> GroupIds, string Tenant = DefaultTenant) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DeleteGroups;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.Array(GroupIds, (w1, g) => w1.String(g));
+            PutTenant(w, Tenant);
+        }
+
+        internal static DeleteGroups Read(Reader r)
+        {
+            List<string> groupIds = r.Array(2, r1 => r1.String());
+            return new DeleteGroups(groupIds, GetTenant(r));
+        }
+    }
+
+    /// <summary>
+    /// <c>DeleteOffsets</c> (78): deletes a group's committed offsets of some partitions, only of streams no member of
+    /// the group subscribes to (ADR 0154). Needs the consumer role on the group and each stream, and cluster version
+    /// 0.5. Answered with <see cref="Response.DeleteOffsets"/>.
+    /// </summary>
+    /// <param name="GroupId">The group.</param>
+    /// <param name="Resources">The partitions, per stream.</param>
+    /// <param name="Tenant">The tenant the group id lives in (sent as a tag, absent for <c>default</c>).</param>
+    public sealed record DeleteOffsets(string GroupId, IReadOnlyList<TxnResource> Resources, string Tenant = DefaultTenant)
+        : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DeleteOffsets;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(GroupId);
+            PutTxnResources(w, Resources);
+            PutTenant(w, Tenant);
+        }
+
+        internal static DeleteOffsets Read(Reader r)
+        {
+            string groupId = r.String();
+            List<TxnResource> resources = GetTxnResources(r);
+            return new DeleteOffsets(groupId, resources, GetTenant(r));
+        }
+    }
+
+    /// <summary>
+    /// <c>CreateAcls</c> (79): adds Kafka ACLs to a tenant, all in one change (ADR 0156). Needs an admin role of the
+    /// whole tenant or a cluster admin's, and cluster version 0.5. Answered with <see cref="Response.Admin"/>.
+    /// </summary>
+    /// <param name="Tenant">The tenant.</param>
+    /// <param name="Acls">The entries.</param>
+    public sealed record CreateAcls(string Tenant, IReadOnlyList<AclBinding> Acls) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.CreateAcls;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Tenant);
+            PutAcls(w, Acls);
+            w.NoTags();
+        }
+
+        internal static CreateAcls Read(Reader r)
+        {
+            var x = new CreateAcls(r.String(), GetAcls(r));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>DescribeAcls</c> (80): a tenant's Kafka ACLs that a filter matches (ADR 0156). Needs the same role as
+    /// <see cref="CreateAcls"/>. Answered with <see cref="Response.DescribeAcls"/>.
+    /// </summary>
+    /// <param name="Tenant">The tenant.</param>
+    /// <param name="Filter">Which entries.</param>
+    public sealed record DescribeAcls(string Tenant, AclFilter Filter) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DescribeAcls;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Tenant);
+            AclFilter.Write(w, Filter);
+            w.NoTags();
+        }
+
+        internal static DescribeAcls Read(Reader r)
+        {
+            var x = new DescribeAcls(r.String(), AclFilter.Read(r));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>DeleteAcls</c> (81): removes a tenant's Kafka ACLs that any of the filters matches, all in one change (ADR
+    /// 0156). Needs the same role and cluster version as <see cref="CreateAcls"/>. Answered with
+    /// <see cref="Response.DeleteAcls"/>.
+    /// </summary>
+    /// <param name="Tenant">The tenant.</param>
+    /// <param name="Filters">The filters.</param>
+    public sealed record DeleteAcls(string Tenant, IReadOnlyList<AclFilter> Filters) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DeleteAcls;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Tenant);
+            w.Array(Filters, AclFilter.Write);
+            w.NoTags();
+        }
+
+        internal static DeleteAcls Read(Reader r)
+        {
+            var x = new DeleteAcls(r.String(), r.Array(AclFilter.MinSize, AclFilter.Read));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>DeleteRecords</c> (82): moves stream partitions' log starts forward (ADR 0161), each on its partition's
+    /// leader, which answers once its log-start batch applied. Needs the tenant admin role (or a Kafka ACL
+    /// <c>Delete</c> on the stream) and cluster version 0.5. Answered with <see cref="Response.DeleteRecords"/>.
+    /// </summary>
+    /// <param name="Resources">The partitions, per stream.</param>
+    /// <param name="TimeoutMs">How long the leader waits for its batch to apply.</param>
+    public sealed record DeleteRecords(IReadOnlyList<DeleteRecordsResource> Resources, uint TimeoutMs) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DeleteRecords;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.Array(Resources, (w1, res) =>
+            {
+                w1.U64(res.ResourceId);
+                w1.Array(res.Partitions, (w2, p) => w2.U32(p.Partition).I64(p.Offset).NoTags());
+                w1.NoTags();
+            });
+            w.U32(TimeoutMs).NoTags();
+        }
+
+        internal static DeleteRecords Read(Reader r)
+        {
+            List<DeleteRecordsResource> resources = r.Array(10, r1 =>
+            {
+                ulong resourceId = r1.U64();
+                List<DeleteRecordsPartition> partitions = r1.Array(13, r2 =>
+                {
+                    var p = new DeleteRecordsPartition(r2.U32(), r2.I64());
+                    r2.Tags();
+                    return p;
+                });
+                r1.Tags();
+                return new DeleteRecordsResource(resourceId, partitions);
+            });
+            var x = new DeleteRecords(resources, r.U32());
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
     /// <c>DescribeQuotas</c> (70): the storage limits and usage the asker may see (ADR 0147). Answered with
     /// <see cref="Response.DescribeQuotas"/>.
     /// </summary>

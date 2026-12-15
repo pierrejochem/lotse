@@ -243,6 +243,12 @@ public final class Frames {
             case 72 -> request = Request.AlterConnectionLimit.read(r);
             case 73 -> request = Request.DescribeLimits.read(r);
             case 74 -> request = Request.DescribeAudit.read(r);
+            case 77 -> request = Request.DeleteGroups.read(r);
+            case 78 -> request = Request.DeleteOffsets.read(r);
+            case 79 -> request = Request.CreateAcls.read(r);
+            case 80 -> request = Request.DescribeAcls.read(r);
+            case 81 -> request = Request.DeleteAcls.read(r);
+            case 82 -> request = Request.DeleteRecords.read(r);
             case 9 -> request = Request.Publish.read(r);
             default -> throw new IllegalStateException("checked against the implemented keys");
         }
@@ -313,7 +319,7 @@ public final class Frames {
             case 10 -> response = Response.Subscribe.read(r);
             case 13, 14, 15, 24, 28, 44 -> response = Response.Outcome.read(r);
             case 21, 22, 23 -> response = Response.Create.read(r);
-            case 25, 27, 32, 34, 35, 37, 40, 41, 43, 49, 50, 51, 52, 54, 55, 57, 58, 64, 68, 69, 71, 72 -> response =
+            case 25, 27, 32, 34, 35, 37, 40, 41, 43, 49, 50, 51, 52, 54, 55, 57, 58, 64, 68, 69, 71, 72, 79 -> response =
                     Response.Admin.read(r);
             case 42 -> response = Response.DescribeNodes.read(r);
             case 26 -> response = Response.DescribeConfigs.read(r);
@@ -330,6 +336,11 @@ public final class Frames {
             case 70 -> response = Response.DescribeQuotas.read(r);
             case 73 -> response = Response.DescribeLimits.read(r);
             case 74 -> response = Response.DescribeAudit.read(r);
+            case 77 -> response = Response.DeleteGroups.read(r);
+            case 78 -> response = Response.DeleteOffsets.read(r);
+            case 80 -> response = Response.DescribeAcls.read(r);
+            case 81 -> response = Response.DeleteAcls.read(r);
+            case 82 -> response = Response.DeleteRecords.read(r);
             case 56 -> response = Response.DescribeCertificateRequests.read(r);
             case 36 -> response = Response.DescribeTenants.read(r);
             case 38 -> response = Response.DescribeRoleBindings.read(r);

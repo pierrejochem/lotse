@@ -1771,6 +1771,167 @@ public sealed interface Response {
     }
 
     /**
+     * {@code DeleteGroups} (77): one outcome per group, in the request's order (ADR 0154).
+     *
+     * @param results per group
+     */
+    record DeleteGroups(List<DeleteGroupResult> results) implements Response {
+        /** Creates the response. */
+        public DeleteGroups {
+            results = List.copyOf(results);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.array(results, (w1, g) -> w1.string(g.groupId()).u16(g.error().code()).noTags());
+            w.noTags();
+        }
+
+        static DeleteGroups read(Reader r) {
+            List<DeleteGroupResult> results = r.array(5, r1 -> {
+                DeleteGroupResult g = new DeleteGroupResult(r1.string(), new ErrorCode(r1.u16()));
+                r1.tags();
+                return g;
+            });
+            r.tags();
+            return new DeleteGroups(results);
+        }
+    }
+
+    /**
+     * {@code DeleteOffsets} (78): the group's outcome and one per partition, in the request's order (ADR 0154).
+     *
+     * @param error {@link ErrorCode#NONE}, or why nothing was deleted ({@link ErrorCode#GROUP_NOT_FOUND})
+     * @param resources per partition: {@link ErrorCode#NONE} once deleted,
+     *     {@link ErrorCode#GROUP_SUBSCRIBED_TO_TOPIC} for a stream a member subscribes to
+     */
+    record DeleteOffsets(ErrorCode error, List<TxnResourceResult> resources) implements Response {
+        /** Creates the response. */
+        public DeleteOffsets {
+            Objects.requireNonNull(error);
+            resources = List.copyOf(resources);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code());
+            Messages.putTxnResults(w, resources);
+            w.noTags();
+        }
+
+        static DeleteOffsets read(Reader r) {
+            DeleteOffsets x = new DeleteOffsets(new ErrorCode(r.u16()), Messages.getTxnResults(r));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code DescribeAcls} (80): a tenant's Kafka ACLs, in a fixed order (ADR 0156). The leader hint is the
+     * structure's block of tagged fields, after the entries.
+     *
+     * @param error the outcome
+     * @param errorMsg why, for a refusal, or {@code null}
+     * @param leaderHint the metadata group's leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     * @param acls the entries
+     */
+    record DescribeAcls(ErrorCode error, String errorMsg, LeaderHint leaderHint, List<AclBinding> acls)
+            implements Response {
+        /** Creates the response. */
+        public DescribeAcls {
+            Objects.requireNonNull(error);
+            acls = List.copyOf(acls);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code()).optString(errorMsg);
+            Messages.putAcls(w, acls);
+            Messages.putHint(w, leaderHint);
+        }
+
+        static DescribeAcls read(Reader r) {
+            ErrorCode error = new ErrorCode(r.u16());
+            String errorMsg = r.optString();
+            List<AclBinding> acls = Messages.getAcls(r);
+            return new DescribeAcls(error, errorMsg, Messages.getHint(r), acls);
+        }
+    }
+
+    /**
+     * {@code DeleteAcls} (81): per filter, in the request's order, the entries it matched, which are gone (ADR 0156).
+     * The leader hint is the structure's block of tagged fields, after the results.
+     *
+     * @param error the outcome
+     * @param errorMsg why, for a refusal, or {@code null}
+     * @param leaderHint the metadata group's leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     * @param results per filter, the entries it matched; an entry two filters match is named for each
+     */
+    record DeleteAcls(ErrorCode error, String errorMsg, LeaderHint leaderHint, List<List<AclBinding>> results)
+            implements Response {
+        /** Creates the response. */
+        public DeleteAcls {
+            Objects.requireNonNull(error);
+            results = results.stream().map(List::copyOf).toList();
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code()).optString(errorMsg);
+            w.array(results, Messages::putAcls);
+            Messages.putHint(w, leaderHint);
+        }
+
+        static DeleteAcls read(Reader r) {
+            ErrorCode error = new ErrorCode(r.u16());
+            String errorMsg = r.optString();
+            List<List<AclBinding>> results = r.array(1, Messages::getAcls);
+            return new DeleteAcls(error, errorMsg, Messages.getHint(r), results);
+        }
+    }
+
+    /**
+     * {@code DeleteRecords} (82): per stream and partition, in the order asked (ADR 0161).
+     *
+     * @param resources per stream
+     */
+    record DeleteRecords(List<DeleteRecordsResult> resources) implements Response {
+        /** Creates the response. */
+        public DeleteRecords {
+            resources = List.copyOf(resources);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.array(resources, (w1, res) -> {
+                w1.u64(res.resourceId());
+                w1.array(res.partitions(), (w2, p) -> {
+                    w2.u32(p.partition()).u16(p.error().code()).u64(p.lowWatermark());
+                    Messages.putHint(w2, p.leaderHint());
+                });
+                w1.noTags();
+            });
+            w.noTags();
+        }
+
+        static DeleteRecords read(Reader r) {
+            List<DeleteRecordsResult> resources = r.array(10, r1 -> {
+                long resourceId = r1.u64();
+                List<DeleteRecordsPartitionResult> partitions = r1.array(15, r2 -> {
+                    long partition = r2.u32();
+                    ErrorCode error = new ErrorCode(r2.u16());
+                    long lowWatermark = r2.u64();
+                    return new DeleteRecordsPartitionResult(partition, error, lowWatermark, Messages.getHint(r2));
+                });
+                r1.tags();
+                return new DeleteRecordsResult(resourceId, partitions);
+            });
+            r.tags();
+            return new DeleteRecords(resources);
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): storage limits and usage, from the metadata leader (ADR 0147). The leader hint is
      * the structure's block of tagged fields, after the limits.
      *

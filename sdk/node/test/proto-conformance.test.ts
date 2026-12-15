@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  AclCode,
   ApiKey,
   DecodeError,
   decodePush,
@@ -336,4 +337,89 @@ test("leader hints are read where the tag block is", () => {
   }
   assert.ok(produce && describe);
   assert.equal(isPush(hex(field(lines("responses.hex")[0] as string[], 2))), false);
+});
+
+/**
+ * The group admin, ACL and record deletion requests (keys 77 to 82, ADR 0154, 0156, 0161) read as the broker's samples
+ * wrote them, field by field, and are written again byte for byte by the tests above.
+ */
+test("the_vector_round_trips", () => {
+  const requests = lines("requests.hex").map((v) => decodeRequest(hex(field(v, 1))).request);
+  const of = <T extends Request["type"]>(type: T) =>
+    requests.filter((r): r is Extract<Request, { type: T }> => r.type === type);
+  assert.deepEqual(
+    of("DeleteGroups").map((r) => [r.groupIds, r.tenant]),
+    [
+      [["pipe"], "default"],
+      [["pipe", "old"], "shop"],
+    ],
+  );
+  const offsets = of("DeleteOffsets")[0];
+  assert.deepEqual(offsets, {
+    type: "DeleteOffsets",
+    groupId: "pipe",
+    resources: [{ resourceId: 7n, partitions: [0, 2] }],
+    tenant: "shop",
+  });
+  const create = of("CreateAcls")[0];
+  assert.equal(create?.tenant, "shop");
+  assert.deepEqual(create?.acls[1], {
+    resourceType: 2,
+    resourceName: "pay",
+    pattern: 4,
+    principal: "Group:ops",
+    host: "10.0.0.7",
+    operation: 4,
+    permission: 2,
+  });
+  const describeFilter = of("DescribeAcls")[1]?.filter;
+  assert.deepEqual(describeFilter, {
+    resourceType: 2,
+    resourceName: "orders",
+    pattern: AclCode.MATCH,
+    principal: null,
+    host: null,
+    operation: AclCode.ANY,
+    permission: 3,
+  });
+  assert.deepEqual(
+    of("DeleteAcls")[0]?.filters.map((f) => f.principal),
+    ["User:alice", null],
+  );
+  assert.deepEqual(of("DeleteRecords")[0], {
+    type: "DeleteRecords",
+    resources: [
+      {
+        resourceId: 7n,
+        partitions: [
+          { partition: 0, offset: 120n },
+          { partition: 2, offset: -1n },
+        ],
+      },
+    ],
+    timeoutMs: 30_000,
+  });
+
+  const responses = lines("responses.hex")
+    .filter((v) => !tagged(v))
+    .map((v) => decodeResponse(hex(field(v, 2)), Number(field(v, 1))).response);
+  const groups = responses.find((r) => r.type === "DeleteGroups");
+  assert.deepEqual(
+    groups?.type === "DeleteGroups" ? groups.results.map((g) => g.error) : null,
+    [ErrorCode.NONE, ErrorCode.GROUP_NOT_EMPTY, ErrorCode.GROUP_NOT_FOUND],
+  );
+  const records = responses.find((r) => r.type === "DeleteRecords");
+  assert.deepEqual(records?.type === "DeleteRecords" ? records.resources[0]?.partitions : null, [
+    { partition: 0, error: ErrorCode.NONE, lowWatermark: 120n, leaderHint: null },
+    { partition: 2, error: ErrorCode.NOT_LEADER, lowWatermark: 0n, leaderHint: { leader: 3, term: 4n } },
+  ]);
+  const deleted = responses.filter((r) => r.type === "DeleteAcls");
+  assert.equal(deleted.length, 2);
+  assert.deepEqual(
+    deleted.map((r) => (r.type === "DeleteAcls" ? [r.results.length, r.errorMsg] : null)),
+    [
+      [2, null],
+      [0, "ACLs need cluster version 0.5"],
+    ],
+  );
 });

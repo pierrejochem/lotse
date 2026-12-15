@@ -457,8 +457,7 @@ fn main() {
             assert_eq!(decode_request(frame.clone()).expect("decodes").1, *req);
             format!("req-{i:03}-{} {}", variant(&format!("{req:?}")), hex(&frame))
         })
-        // Node-internal keys (43 to 46, 61 to 63, 76 and 1000) are not part of the client protocol; the group admin
-        // keys (77, 78; ADR 0154) and the ACL keys (79 to 81, ADR 0156) join the vectors once the SDKs speak them.
+        // Node-internal keys (43 to 46, 61 to 63, 76 and 1000) are not part of the client protocol.
         .zip(samples::requests())
         .filter(|(_, req)| {
             !matches!(
@@ -472,12 +471,6 @@ fn main() {
                     | ApiKey::TURN
                     | ApiKey::REPORT_VERSION
                     | ApiKey::FORWARD
-                    | ApiKey::DELETE_GROUPS
-                    | ApiKey::DELETE_OFFSETS
-                    | ApiKey::CREATE_ACLS
-                    | ApiKey::DESCRIBE_ACLS
-                    | ApiKey::DELETE_ACLS
-                    | ApiKey::DELETE_RECORDS
             )
         })
         .map(|(line, _)| line)
@@ -504,12 +497,6 @@ fn main() {
                     | ApiKey::TURN
                     | ApiKey::REPORT_VERSION
                     | ApiKey::FORWARD
-                    | ApiKey::DELETE_GROUPS
-                    | ApiKey::DELETE_OFFSETS
-                    | ApiKey::CREATE_ACLS
-                    | ApiKey::DESCRIBE_ACLS
-                    | ApiKey::DELETE_ACLS
-                    | ApiKey::DELETE_RECORDS
             )
         })
         .map(|(i, (key, resp))| {

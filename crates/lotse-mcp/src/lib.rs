@@ -21,6 +21,7 @@ use lotse_client::{Client, ClientError};
 use lotse_rt::{Clock, Net, Rng, Spawn};
 use serde_json::{Map, Value, json};
 
+mod acls;
 mod change;
 mod data;
 mod destroy;
@@ -115,6 +116,7 @@ impl<R: Net + Clock + Spawn + Rng> Tools<R> {
             "describe_quotas" => look::describe_quotas(c, a).await,
             "describe_limits" => look::describe_limits(c, a).await,
             "describe_audit" => look::describe_audit(c, a).await,
+            "describe_acls" => look::describe_acls(c, a).await,
             "read_stream" => data::read_stream(c, a).await,
             "produce" => data::produce(c, a).await,
             "publish" => data::publish(c, a).await,
@@ -129,11 +131,14 @@ impl<R: Net + Clock + Spawn + Rng> Tools<R> {
             "set_quota" => change::set_quota(c, a).await,
             "set_rate" => change::set_rate(c, a).await,
             "set_connection_limit" => change::set_connection_limit(c, a).await,
+            "create_acl" => change::create_acl(c, a).await,
             "delete_resource" => destroy::delete_resource(c, a).await,
             "purge_queue" => destroy::purge_queue(c, a).await,
             "requeue_dead_letters" => destroy::requeue_dead_letters(c, a).await,
             "delete_consumer_group" => destroy::delete_consumer_group(c, a).await,
             "delete_consumer_group_offsets" => destroy::delete_consumer_group_offsets(c, a).await,
+            "delete_acls" => destroy::delete_acls(c, a).await,
+            "delete_records" => destroy::delete_records(c, a).await,
             "list_tokens" => tokens::list_tokens(c, a).await,
             other => Err(ToolError::invalid(format!("there is no tool named {other:?}"))),
         }

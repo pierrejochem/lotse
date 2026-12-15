@@ -1,9 +1,10 @@
 //! Tools that destroy: deleting a resource, purging a queue, requeueing a
 //! dead-letter queue, deleting a consumer group or its committed offsets
-//! (ADR 0154). Each runs only when its `confirm` argument is the resource's
-//! name exactly, the group id for a group's, so a vague instruction destroys
-//! nothing (ADR 0134); the cluster then checks the principal's role as for
-//! any request.
+//! (ADR 0154), removing Kafka ACLs (ADR 0156) and deleting a partition's
+//! records (ADR 0161). Each runs only when its `confirm` argument is the
+//! resource's name exactly, the group id for a group's and the principal
+//! and resource name for ACLs, so a vague instruction destroys nothing (ADR
+//! 0134); the cluster then checks the principal's role as for any request.
 
 use lotse_client::{Client, ClientError};
 use lotse_proto::ErrorCode;
@@ -76,6 +77,40 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "confirm": {"type": "string", "description": "The group id again, exactly: nothing is deleted otherwise."},
             }),
             &["group_id", "stream", "confirm"],
+            false,
+            true,
+        ),
+        spec(
+            "delete_acls",
+            "Removes a tenant's Kafka ACLs for one principal on one resource (ADR 0156): every entry with that \
+             principal, resource type and name that also matches the other arguments given. What a removed allow \
+             let the principal do is refused from then on, unless a role allows it. Needs an admin role of the whole \
+             tenant or a cluster admin's. confirm must be the principal and the resource name with one space \
+             between, such as \"User:alice orders\".",
+            crate::acls::props(
+                json!({
+                    "tenant": {"type": "string", "description": "The tenant."},
+                    "confirm": {"type": "string", "description": "The principal, a space and the resource name, exactly: nothing is removed otherwise."},
+                }),
+                true,
+            ),
+            &["tenant", "principal", "resource_type", "resource_name", "confirm"],
+            false,
+            true,
+        ),
+        spec(
+            "delete_records",
+            "Deletes the records of a stream partition below an offset, or every committed record (ADR 0161): the \
+             partition's log start moves there and no reader sees what lies before it again; the space is freed \
+             as whole segments age out. Cannot be undone. Needs the tenant admin role or a Kafka ACL delete on the \
+             stream. confirm must be the stream's name.",
+            json!({
+                "stream": {"type": "string", "description": "The stream's name."},
+                "partition": {"type": "integer", "minimum": 0, "description": "The partition."},
+                "offset": {"type": "integer", "minimum": 0, "description": "The offset the log is to start at, at most the high watermark; every committed record if absent."},
+                "confirm": {"type": "string", "description": "The stream's name again, exactly: nothing is deleted otherwise."},
+            }),
+            &["stream", "partition", "confirm"],
             false,
             true,
         ),
@@ -175,4 +210,34 @@ pub(crate) async fn delete_consumer_group_offsets<R: Net + Clock + Spawn + Rng>(
         if refused.is_empty() { "" } else { "; the others are read by a member of the group" }
     );
     done(json!({"group_id": group_id, "stream": stream, "deleted": deleted, "refused": refused}), text)
+}
+
+pub(crate) async fn delete_acls<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let tenant = a.str("tenant")?;
+    let principal = a.str("principal")?;
+    let resource = a.str("resource_name")?;
+    if a.opt_str("pattern")? == Some("match") {
+        return Err(ToolError::invalid(
+            "delete_acls removes the entries of one resource name; pattern match is for describe_acls",
+        ));
+    }
+    confirmed(&format!("{principal} {resource}"), a.opt_str("confirm")?)?;
+    let filter = crate::acls::filter(a)?;
+    let removed = c.delete_acls(tenant, vec![filter]).await?.into_iter().next().unwrap_or_default();
+    let text = match removed.len() {
+        0 => format!("No ACL of {principal} on {resource} in tenant {tenant} matched; nothing was removed."),
+        1 => format!("Removed 1 ACL in tenant {tenant}: {}.", crate::acls::describe(&removed[0])),
+        n => format!("Removed {n} ACLs of {principal} on {resource} in tenant {tenant}."),
+    };
+    done(json!({"tenant": tenant, "removed": removed.iter().map(crate::acls::json).collect::<Vec<_>>()}), text)
+}
+
+pub(crate) async fn delete_records<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let stream = a.str("stream")?;
+    let partition = a.opt_u32("partition")?.ok_or_else(|| ToolError::invalid("\"partition\" is required"))?;
+    let offset = a.opt_u64("offset")?;
+    confirmed(stream, a.opt_str("confirm")?)?;
+    let log_start = c.delete_records(stream, partition, offset).await?;
+    let text = format!("Partition {partition} of {stream} now starts at offset {log_start}.");
+    done(json!({"stream": stream, "partition": partition, "log_start": log_start}), text)
 }

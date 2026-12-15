@@ -151,6 +151,18 @@ public record ApiKey(int id) {
     public static final ApiKey DESCRIBE_LIMITS = new ApiKey(73);
     /** Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149). */
     public static final ApiKey DESCRIBE_AUDIT = new ApiKey(74);
+    /** Deletes consumer groups without members, each with its committed offsets, on the coordinator (ADR 0154). */
+    public static final ApiKey DELETE_GROUPS = new ApiKey(77);
+    /** Deletes a group's committed offsets of partitions of streams no member reads (ADR 0154). */
+    public static final ApiKey DELETE_OFFSETS = new ApiKey(78);
+    /** Adds Kafka ACLs to a tenant (ADR 0156). */
+    public static final ApiKey CREATE_ACLS = new ApiKey(79);
+    /** A tenant's Kafka ACLs that a filter matches (ADR 0156). */
+    public static final ApiKey DESCRIBE_ACLS = new ApiKey(80);
+    /** Removes a tenant's Kafka ACLs that any of the filters matches (ADR 0156). */
+    public static final ApiKey DELETE_ACLS = new ApiKey(81);
+    /** Moves stream partitions' log starts forward, on each partition's leader (ADR 0161). */
+    public static final ApiKey DELETE_RECORDS = new ApiKey(82);
     /** Publishes messages through exchanges; the node routes (ADR 0079). */
     public static final ApiKey PUBLISH = new ApiKey(9);
     /** Node to node, not for clients: the coordinator asks a partition leader to write a transaction marker. */
@@ -184,7 +196,9 @@ public record ApiKey(int id) {
             range(RECORD_CERTIFICATE), range(REASSIGN_PARTITION), range(DESCRIBE_SESSIONS), range(RENEW_CERTIFICATE),
             range(ALTER_UPGRADE), range(DESCRIBE_UPGRADE), range(CREATE_TOKEN), range(DESCRIBE_TOKENS),
             range(REVOKE_TOKEN), range(ALTER_QUOTA), range(DESCRIBE_QUOTAS), range(ALTER_RATE),
-            range(ALTER_CONNECTION_LIMIT), range(DESCRIBE_LIMITS), range(DESCRIBE_AUDIT), range(PUBLISH));
+            range(ALTER_CONNECTION_LIMIT), range(DESCRIBE_LIMITS), range(DESCRIBE_AUDIT), range(DELETE_GROUPS),
+            range(DELETE_OFFSETS), range(CREATE_ACLS), range(DESCRIBE_ACLS), range(DELETE_ACLS), range(DELETE_RECORDS),
+            range(PUBLISH));
 
     private static ApiVersionRange range(ApiKey key) {
         return new ApiVersionRange(key, 0, 0);

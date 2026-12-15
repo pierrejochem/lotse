@@ -1484,6 +1484,148 @@ public abstract record Response
         }
     }
 
+    /// <summary><c>DeleteGroups</c> (77): one outcome per group, in the request's order (ADR 0154).</summary>
+    /// <param name="Results">Per group.</param>
+    public sealed record DeleteGroups(IReadOnlyList<DeleteGroupResult> Results) : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.Array(Results, (w1, g) => w1.String(g.GroupId).U16(g.Error.Code).NoTags());
+            w.NoTags();
+        }
+
+        internal static DeleteGroups Read(Reader r)
+        {
+            List<DeleteGroupResult> results = r.Array(5, r1 =>
+            {
+                var g = new DeleteGroupResult(r1.String(), new ErrorCode(r1.U16()));
+                r1.Tags();
+                return g;
+            });
+            r.Tags();
+            return new DeleteGroups(results);
+        }
+    }
+
+    /// <summary><c>DeleteOffsets</c> (78): the group's outcome and one per partition, in the request's order (ADR 0154).</summary>
+    /// <param name="Error"><see cref="ErrorCode.None"/>, or why nothing was deleted (<see cref="ErrorCode.GroupNotFound"/>).</param>
+    /// <param name="Resources">Per partition: <see cref="ErrorCode.None"/> once deleted,
+    /// <see cref="ErrorCode.GroupSubscribedToTopic"/> for a stream a member subscribes to.</param>
+    public sealed record DeleteOffsets(ErrorCode Error, IReadOnlyList<TxnResourceResult> Resources) : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code);
+            PutTxnResults(w, Resources);
+            w.NoTags();
+        }
+
+        internal static DeleteOffsets Read(Reader r)
+        {
+            var x = new DeleteOffsets(new ErrorCode(r.U16()), GetTxnResults(r));
+            r.Tags();
+            return x;
+        }
+    }
+
+    /// <summary>
+    /// <c>DescribeAcls</c> (80): a tenant's Kafka ACLs, in a fixed order (ADR 0156). The leader hint is the
+    /// structure's block of tagged fields, after the entries.
+    /// </summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="ErrorMsg">Why, for a refusal, or <c>null</c>.</param>
+    /// <param name="LeaderHint">The metadata group's leader, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Acls">The entries.</param>
+    public sealed record DescribeAcls(ErrorCode Error, string? ErrorMsg, LeaderHint? LeaderHint, IReadOnlyList<AclBinding> Acls)
+        : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code).OptString(ErrorMsg);
+            PutAcls(w, Acls);
+            PutHint(w, LeaderHint);
+        }
+
+        internal static DescribeAcls Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            string? errorMsg = r.OptString();
+            List<AclBinding> acls = GetAcls(r);
+            return new DescribeAcls(error, errorMsg, GetHint(r), acls);
+        }
+    }
+
+    /// <summary>
+    /// <c>DeleteAcls</c> (81): per filter, in the request's order, the entries it matched, which are gone (ADR 0156).
+    /// The leader hint is the structure's block of tagged fields, after the results.
+    /// </summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="ErrorMsg">Why, for a refusal, or <c>null</c>.</param>
+    /// <param name="LeaderHint">The metadata group's leader, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Results">Per filter, the entries it matched; an entry two filters match is named for each.</param>
+    public sealed record DeleteAcls(
+        ErrorCode Error, string? ErrorMsg, LeaderHint? LeaderHint, IReadOnlyList<IReadOnlyList<AclBinding>> Results) : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code).OptString(ErrorMsg);
+            w.Array(Results, PutAcls);
+            PutHint(w, LeaderHint);
+        }
+
+        internal static DeleteAcls Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            string? errorMsg = r.OptString();
+            List<IReadOnlyList<AclBinding>> results = r.Array<IReadOnlyList<AclBinding>>(1, GetAcls);
+            return new DeleteAcls(error, errorMsg, GetHint(r), results);
+        }
+    }
+
+    /// <summary><c>DeleteRecords</c> (82): per stream and partition, in the order asked (ADR 0161).</summary>
+    /// <param name="Resources">Per stream.</param>
+    public sealed record DeleteRecords(IReadOnlyList<DeleteRecordsResult> Resources) : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.Array(Resources, (w1, res) =>
+            {
+                w1.U64(res.ResourceId);
+                w1.Array(res.Partitions, (w2, p) =>
+                {
+                    w2.U32(p.Partition).U16(p.Error.Code).U64(p.LowWatermark);
+                    PutHint(w2, p.LeaderHint);
+                });
+                w1.NoTags();
+            });
+            w.NoTags();
+        }
+
+        internal static DeleteRecords Read(Reader r)
+        {
+            List<DeleteRecordsResult> resources = r.Array(10, r1 =>
+            {
+                ulong resourceId = r1.U64();
+                List<DeleteRecordsPartitionResult> partitions = r1.Array(15, r2 =>
+                {
+                    uint partition = r2.U32();
+                    var error = new ErrorCode(r2.U16());
+                    ulong lowWatermark = r2.U64();
+                    return new DeleteRecordsPartitionResult(partition, error, lowWatermark, GetHint(r2));
+                });
+                r1.Tags();
+                return new DeleteRecordsResult(resourceId, partitions);
+            });
+            r.Tags();
+            return new DeleteRecords(resources);
+        }
+    }
+
     /// <summary>
     /// <c>DescribeQuotas</c> (70): storage limits and usage, from the metadata leader (ADR 0147). The leader hint is
     /// the structure's block of tagged fields, after the limits.

@@ -1657,6 +1657,98 @@ export class LotseClient {
     return new GroupConsumer(this.groupHost(), group, [], pattern, config);
   }
 
+  /**
+   * Deletes consumer groups that have no members, each with its committed offsets (ADR 0154), whatever their kind:
+   * native, classic Kafka or KIP-848. Each group's outcome, in the order given: `NONE` once deleted, `GROUP_NOT_EMPTY`
+   * while it has members, `GROUP_NOT_FOUND` for a group with neither members nor offsets. A group whose outcome is
+   * retriable (a change on its way, a coordinator moving) is asked for again until `retryForMs` runs out; after an
+   * attempt whose answer was lost, a group deleted by it reads `GROUP_NOT_FOUND`. Needs the consumer role on every group
+   * and cluster version 0.5.
+   */
+  async deleteGroups(
+    groups: readonly string[],
+    options: CallOptions = {},
+  ): Promise<{ readonly groupId: string; readonly error: ErrorCodeValue }[]> {
+    const done = new Map<string, ErrorCodeValue>();
+    await this.retrying(async () => {
+      const pending = groups.filter((g) => !done.has(g));
+      const first = pending[0];
+      if (first === undefined) {
+        return;
+      }
+      const req: Request = { type: "DeleteGroups", groupIds: pending, tenant: this.cfg.tenant };
+      const r = await this.callCoordinator(first, req);
+      if (r.type !== "DeleteGroups") {
+        throw Attempt.retry(`unexpected response ${r.type} to DeleteGroups`);
+      }
+      let retry: ErrorCodeValue | null = null;
+      for (const g of r.results) {
+        if (isRetriable(g.error)) {
+          retry = g.error;
+        } else {
+          done.set(g.groupId, g.error);
+        }
+      }
+      if (retry !== null) {
+        this.coordinatorAddress = null;
+        throw Attempt.refused(retry, `deleting a group: ${describeError(retry)}`);
+      }
+    }, options.signal);
+    return groups.map((groupId) => ({ groupId, error: done.get(groupId) ?? ErrorCode.NONE }));
+  }
+
+  /**
+   * Deletes group `group`'s committed offsets of `partitions`, each a stream's name and a partition (ADR 0154): only of
+   * streams no member of the group subscribes to. Each partition's outcome, in the order given: `NONE` once deleted
+   * (also when nothing was committed), `GROUP_SUBSCRIBED_TO_TOPIC` for a stream a member subscribes to. A group with
+   * neither members nor offsets fails with `GROUP_NOT_FOUND`. Needs the consumer role on the group and on each stream,
+   * and cluster version 0.5.
+   *
+   * @throws UnknownStreamError a stream does not exist
+   * @throws BrokerResponseError the group's refusal
+   */
+  async deleteOffsets(
+    group: string,
+    partitions: readonly { readonly stream: string; readonly partition: number }[],
+    options: CallOptions = {},
+  ): Promise<{ readonly stream: string; readonly partition: number; readonly error: ErrorCodeValue }[]> {
+    this.checkOpen();
+    const by = new Map<bigint, number[]>();
+    const ids: bigint[] = [];
+    for (const p of partitions) {
+      const id = await this.resourceId(p.stream);
+      by.set(id, [...(by.get(id) ?? []), p.partition]);
+      ids.push(id);
+    }
+    // In ascending id order, as the Rust client sends them.
+    const resources = [...by.entries()]
+      .sort(([a], [b]) => compareU64(a, b))
+      .map(([resourceId, ps]) => ({ resourceId, partitions: ps }));
+    const req: Request = { type: "DeleteOffsets", groupId: group, resources, tenant: this.cfg.tenant };
+    const r = await this.retrying(async () => {
+      const resp = await this.callCoordinator(group, req);
+      if (resp.type !== "DeleteOffsets") {
+        throw Attempt.retry(`unexpected response ${resp.type} to DeleteOffsets`);
+      }
+      if (resp.error === ErrorCode.NONE) {
+        return resp;
+      }
+      if (isRetriable(resp.error)) {
+        this.coordinatorAddress = null;
+        throw Attempt.refused(resp.error, `deleting offsets: ${describeError(resp.error)}`);
+      }
+      throw Attempt.fail(new BrokerResponseError(resp.error, null));
+    }, options.signal);
+    return partitions.map((p, i) => {
+      const id = ids[i] as bigint;
+      const found = r.resources
+        .filter((x) => x.resourceId === id)
+        .flatMap((x) => x.partitions)
+        .find((x) => x.partition === p.partition);
+      return { stream: p.stream, partition: p.partition, error: found?.error ?? ErrorCode.NONE };
+    });
+  }
+
   private groupHost(): GroupHost {
     return {
       tenant: this.cfg.tenant,

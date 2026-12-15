@@ -254,6 +254,95 @@ export function getTxnResults(r: Reader): TxnResourceResult[] {
   });
 }
 
+// ---- Kafka ACLs (ADR 0156) ----
+
+/** The ACL codes a filter takes besides a value: any value of the field, and Kafka's `MATCH` pattern type. */
+export const AclCode = { ANY: 1, MATCH: 2 } as const;
+
+/** One Kafka ACL entry, each field as Kafka numbers it (ADR 0156). */
+export interface AclBinding {
+  /** Topic 2, Group 3, Cluster 4, TransactionalId 5, DelegationToken 6. */
+  readonly resourceType: number;
+  /** The resource's name, a prefix, or `*`. */
+  readonly resourceName: string;
+  /** Literal 3 or Prefixed 4. */
+  readonly pattern: number;
+  /** `User:<name>`, `User:*` or `Group:<name>`. */
+  readonly principal: string;
+  /** An address, or `*`. */
+  readonly host: string;
+  /** All 2, Read 3, Write 4, Create 5, Delete 6, Alter 7, Describe 8, ClusterAction 9, DescribeConfigs 10,
+   * AlterConfigs 11, IdempotentWrite 12, CreateTokens 13, DescribeTokens 14. */
+  readonly operation: number;
+  /** Deny 2 or Allow 3. */
+  readonly permission: number;
+}
+
+/** Which ACLs a describe or delete asks for: `AclCode.ANY` or a `null` string matches every value of a field. */
+export interface AclFilter {
+  readonly resourceType: number;
+  /** The name exactly (with `AclCode.MATCH`, the name an entry must cover); `null` for any. */
+  readonly resourceName: string | null;
+  /** A pattern type, `AclCode.ANY` or `AclCode.MATCH`. */
+  readonly pattern: number;
+  readonly principal: string | null;
+  readonly host: string | null;
+  readonly operation: number;
+  readonly permission: number;
+}
+
+/** type, name, pattern, principal, host, operation, permission, no tags. */
+const ACL_MIN = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+export function putAcl(w: Writer, a: AclBinding): void {
+  w.u8(a.resourceType).string(a.resourceName).u8(a.pattern).string(a.principal).string(a.host);
+  w.u8(a.operation).u8(a.permission).noTags();
+}
+
+export function getAcl(r: Reader): AclBinding {
+  const a: AclBinding = {
+    resourceType: r.u8(),
+    resourceName: r.string(),
+    pattern: r.u8(),
+    principal: r.string(),
+    host: r.string(),
+    operation: r.u8(),
+    permission: r.u8(),
+  };
+  r.tags();
+  return a;
+}
+
+export function putAcls(w: Writer, acls: readonly AclBinding[]): void {
+  w.array(acls, putAcl);
+}
+
+export function getAcls(r: Reader): AclBinding[] {
+  return r.array(ACL_MIN, getAcl);
+}
+
+export function putAclFilter(w: Writer, f: AclFilter): void {
+  w.u8(f.resourceType).optString(f.resourceName).u8(f.pattern).optString(f.principal).optString(f.host);
+  w.u8(f.operation).u8(f.permission).noTags();
+}
+
+export function getAclFilter(r: Reader): AclFilter {
+  const f: AclFilter = {
+    resourceType: r.u8(),
+    resourceName: r.optString(),
+    pattern: r.u8(),
+    principal: r.optString(),
+    host: r.optString(),
+    operation: r.u8(),
+    permission: r.u8(),
+  };
+  r.tags();
+  return f;
+}
+
+/** type, name?, pattern, principal?, host?, operation, permission, no tags. */
+export const ACL_FILTER_MIN = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
 // ---- metadata ----
 
 export interface Broker {

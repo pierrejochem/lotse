@@ -11,10 +11,12 @@ import dev.lotse.client.LotseClient
 import dev.lotse.client.NodeMetrics
 import dev.lotse.client.NodeSessions
 import dev.lotse.client.OffsetAt
+import dev.lotse.client.OffsetDeletion
 import dev.lotse.client.OutMessage
 import dev.lotse.client.ProduceResult
 import dev.lotse.client.Published
 import dev.lotse.client.QueueOptions
+import dev.lotse.client.StreamPartition
 import dev.lotse.client.SubscribeOptions
 import dev.lotse.proto.Messages
 import dev.lotse.proto.Response
@@ -151,6 +153,20 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
     /** Joins a consumer group to read the streams matching [pattern] (ADR 0073); see [LotseClient.joinGroupMatching]. */
     public suspend fun joinGroupMatching(group: String, pattern: String, config: GroupConfig = GroupConfig.defaults()): LotseGroup =
         LotseGroup(io { java.joinGroupMatching(group, pattern, config) })
+
+    /**
+     * Deletes consumer groups that have no members, each with its committed offsets (ADR 0154); each group's outcome,
+     * in the order given. See [LotseClient.deleteGroups].
+     */
+    public suspend fun deleteGroups(groups: List<String>): List<Messages.DeleteGroupResult> =
+        io { java.deleteGroups(groups) }
+
+    /**
+     * Deletes [group]'s committed offsets of [partitions], only of streams no member of the group reads (ADR 0154);
+     * each partition's outcome, in the order given. See [LotseClient.deleteOffsets].
+     */
+    public suspend fun deleteOffsets(group: String, partitions: List<StreamPartition>): List<OffsetDeletion> =
+        io { java.deleteOffsets(group, partitions) }
 
     // ---- admin ----
 

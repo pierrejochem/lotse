@@ -155,6 +155,122 @@ public sealed partial class LotseClient
         return new GroupConsumer(this, group, Array.Empty<string>(), pattern, config ?? GroupConfig.Defaults);
     }
 
+    /// <summary>
+    /// Deletes consumer groups that have no members, each with its committed offsets (ADR 0154), whatever their kind:
+    /// native, classic Kafka or KIP-848. Each group's outcome, in the order given: <see cref="ErrorCode.None"/> once
+    /// deleted, <see cref="ErrorCode.GroupNotEmpty"/> while it has members, <see cref="ErrorCode.GroupNotFound"/> for a
+    /// group with neither members nor offsets. A group whose outcome is retriable (a change on its way, a coordinator
+    /// moving) is asked for again until the retry time runs out; after an attempt whose answer was lost, a group deleted
+    /// by it reads <c>GROUP_NOT_FOUND</c>. Needs the consumer role on every group and cluster version 0.5.
+    /// </summary>
+    public async Task<IReadOnlyList<Messages.DeleteGroupResult>> DeleteGroupsAsync(
+        IReadOnlyList<string> groups, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        ArgumentNullException.ThrowIfNull(groups);
+        var done = new Dictionary<string, ErrorCode>();
+        await RetryingAsync<object?>(async () =>
+        {
+            List<string> pending = groups.Where(g => !done.ContainsKey(g)).ToList();
+            if (pending.Count == 0)
+            {
+                return null;
+            }
+            Response resp = await CallCoordinatorAsync(pending[0], new Request.DeleteGroups(pending, _cfg.Tenant), cancellationToken)
+                .ConfigureAwait(false);
+            if (resp is not Response.DeleteGroups r)
+            {
+                throw Attempt.Retry("unexpected response to DeleteGroups: " + resp);
+            }
+            ErrorCode? retry = null;
+            foreach (Messages.DeleteGroupResult g in r.Results)
+            {
+                if (g.Error.Retriable)
+                {
+                    retry = g.Error;
+                }
+                else
+                {
+                    done[g.GroupId] = g.Error;
+                }
+            }
+            if (retry is ErrorCode code)
+            {
+                ForgetCoordinator();
+                throw Attempt.Refused(code, "deleting a group: " + code);
+            }
+            return null;
+        }, cancellationToken).ConfigureAwait(false);
+        return groups.Select(g => new Messages.DeleteGroupResult(g, done.TryGetValue(g, out ErrorCode e) ? e : ErrorCode.None))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Deletes group <paramref name="group"/>'s committed offsets of <paramref name="partitions"/> (ADR 0154): only of
+    /// streams no member of the group subscribes to. Each partition's outcome, in the order given:
+    /// <see cref="ErrorCode.None"/> once deleted (also when nothing was committed),
+    /// <see cref="ErrorCode.GroupSubscribedToTopic"/> for a stream a member subscribes to. Needs the consumer role on
+    /// the group and on each stream, and cluster version 0.5.
+    /// </summary>
+    /// <exception cref="UnknownStreamException">A stream does not exist.</exception>
+    /// <exception cref="BrokerErrorException">The group's refusal, <see cref="ErrorCode.GroupNotFound"/> for a group with
+    /// neither members nor offsets.</exception>
+    public async Task<IReadOnlyList<OffsetDeletion>> DeleteOffsetsAsync(
+        string group, IReadOnlyList<StreamPartition> partitions, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        ArgumentNullException.ThrowIfNull(group);
+        ArgumentNullException.ThrowIfNull(partitions);
+        var by = new SortedDictionary<ulong, List<uint>>();
+        var ids = new List<ulong>(partitions.Count);
+        foreach (StreamPartition p in partitions)
+        {
+            ulong id = await ResourceIdAsync(p.Stream, cancellationToken).ConfigureAwait(false);
+            if (!by.TryGetValue(id, out List<uint>? ps))
+            {
+                ps = new List<uint>();
+                by[id] = ps;
+            }
+            ps.Add((uint)p.Partition);
+            ids.Add(id);
+        }
+        var req = new Request.DeleteOffsets(
+            group, by.Select(e => new Messages.TxnResource(e.Key, e.Value)).ToList(), _cfg.Tenant);
+        Response.DeleteOffsets r = await RetryingAsync(async () =>
+        {
+            Response resp = await CallCoordinatorAsync(group, req, cancellationToken).ConfigureAwait(false);
+            if (resp is not Response.DeleteOffsets d)
+            {
+                throw Attempt.Retry("unexpected response to DeleteOffsets: " + resp);
+            }
+            if (d.Error.IsOk)
+            {
+                return d;
+            }
+            if (d.Error.Retriable)
+            {
+                ForgetCoordinator();
+                throw Attempt.Refused(d.Error, "deleting offsets: " + d.Error);
+            }
+            throw Attempt.Fail(new BrokerErrorException(d.Error, null));
+        }, cancellationToken).ConfigureAwait(false);
+        var output = new List<OffsetDeletion>(partitions.Count);
+        for (int i = 0; i < partitions.Count; i++)
+        {
+            StreamPartition p = partitions[i];
+            ulong id = ids[i];
+            ErrorCode code = r.Resources
+                .Where(res => res.ResourceId == id)
+                .SelectMany(res => res.Partitions)
+                .Where(x => x.Partition == (uint)p.Partition)
+                .Select(x => x.Error)
+                .DefaultIfEmpty(ErrorCode.None)
+                .First();
+            output.Add(new OffsetDeletion(p.Stream, p.Partition, code));
+        }
+        return output;
+    }
+
     /// <summary>The id of a stream this client has looked up, or <c>null</c>.</summary>
     internal ulong? StreamId(string stream)
     {

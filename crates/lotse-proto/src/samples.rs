@@ -629,8 +629,7 @@ pub fn requests() -> Vec<Request> {
             request: Bytes::new(),
             kafka_topic: None,
         }),
-        // Group admin (ADR 0154); left out of the client vectors until the
-        // SDKs speak them.
+        // Group admin (ADR 0154).
         Request::DeleteGroups(DeleteGroupsRequest { group_ids: vec!["pipe".into()], tenant: DEFAULT_TENANT.into() }),
         Request::DeleteGroups(DeleteGroupsRequest {
             group_ids: vec!["pipe".into(), "old".into()],
@@ -641,8 +640,7 @@ pub fn requests() -> Vec<Request> {
             tenant: "shop".into(),
             resources: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
         }),
-        // Kafka ACLs (ADR 0156); left out of the client vectors until the
-        // SDKs speak them.
+        // Kafka ACLs (ADR 0156).
         Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![sample_acl(), sample_deny()] }),
         Request::DescribeAcls(DescribeAclsRequest { tenant: "shop".into(), filter: AclFilter::default() }),
         Request::DescribeAcls(DescribeAclsRequest {
@@ -664,8 +662,7 @@ pub fn requests() -> Vec<Request> {
                 AclFilter::default(),
             ],
         }),
-        // DeleteRecords (ADR 0161); left out of the client vectors until the
-        // SDKs speak it.
+        // DeleteRecords (ADR 0161).
         Request::DeleteRecords(DeleteRecordsRequest {
             resources: vec![DeleteRecordsResource {
                 resource_id: 7,
@@ -1714,8 +1711,7 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
             }),
         ),
         (ApiKey::FORWARD, Response::Refused { code: ErrorCode::UNAUTHORIZED, message: "only nodes".into() }),
-        // Group admin (ADR 0154); left out of the client vectors until the
-        // SDKs speak them.
+        // Group admin (ADR 0154).
         (
             ApiKey::DELETE_GROUPS,
             Response::DeleteGroups(DeleteGroupsResponse {
@@ -1743,8 +1739,7 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
             ApiKey::DELETE_OFFSETS,
             Response::DeleteOffsets(DeleteOffsetsResponse { error: ErrorCode::GROUP_NOT_FOUND, resources: vec![] }),
         ),
-        // Kafka ACLs (ADR 0156); left out of the client vectors until the
-        // SDKs speak them.
+        // Kafka ACLs (ADR 0156).
         (
             ApiKey::CREATE_ACLS,
             Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None }),

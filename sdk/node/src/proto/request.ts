@@ -373,6 +373,48 @@ export interface DescribeAuditRequest {
   /** Only events before this time, ms since the Unix epoch. */
   readonly untilMs: bigint | null;
 }
+/** `DeleteGroups` (key 77): deletes groups without members, each with its committed offsets (ADR 0154). */
+export interface DeleteGroupsRequest {
+  readonly type: "DeleteGroups";
+  readonly groupIds: readonly string[];
+  readonly tenant?: string;
+}
+/** `DeleteOffsets` (key 78): deletes a group's committed offsets of partitions of streams no member reads (ADR 0154). */
+export interface DeleteOffsetsRequest {
+  readonly type: "DeleteOffsets";
+  readonly groupId: string;
+  readonly resources: readonly m.TxnResource[];
+  readonly tenant?: string;
+}
+/** `CreateAcls` (key 79): adds Kafka ACLs to a tenant (ADR 0156). Answered with `Admin`. */
+export interface CreateAclsRequest {
+  readonly type: "CreateAcls";
+  readonly tenant: string;
+  readonly acls: readonly m.AclBinding[];
+}
+/** `DescribeAcls` (key 80): a tenant's Kafka ACLs that the filter matches (ADR 0156). */
+export interface DescribeAclsRequest {
+  readonly type: "DescribeAcls";
+  readonly tenant: string;
+  readonly filter: m.AclFilter;
+}
+/** `DeleteAcls` (key 81): removes a tenant's Kafka ACLs that any of the filters matches (ADR 0156). */
+export interface DeleteAclsRequest {
+  readonly type: "DeleteAcls";
+  readonly tenant: string;
+  readonly filters: readonly m.AclFilter[];
+}
+/** One partition of a `DeleteRecords` and where its log is to start; -1n for the high watermark. */
+export interface DeleteRecordsPartition {
+  readonly partition: number;
+  readonly offset: bigint;
+}
+/** `DeleteRecords` (key 82): moves stream partitions' log starts forward, on each partition's leader (ADR 0161). */
+export interface DeleteRecordsRequest {
+  readonly type: "DeleteRecords";
+  readonly resources: readonly { readonly resourceId: bigint; readonly partitions: readonly DeleteRecordsPartition[] }[];
+  readonly timeoutMs: number;
+}
 /** `DescribeQuotas` (key 70): the storage limits and usage the asker may see (ADR 0147). */
 export interface DescribeQuotasRequest {
   readonly type: "DescribeQuotas";
@@ -527,6 +569,12 @@ export type Request =
   | AlterConnectionLimitRequest
   | DescribeLimitsRequest
   | DescribeAuditRequest
+  | DeleteGroupsRequest
+  | DeleteOffsetsRequest
+  | CreateAclsRequest
+  | DescribeAclsRequest
+  | DeleteAclsRequest
+  | DeleteRecordsRequest
   | RenewCertificateRequest
   | RecordCertificatesRequest
   | RequestCertificateRequest
@@ -594,6 +642,12 @@ const KEYS: { readonly [T in Request["type"]]: number } = {
   AlterConnectionLimit: ApiKey.ALTER_CONNECTION_LIMIT,
   DescribeLimits: ApiKey.DESCRIBE_LIMITS,
   DescribeAudit: ApiKey.DESCRIBE_AUDIT,
+  DeleteGroups: ApiKey.DELETE_GROUPS,
+  DeleteOffsets: ApiKey.DELETE_OFFSETS,
+  CreateAcls: ApiKey.CREATE_ACLS,
+  DescribeAcls: ApiKey.DESCRIBE_ACLS,
+  DeleteAcls: ApiKey.DELETE_ACLS,
+  DeleteRecords: ApiKey.DELETE_RECORDS,
   RenewCertificate: ApiKey.RENEW_CERTIFICATE,
   RecordCertificates: ApiKey.RECORD_CERTIFICATES,
   RequestCertificate: ApiKey.REQUEST_CERTIFICATE,
@@ -931,6 +985,38 @@ export function writeRequest(w: Writer, req: Request): void {
       putOptU64(w, req.sinceMs);
       putOptU64(w, req.untilMs);
       w.noTags();
+      return;
+    case "DeleteGroups":
+      w.array(req.groupIds, (w1, g) => w1.string(g));
+      m.putTenant(w, m.tenantOrDefault(req.tenant));
+      return;
+    case "DeleteOffsets":
+      w.string(req.groupId);
+      m.putTxnResources(w, req.resources);
+      m.putTenant(w, m.tenantOrDefault(req.tenant));
+      return;
+    case "CreateAcls":
+      w.string(req.tenant);
+      m.putAcls(w, req.acls);
+      w.noTags();
+      return;
+    case "DescribeAcls":
+      w.string(req.tenant);
+      m.putAclFilter(w, req.filter);
+      w.noTags();
+      return;
+    case "DeleteAcls":
+      w.string(req.tenant);
+      w.array(req.filters, m.putAclFilter);
+      w.noTags();
+      return;
+    case "DeleteRecords":
+      w.array(req.resources, (w1, res) => {
+        w1.u64(res.resourceId);
+        w1.array(res.partitions, (w2, p) => w2.u32(p.partition).i64(p.offset).noTags());
+        w1.noTags();
+      });
+      w.u32(req.timeoutMs).noTags();
       return;
     case "RevokeCertificate":
       w.bytes(req.issuer).bytes(req.serial).u64(req.notAfterMs).string(req.reason).noTags();
@@ -1406,6 +1492,48 @@ export function readRequest(apiKey: number, r: Reader): Request {
         sinceMs,
         untilMs: getOptU64(r),
       };
+      r.tags();
+      return x;
+    }
+    case ApiKey.DELETE_GROUPS: {
+      const groupIds = r.array(2, (r1) => r1.string());
+      const x: DeleteGroupsRequest = { type: "DeleteGroups", groupIds, tenant: m.getTenant(r) };
+      return x;
+    }
+    case ApiKey.DELETE_OFFSETS: {
+      const groupId = r.string();
+      const resources = m.getTxnResources(r);
+      const x: DeleteOffsetsRequest = { type: "DeleteOffsets", groupId, resources, tenant: m.getTenant(r) };
+      return x;
+    }
+    case ApiKey.CREATE_ACLS: {
+      const x: CreateAclsRequest = { type: "CreateAcls", tenant: r.string(), acls: m.getAcls(r) };
+      r.tags();
+      return x;
+    }
+    case ApiKey.DESCRIBE_ACLS: {
+      const x: DescribeAclsRequest = { type: "DescribeAcls", tenant: r.string(), filter: m.getAclFilter(r) };
+      r.tags();
+      return x;
+    }
+    case ApiKey.DELETE_ACLS: {
+      const tenant = r.string();
+      const x: DeleteAclsRequest = { type: "DeleteAcls", tenant, filters: r.array(m.ACL_FILTER_MIN, m.getAclFilter) };
+      r.tags();
+      return x;
+    }
+    case ApiKey.DELETE_RECORDS: {
+      const resources = r.array(10, (r1) => {
+        const resourceId = r1.u64();
+        const partitions = r1.array(13, (r2) => {
+          const p = { partition: r2.u32(), offset: r2.i64() };
+          r2.tags();
+          return p;
+        });
+        r1.tags();
+        return { resourceId, partitions };
+      });
+      const x: DeleteRecordsRequest = { type: "DeleteRecords", resources, timeoutMs: r.u32() };
       r.tags();
       return x;
     }

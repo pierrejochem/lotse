@@ -5,6 +5,8 @@ import dev.lotse.auth.TokenLifetime
 import dev.lotse.client.AuditQuery
 import dev.lotse.client.AuditVerified
 import dev.lotse.client.ClientException
+import dev.lotse.client.OffsetDeletion
+import dev.lotse.client.StreamPartition
 import dev.lotse.proto.ErrorCode
 import dev.lotse.proto.Messages
 import dev.lotse.proto.Request
@@ -305,6 +307,52 @@ class LotseTest {
                 assertEquals(
                     Request.DescribeAudit(null, 0L, "shop", null, null, null, null),
                     b.requests<Request.DescribeAudit>().first(),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun groupsAndTheirOffsetsAreDeletedFromACoroutine() = runBlocking {
+        lateinit var b: FakeBroker
+        b = FakeBroker { r ->
+            when (r) {
+                is Request.Metadata -> FakeBroker.metadata(b.port)
+                is Request.FindCoordinator -> Response.FindCoordinator(ErrorCode.NONE, 1, "127.0.0.1", b.port, null)
+                is Request.DeleteGroups -> Response.DeleteGroups(
+                    listOf(
+                        Messages.DeleteGroupResult("busy", ErrorCode.GROUP_NOT_EMPTY),
+                        Messages.DeleteGroupResult("gone", ErrorCode.NONE),
+                    ),
+                )
+                is Request.DeleteOffsets -> Response.DeleteOffsets(
+                    ErrorCode.NONE,
+                    listOf(
+                        Messages.TxnResourceResult(
+                            FakeBroker.STREAM_ID,
+                            listOf(Messages.TxnPartitionResult(0, ErrorCode.GROUP_SUBSCRIBED_TO_TOPIC)),
+                        ),
+                    ),
+                )
+                else -> throw AssertionError("unexpected $r")
+            }
+        }
+        b.use {
+            client(b).use { lotse ->
+                assertEquals(
+                    listOf(
+                        Messages.DeleteGroupResult("busy", ErrorCode.GROUP_NOT_EMPTY),
+                        Messages.DeleteGroupResult("gone", ErrorCode.NONE),
+                    ),
+                    lotse.deleteGroups(listOf("busy", "gone")),
+                )
+                assertEquals(
+                    listOf(OffsetDeletion("s", 0, ErrorCode.GROUP_SUBSCRIBED_TO_TOPIC)),
+                    lotse.deleteOffsets("g", listOf(StreamPartition("s", 0))),
+                )
+                assertEquals(
+                    listOf(Request.DeleteOffsets("g", listOf(Messages.TxnResource(FakeBroker.STREAM_ID, listOf(0L))), "default")),
+                    b.requests<Request.DeleteOffsets>(),
                 )
             }
         }
