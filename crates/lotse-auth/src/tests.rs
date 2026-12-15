@@ -529,6 +529,17 @@ mod acl_tests {
     }
 
     #[test]
+    fn a_literal_name_with_a_star_in_it_matches_only_itself() {
+        // Kafka 4.4.0 takes such a name; only `*` alone is every name.
+        let a = acls(vec![topic("ord*", Literal, "User:alice", Op::Read, Allow)]);
+        assert_eq!(decide(&a, Op::Read, "ord*"), Allowed);
+        assert_eq!(decide(&a, Op::Read, "orders"), NoMatch);
+        assert_eq!(decide(&a, Op::Read, "ord"), NoMatch);
+        let a = acls(vec![topic("**", Literal, "User:alice", Op::Read, Allow)]);
+        assert_eq!(decide(&a, Op::Read, "anything"), NoMatch);
+    }
+
+    #[test]
     fn star_literal_matches_every_name() {
         let a = acls(vec![topic("*", Literal, "User:alice", Op::Read, Allow)]);
         assert_eq!(decide(&a, Op::Read, "anything"), Allowed);

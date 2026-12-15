@@ -369,7 +369,7 @@ async fn the_demo_cluster_lists_sample_acls() {
     assert_eq!(s, StatusCode::NOT_FOUND, "deleted already");
 
     // Refused as the cluster refuses them.
-    for (field, bad) in [("principal", "Group:*"), ("principal", "alice"), ("resource_name", "ord*")] {
+    for (field, bad) in [("principal", "Group:*"), ("principal", "alice"), ("resource_name", "")] {
         let mut r = row.clone();
         r[field] = json!(bad);
         let (s, v) = call_on(&app, "POST", acls, Some(json!({"tenant": "commerce", "acl": r}))).await;

@@ -41,6 +41,10 @@ Lotse limits by principal ([ADR 0148](0148-throttling-byte-rates-and-connection-
 - **`lotse mcp` needs no new tool:** `describe_limits` and `set_rate` already read and set the same rates as the signed-in principal ([ADR 0134](0134-lotse-mcp-a-separate-command-for-ai-agents.md)).
 - `DescribeClientQuotas` and `AlterClientQuotas` enter the `ApiVersions` table at versions 0 to 1.
 
+### Checked
+
+Against Kafka 4.4.0's `ClientQuotaControlManager`: an unknown entity type, an empty name and a duplicate type are 42; a value must be greater than 0 and, for the byte rates, whole, else 42 (so Lotse's "a whole number of at least 1" takes the same values). With kafka-python 3.0.13's own `AlterClientQuotas` and `DescribeClientQuotas` messages (neither Python client has a call for them) in `tests/kafka-clients/test_admin.py`: the default user is 42, a user's `producer_byte_rate` is set, described and removed, and librdkafka producing as that user reports `throttle_time_ms` in its statistics. Not checked against a real client: the describe filter's codes (35 for an unknown entity or match type) and the messages.
+
 ## Consequences
 
 - Kafka's `kafka-configs --entity-type users` and admin clients manage the per-user byte rates Lotse enforces, and see what the native requests set.

@@ -58,9 +58,6 @@ export function aclError(a: AclRow): string | null {
   if (a.resource_name === '') return 'Enter the resource name.';
   if (bytes(a.resource_name) > MAX_BYTES) return 'A resource name has at most 4,096 bytes.';
   if (a.resource_type === 'cluster' && a.resource_name !== CLUSTER_NAME) return `The cluster resource is named ${CLUSTER_NAME}.`;
-  if (a.pattern === 'literal' && a.resource_name !== '*' && a.resource_name.includes('*')) {
-    return 'An exact name holds no *, except * alone for every name. For names that start with a prefix, choose Names starting with.';
-  }
   if (a.host === '') return 'Enter the host, or * for any.';
   return null;
 }

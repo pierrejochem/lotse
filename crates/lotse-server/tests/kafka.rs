@@ -13254,7 +13254,6 @@ fn an_invalid_acl_answers_42_and_creates_nothing_else_of_the_request() {
                 creation(k::UNKNOWN, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
                 creation(k::TOPIC, "orders", k::MATCH, "User:bob", k::READ, k::ALLOW),
                 creation(k::TOPIC, "orders", k::ANY, "User:bob", k::READ, k::ALLOW),
-                creation(k::TOPIC, "ord*", k::LITERAL, "User:bob", k::READ, k::ALLOW),
                 creation(k::TOPIC, "", k::LITERAL, "User:bob", k::READ, k::ALLOW),
                 creation(k::TOPIC, "orders", k::LITERAL, "", k::READ, k::ALLOW),
                 creation(k::TOPIC, "orders", k::LITERAL, "bob", k::READ, k::ALLOW),
@@ -13265,13 +13264,16 @@ fn an_invalid_acl_answers_42_and_creates_nothing_else_of_the_request() {
                 creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::UNKNOWN),
                 creation(k::CLUSTER, "my-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
             ];
+            // Kafka 4.4.0's controller takes a literal name with `*` in it: that name alone.
+            let starred = creation(k::TOPIC, "ord*", k::LITERAL, "User:bob", k::READ, k::ALLOW);
             let mut request = vec![first.clone()];
             request.extend(invalid.iter().cloned());
+            request.push(starred.clone());
             request.push(last.clone());
             let answer = alice.create_acls(3, request).await.unwrap();
             let mut expected = vec![0];
             expected.extend(std::iter::repeat_n(INVALID_REQUEST, invalid.len()));
-            expected.push(0);
+            expected.extend([0, 0]);
             assert_eq!(codes(&answer), expected, "{answer:?}");
             assert!(
                 answer
@@ -13282,7 +13284,7 @@ fn an_invalid_acl_answers_42_and_creates_nothing_else_of_the_request() {
                 "each refusal says why: {answer:?}"
             );
             // Kafka answers per creation: the valid ones are created, nothing of the invalid ones.
-            let mut created = vec![row_of(&first), row_of(&last)];
+            let mut created = vec![row_of(&first), row_of(&starred), row_of(&last)];
             created.sort();
             assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), created);
             stop(node).await;
@@ -13834,9 +13836,12 @@ fn a_user_named_twice_answers_92() {
             let (node, _root) = acl_node(&rt).await;
             let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
             let u = |user: &str, hash| testing::scram_upsertion(user, hash, "pw", b"salt", 4096);
-            // A duplicate is one user and one mechanism twice, or a user both deleted and upserted (KIP-554): the
-            // same mechanism upserted twice, three times, deleted twice, and a deletion with an upsertion of
-            // another mechanism. The rest of the request is carried out.
+            // Kafka 4.4.0's `ScramControlManager`: a user named a second time is a duplicate, whatever the
+            // mechanisms: the same mechanism upserted twice or three times, two mechanisms upserted, deleted
+            // twice, a deletion with an upsertion of another mechanism, and a second entry that is itself invalid
+            // (the duplicate is found first). The rest of the request is carried out.
+            let mut bad = u("val", ScramHash::Sha256);
+            bad.iterations = 1;
             let upsertions = vec![
                 u("jo", ScramHash::Sha512),
                 u("jo", ScramHash::Sha512),
@@ -13845,11 +13850,15 @@ fn a_user_named_twice_answers_92() {
                 u("lu", ScramHash::Sha512),
                 u("lu", ScramHash::Sha512),
                 u("max", ScramHash::Sha512),
+                u("pat", ScramHash::Sha512),
+                u("pat", ScramHash::Sha256),
+                u("val", ScramHash::Sha512),
+                bad,
             ];
             let deletions = vec![
                 testing::scram_deletion("kim", SHA_512),
                 testing::scram_deletion("ned", SHA_512),
-                testing::scram_deletion("ned", SHA_512),
+                testing::scram_deletion("ned", SHA_256),
             ];
             let a = alice.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
             let s = |u: &str, c: i16| (u.to_string(), c);
@@ -13860,11 +13869,13 @@ fn a_user_named_twice_answers_92() {
                     s("kim", DUPLICATE_RESOURCE),
                     s("lu", DUPLICATE_RESOURCE),
                     s("max", 0),
-                    s("ned", DUPLICATE_RESOURCE)
+                    s("ned", DUPLICATE_RESOURCE),
+                    s("pat", DUPLICATE_RESOURCE),
+                    s("val", DUPLICATE_RESOURCE),
                 ]
             );
             rt.sleep(TICK * 20).await;
-            for user in ["jo", "kim", "lu"] {
+            for user in ["jo", "kim", "lu", "pat", "val"] {
                 assert_eq!(mechanisms_of(&mut alice, user).await.0, RESOURCE_NOT_FOUND, "{user}: nothing written");
             }
             let d = alice.describe_user_scram_credentials(Some(vec!["max".into(), "max".into()])).await.unwrap();
@@ -13874,43 +13885,43 @@ fn a_user_named_twice_answers_92() {
     });
 }
 
-/// Both mechanisms of one user in one request, as `kafka-configs --alter --add-config
-/// 'SCRAM-SHA-256=[...],SCRAM-SHA-512=[...]'` sends them: one change sets both, so a new user gets both, and
-/// deleting both in one request removes the user.
+/// A user's two mechanisms are set one request each, as Kafka's controller takes them (a user named twice in a
+/// request is a duplicate): SCRAM-SHA-512's first, as Lotse holds SCRAM-SHA-256's only beside it, and deleted the
+/// other way round, the last deletion removing the user.
 #[test]
-fn both_mechanisms_in_one_request_set_both_credentials() {
+fn a_user_s_mechanisms_are_set_one_request_each() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, _root) = acl_node(&rt).await;
             let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
-            // SHA-256 first in the request: the order does not matter.
-            let upsertions = vec![
+            let both = vec![
                 testing::scram_upsertion("quinn", ScramHash::Sha256, "quinn-pw", b"quinn-salt-256", 8192),
                 testing::scram_upsertion("quinn", ScramHash::Sha512, "quinn-pw", b"quinn-salt-512", 4096),
             ];
-            let a = alice.alter_user_scram_credentials(Vec::new(), upsertions).await.unwrap();
-            assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)], "one answer for the user");
+            let a = alice.alter_user_scram_credentials(Vec::new(), both).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), DUPLICATE_RESOURCE)], "one answer for the user");
+            for (hash, salt, iterations) in
+                [(ScramHash::Sha512, &b"quinn-salt-512"[..], 4096), (ScramHash::Sha256, &b"quinn-salt-256"[..], 8192)]
+            {
+                let one = vec![testing::scram_upsertion("quinn", hash, "quinn-pw", salt, iterations)];
+                let a = alice.alter_user_scram_credentials(Vec::new(), one).await.unwrap();
+                assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)]);
+            }
             rt.sleep(TICK * 20).await;
             assert_eq!(mechanisms_of(&mut alice, "quinn").await, (0, vec![(SHA_256, 8192), (SHA_512, 4096)]));
             assert!(signs_in(&rt, "c1", ScramHash::Sha256, "quinn", "quinn-pw").await);
             assert!(signs_in(&rt, "c2", ScramHash::Sha512, "quinn", "quinn-pw").await);
 
-            // An invalid part refuses the whole user, nothing of it written.
-            let upsertions = vec![
-                testing::scram_upsertion("rae", ScramHash::Sha512, "pw", b"salt", 4096),
-                testing::scram_upsertion("rae", ScramHash::Sha256, "pw", b"salt", 100),
-            ];
-            let a = alice.alter_user_scram_credentials(Vec::new(), upsertions).await.unwrap();
-            assert_eq!(alter_codes(&a), [("rae".to_string(), UNACCEPTABLE_CREDENTIAL)]);
-
-            let deletions = vec![testing::scram_deletion("quinn", SHA_512), testing::scram_deletion("quinn", SHA_256)];
-            let a = alice.alter_user_scram_credentials(deletions.clone(), Vec::new()).await.unwrap();
-            assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)]);
+            let both = vec![testing::scram_deletion("quinn", SHA_512), testing::scram_deletion("quinn", SHA_256)];
+            let a = alice.alter_user_scram_credentials(both, Vec::new()).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), DUPLICATE_RESOURCE)]);
+            for mechanism in [SHA_256, SHA_512] {
+                let one = vec![testing::scram_deletion("quinn", mechanism)];
+                let a = alice.alter_user_scram_credentials(one, Vec::new()).await.unwrap();
+                assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)]);
+            }
             rt.sleep(TICK * 20).await;
             assert_eq!(mechanisms_of(&mut alice, "quinn").await.0, RESOURCE_NOT_FOUND, "the user is gone");
-            assert_eq!(mechanisms_of(&mut alice, "rae").await.0, RESOURCE_NOT_FOUND, "nothing of rae was written");
-            let a = alice.alter_user_scram_credentials(deletions, Vec::new()).await.unwrap();
-            assert_eq!(alter_codes(&a), [("quinn".to_string(), RESOURCE_NOT_FOUND)]);
             stop(node).await;
         })
     });
@@ -15595,7 +15606,6 @@ use lotse_kafka::messages::{
 
 const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
 const REASSIGNMENT_IN_PROGRESS: i16 = 60;
-const ELIGIBLE_LEADERS_NOT_AVAILABLE: i16 = 83;
 const ELECTION_NOT_NEEDED: i16 = 84;
 const NO_REASSIGNMENT_IN_PROGRESS: i16 = 85;
 const PREFERRED_LEADER_NOT_AVAILABLE: i16 = 80;
@@ -15880,7 +15890,7 @@ fn an_election_for_the_current_leader_answers_84() {
 }
 
 #[test]
-fn an_unclean_election_answers_83() {
+fn an_unclean_election_of_a_partition_with_a_leader_answers_84() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, root) = acl_node(&rt).await;
@@ -15890,8 +15900,9 @@ fn an_unclean_election_answers_83() {
                 let asked = vec![("u", vec![0, 1, 7]), ("nope", vec![0])];
                 let e = alice.elect_leaders(version, 1, Some(asked)).await.unwrap();
                 let expected = [
-                    part_row("u", 0, ELIGIBLE_LEADERS_NOT_AVAILABLE),
-                    part_row("u", 1, ELIGIBLE_LEADERS_NOT_AVAILABLE),
+                    // Kafka's controller: an unclean election of a partition with a leader is not needed.
+                    part_row("u", 0, ELECTION_NOT_NEEDED),
+                    part_row("u", 1, ELECTION_NOT_NEEDED),
                     part_row("u", 7, UNKNOWN_TOPIC_OR_PARTITION),
                     part_row("nope", 0, UNKNOWN_TOPIC_OR_PARTITION),
                 ];
@@ -15958,8 +15969,11 @@ fn a_null_topic_list_elects_for_every_partition_of_the_tenant() {
             led_by(&rt, &nodes, &[1, 2], ga, fa).await;
             led_by(&rt, &nodes, &[3, 4], gb, fb).await;
             let mut e = alice.elect_leaders(2, 0, None).await.unwrap();
+            let none_needed = |e: &lotse_kafka::messages::ElectLeadersResponse| {
+                e.replica_election_results.iter().all(|t| t.partition_result.is_empty())
+            };
             for _ in 0..100 {
-                if e.replica_election_results.is_empty() {
+                if none_needed(&e) {
                     break;
                 }
                 // The metadata leader may not have heard of the hand-over yet (ADR 0151).
@@ -15967,6 +15981,9 @@ fn a_null_topic_list_elects_for_every_partition_of_the_tenant() {
                 e = alice.elect_leaders(2, 0, None).await.unwrap();
             }
             assert_eq!((e.error_code, elected(&e)), (0, Vec::new()), "{e:?}");
+            // Every topic stays listed, with none of its partitions, as Kafka's controller answers.
+            let topics: Vec<&str> = e.replica_election_results.iter().map(|t| t.topic.as_str()).collect();
+            assert_eq!(topics, ["a", "b"], "{e:?}");
             stop_all(nodes).await;
         })
     });
@@ -17462,12 +17479,16 @@ fn list_transactions_filters_by_state_and_hides_ids_the_principal_may_not_descri
             let by_producer =
                 ListTransactionsRequest { producer_id_filters: vec![a.producer().0], ..Default::default() };
             assert_eq!(listed(&list_txns(&conn, 13, 0, &by_producer).await), [row("tx-a", "Ongoing")]);
-            // Version 1: running longer than the duration; only an ongoing transaction has a start.
+            // Version 1: running longer than the duration. Only an ongoing transaction has a start here; every other
+            // has −1, which Kafka's coordinator counts as running since then, so a duration always keeps it.
             rt.sleep(TICK * 10).await;
             let long = ListTransactionsRequest { duration_filter: 3_600_000, ..Default::default() };
-            assert_eq!(listed(&list_txns(&conn, 14, 1, &long).await), []);
+            assert_eq!(listed(&list_txns(&conn, 14, 1, &long).await), [row("tx-b", "CompleteCommit")]);
             let any = ListTransactionsRequest { duration_filter: 0, ..Default::default() };
-            assert_eq!(listed(&list_txns(&conn, 15, 1, &any).await), [row("other", "Ongoing"), row("tx-a", "Ongoing")]);
+            assert_eq!(
+                listed(&list_txns(&conn, 15, 1, &any).await),
+                [row("other", "Ongoing"), row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]
+            );
             // Version 2: a pattern the whole id matches; one that does not compile is 128.
             let pattern =
                 ListTransactionsRequest { transactional_id_pattern: Some("tx-.".into()), ..Default::default() };

@@ -154,9 +154,8 @@ describe('Acls', () => {
     await user.clear(within(dialog).getByLabelText('Principal'));
     await user.type(within(dialog).getByLabelText('Principal'), 'User:carol');
     await user.clear(within(dialog).getByLabelText('Resource name'));
-    await user.type(within(dialog).getByLabelText('Resource name'), 'ord*');
     await user.click(submit);
-    expect(within(dialog).getByRole('alert').textContent).toContain('An exact name holds no *');
+    expect(within(dialog).getByRole('alert').textContent).toContain('Enter the resource name');
     expect(post).not.toHaveBeenCalled();
 
     await user.clear(within(dialog).getByLabelText('Resource name'));

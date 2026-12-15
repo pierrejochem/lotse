@@ -74,7 +74,7 @@ sdk-node-test: ## Test the Node.js SDK (needs Node.js 20+)
 kafka-messages: ## Regenerate crates/lotse-kafka/src/messages from Kafka's message definitions in crates/lotse-kafka/schema
 	cargo run -q -p lotse-kafka-gen
 
-kafka-clients-test: ## Test a Kafka listener with librdkafka (Python 3 with confluent-kafka 2.12, Linux)
+kafka-clients-test: ## Test a Kafka listener with real clients (Python 3 with confluent-kafka 2.12 and kafka-python 3.0.13, Linux)
 	tests/kafka-clients/run.sh
 
 clean: ## Remove build output of the web app and cargo

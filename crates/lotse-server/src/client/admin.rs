@@ -1256,8 +1256,7 @@ impl Clients {
             )),
             (None, Some(Some(_))) if !has(ScramHash::Sha512) => Some((
                 ErrorCode::INVALID_REQUEST,
-                "the user has no SCRAM-SHA-512 credential; set it first, or both in one request, as SCRAM-SHA-256 \
-                 is held only beside it",
+                "the user has no SCRAM-SHA-512 credential; set it first, as SCRAM-SHA-256 is held only beside it",
             )),
             (Some(None), None) if !has(ScramHash::Sha512) => {
                 Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-512 credential to delete"))
@@ -1268,7 +1267,7 @@ impl Clients {
             (Some(None), None) if has(ScramHash::Sha256) => Some((
                 ErrorCode::INVALID_REQUEST,
                 "the user keeps a SCRAM-SHA-256 credential, which is held only beside SCRAM-SHA-512's; delete it \
-                 first, or both in one request",
+                 first",
             )),
             _ => None,
         };

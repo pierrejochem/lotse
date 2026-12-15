@@ -16,9 +16,10 @@
 //! A preferred election (type 0) pins the partition to its preferred leader, the voter every node computes for it to
 //! spread leadership (ADR 0113, a pin included), which Kafka's `Metadata` lists as the first replica:
 //! `ELECTION_NOT_NEEDED` when that voter leads already. Lotse never elects outside the
-//! voters that hold the committed log, so an unclean election (type 1) is `ELIGIBLE_LEADERS_NOT_AVAILABLE` for every
-//! partition it names. A null topic list asks for every partition of the tenant's streams the principal may see,
-//! and, as Kafka's controller answers it, leaves out those that needed no election.
+//! voters that hold the committed log, so an unclean election (type 1) is `ELECTION_NOT_NEEDED` for a partition with
+//! a leader, as Kafka's controller answers it, and `ELIGIBLE_LEADERS_NOT_AVAILABLE` for one without. A null topic
+//! list asks for every partition of the tenant's streams the principal may see, and, as Kafka's controller answers
+//! it, leaves out those that needed no election, while every topic stays listed.
 //!
 //! A reassignment with replicas places the partition on those nodes; its replicas must be distinct active nodes of
 //! the cluster (`INVALID_REPLICA_ASSIGNMENT`), and with `AllowReplicationFactorChange` false as many as the
@@ -236,6 +237,15 @@ fn plan(
     Plan { side: Vec::new(), then: Then::Writes(Writes { requests, answer }), denied }
 }
 
+/// Whether partition group `g` has a leader as this node knows it: its own replica's view when it hosts the group,
+/// else the leader another node reported (ADR 0151).
+fn has_leader<R: Runtime, S: StateMachine>(at: &Translating<'_, R, S>, g: crate::wire::GroupId) -> bool {
+    match at.groups.get(&g) {
+        Some(replica) => replica.raft_ref().leader().is_some(),
+        None => at.leaders.leader(g, at.view.now).is_some(),
+    }
+}
+
 /// The outcome of `slot`, `outcome` turning the answer to its write into Kafka's.
 fn settle(slot: Slot, responses: &[Response], outcome: impl Fn(&Response) -> Outcome) -> Outcome {
     match slot {
@@ -308,6 +318,12 @@ pub(super) fn elect_leaders<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
             };
             let slot = match at.partition(&topic, index, hidden, &mut denied) {
                 Resolved::Answer(o) => Slot::Done(o),
+                // Kafka's controller answers an unclean election of a partition that has a leader
+                // `ELECTION_NOT_NEEDED`; one without a leader Lotse cannot elect outside the voters that hold the
+                // committed log.
+                Resolved::Partition(_, g) if election == UNCLEAN && has_leader(&at, g) => {
+                    done(code::ELECTION_NOT_NEEDED, "the partition has a leader")
+                }
                 Resolved::Partition(_, _) if election == UNCLEAN => done(
                     code::ELIGIBLE_LEADERS_NOT_AVAILABLE,
                     "Lotse elects a leader only among the voters that hold the committed log: there is no unclean \
@@ -348,9 +364,8 @@ pub(super) fn elect_leaders<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
                     ..Default::default()
                 });
             }
-            if !(every && partition_result.is_empty()) {
-                results.push(ReplicaElectionResult { topic, partition_result, ..Default::default() });
-            }
+            // Kafka's controller lists every topic, also one whose partitions it all left out.
+            results.push(ReplicaElectionResult { topic, partition_result, ..Default::default() });
         }
         let response = ElectLeadersResponse { replica_election_results: results, ..Default::default() };
         frame_of(&header, KafkaResponse::ElectLeaders(response))

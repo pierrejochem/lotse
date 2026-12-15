@@ -198,13 +198,6 @@ fn sample_acls() -> Vec<(String, AclRow)> {
 
 /// What the broker refuses in an entry (ADR 0156), in the demo's words.
 fn acl_refusal(acl: &lotse_auth::acl::Acl) -> Option<String> {
-    use lotse_auth::acl::PatternType;
-    if acl.pattern == PatternType::Literal && acl.resource_name != "*" && acl.resource_name.contains('*') {
-        return Some(format!(
-            "The cluster refused the ACL: a literal name holds no wildcard but the name \"*\" itself: {:?}.",
-            acl.resource_name
-        ));
-    }
     (!acl.is_valid()).then(|| {
         "The cluster refused the ACL: a principal is User:<name>, User:* or Group:<name>, a name is 1 to 4,096 \
          bytes and the cluster's is \"kafka-cluster\"."

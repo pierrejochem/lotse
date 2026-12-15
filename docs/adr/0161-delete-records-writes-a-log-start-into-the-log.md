@@ -43,9 +43,9 @@ Lotse has no such start. A partition's log starts where retention last cut, and 
 3. The log-start batch takes an offset in the log, which Kafka's `DeleteRecords` does not.
 4. The tenant admin role, not the producer role, deletes records natively.
 
-### To confirm against a real client (Task 16)
+### Checked
 
-Written from Kafka 4.4.0's message definitions and from memory of its broker, not yet checked against a Kafka broker or client: −1 as the high watermark; an offset above the high watermark 1; an offset below the start a success with the current start; any other negative offset 1; a topic whose `cleanup.policy` lacks `delete` 44; the order of the checks (authorization before existence in Kafka, which Lotse's visibility rule reverses for topics the principal may not see); and that an admin client skips the empty batch the log-start batch becomes.
+Against Kafka 4.4.0's `Partition.deleteRecordsOnLeader`, `UnifiedLog.maybeIncrementLogStartOffset` and `KafkaApis.handleDeleteRecordsRequest`: a `compact`-only topic is 44, checked first; −1 is the high watermark; any other negative offset 1; an offset above the high watermark 1; one at or below the start changes nothing and succeeds (ruling 1 holds); Kafka authorizes before it looks the topic up, which Lotse's visibility rule reverses for topics the principal may not see. With librdkafka through confluent-kafka (`tests/kafka-clients/test_admin.py`): `delete_records` answers the new low watermark, `list_offsets` earliest is the new start, a consumer from the start reads from there and never sees the log-start batch, an offset at or below the start answers the start, one beyond the high watermark is 1, and −1 deletes everything.
 
 ## Consequences
 

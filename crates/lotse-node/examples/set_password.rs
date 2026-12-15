@@ -1,6 +1,8 @@
-//! Sets a SCRAM-SHA-512 user's password as an admin with a client certificate, retrying until the cluster
-//! answers: how `tests/kafka-clients/run.sh` makes the user its Kafka clients sign in as. The `lotse` binary has
-//! no command for it; the console and the client libraries set passwords.
+//! Sets a user's password as an admin with a client certificate, retrying until the cluster answers: how
+//! `tests/kafka-clients/run.sh` makes the users its Kafka clients sign in as. The user gets both SCRAM credentials,
+//! SCRAM-SHA-512's and SCRAM-SHA-256's (the second kept from cluster version 0.5, ADR 0157), so it signs in with
+//! SCRAM-SHA-512, SCRAM-SHA-256 or PLAIN. The `lotse` binary has no command for it; the console and the client
+//! libraries set passwords.
 //!
 //! usage: set_password --config <cluster.toml> --cert <file> --key <file> --user <name>, the password in
 //! LOTSE_PASSWORD.

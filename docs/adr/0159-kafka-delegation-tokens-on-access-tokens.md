@@ -54,6 +54,10 @@ Lotse has access tokens ([ADR 0133](0133-access-tokens-with-fixed-lifetimes.md))
 - **`lotse mcp` needs no new tool:** `list_tokens` lists Kafka tokens as any other, and making a token is the user's own act, whose secret an agent should not hold ([ADR 0134](0134-lotse-mcp-a-separate-command-for-ai-agents.md)).
 - The four requests enter the `ApiVersions` table at Kafka 4.4.0's versions: `CreateDelegationToken` 1 to 3, `RenewDelegationToken` 1 to 2, `ExpireDelegationToken` 1 to 2, `DescribeDelegationToken` 1 to 3.
 
+### Checked
+
+Against Kafka 4.4.0's `KafkaApis`: a token's session is refused 64 before anything else (`allowTokenRequests`), an empty or null owner is the requester, and `ScramExtensions` reads `tokenauth` by its exact name with a value compared ignoring case (`Boolean.parseBoolean`). Neither librdkafka's Python client nor kafka-python has calls for the four token requests, so only Lotse's own test client (`lotse_kafka::testing`) has spoken them; a real client's sign-in with a token is not checked.
+
 ## Consequences
 
 - Kafka's `kafka-delegation-tokens` and admin clients make, list and expire tokens, and Kafka clients sign in with them over SCRAM-SHA-256 or SCRAM-SHA-512; the same token signs in natively.

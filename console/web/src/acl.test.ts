@@ -18,7 +18,8 @@ describe('aclError', () => {
       expect(aclError({ ...row, principal }), principal).not.toBeNull();
     }
     expect(aclError({ ...row, resource_name: '' })).not.toBeNull();
-    expect(aclError({ ...row, resource_name: 'ord*' })).not.toBeNull();
+    // An exact name may hold *, as in Kafka: it is that name alone.
+    expect(aclError({ ...row, resource_name: 'ord*' })).toBeNull();
     expect(aclError({ ...row, resource_name: 'x'.repeat(4097) })).not.toBeNull();
     expect(aclError({ ...row, resource_type: 'cluster', resource_name: 'shop' })).not.toBeNull();
     expect(aclError({ ...row, host: '' })).not.toBeNull();

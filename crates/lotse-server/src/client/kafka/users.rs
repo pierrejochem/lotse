@@ -6,10 +6,12 @@
 //! a cluster admin or auditor, an alter a cluster admin. Without it the whole request is refused with
 //! `CLUSTER_AUTHORIZATION_FAILED`, audited in the listener's tenant.
 //!
-//! An alter is checked user by user as KIP-554 describes it: one user and one mechanism twice in the request, or a
-//! user both deleted and upserted, is `DUPLICATE_RESOURCE`; an empty name, iterations outside 4,096 to 16,384
-//! (Kafka's bounds, narrower than [`lotse_auth::scram::MAX_ITERATIONS`]) or an empty salt
-//! `UNACCEPTABLE_CREDENTIAL`; a mechanism other than SCRAM-SHA-256 and SCRAM-SHA-512 `UNSUPPORTED_SASL_MECHANISM`.
+//! An alter is checked user by user as Kafka 4.4.0's controller checks it (`ScramControlManager`): a user named more
+//! than once in the request, by deletions, upsertions or both and whatever the mechanisms, is `DUPLICATE_RESOURCE`;
+//! an empty name or iterations outside 4,096 to 16,384 (Kafka's bounds, narrower than
+//! [`lotse_auth::scram::MAX_ITERATIONS`]) `UNACCEPTABLE_CREDENTIAL`, and so is an empty salt, which Kafka takes and
+//! Lotse does not; a mechanism other than SCRAM-SHA-256 and SCRAM-SHA-512 `UNSUPPORTED_SASL_MECHANISM`. So one
+//! request changes one mechanism of a user; a Kafka admin sets both in two requests.
 //! The node derives the stored key and the server key from the salted password the client sent
 //! ([`ScramCredential::from_salted`]); neither password reaches the node. While cluster version 0.4 is in force
 //! the rest are answered `UNSUPPORTED_VERSION` and nothing is sent; else each user's change goes to the metadata
@@ -294,11 +296,11 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(
         return answered(&header, KafkaResponse::AlterUserScramCredentials(response), denied);
     }
 
-    // Deletions, then upsertions. A duplicate is one user and one mechanism twice, or a user both deleted and
-    // upserted (KIP-554); a user refused for any part is refused as a whole and keeps its first refusal.
+    // Deletions, then upsertions, as Kafka 4.4.0's `ScramControlManager.alterCredentials`: a user named a second
+    // time, whatever the mechanism, is a duplicate, checked before the entry itself; a user refused for any part is
+    // refused as a whole and keeps its first refusal.
     let duplicate = || {
-        let why = "a user's credential of one mechanism is altered once in a request, and a user is either deleted \
-                   or upserted";
+        let why = "A user credential cannot be altered twice in the same request";
         (code::DUPLICATE_RESOURCE, Some(why.to_string()))
     };
     let mut valid: BTreeMap<String, Vec<Alteration>> = BTreeMap::new();
@@ -312,11 +314,12 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(
         if refused.contains_key(&d.name) {
             continue;
         }
+        if valid.contains_key(&d.name) {
+            refuse(&mut valid, &mut refused, &d.name, duplicate());
+            continue;
+        }
         match mechanism(&d.name, d.mechanism) {
             Err(why) => refuse(&mut valid, &mut refused, &d.name, why),
-            Ok(hash) if valid.get(&d.name).is_some_and(|parts| parts.iter().any(|p| p.hash() == hash)) => {
-                refuse(&mut valid, &mut refused, &d.name, duplicate())
-            }
             Ok(hash) => valid.entry(d.name.clone()).or_default().push(Alteration::Delete(hash)),
         }
     }
@@ -324,17 +327,14 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(
         if refused.contains_key(&u.name) {
             continue;
         }
+        if valid.contains_key(&u.name) {
+            refuse(&mut valid, &mut refused, &u.name, duplicate());
+            continue;
+        }
         let checked = mechanism(&u.name, u.mechanism)
             .and_then(|hash| Ok((hash, credential(hash, u.iterations, &u.salt, &u.salted_password)?)));
         match checked {
             Err(why) => refuse(&mut valid, &mut refused, &u.name, why),
-            Ok((hash, _))
-                if valid.get(&u.name).is_some_and(|parts| {
-                    parts.iter().any(|p| p.hash() == hash || matches!(p, Alteration::Delete(_)))
-                }) =>
-            {
-                refuse(&mut valid, &mut refused, &u.name, duplicate())
-            }
             Ok((hash, c)) => valid.entry(u.name.clone()).or_default().push(Alteration::Upsert(hash, c)),
         }
     }

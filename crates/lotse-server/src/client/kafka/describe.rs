@@ -389,8 +389,8 @@ impl Clients {
     /// `ListTransactions` on this node: the transactional ids of the listener tenant's current incarnation the
     /// principal may `DESCRIBE`, filtered as Kafka's coordinator filters them (states by Kafka's names, an unknown one
     /// named back and matching nothing; producer ids; from version 1 those running at least the duration given; from
-    /// version 2 the ids a pattern matches whole). Only an ongoing transaction has a start (`txn_start_ms`), so a duration
-    /// leaves out every other. A node that does not lead the coordinator group lists none, as a
+    /// version 2 the ids a pattern matches whole). Only an ongoing transaction has a start (`txn_start_ms`); every other
+    /// has −1, which Kafka's coordinator counts as running since then, so a duration keeps it. A node that does not lead the coordinator group lists none, as a
     /// Kafka broker lists only the transactions it coordinates; a leader still applying its term answers
     /// `COORDINATOR_LOAD_IN_PROGRESS`.
     fn listed_transactions<R: Runtime, S: StateMachine>(
@@ -448,7 +448,8 @@ impl Clients {
                 let unix_ms = i64::try_from(view.unix_ms).unwrap_or(i64::MAX);
                 let keep = (!filter_states || states.contains(name))
                     && (producers.is_empty() || producers.contains(&producer_id))
-                    && (duration < 0 || (start >= 0 && unix_ms.saturating_sub(start) > duration))
+                    // Kafka 4.4.0's `listTransactionStates`: `now - start > duration`, a start of −1 included.
+                    && (duration < 0 || unix_ms.saturating_sub(start) > duration)
                     && pattern.as_ref().is_none_or(|re| re.is_match(id))
                     && view.access.describe_transactional_id(principal, host, tenant, id).is_ok();
                 keep.then(|| ListedTransaction {
