@@ -10642,9 +10642,9 @@ fn end_txn_v2_follows_kafkas_table() {
             assert_eq!(ids(&r), (0, id, e + 2), "CompleteCommit + abort at the current epoch");
 
             // Fenced and unknown producers.
-            // The abort just decided completes first: until then its write is in flight, which is asked to wait.
-            // An epoch that is fenced is answered so in `PrepareAbort` too, so the abort retried, which waits
-            // until it completed, settles it.
+            // The abort just decided must complete before the checks below: while its markers are written, a
+            // request at the current epoch is asked to wait, but a fenced epoch is answered fenced all the same,
+            // so only the abort retried at its own epoch, which waits until it completed, shows that it did.
             let r = end_txn_v5_settled(&rt, &conn, 1450, (id, e + 1), false).await;
             assert_eq!(ids(&r), (0, id, e + 2), "the abort completed");
             let r = end_txn_v5_settled(&rt, &conn, 1550, (id, e0), true).await;
