@@ -973,14 +973,18 @@ fn a_keyed_made_up_salt_is_not_the_computable_one() {
     // computes from the name, is the same every time and on every node with
     // the key, differs between keys and mechanisms, and the answer keeps
     // its form.
-    let (k1, k2) = (SaltKey([7; 32]), SaltKey([8; 32]));
+    let (k1, k2) = (SaltKey::from_bytes([7; 32]), SaltKey::from_bytes([8; 32]));
     for hash in [ScramHash::Sha512, ScramHash::Sha256] {
         let a = first_keyed(hash, "mallory", Some(k1), None);
         let salt = salt_of(&a);
         assert_eq!(salt.len(), 16, "as long as a drawn salt");
         assert_ne!(salt, unkeyed(hash, "mallory"), "{hash:?}: not computable from the name");
         assert_eq!(a, first_keyed(hash, "mallory", Some(k1), None), "{hash:?}: stable");
-        assert_eq!(a, first_keyed(hash, "mallory", Some(SaltKey([7; 32])), None), "{hash:?}: the same key alike");
+        assert_eq!(
+            a,
+            first_keyed(hash, "mallory", Some(SaltKey::from_bytes([7; 32])), None),
+            "{hash:?}: the same key alike"
+        );
         assert_ne!(salt, salt_of(&first_keyed(hash, "mallory", Some(k2), None)), "{hash:?}: another key");
         assert_ne!(salt, salt_of(&first_keyed(hash, "trudy", Some(k1), None)), "{hash:?}: another name");
         assert!(a.starts_with("r=n1n2,s=") && a.ends_with(",i=4096"), "{a}");
@@ -1008,13 +1012,13 @@ fn a_keyed_made_up_salt_is_not_the_computable_one() {
 fn a_salt_key_leaves_known_users_alone() {
     // A known user's salt is their own, keyed or not, and they sign in.
     let stored = cred("s3cret");
-    let keyed = first_keyed(ScramHash::Sha512, "alice", Some(SaltKey([7; 32])), Some(stored.clone()));
+    let keyed = first_keyed(ScramHash::Sha512, "alice", Some(SaltKey::from_bytes([7; 32])), Some(stored.clone()));
     assert_eq!(salt_of(&keyed), stored.salt);
     let mut c = ScramClient::new(ScramHash::Sha512, "alice", "s3cret", "n1");
-    let mut s = ScramServer::new(ScramHash::Sha512).with_salt_key(Some(SaltKey([7; 32])));
+    let mut s = ScramServer::new(ScramHash::Sha512).with_salt_key(Some(SaltKey::from_bytes([7; 32])));
     let first = s.first(&c.first(), |_| Some(stored), "n2").unwrap();
     let (who, fin) = s.last(&c.respond(&first).unwrap()).unwrap();
     c.verify(&fin).unwrap();
     assert_eq!(who, "alice");
-    assert_eq!(format!("{:?}", SaltKey([7; 32])), "SaltKey(..)", "the key is not shown");
+    assert_eq!(format!("{:?}", SaltKey::from_bytes([7; 32])), "SaltKey(..)", "the key is not shown");
 }

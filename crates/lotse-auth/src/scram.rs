@@ -235,7 +235,19 @@ pub const MADE_UP_SALT_LEN: usize = 16;
 /// random bytes the metadata leader draws once, which every node holds.
 /// Its `Debug` does not show it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SaltKey(pub [u8; 32]);
+pub struct SaltKey([u8; 32]);
+
+impl SaltKey {
+    /// The key of these 32 bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> SaltKey {
+        SaltKey(bytes)
+    }
+
+    /// Its 32 bytes, for whoever stores it.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 impl std::fmt::Debug for SaltKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

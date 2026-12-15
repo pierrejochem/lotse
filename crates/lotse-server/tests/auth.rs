@@ -186,15 +186,30 @@ async fn cluster_on(
     auth: AuthConfig,
     versions: lotse_server::version::Versions,
 ) -> Vec<Node<SimRuntime>> {
+    cluster_on_hosts(rt, &hosts(rt), auth, versions).await
+}
+
+/// Nodes 1 to 3's hosts, each proving its id. A host keeps its disk: a node
+/// started again on it goes on from what it stored.
+fn hosts(rt: &SimRuntime) -> Vec<SimRuntime> {
+    (1..=3).map(|id| rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))).collect()
+}
+
+/// [`cluster_on`] on these hosts.
+async fn cluster_on_hosts(
+    rt: &SimRuntime,
+    hosts: &[SimRuntime],
+    auth: AuthConfig,
+    versions: lotse_server::version::Versions,
+) -> Vec<Node<SimRuntime>> {
     rt.net().verify_peers(true);
     let idp = issuer("k1");
     rt.http().serve(&lotse_auth::oauth::discovery_url(ISSUER), idp.discovery(JWKS));
     rt.http().serve(JWKS, idp.jwks());
     let mut nodes = Vec::new();
-    for id in 1..=3 {
-        let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+    for (id, host) in (1..=3).zip(hosts) {
         let config = NodeConfig { versions: versions.clone(), ..config(id, auth.clone()) };
-        nodes.push(Node::start(host, config, |_| Nothing).await.unwrap());
+        nodes.push(Node::start(host.clone(), config, |_| Nothing).await.unwrap());
     }
     // Authenticated is not enough: the users here also get roles.
     let admin = client(rt, "setup", scram("admin", "admin-pw"));
@@ -2532,7 +2547,8 @@ fn the_keyed_salt_waits_for_cluster_version_0_5() {
         Sim::new(seed).run(|rt| async move {
             // Nodes of this release in a cluster that runs at 0.4.
             let at_0_4 = lotse_server::version::Versions { newest: of(0, 4), ..Default::default() };
-            let nodes = cluster_on(&rt, auth(), at_0_4).await;
+            let hosts = hosts(&rt);
+            let nodes = cluster_on_hosts(&rt, &hosts, auth(), at_0_4).await;
             let admin = client(&rt, "c1", scram("admin", "admin-pw"));
             cluster_version_is(&rt, &admin, of(0, 4)).await;
             rt.sleep(TICK * 100).await;
@@ -2543,13 +2559,12 @@ fn the_keyed_salt_waits_for_cluster_version_0_5() {
                     "node {node} at 0.4: the salt nodes of 0.4 answer"
                 );
             }
-            // Every node restarts with 0.5 among its versions, and the
-            // cluster admin raises the cluster version.
+            // Every node restarts on its own disk with 0.5 among its
+            // versions, and the cluster admin raises the cluster version.
             stop(nodes).await;
             let mut nodes = Vec::new();
-            for id in 1..=3 {
-                let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
-                nodes.push(Node::start(host, config(id, auth()), |_| Nothing).await.unwrap());
+            for (id, host) in (1..=3).zip(&hosts) {
+                nodes.push(Node::start(host.clone(), config(id, auth()), |_| Nothing).await.unwrap());
             }
             let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
             let mut raised = false;
@@ -2566,6 +2581,34 @@ fn the_keyed_salt_waits_for_cluster_version_0_5() {
             let one = made_up_salt_from(&rt, "a", 1, "mallory").await;
             for node in 2..=3 {
                 assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, one, "node {node} answers alike");
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A restarted node answers the same keyed salt as the others (ADR 0163):
+/// the key comes back with its metadata replica, from its snapshot or its
+/// log, and is never drawn again.
+#[test]
+fn a_restarted_node_answers_the_same_keyed_salt() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let hosts = hosts(&rt);
+            let mut nodes = cluster_on_hosts(&rt, &hosts, auth(), Default::default()).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
+            keyed_everywhere(&rt, "mallory").await;
+            let before = made_up_salt_from(&rt, "a", 2, "mallory").await;
+            let n1 = nodes.remove(0);
+            n1.handle().stop();
+            n1.join().await.unwrap();
+            nodes.insert(0, Node::start(hosts[0].clone(), config(1, auth()), |_| Nothing).await.unwrap());
+            // Its first answer, before it has heard anyone: the key it stored.
+            assert_eq!(made_up_salt_from(&rt, "first", 1, "mallory").await, before, "at once");
+            keyed_everywhere(&rt, "mallory").await;
+            for node in 1..=3 {
+                assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, before, "node {node}");
             }
             stop(nodes).await;
         });

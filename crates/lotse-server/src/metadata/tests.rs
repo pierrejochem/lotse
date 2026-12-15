@@ -1841,7 +1841,7 @@ fn kafka_tokens_survive_a_snapshot_and_native_ones_add_no_section() {
 #[test]
 fn the_salt_key_record_is_tag_51_and_the_first_key_stays() {
     use lotse_auth::scram::SaltKey;
-    let change = Change::ScramSaltKey { key: SaltKey([9; 32]) };
+    let change = Change::ScramSaltKey { key: SaltKey::from_bytes([9; 32]) };
     let bytes = super::change_bytes(&change);
     assert_eq!(bytes[1], 51);
     assert_eq!(bytes.len(), 2 + 32);
@@ -1851,8 +1851,8 @@ fn the_salt_key_record_is_tag_51_and_the_first_key_stays() {
     // applied the first, changes nothing, so every node holds the same.
     let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
     s.apply(2, &payload(&change)).unwrap();
-    s.apply(3, &payload(&Change::ScramSaltKey { key: SaltKey([1; 32]) })).unwrap();
-    assert_eq!(s.scram_salt_key, Some(SaltKey([9; 32])));
+    s.apply(3, &payload(&Change::ScramSaltKey { key: SaltKey::from_bytes([1; 32]) })).unwrap();
+    assert_eq!(s.scram_salt_key, Some(SaltKey::from_bytes([9; 32])));
     // It is never shown in a change's description, nor in its Debug.
     let d = crate::audit::changes::describe(&s, &change);
     assert!(!format!("{d:?}").contains("9, 9") && !format!("{change:?}").contains("9, 9"), "{d:?} {change:?}");
@@ -1863,10 +1863,10 @@ fn the_salt_key_survives_a_snapshot_in_section_28_only_from_0_5() {
     use lotse_auth::scram::SaltKey;
     let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
     let without = s.encode();
-    s.apply(2, &payload(&Change::ScramSaltKey { key: SaltKey([6; 32]) })).unwrap();
+    s.apply(2, &payload(&Change::ScramSaltKey { key: SaltKey::from_bytes([6; 32]) })).unwrap();
     let with = s.encode();
     let decoded = MetadataState::decode(&with).unwrap();
-    assert_eq!(decoded.scram_salt_key, Some(SaltKey([6; 32])));
+    assert_eq!(decoded.scram_salt_key, Some(SaltKey::from_bytes([6; 32])));
     assert_eq!(decoded, s);
     // The section is the key alone, after 27 empty ones; cut off whole, the
     // rest reads as the state without it, and any other cut does not read.

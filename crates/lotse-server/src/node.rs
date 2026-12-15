@@ -549,8 +549,9 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     if state.scram_salt_key.is_none() && state.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
         let mut key = [0; 32];
         rt.fill_secret(&mut key);
-        let _ =
-            meta.propose_internal(own(crate::metadata::Change::ScramSaltKey { key: lotse_auth::scram::SaltKey(key) }));
+        let _ = meta.propose_internal(own(crate::metadata::Change::ScramSaltKey {
+            key: lotse_auth::scram::SaltKey::from_bytes(key),
+        }));
     }
     for change in crate::membership::plan(state, &core, configured_voters, &known.active, &sizes) {
         let _ = meta.propose_internal(own(change));
@@ -1273,6 +1274,12 @@ async fn run<R: Runtime, S: StateMachine>(
 ) -> Result<(), Error> {
     let auth = Auth::new(rt.clone(), cfg.auth.clone());
     auth.audit.set_node(cfg.id);
+    // The made-up salt's key as the opened metadata replica holds it, before
+    // any client connection is accepted (ADR 0163); the main loop's refresh
+    // keeps it current from then on.
+    if let Some(meta) = cfg.metadata.and_then(|g| groups.get(&g)) {
+        auth.set_salt_key(meta.metadata().scram_salt_key);
+    }
     let mut tasks = Vec::new();
     let jobs = Live::default();
     let mut links = Links { peers: BTreeMap::new() };

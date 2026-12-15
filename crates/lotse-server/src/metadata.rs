@@ -2064,7 +2064,7 @@ impl MetadataState {
         }
         if sections >= 28 {
             // Only written while it holds one.
-            b.put_slice(&self.scram_salt_key.expect("a salt key").0);
+            b.put_slice(self.scram_salt_key.expect("a salt key").as_bytes());
         }
         b.freeze()
     }
@@ -2407,7 +2407,7 @@ impl MetadataState {
             need(b, 32)?;
             let mut key = [0; 32];
             b.copy_to_slice(&mut key);
-            s.scram_salt_key = Some(SaltKey(key));
+            s.scram_salt_key = Some(SaltKey::from_bytes(key));
         }
         if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
@@ -2584,7 +2584,7 @@ fn change_bytes(change: &Change) -> Bytes {
         }
         Change::ScramSaltKey { key } => {
             b.put_u8(51);
-            b.put_slice(&key.0);
+            b.put_slice(key.as_bytes());
         }
         Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin } => {
             b.put_u8(49);
@@ -3268,7 +3268,7 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             need(b, 32)?;
             let mut key = [0; 32];
             b.copy_to_slice(&mut key);
-            Change::ScramSaltKey { key: SaltKey(key) }
+            Change::ScramSaltKey { key: SaltKey::from_bytes(key) }
         }
         _ => return Err("unknown metadata change".into()),
     };
