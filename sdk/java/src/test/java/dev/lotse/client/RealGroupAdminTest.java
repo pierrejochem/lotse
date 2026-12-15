@@ -80,7 +80,7 @@ class RealGroupAdminTest {
 
     @Test
     void delete_groups_removes_an_empty_group_and_refuses_a_group_with_members() throws Exception {
-        client.createStream("ga-s", 1, 3);
+        cluster.createStreamEverywhere(client, "ga-s", 1);
         client.produce("ga-s", 0, OutMessage.value("a"));
         try (LotseClient other = newClient()) {
             GroupConsumer m = member(other, "ga-busy", "ga-s");
@@ -99,8 +99,8 @@ class RealGroupAdminTest {
 
     @Test
     void delete_offsets_removes_offsets_of_unsubscribed_streams() throws Exception {
-        client.createStream("go-read", 2, 3);
-        client.createStream("go-old", 1, 3);
+        cluster.createStreamEverywhere(client, "go-read", 2);
+        cluster.createStreamEverywhere(client, "go-old", 1);
         client.produce("go-read", 0, OutMessage.value("a"));
         client.produce("go-old", 0, OutMessage.value("b"));
         try (LotseClient other = newClient()) {

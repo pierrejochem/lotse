@@ -1669,6 +1669,7 @@ export class LotseClient {
     groups: readonly string[],
     options: CallOptions = {},
   ): Promise<{ readonly groupId: string; readonly error: ErrorCodeValue }[]> {
+    this.checkOpen();
     const done = new Map<string, ErrorCodeValue>();
     await this.retrying(async () => {
       const pending = groups.filter((g) => !done.has(g));

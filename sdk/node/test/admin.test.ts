@@ -688,6 +688,8 @@ describe("admin calls against scripted brokers", () => {
       client.moveLeader("s", 0, null),
       client.createPartitions("s", 2),
       client.nodeMetrics(),
+      client.deleteGroups(["g"]),
+      client.deleteOffsets("g", [{ stream: "s", partition: 0 }]),
     ];
     for (const c of calls) {
       await assert.rejects(c, ClientClosedError);

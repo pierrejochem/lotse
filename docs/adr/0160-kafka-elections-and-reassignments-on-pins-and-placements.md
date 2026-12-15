@@ -44,7 +44,7 @@ Lotse has the native counterparts: a cluster admin pins a partition's leader to 
 ### Around it
 
 - The three requests enter the `ApiVersions` table: `ElectLeaders` 0 to 2, `AlterPartitionReassignments` 0 to 1, `ListPartitionReassignments` 0. They are not held for throttling.
-- **`lotse mcp` needs no new tool for this change:** it adds no native request, and Kafka's requests are a Kafka client's way to the native pins and placements. That `lotse mcp` has no tool to pin a leader or place a partition at all is a gap that predates this ADR; the MCP task of part 4 decides it with the rest of the admin surface.
+- **`lotse mcp` needs no new tool for this change:** it adds no native request, and Kafka's requests are a Kafka client's way to the native pins and placements. That `lotse mcp` has no tool to pin a leader or place a partition at all (`MoveLeader`, `ReassignPartition`; `describe_stream` and `list_resources` show leaders and voters but not pins or placements) is a gap that predates this ADR. The MCP task of part 4 left it open: it added tools for ACLs and deleted records only, since moving leaders and replicas is a cluster admin's decision about load that an agent should not take on a vague instruction, and a tool for it needs its own confirm rule. Whether to add `pin_leader` and `place_partition`, and with which confirm, is the maintainer's to decide.
 
 ### Rulings awaiting confirmation
 

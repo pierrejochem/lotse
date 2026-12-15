@@ -995,6 +995,66 @@ fn delete_acls_needs_confirm_naming_the_principal() {
 }
 
 #[test]
+fn delete_acls_removes_only_the_pattern_its_confirm_shows() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            let prefixed = |operation: &str| {
+                let mut a = acl("shop", "User:alice", "orders", operation, "allow");
+                a["pattern"] = json!("prefixed");
+                a
+            };
+            ok(&root, "create_acl", acl("shop", "User:alice", "orders", "read", "allow")).await;
+            ok(&root, "create_acl", prefixed("read")).await;
+            ok(&root, "create_acl", prefixed("write")).await;
+            let patterns = |acls: Value| -> Vec<String> {
+                let mut p: Vec<String> = acls["acls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| format!("{} {}", a["pattern"].as_str().unwrap(), a["operation"].as_str().unwrap()))
+                    .collect();
+                p.sort();
+                p
+            };
+            let delete = |pattern: Option<&str>, confirm: &str| {
+                let mut a = json!({"tenant": "shop", "principal": "User:alice", "resource_type": "topic",
+                                   "resource_name": "orders", "confirm": confirm});
+                if let Some(p) = pattern {
+                    a["pattern"] = json!(p);
+                }
+                a
+            };
+            // Any and match would remove more than the confirm shows: refused, nothing removed.
+            for wide in ["any", "match"] {
+                let r = fails(&root, "delete_acls", delete(Some(wide), "User:alice orders"), "INVALID_ARGUMENT").await;
+                assert!(r.text.contains("literal") && r.text.contains("prefixed"), "{}", r.text);
+            }
+            // Prefixed entries need the * in confirm; the plain name is refused.
+            fails(&root, "delete_acls", delete(Some("prefixed"), "User:alice orders"), "CONFIRMATION_MISMATCH").await;
+            // A literal delete's confirm has no *.
+            fails(&root, "delete_acls", delete(None, "User:alice orders*"), "CONFIRMATION_MISMATCH").await;
+            settle(&rt).await;
+            let all = ok(&root, "describe_acls", json!({"tenant": "shop"})).await;
+            assert_eq!(patterns(all), ["literal read", "prefixed read", "prefixed write"], "nothing removed");
+            // Without pattern, only the literal entry goes; the prefixed ones stay.
+            let removed = ok(&root, "delete_acls", delete(None, "User:alice orders")).await;
+            assert_eq!(patterns(json!({"acls": removed["removed"]})), ["literal read"], "{removed}");
+            let left = ok(&root, "describe_acls", json!({"tenant": "shop"})).await;
+            assert_eq!(patterns(left), ["prefixed read", "prefixed write"]);
+            // With pattern prefixed and the * in confirm, the prefixed ones go.
+            ok(&root, "create_acl", acl("shop", "User:alice", "orders", "write", "allow")).await;
+            let removed = ok(&root, "delete_acls", delete(Some("prefixed"), "User:alice orders*")).await;
+            assert_eq!(patterns(json!({"acls": removed["removed"]})), ["prefixed read", "prefixed write"], "{removed}");
+            let left = ok(&root, "describe_acls", json!({"tenant": "shop"})).await;
+            assert_eq!(patterns(left), ["literal write"], "the literal entry stays");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
 fn delete_records_needs_confirm_naming_the_stream() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {

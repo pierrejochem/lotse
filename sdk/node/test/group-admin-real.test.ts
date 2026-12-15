@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BrokerResponseError, ErrorCode, type GroupConsumer, LotseClient } from "../src/index.js";
-import { PlainCluster } from "./support/cluster.js";
+import { createStreamEverywhere, PlainCluster } from "./support/cluster.js";
 import { binary, skipWithoutBinary } from "./support/lotse.js";
 
 /**
@@ -70,7 +70,7 @@ describe("group admin calls against three real nodes", { skip }, () => {
   }
 
   test("delete_groups_removes_an_empty_group_and_refuses_a_group_with_members", async () => {
-    await client.createStream("ga-s", 1, 3);
+    await createStreamEverywhere(cluster, client, "ga-s", 1);
     await client.produce("ga-s", 0, { value: "a" });
     const m = await member("ga-busy", "ga-s");
     const busy = await atVersion05(() => client.deleteGroups(["ga-busy", "ga-none"]));
@@ -85,8 +85,8 @@ describe("group admin calls against three real nodes", { skip }, () => {
   });
 
   test("delete_offsets_removes_offsets_of_unsubscribed_streams", async () => {
-    await client.createStream("go-read", 2, 3);
-    await client.createStream("go-old", 1, 3);
+    await createStreamEverywhere(cluster, client, "go-read", 2);
+    await createStreamEverywhere(cluster, client, "go-old", 1);
     await client.produce("go-read", 0, { value: "a" });
     await client.produce("go-old", 0, { value: "b" });
     // Offsets of go-old from an earlier member, then a member reading go-read.
