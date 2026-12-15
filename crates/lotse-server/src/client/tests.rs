@@ -2076,6 +2076,44 @@ fn a_compressed_batch_that_does_not_decode_is_never_written() {
     });
 }
 
+/// A gzip block is one member with nothing after it (ADR 0162): one with a
+/// second member, or other bytes after the first, is refused like a block
+/// that does not decode and never written, since the SDKs would read the
+/// second member or refuse the rest; the same records in one member are
+/// taken.
+#[test]
+fn a_gzip_batch_with_bytes_after_its_member_is_never_written() {
+    Sim::new(5).run(|rt| async move {
+        let mut r = single(&rt).await;
+        lead(&mut r).await;
+        let mut options = BatchOptions::default();
+        options.attributes.compression = lotse_record::Compression::Gzip;
+        let mut b = BatchBuilder::new(options);
+        for _ in 0..3 {
+            b.push(0, None, Some(b"one member"), &[]);
+        }
+        let good = b.finish().unwrap();
+        // The gzip member of nothing: header, an empty final deflate block,
+        // CRC 0 and length 0.
+        let empty_member: &[u8] = b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x03\0\0\0\0\0\0\0\0\0";
+        let last = r.raft_ref().last_index();
+        for after in [empty_member, b"\0"] {
+            let mut bad = bytes::BytesMut::from(&good[..]);
+            bad.extend_from_slice(after);
+            let len = (bad.len() - lotse_record::LEN_PREFIX) as u32;
+            bad[8..12].copy_from_slice(&len.to_le_bytes());
+            let crc = crc32c::crc32c(&bad[25..]);
+            bad[21..25].copy_from_slice(&crc.to_le_bytes());
+            let bad = bad.freeze();
+            let (parsed, _) = Batch::parse(&bad).expect("header and checksum are fine");
+            assert_eq!(parsed.records().unwrap().len(), 3, "a reader would see the first member");
+            assert!(matches!(r.propose(bad), Err(ProposeError::Invalid(_))), "{after:?} after the member is refused");
+            assert_eq!(r.raft_ref().last_index(), last, "and not written");
+        }
+        r.propose(good).expect("one member");
+    });
+}
+
 /// An uncompressed batch whose header claims other records than its block
 /// holds is refused like a block that does not decode, and never written.
 #[test]

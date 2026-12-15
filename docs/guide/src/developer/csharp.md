@@ -18,7 +18,7 @@ Without `LOTSE_BIN` the tests that need a `lotse` executable are skipped with a 
 | Project | What |
 | --- | --- |
 | `src/Lotse.Client` | Everything below. No dependencies beyond the base class library. |
-| `src/Lotse.Client.Codecs` | zstd and LZ4 for compressed batches, optional. |
+| `src/Lotse.Client.Codecs` | zstd, LZ4 and snappy for compressed batches, optional. gzip is in `Lotse.Client`. |
 
 | Namespace | What |
 | --- | --- |
@@ -170,9 +170,9 @@ var client = new LotseClient(ClientConfig.CreateBuilder("10.0.0.1:9000")
 
 ## Compressed batches
 
-Add the `Lotse.Client.Codecs` package to read and write zstd and LZ4 batches. It brings ZstdSharp.Port and K4os.Compression.LZ4.Streams, and is found by name the first time a compressed batch is read or built. A program that is trimmed or compiled ahead of time calls `LotseCodecs.Register()` once.
+gzip batches need no package: `Lotse.Client` reads and writes them with `System.IO.Compression`. Add the `Lotse.Client.Codecs` package to read and write zstd, LZ4 and snappy batches ([ADR 0162](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0162-gzip-and-snappy-in-the-sdks.md)). It brings ZstdSharp.Port, K4os.Compression.LZ4.Streams and Snappier, and is found by name the first time a compressed batch is read or built. A program that is trimmed or compiled ahead of time calls `LotseCodecs.Register()` once.
 
-Without the package a compressed batch still parses, but reading its records or building one throws `RecordFormatException` of kind `UnsupportedCompression`, naming the package to add. Nothing compresses by default. A decompressed block may hold at most 16 MiB.
+Without the package a zstd, LZ4 or snappy batch still parses, but reading its records or building one throws `RecordFormatException` of kind `UnsupportedCompression`, naming the package to add. Nothing compresses by default. A decompressed block may hold at most 16 MiB.
 
 ## Differences from Java
 

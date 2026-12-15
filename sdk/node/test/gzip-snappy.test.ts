@@ -159,6 +159,9 @@ test("a corrupt stream is refused as malformed", () => {
     ["snappy: xerial chunk cut short", Compression.SNAPPY, xerial(good).subarray(0, 16 + 4 + good.length - 1)],
     ["gzip: not gzip", Compression.GZIP, Buffer.from("not a gzip stream")],
     ["gzip: cut short", Compression.GZIP, zlib.gzipSync(Buffer.from("records")).subarray(0, 20)],
+    // One member with nothing after it, as the broker takes it: node:zlib would read a second member on and drop a byte.
+    ["gzip: a second member", Compression.GZIP, Buffer.concat([zlib.gzipSync(Buffer.from("records")), zlib.gzipSync(Buffer.from("x"))])],
+    ["gzip: a byte after the member", Compression.GZIP, Buffer.concat([zlib.gzipSync(Buffer.from("records")), Buffer.of(0)])],
   ];
   const badCrc = zlib.gzipSync(Buffer.from("records"));
   badCrc[badCrc.length - 5] = (badCrc[badCrc.length - 5] as number) ^ 1;

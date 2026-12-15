@@ -353,12 +353,14 @@ internal sealed class GzipBlockCodec : IBlockCodec
         }
         if (output.Length <= limit)
         {
-            // GZipStream takes a stream that was cut short as ended. The last four bytes of a whole one are the
-            // decoded length (ISIZE), so a cut shows as a mismatch.
+            // A gzip block is one member with nothing after it, as the broker takes it (ADR 0162). GZipStream reads
+            // a second member on and may take a stream cut short as ended, so the block's last four bytes, the
+            // member's decoded length (ISIZE), must equal what came out: a second member, bytes after the first or a
+            // cut fail that.
             if (block.Length < 18
                 || System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(block[^4..]) != (uint)output.Length)
             {
-                throw new InvalidDataException("the gzip stream is cut short or its length field does not match");
+                throw new InvalidDataException("the gzip block is not one member with nothing after it");
             }
         }
         return output.ToArray();

@@ -66,7 +66,11 @@ final class Codecs {
                 case SNAPPY -> throw new IllegalStateException("snappy is read above");
             };
             try (decoded) {
-                return readBounded(decoded, codec);
+                byte[] out = readBounded(decoded, codec);
+                if (codec == Compression.GZIP) {
+                    requireOneGzipMember(a, off, len, out.length);
+                }
+                return out;
             }
         } catch (IOException | RuntimeException e) {
             if (e instanceof RecordFormatException r) {
@@ -118,6 +122,21 @@ final class Codecs {
             return unsupported(codec, SNAPPY_ARTIFACT + " cannot be loaded here: " + e);
         }
         throw e;
+    }
+
+    /**
+     * A gzip block is one member with nothing after it, as the broker takes it (ADR 0162). {@link GZIPInputStream}
+     * reads a second member on and drops bytes after the last one, so the block's last four bytes, the member's
+     * decoded length (ISIZE), must equal what came out: a second member, bytes after the first or a stream cut short
+     * fail that.
+     */
+    private static void requireOneGzipMember(byte[] a, int off, int len, int decoded) {
+        int end = off + len;
+        if (len < 18
+                || ((a[end - 4] & 0xff) | (a[end - 3] & 0xff) << 8 | (a[end - 2] & 0xff) << 16 | (a[end - 1] & 0xff) << 24)
+                        != decoded) {
+            throw RecordFormatException.malformed("gzip block is not one member with nothing after it");
+        }
     }
 
     /** One gzip stream, at the JDK's default level. */
@@ -264,6 +283,8 @@ final class Codecs {
 
         /** Decodes a raw block into {@code out} at {@code at}, which has room for what it states. */
         static int decode(byte[] a, int off, int len, byte[] out, int at) throws IOException {
+            // snappy-java's native code writes as many bytes as the block states without checking the room in out,
+            // so out must be sized to the sum of the stated lengths, as snappyDecompress sizes it, never less.
             return org.xerial.snappy.Snappy.uncompress(a, off, len, out, at);
         }
 

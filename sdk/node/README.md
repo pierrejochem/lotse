@@ -222,7 +222,7 @@ zstd, lz4, gzip and snappy are read and written ([ADR 0085](../../docs/adr/0085-
 
 - **lz4** is implemented in the SDK (frame format with checksums, independent and linked blocks) and works on every Node.js.
 - **snappy** is implemented in the SDK too: one raw block is read and written, and the xerial framing of Kafka's Java client is read. The length each raw block states is checked against the limit before anything is decoded.
-- **gzip** is `node:zlib`'s, one stream, on every Node.js.
+- **gzip** is `node:zlib`'s, one stream, on every Node.js. A block of more than one member, or with bytes after its member, is `MALFORMED`, as the broker refuses it.
 - **zstd** is `node:zlib`'s, which has it from Node.js 22.15 and 23.8 and in 24. On Node.js 20 and earlier 22 versions, reading or building a zstd batch rejects with `RecordFormatError` of kind `UNSUPPORTED_COMPRESSION`, naming the codec and what to do. To read zstd there anyway, give the SDK a codec of your own: `registerCodec(Compression.ZSTD, { compress, decompress })` with functions from a package you choose; `registerCodec(Compression.ZSTD, undefined)` removes it.
 - A block is at most 16 MiB once decompressed; one byte more is `TOO_LARGE`. A block that does not decode is `MALFORMED`. A compacted batch with no records reads as empty whatever its codec, because compaction writes no block for it.
 

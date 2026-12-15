@@ -320,6 +320,11 @@ class CompressionTest {
         cases.put("gzip: not gzip", new Object[] {Compression.GZIP, "not a gzip stream".getBytes(java.nio.charset.StandardCharsets.UTF_8)});
         cases.put("gzip: cut short", new Object[] {Compression.GZIP, Arrays.copyOf(gzip, gzip.length - 6)});
         cases.put("gzip: wrong checksum", new Object[] {Compression.GZIP, badCrc});
+        // One member with nothing after it, as the broker takes it: GZIPInputStream would read on or drop the rest.
+        byte[] twoMembers = Arrays.copyOf(gzip, gzip.length * 2);
+        System.arraycopy(gzip, 0, twoMembers, gzip.length, gzip.length);
+        cases.put("gzip: a second member", new Object[] {Compression.GZIP, twoMembers});
+        cases.put("gzip: a byte after the member", new Object[] {Compression.GZIP, Arrays.copyOf(gzip, gzip.length + 1)});
         for (Map.Entry<String, Object[]> e : cases.entrySet()) {
             Compression codec = (Compression) e.getValue()[0];
             byte[] block = (byte[]) e.getValue()[1];

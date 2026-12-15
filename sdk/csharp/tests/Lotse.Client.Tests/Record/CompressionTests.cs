@@ -372,6 +372,14 @@ public class CompressionTests
         Assert.Equal(RecordFormatErrorKind.Malformed, Assert.Throws<RecordFormatException>(() => one.Records()).Kind);
     }
 
+    private static byte[] Join(byte[] a, byte[] b)
+    {
+        byte[] output = new byte[a.Length + b.Length];
+        a.CopyTo(output, 0);
+        b.CopyTo(output, a.Length);
+        return output;
+    }
+
     [Fact]
     public void ACorruptStreamIsRefusedAsMalformed()
     {
@@ -393,6 +401,9 @@ public class CompressionTests
             ("gzip: cut short", Compression.Gzip, gzip[..^6]),
             ("gzip: its length field cut off", Compression.Gzip, gzip[..^4]),
             ("gzip: wrong checksum", Compression.Gzip, badCrc),
+            // One member with nothing after it, as the broker takes it: GZipStream would read a second member on.
+            ("gzip: a second member", Compression.Gzip, Join(gzip, gzip)),
+            ("gzip: a byte after the member", Compression.Gzip, Join(gzip, new byte[] { 0 })),
         };
         foreach ((string what, Compression codec, byte[] block) in cases)
         {

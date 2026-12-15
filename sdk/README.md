@@ -210,7 +210,7 @@ implementation("org.xerial.snappy:snappy-java:1.1.10.7")
 
 - Without them everything else works, and a compressed batch fails with `RecordFormatException` of kind `UNSUPPORTED_COMPRESSION`, naming the library to add. `Fetched.committedMessages()` and a queue consumer pass that exception on as it is.
 - zstd-jni and snappy-java ship native libraries for the common platforms; on one they have none for, their batches fail the same way.
-- Snappy is read as one raw block or in the xerial framing of Kafka's Java client, and written as one raw block. A cluster takes gzip and snappy batches from cluster version 0.5 on.
+- Snappy is read as one raw block or in the xerial framing of Kafka's Java client, and written as one raw block. A gzip block of more than one member, or with bytes after its member, is refused as malformed, as the broker refuses it. A cluster takes gzip and snappy batches from cluster version 0.5 on.
 - To compress, name the codec in the batch's options: `new BatchBuilder(new BatchOptions(new Attributes(Compression.ZSTD, false, false, BatchKind.DATA), 0, 0, -1))`. A compressed batch holds at most 16 MiB of records and is at most 1 MiB itself. Nothing compresses by default.
 
 ## Examples

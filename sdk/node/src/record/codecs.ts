@@ -74,6 +74,23 @@ function unsupported(codec: Compression): RecordFormatError {
   );
 }
 
+/**
+ * A gzip block is one member with nothing after it, as the broker takes it (ADR 0162). `gunzipSync` reads a second
+ * member on and drops a stray byte, so the block's last four bytes, the member's decoded length (ISIZE), must equal what
+ * came out: a second member, bytes after the first or a stream cut short fail that.
+ */
+function oneGzipMember(block: Uint8Array, out: Uint8Array): Uint8Array {
+  if (out.length > MAX_RECORDS_LEN) {
+    return out; // refused as too large by the caller
+  }
+  const n = block.length;
+  const isize = n < 18 ? -1 : ((block[n - 4] as number) | ((block[n - 3] as number) << 8) | ((block[n - 2] as number) << 16) | ((block[n - 1] as number) << 24)) >>> 0;
+  if (isize !== out.length) {
+    throw RecordFormatError.malformed("gzip block is not one member with nothing after it");
+  }
+  return out;
+}
+
 function isTooLarge(e: unknown): boolean {
   return (e instanceof RangeError || e instanceof Error) && (e as { code?: unknown }).code === "ERR_BUFFER_TOO_LARGE";
 }
@@ -94,7 +111,7 @@ export function decompress(codec: Compression, block: Uint8Array): Uint8Array {
     }
     if (codec === Compression.GZIP) {
       // Stops one byte past the limit with ERR_BUFFER_TOO_LARGE, as zstd does.
-      return zlib.gunzipSync(block, { maxOutputLength: maxOutput });
+      return oneGzipMember(block, zlib.gunzipSync(block, { maxOutputLength: maxOutput }));
     }
     if (!codecAvailable(codec)) {
       throw unsupported(codec);
