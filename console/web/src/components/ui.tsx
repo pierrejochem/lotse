@@ -122,6 +122,7 @@ const ICONS: Record<string, ReactNode> = {
   sessions: <><rect x="2" y="3" width="12" height="8" rx="1" /><path d="M5.5 13.5h5M8 11v2.5" /></>,
   audit: <><path d="M4 2h6l3 3v9H4z" /><path d="M10 2v3h3M6.5 8h4M6.5 10.5h4" /></>,
   bindings: <path d="M6.5 9.5 9.5 6.5M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M9 11.5l-1 1A2.5 2.5 0 0 1 4.5 9l1-1" />,
+  acls: <><path d="M3 3.5h10M3 8h10M3 12.5h6" /><path d="m11 11 2.5 2.5M13.5 11 11 13.5" /></>,
   more: <path d="M3.5 8h.01M8 8h.01M12.5 8h.01" strokeWidth="2.5" />,
   chevron: <path d="m5 6 3 3 3-3" />,
   close: <path d="M4 4l8 8M12 4l-8 8" />,

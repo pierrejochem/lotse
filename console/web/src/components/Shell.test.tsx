@@ -111,9 +111,10 @@ describe('Shell phone menu', () => {
 });
 
 describe('credentialTab', () => {
-  it('knows the five pages and takes the bare path for Users', () => {
+  it('knows the six pages and takes the bare path for Users', () => {
     expect(credentialTab(undefined)?.id).toBe('users');
     expect(credentialTab('certificates')?.label).toBe('Certificates');
+    expect(credentialTab('acls')?.label).toBe('ACLs');
     expect(credentialTab('nope')).toBeUndefined();
   });
 });

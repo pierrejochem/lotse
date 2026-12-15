@@ -80,6 +80,9 @@ struct State {
     /// Access tokens made here. The text is not kept: it went out with the
     /// answer, as in a real cluster.
     tokens: Vec<TokenRow>,
+    /// ACL entries added and deleted here, by tenant, over `sample_acls`.
+    acls_added: Vec<(String, AclRow)>,
+    acls_deleted: Vec<(String, AclRow)>,
 }
 
 /// Users the demo cluster starts with, as `(name, configured)`.
@@ -163,6 +166,50 @@ fn sample_bindings() -> Vec<BindingRow> {
         binding("user", "ingest-service", "producer", "payments", "events.", "runtime"),
         binding("user", "billing-reader", "consumer", "payments", "", "runtime"),
     ]
+}
+
+fn acl_row(kind: &str, name: &str, pattern: &str, principal: &str, operation: &str, permission: &str) -> AclRow {
+    AclRow {
+        resource_type: kind.into(),
+        resource_name: name.into(),
+        pattern: pattern.into(),
+        principal: principal.into(),
+        host: "*".into(),
+        operation: operation.into(),
+        permission: permission.into(),
+    }
+}
+
+/// The demo's ACLs, all in `commerce`: a few allows next to its role
+/// bindings and one deny that takes back what a prefix allows.
+fn sample_acls() -> Vec<(String, AclRow)> {
+    let c = |a: AclRow| ("commerce".to_string(), a);
+    vec![
+        c(acl_row("topic", "orders", "literal", "User:checkout-svc", "write", "allow")),
+        c(acl_row("topic", "payments.", "prefixed", "User:capture-svc", "read", "allow")),
+        c(acl_row("group", "billing-ledger", "literal", "User:billing-ledger", "read", "allow")),
+        c(acl_row("topic", "payments.refunds", "literal", "User:capture-svc", "read", "deny")),
+        c(AclRow {
+            host: "10.20.0.0".into(),
+            ..acl_row("transactional_id", "checkout-", "prefixed", "Group:commerce-oncall", "describe", "allow")
+        }),
+    ]
+}
+
+/// What the broker refuses in an entry (ADR 0156), in the demo's words.
+fn acl_refusal(acl: &lotse_auth::acl::Acl) -> Option<String> {
+    use lotse_auth::acl::PatternType;
+    if acl.pattern == PatternType::Literal && acl.resource_name != "*" && acl.resource_name.contains('*') {
+        return Some(format!(
+            "The cluster refused the ACL: a literal name holds no wildcard but the name \"*\" itself: {:?}.",
+            acl.resource_name
+        ));
+    }
+    (!acl.is_valid()).then(|| {
+        "The cluster refused the ACL: a principal is User:<name>, User:* or Group:<name>, a name is 1 to 4,096 \
+         bytes and the cluster's is \"kafka-cluster\"."
+            .to_string()
+    })
 }
 
 /// A binding as the broker keys it: cluster-wide roles have no tenant.
@@ -1376,6 +1423,54 @@ impl Cluster for DemoCluster {
                 st.removed.push(b);
             }
         }
+        Ok(())
+    }
+
+    async fn acls(&self, who: &Identity, tenant: &str) -> ApiResult<AclsView> {
+        let known = self.tenants(who).await?.tenants.iter().any(|t| t.name == tenant);
+        if !known {
+            return Err(ApiError::NotFound(format!("There is no tenant \"{tenant}\" on this cluster.")));
+        }
+        let st = self.lock();
+        let mut acls: Vec<AclRow> = sample_acls()
+            .into_iter()
+            .chain(st.acls_added.iter().cloned())
+            .filter(|e| e.0 == tenant && !st.acls_deleted.contains(e))
+            .map(|(_, a)| a)
+            .collect();
+        acls.sort_by_key(|a| crate::acls::entry(a).ok());
+        acls.dedup();
+        Ok(AclsView { tenant: tenant.into(), acls })
+    }
+
+    async fn create_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()> {
+        if let Some(why) = acl_refusal(&crate::acls::entry(&change.acl)?) {
+            return Err(ApiError::BadRequest(why));
+        }
+        self.acls(who, &change.tenant).await?;
+        let e = (change.tenant.clone(), change.acl.clone());
+        let mut st = self.lock();
+        st.acls_deleted.retain(|x| *x != e);
+        if !st.acls_added.contains(&e) {
+            st.acls_added.push(e);
+        }
+        Ok(())
+    }
+
+    async fn delete_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()> {
+        crate::acls::entry(&change.acl)?;
+        let held = self.acls(who, &change.tenant).await?.acls;
+        if !held.contains(&change.acl) {
+            return Err(ApiError::NotFound(format!(
+                "{} has no ACL {} now. It may have been deleted already; reload the list.",
+                change.tenant,
+                crate::acls::text(&change.acl)
+            )));
+        }
+        let e = (change.tenant.clone(), change.acl.clone());
+        let mut st = self.lock();
+        st.acls_added.retain(|x| *x != e);
+        st.acls_deleted.push(e);
         Ok(())
     }
 

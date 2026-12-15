@@ -32,6 +32,201 @@
         }
       }
     },
+    "/api/v1/clusters/{cluster}/acls": {
+      "get": {
+        "tags": [],
+        "summary": "A tenant's Kafka ACLs (ADR 0156), for an admin of the whole tenant or a\ncluster admin; anyone else is refused, whatever ACLs they hold.",
+        "operationId": "acls",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant whose ACLs to list.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AclsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not manage ACLs in the tenant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The cluster does not keep ACLs yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "Adds one ACL entry to a tenant.",
+        "operationId": "create_acl",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AclChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not manage ACLs in the tenant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The cluster does not keep ACLs yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "summary": "Deletes exactly one ACL entry of a tenant: the one every field of the\nbody names, never others a broader filter would match.",
+        "operationId": "delete_acl",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "description": "Cluster ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AclChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signed-in user may not manage ACLs in the tenant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such ACL entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clusters/{cluster}/audit": {
       "get": {
         "tags": [],
@@ -2242,6 +2437,88 @@
   },
   "components": {
     "schemas": {
+      "AclChange": {
+        "type": "object",
+        "description": "One ACL entry of a tenant to add or delete. A delete removes exactly\nthis entry, every field as given.",
+        "required": [
+          "tenant",
+          "acl"
+        ],
+        "properties": {
+          "acl": {
+            "$ref": "#/components/schemas/AclRow",
+            "description": "The entry."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant."
+          }
+        }
+      },
+      "AclRow": {
+        "type": "object",
+        "description": "One Kafka ACL entry of a tenant (ADR 0156), every field by the\nlower-case name `lotse mcp` uses too.",
+        "required": [
+          "resource_type",
+          "resource_name",
+          "pattern",
+          "principal",
+          "host",
+          "operation",
+          "permission"
+        ],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "The client's address, or `*` for any."
+          },
+          "operation": {
+            "type": "string",
+            "description": "`all`, `read`, `write`, `create`, `delete`, `alter`, `describe`,\n`cluster_action`, `describe_configs`, `alter_configs`,\n`idempotent_write`, `create_tokens` or `describe_tokens`."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "`literal` (the name itself, or `*`) or `prefixed` (every name that\nstarts with it)."
+          },
+          "permission": {
+            "type": "string",
+            "description": "`allow` or `deny`."
+          },
+          "principal": {
+            "type": "string",
+            "description": "`User:<name>`, `User:*` or `Group:<name>`."
+          },
+          "resource_name": {
+            "type": "string",
+            "description": "The resource's name, a prefix, or `*` for every name of its type;\n`kafka-cluster` for the cluster."
+          },
+          "resource_type": {
+            "type": "string",
+            "description": "`topic`, `group`, `cluster`, `transactional_id` or `delegation_token`."
+          }
+        }
+      },
+      "AclsView": {
+        "type": "object",
+        "description": "A tenant's ACLs: only an admin of the whole tenant or a cluster admin\nsees them.",
+        "required": [
+          "tenant",
+          "acls"
+        ],
+        "properties": {
+          "acls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AclRow"
+            },
+            "description": "Its entries, in the cluster's order."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant."
+          }
+        }
+      },
       "Alert": {
         "type": "object",
         "description": "A banner that needs attention.",

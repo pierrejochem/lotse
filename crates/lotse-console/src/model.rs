@@ -1284,3 +1284,47 @@ pub struct ErrorBody {
     /// What went wrong and what to do.
     pub message: String,
 }
+
+/// One Kafka ACL entry of a tenant (ADR 0156), every field by the
+/// lower-case name `lotse mcp` uses too.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+pub struct AclRow {
+    /// `topic`, `group`, `cluster`, `transactional_id` or `delegation_token`.
+    pub resource_type: String,
+    /// The resource's name, a prefix, or `*` for every name of its type;
+    /// `kafka-cluster` for the cluster.
+    pub resource_name: String,
+    /// `literal` (the name itself, or `*`) or `prefixed` (every name that
+    /// starts with it).
+    pub pattern: String,
+    /// `User:<name>`, `User:*` or `Group:<name>`.
+    pub principal: String,
+    /// The client's address, or `*` for any.
+    pub host: String,
+    /// `all`, `read`, `write`, `create`, `delete`, `alter`, `describe`,
+    /// `cluster_action`, `describe_configs`, `alter_configs`,
+    /// `idempotent_write`, `create_tokens` or `describe_tokens`.
+    pub operation: String,
+    /// `allow` or `deny`.
+    pub permission: String,
+}
+
+/// A tenant's ACLs: only an admin of the whole tenant or a cluster admin
+/// sees them.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AclsView {
+    /// The tenant.
+    pub tenant: String,
+    /// Its entries, in the cluster's order.
+    pub acls: Vec<AclRow>,
+}
+
+/// One ACL entry of a tenant to add or delete. A delete removes exactly
+/// this entry, every field as given.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AclChange {
+    /// The tenant.
+    pub tenant: String,
+    /// The entry.
+    pub acl: AclRow,
+}

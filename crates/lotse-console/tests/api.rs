@@ -143,6 +143,7 @@ async fn the_openapi_document_lists_every_route() {
         "/api/v1/clusters/{cluster}/users/{name}",
         "/api/v1/clusters/{cluster}/users/{name}/credential",
         "/api/v1/clusters/{cluster}/bindings",
+        "/api/v1/clusters/{cluster}/acls",
         "/api/v1/clusters/{cluster}/sessions/revoke",
         "/api/v1/clusters/{cluster}/certificates",
         "/api/v1/clusters/{cluster}/certificates/revoke",
@@ -332,4 +333,51 @@ async fn demo_tokens_are_made_listed_and_revoked_with_the_text_shown_once() {
     for p in ["/api/v1/clusters/{cluster}/tokens", "/api/v1/clusters/{cluster}/tokens/{id}/revoke"] {
         assert!(paths.contains_key(p), "{p} missing");
     }
+}
+
+#[tokio::test]
+async fn the_demo_cluster_lists_sample_acls() {
+    let app = app();
+    let acls = "/api/v1/clusters/prod-hamburg-1/acls";
+    let (s, v) = call_on(&app, "GET", &format!("{acls}?tenant=commerce"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tenant"], "commerce");
+    let rows = v["acls"].as_array().unwrap().clone();
+    assert!(rows.len() >= 4, "{v}");
+    assert!(rows.iter().any(|a| a["permission"] == "deny"), "a deny among them: {v}");
+    assert!(rows.iter().any(|a| a["pattern"] == "prefixed"), "a prefix among them: {v}");
+    let (s, v) = call_on(&app, "GET", &format!("{acls}?tenant=analytics"), None).await;
+    assert_eq!((s, v["acls"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "per tenant: {v}");
+    let (s, _) = call_on(&app, "GET", &format!("{acls}?tenant=nowhere"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Made and deleted, one entry at a time.
+    let row = json!({"resource_type": "topic", "resource_name": "orders", "pattern": "literal",
+                     "principal": "User:ana", "host": "*", "operation": "read", "permission": "allow"});
+    let (s, v) = call_on(&app, "POST", acls, Some(json!({"tenant": "commerce", "acl": row}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("allow read on topic orders for User:ana"), "{v}");
+    assert!(v["cli"].as_str().unwrap().starts_with("lotse-cli acl create --tenant commerce"), "{v}");
+    let (_, v) = call_on(&app, "GET", &format!("{acls}?tenant=commerce"), None).await;
+    assert!(v["acls"].as_array().unwrap().contains(&row), "{v}");
+    let (s, v) = call_on(&app, "DELETE", acls, Some(json!({"tenant": "commerce", "acl": rows[0]}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, after) = call_on(&app, "GET", &format!("{acls}?tenant=commerce"), None).await;
+    let after = after["acls"].as_array().unwrap();
+    assert!(!after.contains(&rows[0]) && after.len() == rows.len(), "one gone, ana's added: {after:?}");
+    let (s, _) = call_on(&app, "DELETE", acls, Some(json!({"tenant": "commerce", "acl": rows[0]}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "deleted already");
+
+    // Refused as the cluster refuses them.
+    for (field, bad) in [("principal", "Group:*"), ("principal", "alice"), ("resource_name", "ord*")] {
+        let mut r = row.clone();
+        r[field] = json!(bad);
+        let (s, v) = call_on(&app, "POST", acls, Some(json!({"tenant": "commerce", "acl": r}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let mut r = row.clone();
+    r["operation"] = json!("peek");
+    let (s, v) = call_on(&app, "POST", acls, Some(json!({"tenant": "commerce", "acl": r}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("idempotent_write"), "names the choices: {v}");
 }

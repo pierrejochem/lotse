@@ -21,6 +21,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/clusters/{cluster}/acls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A tenant's Kafka ACLs (ADR 0156), for an admin of the whole tenant or a
+         *     cluster admin; anyone else is refused, whatever ACLs they hold.
+         */
+        get: operations["acls"];
+        put?: never;
+        /** Adds one ACL entry to a tenant. */
+        post: operations["create_acl"];
+        /**
+         * Deletes exactly one ACL entry of a tenant: the one every field of the
+         *     body names, never others a broader filter would match.
+         */
+        delete: operations["delete_acl"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/clusters/{cluster}/audit": {
         parameters: {
             query?: never;
@@ -654,6 +679,56 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description One ACL entry of a tenant to add or delete. A delete removes exactly
+         *     this entry, every field as given.
+         */
+        AclChange: {
+            /** @description The entry. */
+            acl: components["schemas"]["AclRow"];
+            /** @description The tenant. */
+            tenant: string;
+        };
+        /**
+         * @description One Kafka ACL entry of a tenant (ADR 0156), every field by the
+         *     lower-case name `lotse mcp` uses too.
+         */
+        AclRow: {
+            /** @description The client's address, or `*` for any. */
+            host: string;
+            /**
+             * @description `all`, `read`, `write`, `create`, `delete`, `alter`, `describe`,
+             *     `cluster_action`, `describe_configs`, `alter_configs`,
+             *     `idempotent_write`, `create_tokens` or `describe_tokens`.
+             */
+            operation: string;
+            /**
+             * @description `literal` (the name itself, or `*`) or `prefixed` (every name that
+             *     starts with it).
+             */
+            pattern: string;
+            /** @description `allow` or `deny`. */
+            permission: string;
+            /** @description `User:<name>`, `User:*` or `Group:<name>`. */
+            principal: string;
+            /**
+             * @description The resource's name, a prefix, or `*` for every name of its type;
+             *     `kafka-cluster` for the cluster.
+             */
+            resource_name: string;
+            /** @description `topic`, `group`, `cluster`, `transactional_id` or `delegation_token`. */
+            resource_type: string;
+        };
+        /**
+         * @description A tenant's ACLs: only an admin of the whole tenant or a cluster admin
+         *     sees them.
+         */
+        AclsView: {
+            /** @description Its entries, in the cluster's order. */
+            acls: components["schemas"]["AclRow"][];
+            /** @description The tenant. */
+            tenant: string;
+        };
         /** @description A banner that needs attention. */
         Alert: {
             /** @description What happened and what to do. */
@@ -2161,6 +2236,158 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClusterRef"][];
+                };
+            };
+        };
+    };
+    acls: {
+        parameters: {
+            query: {
+                /** @description The tenant whose ACLs to list. */
+                tenant: string;
+            };
+            header?: never;
+            path: {
+                /** @description Cluster ID */
+                cluster: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AclsView"];
+                };
+            };
+            /** @description The signed-in user may not manage ACLs in the tenant. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The cluster does not keep ACLs yet. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_acl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID */
+                cluster: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AclChange"];
+            };
+        };
+        responses: {
+            /** @description Success. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description The request is not valid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The signed-in user may not manage ACLs in the tenant. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The cluster does not keep ACLs yet. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_acl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cluster ID */
+                cluster: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AclChange"];
+            };
+        };
+        responses: {
+            /** @description Success. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description The request is not valid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The signed-in user may not manage ACLs in the tenant. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description No such ACL entry. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };

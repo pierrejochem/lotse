@@ -21,6 +21,7 @@ import { BindingDialog, download, PasswordDialog, RequestCertificateDialog, Type
 import { useToast } from '../components/toast';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { RowMenu } from '../components/RowMenu';
+import { Acls } from './Acls';
 import { Tokens } from './Tokens';
 import { ConnectionLimits } from './ConnectionLimits';
 import { Chip, Failed, Loading, Select, TableWrap } from '../components/ui';
@@ -691,16 +692,18 @@ export function UsersAccess() {
           navigate(`/clusters/${encodeURIComponent(cluster)}/users${v === 'users' ? '' : `/${v}`}`)
         }
       >
-        {/* Shown only where the sidebar does not list the five pages (1099 px and below). */}
+        {/* Shown only where the sidebar does not list the six pages (1099 px and below). */}
         <Tabs.List className="tabs-list tabs-narrow" aria-label="Credentials">
           <Tabs.Trigger value="users">Users</Tabs.Trigger>
           <Tabs.Trigger value="bindings">Role bindings</Tabs.Trigger>
+          <Tabs.Trigger value="acls">ACLs</Tabs.Trigger>
           <Tabs.Trigger value="tokens">Tokens</Tabs.Trigger>
           <CertificatesTab cluster={cluster} />
           <Tabs.Trigger value="sessions">Sessions</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="users" className="tabs-content"><Users cluster={cluster} /></Tabs.Content>
         <Tabs.Content value="bindings" className="tabs-content"><Bindings cluster={cluster} /></Tabs.Content>
+        <Tabs.Content value="acls" className="tabs-content"><Acls cluster={cluster} /></Tabs.Content>
         <Tabs.Content value="tokens" className="tabs-content"><Tokens cluster={cluster} /></Tabs.Content>
         <Tabs.Content value="certificates" className="tabs-content">
           <Certificates cluster={cluster} />

@@ -1410,6 +1410,47 @@ impl Cluster for NativeCluster {
         self.seat(who).client.alter_role_bindings(add_list, remove_list).await.map_err(|e| refused("the binding", e))
     }
 
+    async fn acls(&self, who: &Identity, tenant: &str) -> ApiResult<AclsView> {
+        let all = self
+            .seat(who)
+            .client
+            .describe_acls(tenant, lotse_auth::acl::AclFilter::default())
+            .await
+            .map_err(|e| refused("the list", e))?;
+        Ok(AclsView { tenant: tenant.into(), acls: all.iter().map(crate::acls::row).collect() })
+    }
+
+    async fn create_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()> {
+        let acl = crate::acls::entry(&change.acl)?;
+        self.seat(who).client.create_acls(&change.tenant, vec![acl]).await.map_err(|e| refused("the ACL", e))
+    }
+
+    async fn delete_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()> {
+        let acl = crate::acls::entry(&change.acl)?;
+        let filter = crate::acls::exactly(&acl);
+        let gone = self
+            .seat(who)
+            .client
+            .delete_acls(&change.tenant, vec![filter])
+            .await
+            .map_err(|e| refused("the delete", e))?;
+        match gone.first().map(Vec::as_slice) {
+            Some([one]) if *one == acl => Ok(()),
+            // Nothing named: the entry is not there now. Someone deleted it
+            // first, or an attempt whose answer was lost did (the client
+            // retries); either way it is gone, which is what was asked.
+            Some([]) | None => Err(ApiError::NotFound(format!(
+                "{} has no ACL {} now. It may have been deleted already; reload the list.",
+                change.tenant,
+                crate::acls::text(&change.acl)
+            ))),
+            Some(other) => Err(ApiError::Unavailable(format!(
+                "The cluster deleted {} entries for one exact filter; reload the list and check what is left.",
+                other.len()
+            ))),
+        }
+    }
+
     async fn certificates(&self, who: &Identity) -> ApiResult<CertificatesView> {
         let d = self.seat(who).client.describe_certificates().await.map_err(failed)?;
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();

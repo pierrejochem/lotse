@@ -184,6 +184,23 @@ pub fn bind(b: &crate::model::BindingRow, add: bool) -> String {
     cmd
 }
 
+/// `lotse-cli acl create …`, or `delete`, naming every field of the entry.
+pub fn acl(c: &crate::model::AclChange, add: bool) -> String {
+    let a = &c.acl;
+    format!(
+        "lotse-cli acl {} --tenant {} --{} '{}' --pattern {} --principal {} --host '{}' --operation {} --permission {}",
+        if add { "create" } else { "delete" },
+        c.tenant,
+        a.resource_type.replace('_', "-"),
+        a.resource_name,
+        a.pattern,
+        a.principal,
+        a.host,
+        a.operation,
+        a.permission
+    )
+}
+
 /// `lotse-cli cert revoke …`.
 pub fn revoke_certificate(req: &crate::model::RevokeCertificate) -> String {
     format!("lotse-cli cert revoke --issuer {} --serial {} --not-after-ms {}", req.issuer, req.serial, req.not_after_ms)
