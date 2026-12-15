@@ -20,7 +20,7 @@ Each is a project of its own, with its own design, plan and pull requests, in th
 6. STOMP.
 7. The RabbitMQ Streams protocol.
 8. Kafka migration: a Lotse cluster follows a running Kafka cluster live (topics, consumer groups, ACLs) as MirrorMaker 2 does, translating committed offsets; clients reconnect to Lotse at cutover (decided). So this project needs no offset mapping layer: Lotse's own offsets, topic ids and Raft terms are what Kafka clients see.
-9. RabbitMQ migration (proposed by Claude, not yet confirmed): import definitions and move messages across.
+9. RabbitMQ migration (proposed by the implementer, not yet confirmed): import definitions and move messages across.
 
 ## Goals
 
@@ -70,10 +70,10 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 ### One namespace
 
 - A Kafka topic is a Lotse stream of the listener's tenant. Kafka, native clients and the console see the same data; keys, values, headers and timestamps carry across both ways.
-- Lotse queues and exchanges are not Kafka topics (Claude's call: they are AMQP's, project 2).
+- Lotse queues and exchanges are not Kafka topics (the implementer's call: they are AMQP's, project 2).
 - Kafka's topic id (UUID, used by newer `Fetch` and `Metadata`) is derived stably from the stream's resource id and incarnation.
-- Consumer group ids, committed offsets and transactional ids share one namespace with native ones, per tenant (Claude's call): a native reader resumes from offsets a Kafka consumer committed. A group is native, classic Kafka or KIP-848 at a time, and switches between the two Kafka kinds as Kafka allows.
-- A Kafka listener creates a topic the client asks for when the topic is missing, as Kafka's `auto.create.topics.enable` does: a per-listener setting, on by default, with the tenant's defaults; the principal still needs the right to create it (Claude's call).
+- Consumer group ids, committed offsets and transactional ids share one namespace with native ones, per tenant (the implementer's call): a native reader resumes from offsets a Kafka consumer committed. A group is native, classic Kafka or KIP-848 at a time, and switches between the two Kafka kinds as Kafka allows.
+- A Kafka listener creates a topic the client asks for when the topic is missing, as Kafka's `auto.create.topics.enable` does: a per-listener setting, on by default, with the tenant's defaults; the principal still needs the right to create it (the implementer's call).
 
 ### Versions and features
 
@@ -86,14 +86,14 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 ### Topic settings
 
 - Kafka topic configs map to Lotse settings where Lotse has one (`retention.ms`, `retention.bytes`, `cleanup.policy`, `segment.ms`, `delete.retention.ms` among them); configs Lotse does not act on are stored and reported, so tools that set them do not fail.
-- Two become real (Claude's calls): `max.message.bytes`, a per-topic batch limit up to a maximum in the cluster file, since today's fixed 1 MiB would refuse batches Kafka takes at its own default (and the Raft log, snapshot chunks and the audit group follow the larger limit); and `min.insync.replicas`, so that with `acks=all` a leader that has not heard from that many voters within an election timeout answers `NOT_ENOUGH_REPLICAS`, as Kafka does.
+- Two become real (the implementer's calls): `max.message.bytes`, a per-topic batch limit up to a maximum in the cluster file, since today's fixed 1 MiB would refuse batches Kafka takes at its own default (and the Raft log, snapshot chunks and the audit group follow the larger limit); and `min.insync.replicas`, so that with `acks=all` a leader that has not heard from that many voters within an election timeout answers `NOT_ENOUGH_REPLICAS`, as Kafka does.
 
 ### Authorization: Kafka ACLs as a second model
 
 - Kafka ACLs (resource type, name, literal or prefixed pattern, principal, host, operation, allow or deny) are stored in the metadata group per tenant and checked with Kafka's rules.
 - A request passes if a Lotse role or a Kafka ACL allows it; an ACL deny refuses even what a role allows. This holds for every protocol, so a resource has one answer.
 - `CreateAcls`, `DescribeAcls` and `DeleteAcls` work as Kafka's; principals `User:<name>` and, for identity provider groups, `Group:<name>`.
-- Only tenant and cluster admins manage ACLs; an ACL never grants managing ACLs or role bindings, so only roles make someone an admin. Kafka's Cluster resource is the listener's tenant. Where neither an ACL nor a role allows, the request is refused: Kafka's `allow.everyone.if.no.acl.found` never applies (Claude's calls).
+- Only tenant and cluster admins manage ACLs; an ACL never grants managing ACLs or role bindings, so only roles make someone an admin. Kafka's Cluster resource is the listener's tenant. Where neither an ACL nor a role allows, the request is refused: Kafka's `allow.everyone.if.no.acl.found` never applies (the implementer's calls).
 - The console and the audit log show ACLs next to role bindings; the access simulation covers roles and ACLs together.
 
 ### Sign-in
@@ -118,7 +118,7 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 ### Release
 
 - Kafka support ships all at once, in one release (decided): produce and fetch, topics, classic and KIP-848 groups, share groups, transactions, admin, ACLs, quotas, SCRAM-SHA-256 and tokens together, with the client suites green.
-- The work still lands on `main` in several pull requests. Until the last one, the node refuses a cluster file with a Kafka listener and the guide does not mention it, so no release in between offers half of it (Claude's call).
+- The work still lands on `main` in several pull requests. Until the last one, the node refuses a cluster file with a Kafka listener and the guide does not mention it, so no release in between offers half of it (the implementer's call).
 
 ## Left to the builder
 
@@ -128,6 +128,6 @@ A separate proxy process was ruled out: a network hop more, no view of ACLs or a
 - `DeleteRecords`: Lotse trims whole segments; a logical log start per partition is likely needed.
 - How listener settings live in the cluster file and, if tenants come and go at runtime, in the metadata state.
 - Which requests the newest release has that Lotse answers trivially (`GetTelemetrySubscriptions`, for example), and how.
-- The split into pull requests (all within the one release). Claude's proposal: wire foundation, metadata, produce and fetch, topics; then groups (classic, then KIP-848); then transactions; then admin, ACLs, quotas, SCRAM-SHA-256, tokens; then share groups.
+- The split into pull requests (all within the one release). The implementer's proposal: wire foundation, metadata, produce and fetch, topics; then groups (classic, then KIP-848); then transactions; then admin, ACLs, quotas, SCRAM-SHA-256, tokens; then share groups.
 - The CI suites: which client test suites run against Lotse and how (librdkafka's test suite and franz-go's integration tests accept an external broker; a Kafka Streams and a Kafka Connect run; `kafka-*.sh` smoke tests), and a simulation that drives the Kafka protocol under faults with an oracle for idempotence, transactions and committed offsets.
 - MCP tools for ACLs, the console's ACL view and the guide page for Kafka clients.
