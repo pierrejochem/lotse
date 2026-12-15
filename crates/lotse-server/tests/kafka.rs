@@ -16388,10 +16388,18 @@ fn an_election_behind_a_placement_that_moves_its_voter_off_answers_80() {
                 }]),
                 ..Default::default()
             };
-            // Both sent before either is answered: the leader takes them in one round, so the election is judged
-            // before the placement applied, and its pin to node 1 applies after it.
+            // Both sent while the metadata leader hears no other node, so neither can commit: the election is
+            // judged before the placement applied, whatever round each request arrives in, and its pin to the
+            // first voter applies after the placement in the log. The cut is shorter than an election timeout, so
+            // the leader stays.
+            let others: Vec<String> = (1..=NODES).filter(|n| *n != leader).map(|n| format!("n{n}")).collect();
+            for other in &others {
+                rt.net().block(&format!("n{leader}"), other);
+            }
             send(&conn, AlterPartitionReassignmentsRequest::API_KEY, 1, 7, 0, &place).await;
             send(&conn, ElectLeadersRequest::API_KEY, 2, 8, 2, &elect).await;
+            rt.sleep(TICK * 3).await;
+            rt.net().heal();
             let a: AlterPartitionReassignmentsResponse = answer(&conn, 7, 1, true).await;
             let e: ElectLeadersResponse = answer(&conn, 8, 2, true).await;
             assert_eq!(reassigned(&a), [part_row("z", 0, 0)], "{a:?}");
