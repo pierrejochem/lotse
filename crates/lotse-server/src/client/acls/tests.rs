@@ -247,3 +247,10 @@ fn of_two_creates_that_each_fit_but_not_together_only_the_kept_one_is_acknowledg
         assert!(!held.contains(&entry(&b).unwrap()));
     });
 }
+
+#[test]
+fn the_not_kept_message_reads_as_one_sentence() {
+    let m = super::not_kept("acme");
+    assert!(!m.contains("  "), "{m:?}");
+    assert!(m.contains("first; look at its ACLs"), "{m:?}");
+}

@@ -174,7 +174,8 @@ pub(crate) fn describe(
 /// when it was proposed no longer held when it applied.
 pub(super) fn not_kept(tenant: &str) -> String {
     format!(
-        "nothing was added: tenant {tenant:?} was deleted, or other ACLs took it to {MAX_ACLS_PER_TENANT} first;          look at its ACLs before sending it again"
+        "nothing was added: tenant {tenant:?} was deleted, or other ACLs took it to {MAX_ACLS_PER_TENANT} first; \
+         look at its ACLs before sending it again"
     )
 }
 
