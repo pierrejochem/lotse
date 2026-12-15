@@ -15748,6 +15748,29 @@ async fn first_replica(rt: &SimRuntime, conn: &SimConn, cid: &mut i32, name: &st
     panic!("{name} {index} has replicas");
 }
 
+/// The first replica Kafka's `Metadata` lists for partition 0 of `name`, asked on `conn`, once the replicas it lists
+/// are `voters`: a placement (`keep_on`) is taken before the partition has moved there, and while it moves the
+/// preferred leader of its voters of the moment is listed first.
+async fn first_replica_on(rt: &SimRuntime, conn: &SimConn, cid: &mut i32, name: &str, voters: &[NodeId]) -> NodeId {
+    let want: std::collections::BTreeSet<i32> = voters.iter().map(|v| *v as i32).collect();
+    for _ in 0..300 {
+        *cid += 1;
+        let m = metadata(conn, *cid, 12, Some(&[name]), false).await;
+        let p = m
+            .topics
+            .iter()
+            .find(|t| t.name.as_deref() == Some(name))
+            .and_then(|t| t.partitions.iter().find(|p| p.partition_index == 0));
+        if let Some(p) =
+            p.filter(|p| p.replica_nodes.iter().copied().collect::<std::collections::BTreeSet<i32>>() == want)
+        {
+            return p.replica_nodes[0] as NodeId;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} 0 is listed on {voters:?}");
+}
+
 /// Makes another voter than `name`'s preferred leader lead its partition 0, unpinned: pinned there, then unpinned,
 /// so the leader stays put until it hands back (a minute, ADR 0113). The preferred leader.
 #[allow(clippy::too_many_arguments)]
@@ -15762,7 +15785,7 @@ async fn off_preferred(
     g: u64,
 ) -> NodeId {
     pinned_to(rt, root, name, 0, 0).await;
-    let preferred = first_replica(rt, conn, cid, name, 0).await;
+    let preferred = first_replica_on(rt, conn, cid, name, voters).await;
     let other = *voters.iter().find(|v| **v != preferred).expect("another voter");
     root.move_leader(name, 0, Some(other)).await.unwrap();
     led_by(rt, nodes, voters, g, other).await;
