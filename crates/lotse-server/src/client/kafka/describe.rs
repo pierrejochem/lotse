@@ -389,10 +389,10 @@ impl Clients {
     /// `ListTransactions` on this node: the transactional ids of the listener tenant's current incarnation the
     /// principal may `DESCRIBE`, filtered as Kafka's coordinator filters them (states by Kafka's names, an unknown one
     /// named back and matching nothing; producer ids; from version 1 those running at least the duration given; from
-    /// version 2 the ids a pattern matches whole). Only an ongoing transaction has a start (`txn_start_ms`); every other
-    /// has −1, which Kafka's coordinator counts as running since then, so a duration keeps it. A node that does not lead the coordinator group lists none, as a
-    /// Kafka broker lists only the transactions it coordinates; a leader still applying its term answers
-    /// `COORDINATOR_LOAD_IN_PROGRESS`.
+    /// version 2 the ids a pattern matches whole). Only an ongoing transaction has a start (`txn_start_ms`); every
+    /// other has −1, which Kafka's coordinator counts as running since then, so a duration keeps it. A node that does
+    /// not lead the coordinator group lists none, as a Kafka broker lists only the transactions it coordinates; a
+    /// leader still applying its term answers `COORDINATOR_LOAD_IN_PROGRESS`.
     fn listed_transactions<R: Runtime, S: StateMachine>(
         &self,
         header: &RequestHeader,

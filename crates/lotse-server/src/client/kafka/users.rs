@@ -15,12 +15,11 @@
 //! The node derives the stored key and the server key from the salted password the client sent
 //! ([`ScramCredential::from_salted`]); neither password reaches the node. While cluster version 0.4 is in force
 //! the rest are answered `UNSUPPORTED_VERSION` and nothing is sent; else each user's change goes to the metadata
-//! leader as one native `AlterUser` of the mechanisms it names (tag 1), from any node (ADR 0152): one mechanism's
-//! change keeps the other's credential as it is when it applies, both mechanisms are set or deleted together. The
-//! answer says what the change did once it applied: one that did nothing is `UNACCEPTABLE_CREDENTIAL`. SCRAM-SHA-256's is held only beside SCRAM-SHA-512's:
-//! setting it for a user without SCRAM-SHA-512's, or deleting SCRAM-SHA-512's while it stays, is
-//! `UNACCEPTABLE_CREDENTIAL`; deleting a credential the user does not have `RESOURCE_NOT_FOUND`; deleting the last
-//! one removes the user.
+//! leader as one native `AlterUser` of the one mechanism it names (tag 1), from any node (ADR 0152), which keeps
+//! the other's credential as it is when it applies. The answer says what the change did once it applied: one that
+//! did nothing is `UNACCEPTABLE_CREDENTIAL`. SCRAM-SHA-256's is held only beside SCRAM-SHA-512's: setting it for
+//! a user without SCRAM-SHA-512's, or deleting SCRAM-SHA-512's while it stays, is `UNACCEPTABLE_CREDENTIAL`;
+//! deleting a credential the user does not have `RESOURCE_NOT_FOUND`; deleting the last one removes the user.
 //!
 //! A describe needs no new format: this node's replica of the metadata group serves it, each user with the
 //! mechanisms it has and their iterations, never a salt or a key.

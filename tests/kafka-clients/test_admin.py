@@ -109,7 +109,8 @@ def create_topic(admin, name, partitions=1, replication=3, configs=None):
 
 
 def produce(producer, topic, values, partition=0):
-    """Produces `values` to one partition and waits for each; returns the delivery errors, None for each delivered."""
+    """Produces `values` to one partition and waits for each; returns the delivery errors, None for each delivered.
+    Everything is flushed before it returns, so a producer made for one call is released with its last reference."""
     errors = []
     for v in values:
         producer.produce(topic, value=v, partition=partition, on_delivery=lambda err, _msg: errors.append(err))
@@ -139,6 +140,13 @@ def read_all(settings, topic, count, partition=0, wait=WAIT):
         return values
     finally:
         consumer.close()
+
+
+def release(producer):
+    """Lets go of a librdkafka producer: confluent-kafka 2.12's `Producer` has no `close`; it is destroyed when the
+    last reference goes, after what it holds is delivered or dropped."""
+    producer.flush(WAIT)
+    producer.purge()
 
 
 def eventually(check, what):
@@ -327,6 +335,7 @@ class AdminTest(unittest.TestCase):
         producer = Producer(config(**{"enable.idempotence": True, "acks": "all"}))
         values = [f"m{i}".encode() for i in range(20)]
         self.assertEqual(produce(producer, topic, values), [None] * 20)
+        release(producer)
         tp = TopicPartition(topic, 0)
         consumer = Consumer(config(**{"group.id": unique("wm")}))
         low, high = consumer.get_watermark_offsets(tp, timeout=WAIT)
@@ -376,30 +385,35 @@ class AdminTest(unittest.TestCase):
             producer.flush(WAIT)
             if txn_id == committed:
                 producer.commit_transaction(WAIT)
+                release(producer)
             else:
                 open_producer = producer
 
+                def abort():
+                    # A cleanup: a failure here is reported beside the test's own, never in place of it.
+                    open_producer.abort_transaction(WAIT)
+                    release(open_producer)
+
+                self.addCleanup(abort)
+
         kp = kafka_python_admin()
-        try:
-            txns = kp.describe_transactions([committed, ongoing])
-            self.assertEqual(txns[committed].state.value, "CompleteCommit")
-            self.assertEqual(txns[ongoing].state.value, "Ongoing")
-            self.assertEqual(txns[ongoing].topic_partitions, {KTopicPartition(topic, 0)})
-            self.assertGreater(txns[ongoing].transaction_start_time_ms, 0)
+        self.addCleanup(kp.close)
+        txns = kp.describe_transactions([committed, ongoing])
+        self.assertEqual(txns[committed].state.value, "CompleteCommit")
+        self.assertEqual(txns[ongoing].state.value, "Ongoing")
+        self.assertEqual(txns[ongoing].topic_partitions, {KTopicPartition(topic, 0)})
+        self.assertGreater(txns[ongoing].transaction_start_time_ms, 0)
 
-            listed = [t for per_broker in kp.list_transactions(state_filters=["Ongoing"]).values() for t in per_broker]
-            self.assertIn(ongoing, {t.transactional_id for t in listed})
-            self.assertNotIn(committed, {t.transactional_id for t in listed})
+        listed = [t for per_broker in kp.list_transactions(state_filters=["Ongoing"]).values() for t in per_broker]
+        self.assertIn(ongoing, {t.transactional_id for t in listed})
+        self.assertNotIn(committed, {t.transactional_id for t in listed})
 
-            producers = kp.describe_producers([KTopicPartition(topic, 0)])[KTopicPartition(topic, 0)]
-            by_id = {p.producer_id: p for p in producers.active_producers}
-            done, still_open = by_id[txns[committed].producer_id], by_id[txns[ongoing].producer_id]
-            self.assertEqual(done.current_transaction_start_offset, -1)
-            self.assertGreaterEqual(still_open.current_transaction_start_offset, 0)
-            self.assertEqual(still_open.producer_epoch, txns[ongoing].producer_epoch)
-        finally:
-            open_producer.abort_transaction(WAIT)
-            kp.close()
+        producers = kp.describe_producers([KTopicPartition(topic, 0)])[KTopicPartition(topic, 0)]
+        by_id = {p.producer_id: p for p in producers.active_producers}
+        done, still_open = by_id[txns[committed].producer_id], by_id[txns[ongoing].producer_id]
+        self.assertEqual(done.current_transaction_start_offset, -1)
+        self.assertGreaterEqual(still_open.current_transaction_start_offset, 0)
+        self.assertEqual(still_open.producer_epoch, txns[ongoing].producer_epoch)
 
     def test_leaders_reassignments_and_log_dirs(self):
         """Requests librdkafka's Python client has no call for, or only part of, through kafka-python (ADR 0160,
@@ -422,7 +436,7 @@ class AdminTest(unittest.TestCase):
                 self.assertIn(key, offered)
 
             # An unclean election of partitions that have a leader is not needed (84), which kafka-python takes as
-            # no error; so is a preferred one once the preferred replica leads.
+            # no error.
             response = kp.elect_leaders(1, {topic: [0, 1]})
             codes = {p.partition_id: p.error_code for r in response.replica_election_results
                      for p in r.partition_result}
@@ -464,6 +478,7 @@ class AdminTest(unittest.TestCase):
 
         rate = 20_000  # bytes per second
         kp = kafka_python_admin()
+        self.addCleanup(kp.close)
 
         def send(request):
             async def call():
@@ -488,47 +503,46 @@ class AdminTest(unittest.TestCase):
             self.assertEqual(response.error_code, 0)
             return {v.key: v.value for e in response.entries for v in e.values}
 
-        try:
-            # The default user is refused: Lotse has no per-user default rate (ADR 0158).
-            default = AlterClientQuotasRequest.EntryData(
-                entity=[AlterClientQuotasRequest.EntryData.EntityData(entity_type="user", entity_name=None)],
-                ops=[AlterClientQuotasRequest.EntryData.OpData(key="producer_byte_rate", value=1000.0,
-                                                               remove=False)],
-            )
-            response = send(AlterClientQuotasRequest(entries=[default], validate_only=True))
-            self.assertEqual([e.error_code for e in response.entries], [KafkaError.INVALID_REQUEST])
+        # The default user is refused: Lotse has no per-user default rate (ADR 0158).
+        default = AlterClientQuotasRequest.EntryData(
+            entity=[AlterClientQuotasRequest.EntryData.EntityData(entity_type="user", entity_name=None)],
+            ops=[AlterClientQuotasRequest.EntryData.OpData(key="producer_byte_rate", value=1000.0,
+                                                           remove=False)],
+        )
+        response = send(AlterClientQuotasRequest(entries=[default], validate_only=True))
+        self.assertEqual([e.error_code for e in response.entries], [KafkaError.INVALID_REQUEST])
 
-            self.assertEqual(alter(remove=False), [0])
-            eventually(lambda: described() == {"producer_byte_rate": float(rate)}, "the rate is not described")
+        self.assertEqual(alter(remove=False), [0])
+        # A cleanup: a failure to remove the rate is reported beside the test's own, never in place of it.
+        self.addCleanup(lambda: self.assertEqual(alter(remove=True), [0]))
+        eventually(lambda: described() == {"producer_byte_rate": float(rate)}, "the rate is not described")
 
-            topic = unique("quota")
-            create_topic(self.admin, topic)
-            throttled = []
+        topic = unique("quota")
+        create_topic(self.admin, topic)
+        throttled = []
 
-            def stats(raw):
-                import json
+        def stats(raw):
+            import json
 
-                for broker in json.loads(raw).get("brokers", {}).values():
-                    throttle = broker.get("throttle", {})
-                    if throttle.get("max", 0) > 0:
-                        throttled.append(throttle["max"])
+            for broker in json.loads(raw).get("brokers", {}).values():
+                throttle = broker.get("throttle", {})
+                if throttle.get("max", 0) > 0:
+                    throttled.append(throttle["max"])
 
-            producer = Producer(config(USER_QUOTA, PASSWORD_QUOTA, **{
-                "acks": "all", "statistics.interval.ms": 200, "stats_cb": stats, "linger.ms": 5,
-            }))
-            # 400 KB at 20 KB/s: the node holds the producer back and says so in throttle_time_ms.
-            payload = os.urandom(4_000)
-            deadline = time.monotonic() + WAIT
-            sent = 0
-            while not throttled and time.monotonic() < deadline:
-                errors = produce(producer, topic, [payload] * 10)
-                self.assertEqual(errors, [None] * 10)
-                sent += 10
-                producer.poll(0.3)
-            self.assertTrue(throttled, f"no throttle_time_ms reported after {sent} messages of 4 KB")
-        finally:
-            self.assertEqual(alter(remove=True), [0])
-            kp.close()
+        producer = Producer(config(USER_QUOTA, PASSWORD_QUOTA, **{
+            "acks": "all", "statistics.interval.ms": 200, "stats_cb": stats, "linger.ms": 5,
+        }))
+        self.addCleanup(release, producer)
+        # 400 KB at 20 KB/s: the node holds the producer back and says so in throttle_time_ms.
+        payload = os.urandom(4_000)
+        deadline = time.monotonic() + WAIT
+        sent = 0
+        while not throttled and time.monotonic() < deadline:
+            errors = produce(producer, topic, [payload] * 10)
+            self.assertEqual(errors, [None] * 10)
+            sent += 10
+            producer.poll(0.3)
+        self.assertTrue(throttled, f"no throttle_time_ms reported after {sent} messages of 4 KB")
 
 
 if __name__ == "__main__":
