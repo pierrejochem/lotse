@@ -1,7 +1,7 @@
 import { RecordFormatError } from "./errors.js";
 
-/** How a batch's record block is compressed (ADR 0058). */
-export const Compression = { NONE: 0, ZSTD: 1, LZ4: 2 } as const;
+/** How a batch's record block is compressed (ADR 0058, ADR 0162). The numbers are the wire codes. */
+export const Compression = { NONE: 0, ZSTD: 1, LZ4: 2, GZIP: 3, SNAPPY: 4 } as const;
 export type Compression = (typeof Compression)[keyof typeof Compression];
 
 /** What a batch holds. Everything but DATA belongs to the queue log. */
@@ -30,7 +30,7 @@ export function attributesToBits(a: Attributes): number {
 /** Reads the packed attributes. Bit 8 (compacted) is allowed and ignored here; bits 9 to 15 must be zero. */
 export function attributesFromBits(bits: number): Attributes {
   const compression = bits & 0b111;
-  if (compression > Compression.LZ4) {
+  if (compression > Compression.SNAPPY) {
     throw RecordFormatError.malformed("unknown compression");
   }
   const kind = (bits >> 5) & 0b111;
@@ -48,6 +48,8 @@ export function attributesFromBits(bits: number): Attributes {
   };
 }
 
+const NAMES: Readonly<Record<Compression, string>> = { 0: "NONE", 1: "ZSTD", 2: "LZ4", 3: "GZIP", 4: "SNAPPY" };
+
 export function compressionName(c: Compression): string {
-  return c === Compression.ZSTD ? "ZSTD" : c === Compression.LZ4 ? "LZ4" : "NONE";
+  return NAMES[c];
 }

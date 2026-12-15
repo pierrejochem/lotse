@@ -10,10 +10,10 @@ repositories {
     mavenCentral()
 }
 
-// zstd and LZ4 batches (ADR 0061): optional. Published as the feature `compression`, so a build that wants it
-// asks for it (Gradle: `requireCapability("dev.lotse:lotse-client-compression")`; Maven: the two artifacts
-// below, which the POM lists as optional). Without them the client works, and refuses compressed batches with
-// an error that names the missing library.
+// zstd, LZ4 and snappy batches (ADR 0061, ADR 0162): optional. Published as the feature `compression`, so a
+// build that wants it asks for it (Gradle: `requireCapability("dev.lotse:lotse-client-compression")`; Maven: the
+// three artifacts below, which the POM lists as optional). Without them the client works, and refuses such
+// batches with an error that names the missing library. gzip comes from the JDK and needs nothing.
 java {
     registerFeature("compression") {
         usingSourceSet(sourceSets["main"])
@@ -26,13 +26,17 @@ java {
 val zstdJni = "com.github.luben:zstd-jni:1.6.0-1"
 // The maintained fork of lz4-java, with the fixes for CVE-2025-12183 and CVE-2025-66566.
 val lz4Java = "at.yawk.lz4:lz4-java:1.14.1"
+// Snappy as Kafka's Java client uses it; raw blocks and the xerial framing are read by Codecs itself.
+val snappyJava = "org.xerial.snappy:snappy-java:1.1.10.7"
 
 dependencies {
     // Nothing else: the client uses the JDK only.
     "compressionImplementation"(zstdJni)
     "compressionImplementation"(lz4Java)
+    "compressionImplementation"(snappyJava)
     testImplementation(zstdJni)
     testImplementation(lz4Java)
+    testImplementation(snappyJava)
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
@@ -63,11 +67,11 @@ tasks.test {
 
 // The same tests' classes with the codec libraries left out, as a user without them runs the client.
 val testWithoutCodecs by tasks.registering(Test::class) {
-    description = "Runs the tests tagged without-codecs with zstd-jni and lz4-java off the class path."
+    description = "Runs the tests tagged without-codecs with zstd-jni, lz4-java and snappy-java off the class path."
     group = "verification"
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath.filter {
-        !it.name.startsWith("zstd-jni") && !it.name.startsWith("lz4-java")
+        !it.name.startsWith("zstd-jni") && !it.name.startsWith("lz4-java") && !it.name.startsWith("snappy-java")
     }
     useJUnitPlatform { includeTags("without-codecs") }
 }

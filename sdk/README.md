@@ -195,7 +195,7 @@ try (var connection = Connection.open(Address.parse("127.0.0.1:9092"), options))
 
 ### Compressed batches
 
-Producers may compress a batch with zstd or lz4, and the broker serves it as sent (ADR 0058). To read such batches, or to write them, put both codec libraries on the class path ([ADR 0061](../docs/adr/0061-optional-codecs-in-the-java-sdk.md)):
+Producers may compress a batch with zstd, lz4, gzip or snappy, and the broker serves it as sent (ADR 0058, ADR 0150). gzip comes from the JDK. To read the others, or to write them, put the codec libraries on the class path ([ADR 0061](../docs/adr/0061-optional-codecs-in-the-java-sdk.md), [ADR 0162](../docs/adr/0162-gzip-and-snappy-in-the-sdks.md)):
 
 ```kotlin
 // Gradle
@@ -205,10 +205,12 @@ implementation("dev.lotse:lotse-client:0.5.0") {
 // or name them yourself, also in Maven
 implementation("com.github.luben:zstd-jni:1.5.7-16")
 implementation("at.yawk.lz4:lz4-java:1.11.0")
+implementation("org.xerial.snappy:snappy-java:1.1.10.7")
 ```
 
 - Without them everything else works, and a compressed batch fails with `RecordFormatException` of kind `UNSUPPORTED_COMPRESSION`, naming the library to add. `Fetched.committedMessages()` and a queue consumer pass that exception on as it is.
-- zstd-jni ships native libraries for the common platforms; on one it has none for, zstd batches fail the same way.
+- zstd-jni and snappy-java ship native libraries for the common platforms; on one they have none for, their batches fail the same way.
+- Snappy is read as one raw block or in the xerial framing of Kafka's Java client, and written as one raw block. A cluster takes gzip and snappy batches from cluster version 0.5 on.
 - To compress, name the codec in the batch's options: `new BatchBuilder(new BatchOptions(new Attributes(Compression.ZSTD, false, false, BatchKind.DATA), 0, 0, -1))`. A compressed batch holds at most 16 MiB of records and is at most 1 MiB itself. Nothing compresses by default.
 
 ## Examples

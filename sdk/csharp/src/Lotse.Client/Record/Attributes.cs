@@ -20,7 +20,7 @@ public sealed record Attributes(Compression Compression, bool Transactional, boo
     public static Attributes FromBits(int bits)
     {
         int compression = bits & 0b111;
-        if (compression > (int)Compression.Lz4)
+        if (compression > (int)Compression.Snappy)
         {
             throw RecordFormatException.MalformedBatch("unknown compression");
         }

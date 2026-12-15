@@ -18,7 +18,7 @@
 //! batch-records.txt <label> <index> <offset> <timestamp> <key> <value> <headers>
 //! batch-ops.txt     <op> <arguments> <input hex> <output hex>
 //! fetch-records.hex <label> <hex of several batches in a row>
-//! compressed.hex    <label> <hex of one batch with a zstd or lz4 record block>
+//! compressed.hex    <label> <hex of one batch with a zstd, lz4, gzip or snappy record block>
 //! compressed-records.txt <label> <index> <offset> <timestamp> <key> <value> <headers>
 //! compacted.hex     <label> <record_count> <span> <hex of one compacted batch>
 //! compacted-records.txt <label> <index> <offset> <timestamp> <key> <value> <headers>
@@ -217,23 +217,71 @@ fn record_lines(label: &str, b: &Batch) -> Vec<String> {
     lines
 }
 
-/// The same records as data-stamped and data-large, compressed.
+/// The same records as data-stamped and data-large, compressed: by the
+/// broker's own builder with each codec, and in snappy's xerial framing,
+/// which only the Java Kafka client writes (ADR 0150, ADR 0162).
 fn compressed_batches() -> Vec<(String, Bytes)> {
-    let mut out = Vec::new();
-    for (name, codec) in [("zstd", Compression::Zstd), ("lz4", Compression::Lz4)] {
+    let build = |codec: Compression| {
         let mut options = BatchOptions::default();
         options.attributes.compression = codec;
         let mut b = BatchBuilder::new(options);
         b.push(TS, Some(b"k1"), Some(b"v1"), &[(b"h", Some(b"x")), (b"n", None)]);
         b.push(TS + 5, None, None, &[]);
         b.push(TS - 1, Some(b""), Some(b""), &[(b"", Some(b""))]);
-        out.push((format!("{name}-stamped"), stamped(b.finish().expect("batch"), 100, 7)));
+        let small = stamped(b.finish().expect("batch"), 100, 7);
         let (key, value) = (vec![0xabu8; 200], vec![0xcdu8; 20_000]);
         let mut b = BatchBuilder::new(options);
         b.push(TS, Some(&key), Some(&value), &[]);
         b.push(-TS, Some(b"negative"), None, &[]);
-        out.push((format!("{name}-large"), b.finish().expect("batch")));
+        (small, b.finish().expect("batch"))
+    };
+    let mut out = Vec::new();
+    let codecs = [
+        ("zstd", Compression::Zstd),
+        ("lz4", Compression::Lz4),
+        ("gzip", Compression::Gzip),
+        ("snappy", Compression::Snappy),
+    ];
+    for (name, codec) in codecs {
+        let (small, large) = build(codec);
+        out.push((format!("{name}-stamped"), small));
+        out.push((format!("{name}-large"), large));
     }
+    // Several chunks each, so that a reader must join them: 16 bytes for the
+    // small batch, 8 KiB for the large one.
+    let (small, large) = build(Compression::None);
+    out.push(("snappy-xerial-stamped".to_string(), xerial_batch(&small, 16)));
+    out.push(("snappy-xerial-large".to_string(), xerial_batch(&large, 8 * 1024)));
+    out
+}
+
+/// `plain` with its record block in snappy's xerial framing: the magic
+/// `0x82 "SNAPPY" 0`, versions 1 and 1 (big-endian), then each chunk of at
+/// most `chunk` bytes as a big-endian length and a raw snappy block.
+fn xerial_batch(plain: &Bytes, chunk: usize) -> Bytes {
+    let (head, block) = plain.split_at(lotse_record::HEADER_LEN);
+    let mut framed = b"\x82SNAPPY\0".to_vec();
+    framed.extend_from_slice(&1u32.to_be_bytes());
+    framed.extend_from_slice(&1u32.to_be_bytes());
+    let mut encoder = snap::raw::Encoder::new();
+    for piece in block.chunks(chunk) {
+        let raw = encoder.compress_vec(piece).expect("snappy compresses");
+        framed.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&raw);
+    }
+    let mut out = head.to_vec();
+    out.extend_from_slice(&framed);
+    let len = (out.len() - lotse_record::LEN_PREFIX) as u32;
+    out[8..12].copy_from_slice(&len.to_le_bytes());
+    let attributes = Attributes { compression: Compression::Snappy, ..BatchOptions::default().attributes };
+    out[25..27].copy_from_slice(&attributes.to_bits().to_le_bytes());
+    let crc = crc32c::crc32c(&out[25..]);
+    out[21..25].copy_from_slice(&crc.to_le_bytes());
+    let out = Bytes::from(out);
+    // The broker reads it as the plain batch's records.
+    let (framed, _) = Batch::parse(&out).expect("a valid batch");
+    let (plain, _) = Batch::parse(plain).expect("a valid batch");
+    assert_eq!(framed.records().expect("decodes"), plain.records().expect("decodes"));
     out
 }
 
@@ -566,7 +614,7 @@ fn main() {
     let lines: Vec<String> = compressed.iter().map(|(l, b)| format!("{l} {}", hex(b))).collect();
     out.write(
         "compressed.hex",
-        "Batches whose record block is one zstd or one LZ4 frame (ADR 0058). Once decompressed, each block\nreads like that of data-stamped (zstd-, lz4-stamped) or data-large (zstd-, lz4-large).\nlabel hex",
+        "Batches whose record block is one zstd or one LZ4 frame (ADR 0058), one gzip stream or one raw snappy\nblock (ADR 0162), or snappy in the xerial framing of several chunks (snappy-xerial-). Once decompressed,\neach block reads like that of data-stamped (<codec>-stamped) or data-large (<codec>-large).\nlabel hex",
         &lines,
     );
     let mut records = Vec::new();
