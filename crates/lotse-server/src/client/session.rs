@@ -415,7 +415,9 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 // The user's credential of this exchange's hash: a user
                 // without one, as one whose password was set before 0.5 has
                 // none for SHA-256, fails at the proof as a wrong password does (ADR 0157).
-                let mut server = ScramServer::new(hash);
+                // A user without one gets a made-up salt, keyed under the
+                // cluster's salt key once it has one (ADR 0163).
+                let mut server = ScramServer::new(hash).with_salt_key(self.auth.salt_key());
                 let auth = self.auth.clone();
                 // A Kafka client with a delegation token (ADR 0159) names
                 // the token's id and proves its text: only on a Kafka

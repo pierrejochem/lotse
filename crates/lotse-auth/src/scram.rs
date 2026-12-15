@@ -228,9 +228,60 @@ enum ServerState {
     Done,
 }
 
+/// The length of a made-up salt: that of the salts the clients draw.
+pub const MADE_UP_SALT_LEN: usize = 16;
+
+/// The cluster-wide secret a made-up salt is keyed under (ADR 0163): 32
+/// random bytes the metadata leader draws once, which every node holds.
+/// Its `Debug` does not show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SaltKey(pub [u8; 32]);
+
+impl std::fmt::Debug for SaltKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaltKey(..)")
+    }
+}
+
+/// The salt the first answer shows for `user` when the user has no
+/// credential of `hash`: it depends only on the name, the mechanism and
+/// `key`, so two attempts look alike and the two mechanisms' salts differ,
+/// as a real user's do.
+///
+/// With a key (ADR 0163) it is `HMAC-SHA-512(key, label, mechanism, user)`
+/// cut to [`MADE_UP_SALT_LEN`] bytes: whoever does not hold the key cannot
+/// tell it from a real salt. Without one it is the unkeyed SHA-512 of a
+/// public string, which anyone can compute from the name (ADR 0038, ADR
+/// 0157): a cluster uses it only until its version allows the key's record
+/// and the key has been drawn, so that nodes of two releases answer alike.
+pub fn made_up_salt(hash: ScramHash, user: &str, key: Option<&SaltKey>) -> Vec<u8> {
+    let full = match key {
+        Some(SaltKey(key)) => {
+            let mut m = <Hmac<Sha512> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+            // The label keeps this use of the key apart from any other; the
+            // NUL bytes keep the mechanism and the name apart from each
+            // other, as neither holds one.
+            m.update(b"lotse scram made-up salt\0");
+            m.update(hash.mechanism().as_bytes());
+            m.update(b"\0");
+            m.update(user.as_bytes());
+            m.finalize().into_bytes().to_vec()
+        }
+        None => {
+            let seed = match hash {
+                ScramHash::Sha512 => format!("lotse unknown user {user}"),
+                ScramHash::Sha256 => format!("lotse unknown user {MECHANISM_256} {user}"),
+            };
+            Sha512::digest(seed).to_vec()
+        }
+    };
+    full[..MADE_UP_SALT_LEN].to_vec()
+}
+
 /// The broker's end of one exchange.
 pub struct ScramServer {
     hash: ScramHash,
+    salt_key: Option<SaltKey>,
     state: ServerState,
 }
 
@@ -243,7 +294,14 @@ impl std::fmt::Debug for ScramServer {
 impl ScramServer {
     /// A new exchange of the mechanism built on `hash`.
     pub fn new(hash: ScramHash) -> ScramServer {
-        ScramServer { hash, state: ServerState::Start }
+        ScramServer { hash, salt_key: None, state: ServerState::Start }
+    }
+
+    /// Makes up the salt of a user without a credential under `key`
+    /// ([`made_up_salt`], ADR 0163); `None` keeps the unkeyed salt.
+    pub fn with_salt_key(mut self, key: Option<SaltKey>) -> ScramServer {
+        self.salt_key = key;
+        self
     }
 
     /// Takes the client's first message and answers with the server's.
@@ -252,9 +310,10 @@ impl ScramServer {
     /// without `,`). An unknown user, or one without a credential of this
     /// hash, gets a first answer of the same form and fails at the end as a
     /// wrong password does. Its salt is made up from the name and the
-    /// mechanism with no secret, so anyone who knows this algorithm can
-    /// compute it and tell from the salt that the user has no credential of
-    /// this hash (a known gap, `docs/status.md`). A client that asks for
+    /// mechanism ([`made_up_salt`]), keyed under the server's salt key when
+    /// it has one ([`ScramServer::with_salt_key`]), so that only then can
+    /// nobody without the key tell from the salt that the user has no
+    /// credential of this hash. A client that asks for
     /// token authentication (`tokenauth=true`) is never looked up here: it
     /// is answered as an unknown user; [`ScramServer::first_with_token`]
     /// looks it up.
@@ -304,21 +363,12 @@ impl ScramServer {
         // credential here, never one to check a proof against.
         let hash = self.hash;
         let credential = lookup(&user, token).filter(|c| c.is_valid(hash));
-        // An unknown user gets a salt that depends only on the name and the
-        // mechanism, so two attempts look alike, and the two mechanisms'
-        // salts differ as a real user's do. Unkeyed, it is computable from
-        // the name: comparing against it reveals that the user lacks this
-        // credential (docs/status.md). A token id that is unknown, expired
-        // or revoked gets the same made-up salt as a user of that name.
+        // An unknown user gets a made-up salt (ADR 0163). A token id that
+        // is unknown, expired or revoked gets the same made-up salt as a
+        // user of that name.
         let (salt, iterations) = match &credential {
             Some(c) => (c.salt.clone(), c.iterations),
-            None => {
-                let seed = match hash {
-                    ScramHash::Sha512 => format!("lotse unknown user {user}"),
-                    ScramHash::Sha256 => format!("lotse unknown user {MECHANISM_256} {user}"),
-                };
-                (Sha512::digest(seed).to_vec()[..16].to_vec(), MIN_ITERATIONS)
-            }
+            None => (made_up_salt(hash, &user, self.salt_key.as_ref()), MIN_ITERATIONS),
         };
         let nonce = format!("{client_nonce}{server_nonce}");
         let server_first = format!("r={nonce},s={},i={iterations}", B64.encode(&salt));

@@ -1837,3 +1837,48 @@ fn kafka_tokens_survive_a_snapshot_and_native_ones_add_no_section() {
     }
     assert_eq!(MetadataState::decode(&with_kafka[..with_kafka.len() - section]).unwrap(), stripped);
 }
+
+#[test]
+fn the_salt_key_record_is_tag_51_and_the_first_key_stays() {
+    use lotse_auth::scram::SaltKey;
+    let change = Change::ScramSaltKey { key: SaltKey([9; 32]) };
+    let bytes = super::change_bytes(&change);
+    assert_eq!(bytes[1], 51);
+    assert_eq!(bytes.len(), 2 + 32);
+    assert_eq!(super::decode_change(&bytes).unwrap(), change);
+    assert!(super::decode_change(&bytes[..bytes.len() - 1]).is_err(), "a short key does not read");
+    // The first key applied stays: a second, drawn by a leader that had not
+    // applied the first, changes nothing, so every node holds the same.
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&change)).unwrap();
+    s.apply(3, &payload(&Change::ScramSaltKey { key: SaltKey([1; 32]) })).unwrap();
+    assert_eq!(s.scram_salt_key, Some(SaltKey([9; 32])));
+    // It is never shown in a change's description, nor in its Debug.
+    let d = crate::audit::changes::describe(&s, &change);
+    assert!(!format!("{d:?}").contains("9, 9") && !format!("{change:?}").contains("9, 9"), "{d:?} {change:?}");
+}
+
+#[test]
+fn the_salt_key_survives_a_snapshot_in_section_28_only_from_0_5() {
+    use lotse_auth::scram::SaltKey;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    let without = s.encode();
+    s.apply(2, &payload(&Change::ScramSaltKey { key: SaltKey([6; 32]) })).unwrap();
+    let with = s.encode();
+    let decoded = MetadataState::decode(&with).unwrap();
+    assert_eq!(decoded.scram_salt_key, Some(SaltKey([6; 32])));
+    assert_eq!(decoded, s);
+    // The section is the key alone, after 27 empty ones; cut off whole, the
+    // rest reads as the state without it, and any other cut does not read.
+    assert!(MetadataState::decode(&with[..with.len() - 32]).unwrap().scram_salt_key.is_none());
+    for cut in 1..32 {
+        assert!(MetadataState::decode(&with[..with.len() - cut]).is_err(), "cut {cut} reads");
+    }
+    assert!(with.len() > without.len());
+    // Below 0.5 the section is not written, so a node of 0.4 reads the
+    // snapshot (the leader never draws a key then; this checks the gate).
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let at_0_4 = s.encode();
+    s.scram_salt_key = None;
+    assert_eq!(at_0_4, s.encode(), "no section for the key at 0.4");
+}

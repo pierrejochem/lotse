@@ -56,8 +56,7 @@ pub const MAX_ITERATIONS: u32 = 16_384;
 
 /// The salt of the stand-in credential an unknown user's password is
 /// checked against. It is never shown to anyone: PLAIN has no salt
-/// exchange, so it does not add to the computable SCRAM salt of
-/// `docs/status.md`.
+/// exchange, so it needs no key, unlike SCRAM's made-up salt (ADR 0163).
 const STAND_IN_SALT: &[u8; 16] = b"lotse plain none";
 
 /// Whether `password` is the one `credential`, the user's SCRAM-SHA-512

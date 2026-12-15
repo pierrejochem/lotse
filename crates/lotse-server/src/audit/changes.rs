@@ -459,6 +459,11 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
         }
         Change::Attributed { change, .. } => describe(state, change),
         Change::AuditCopied { index } => d("", "audit_copied", String::new(), Value::Null, json!({ "index": index })),
+        // That a key was drawn, never the key (ADR 0163).
+        Change::ScramSaltKey { .. } => {
+            let was = if state.scram_salt_key.is_some() { json!({ "key": "set" }) } else { Value::Null };
+            d("", "scram_salt_key", String::new(), was, json!({ "key": "set" }))
+        }
     }
 }
 

@@ -542,6 +542,16 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     // The node's own changes are attributed to it (ADR 0149).
     let me = crate::audit::Actor { principal: format!("node:{}", cfg.id), mechanism: None, group: None };
     let own = |change| crate::metadata::record(&crate::audit::changes::attribute(state, &me, change));
+    // The key SCRAM's made-up salts are keyed under (ADR 0163): drawn once,
+    // as soon as the cluster version allows its record. Until every node
+    // has applied it, a node answers the unkeyed salt, as nodes of the
+    // release before do.
+    if state.scram_salt_key.is_none() && state.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
+        let mut key = [0; 32];
+        rt.fill_secret(&mut key);
+        let _ =
+            meta.propose_internal(own(crate::metadata::Change::ScramSaltKey { key: lotse_auth::scram::SaltKey(key) }));
+    }
     for change in crate::membership::plan(state, &core, configured_voters, &known.active, &sizes) {
         let _ = meta.propose_internal(own(change));
     }
@@ -2784,6 +2794,7 @@ impl Known {
         auth.set_revoked_certs(&state.revoked_certs);
         auth.set_renewed(&state.renewed);
         auth.set_tokens(&state.tokens);
+        auth.set_salt_key(state.scram_salt_key);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
         auth.set_tenants(known.access.tenants.keys().cloned());

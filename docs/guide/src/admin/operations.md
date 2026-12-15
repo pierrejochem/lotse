@@ -51,7 +51,7 @@ Messages below are those the code prints.
 | Log: `TLS files do not load; keeping the material in use` | New certificate files are broken. The node keeps the old ones. Fix the files; the node tries again within 10 s. |
 | Connections drop at a fixed time and reconnect fails | A certificate expired ([ADR 0068](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0068-connections-end-when-their-certificate-expires.md)). Renew it and let the node pick it up. `lotse check` warns 30 days before. |
 | A client gets `UNAUTHORIZED` | The principal lacks a role for that request, or has not authenticated. Use `WhoAmI` to see its bindings ([Authentication and roles](authentication-and-roles.md)). |
-| `AUTHENTICATION_FAILED` for SCRAM | The answer does not say whether the user or the password was wrong. Check both. (The first step's salt still shows whether a user exists, a known gap listed in `docs/status.md`.) |
+| `AUTHENTICATION_FAILED` for SCRAM | The answer does not say whether the user or the password was wrong. Check both. (From cluster version 0.5 the first step's salt does not show whether a user exists either; while 0.4 is in force it does.) |
 | `OFFSET_OUT_OF_RANGE` on a fetch | The position is below the log start; retention deleted it. Read the log start from the answer and go on from there. |
 | `lotse node ...` with `--user` fails with `--user needs LOTSE_PASSWORD` | Put the password in `LOTSE_PASSWORD`. |
 | `lotse node add` says `node N is not in the file: give --peer and --client-addr` | Add the `[[node]]` entry or pass both addresses. |

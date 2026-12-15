@@ -764,8 +764,8 @@ fn a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_
             assert_eq!(right, wrong, "the right password fails at the proof exactly as a wrong one");
             assert_eq!(right, refused_256(&rt, "c4", "nobody", "erin-pw").await, "and as an unknown user");
             // That its first answer carries a made-up salt, not the SHA-512 credential's, is `lotse-auth`'s
-            // `sha256_scram_round_trips_between_client_and_server`; that salt is computable from the name, a known
-            // gap (docs/status.md).
+            // `sha256_scram_round_trips_between_client_and_server`; that salt is keyed from 0.5 (ADR 0163,
+            // `a_keyed_made_up_salt_is_not_the_computable_one`).
 
             // Setting the password again, now at 0.5, stores both.
             root.set_user_password("erin", "erin-pw").await.unwrap();
@@ -10643,6 +10643,10 @@ fn end_txn_v2_follows_kafkas_table() {
 
             // Fenced and unknown producers.
             // The abort just decided completes first: until then its write is in flight, which is asked to wait.
+            // An epoch that is fenced is answered so in `PrepareAbort` too, so the abort retried, which waits
+            // until it completed, settles it.
+            let r = end_txn_v5_settled(&rt, &conn, 1450, (id, e + 1), false).await;
+            assert_eq!(ids(&r), (0, id, e + 2), "the abort completed");
             let r = end_txn_v5_settled(&rt, &conn, 1550, (id, e0), true).await;
             assert_eq!(ids(&r), (PRODUCER_FENCED, -1, -1), "an epoch neither current nor one below");
             let r = end_txn(&conn, 1751, 5, "tx", (id, -1), true).await;
@@ -15444,12 +15448,8 @@ fn an_expired_token_is_answered_as_an_unknown_name() {
             rt.sleep(TICK * 20).await;
             let password = token_password(&c.hmac);
             let (_, _, live, _) = token_first_step(&rt, "f1", &c.token_id, &password).await;
-            let made_up = {
-                use base64::Engine as _;
-                use sha2::Digest as _;
-                let seed = format!("lotse unknown user {}", c.token_id);
-                base64::engine::general_purpose::STANDARD.encode(&sha2::Sha512::digest(seed)[..16])
-            };
+            // No user has the token's id as a name: a user login finds nothing and is made up a salt.
+            let made_up = made_up_salt(&rt, &c.token_id).await;
             assert_ne!(live, made_up, "a live token's salt is its own");
             rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
             let (_, _, expired, _) = token_first_step(&rt, "f2", &c.token_id, &password).await;
@@ -15518,11 +15518,21 @@ async fn native_scram(
     (last.error, salt)
 }
 
-/// The made-up salt a SCRAM-SHA-512 first answer gives a name without a credential (ADR 0157's known gap).
-fn made_up_salt(name: &str) -> String {
+/// The made-up salt a SCRAM-SHA-512 first answer gives `name`, a name no user has, once the node holds the
+/// cluster's salt key (ADR 0163): asked as a user login, which looks the name up and finds nothing.
+async fn made_up_salt(rt: &SimRuntime, name: &str) -> String {
     use base64::Engine as _;
     use sha2::Digest as _;
-    base64::engine::general_purpose::STANDARD.encode(&sha2::Sha512::digest(format!("lotse unknown user {name}"))[..16])
+    let computable = base64::engine::general_purpose::STANDARD
+        .encode(&sha2::Sha512::digest(format!("lotse unknown user {name}"))[..16]);
+    for attempt in 0..100 {
+        let (_, salt) = native_scram(rt, &format!("salt{attempt}"), name, "x", false).await;
+        if salt != computable {
+            return salt;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the node never keyed its made-up salt");
 }
 
 /// A native listener takes no token over SCRAM: `LOTSE-TOKEN` is its way.
@@ -15536,7 +15546,7 @@ fn a_native_listener_signs_no_token_in_over_scram() {
             rt.sleep(TICK * 20).await;
             let (code, salt) = native_scram(&rt, "t1", &c.token_id, &token_password(&c.hmac), true).await;
             assert_eq!(code, lotse_proto::ErrorCode::AUTHENTICATION_FAILED);
-            assert_eq!(salt, made_up_salt(&c.token_id), "not even the token's salt");
+            assert_eq!(salt, made_up_salt(&rt, &c.token_id).await, "not even the token's salt");
             let native = native_token(&rt, "t2", std::str::from_utf8(&c.hmac).unwrap());
             assert!(native.describe_tokens(None).await.is_ok(), "LOTSE-TOKEN takes its text");
             stop(node).await;
@@ -15553,12 +15563,13 @@ fn a_user_named_as_a_token_id_never_signs_in_as_its_owner() {
             let (node, root) = acl_node(&rt).await;
             let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
             let c = delegation_token(&mut bob, -1).await;
+            let made_up = made_up_salt(&rt, &c.token_id).await;
             root.set_user_password(&c.token_id, "user-pw").await.unwrap();
             rt.sleep(TICK * 20).await;
             // Native listener, token login with the user's password: refused, the user's credential not looked up.
             let (code, salt) = native_scram(&rt, "n1c", &c.token_id, "user-pw", true).await;
             assert_eq!(code, lotse_proto::ErrorCode::AUTHENTICATION_FAILED);
-            assert_eq!(salt, made_up_salt(&c.token_id), "a token login on a native listener looks nothing up");
+            assert_eq!(salt, made_up, "a token login on a native listener looks nothing up");
             // The same user's own login works there, as that user.
             assert_eq!(native_scram(&rt, "n2c", &c.token_id, "user-pw", false).await.0, lotse_proto::ErrorCode::NONE);
             // Kafka listener: a token login with the user's password fails as a wrong password does.

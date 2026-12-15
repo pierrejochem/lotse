@@ -166,5 +166,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0160 | [Kafka elections and reassignments on pins and placements](0160-kafka-elections-and-reassignments-on-pins-and-placements.md) | Proposed |
 | 0161 | [DeleteRecords writes a log start into the log](0161-delete-records-writes-a-log-start-into-the-log.md) | Proposed |
 | 0162 | [gzip and snappy in the SDKs](0162-gzip-and-snappy-in-the-sdks.md) | Proposed |
+| 0163 | [SCRAM's made-up salts are keyed under a cluster secret](0163-scram-made-up-salts-are-keyed-under-a-cluster-secret.md) | Proposed |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

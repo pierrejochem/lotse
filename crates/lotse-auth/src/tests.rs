@@ -1,6 +1,7 @@
 use crate::oauth::{self, Jwks, OidcSettings, TokenError};
-use crate::scram::{MIN_ITERATIONS, ScramClient, ScramCredential, ScramError, ScramHash, ScramServer};
+use crate::scram::{MIN_ITERATIONS, SaltKey, ScramClient, ScramCredential, ScramError, ScramHash, ScramServer};
 use crate::testing::TestIssuer;
+use base64::Engine as _;
 
 fn cred(password: &str) -> ScramCredential {
     ScramCredential::new(ScramHash::Sha512, password, b"0123456789abcdef", MIN_ITERATIONS)
@@ -150,9 +151,9 @@ fn sha256_scram_round_trips_between_client_and_server() {
     // wrong password does, never by checking the proof against it.
     assert_eq!(exchange_256("alice", "s3cret", Some(cred("s3cret"))), Err(ScramError::Failed));
     // And its first answer is the one a user without any credential gets:
-    // the SHA-512 credential's real salt is not shown. (The made-up salt is
-    // computable from the name, so it still shows that alice lacks
-    // SHA-256's: a known gap, docs/status.md.)
+    // the SHA-512 credential's real salt is not shown. (Without a salt key
+    // the made-up salt is computable from the name, so it shows that alice
+    // lacks SHA-256's; a node keys it once the cluster has a key, ADR 0163.)
     let first_256 = |stored: Option<ScramCredential>| {
         let mut c = ScramClient::new(ScramHash::Sha256, "alice", "s3cret", "n1");
         let mut s = ScramServer::new(ScramHash::Sha256);
@@ -224,10 +225,11 @@ fn the_sha512_flow_is_unchanged() {
     let c = cred("s3cret");
     assert_eq!((c.stored_key.len(), c.server_key.len()), (64, 64));
     assert_eq!(exchange("alice", "s3cret", Some(c)), Ok("alice".into()));
-    // An unknown user's made-up salt for SHA-512 is what it was, and differs
-    // from SHA-256's, as real users' salts do, so the two answers do not
-    // show one salt twice. Both are computable from the name (a known gap,
-    // docs/status.md).
+    // Without a salt key, an unknown user's made-up salt for SHA-512 is
+    // what it was, which nodes of the release before answer too, and
+    // differs from SHA-256's, as real users' salts do, so the two answers
+    // do not show one salt twice. Both are computable from the name; with a
+    // key they are not (ADR 0163, below).
     let first = |hash| {
         let mut c = ScramClient::new(hash, "mallory", "x", "n1");
         let mut s = ScramServer::new(hash);
@@ -937,4 +939,82 @@ fn only_tokenauth_true_asks_for_a_token_and_the_last_one_decides() {
     assert!(!asks(",tokenauth"));
     assert!(!asks(",tokenauth=true,tokenauth=false"));
     assert!(asks(",other=1,tokenauth=true"));
+}
+
+/// The first answer to `user` for `hash` from a server keyed with `key`,
+/// when the lookup finds `stored`.
+fn first_keyed(hash: ScramHash, user: &str, key: Option<SaltKey>, stored: Option<ScramCredential>) -> String {
+    let mut c = ScramClient::new(hash, user, "x", "n1");
+    let mut s = ScramServer::new(hash).with_salt_key(key);
+    String::from_utf8(s.first(&c.first(), |_| stored, "n2").unwrap()).unwrap()
+}
+
+/// The salt of a first answer, decoded.
+fn salt_of(first: &str) -> Vec<u8> {
+    let s = first.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt");
+    base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+}
+
+/// The unkeyed made-up salt, written out here rather than taken from the
+/// code under test: the formula of ADR 0038 and ADR 0157.
+fn unkeyed(hash: ScramHash, user: &str) -> Vec<u8> {
+    use sha2::Digest as _;
+    let seed = match hash {
+        ScramHash::Sha512 => format!("lotse unknown user {user}"),
+        ScramHash::Sha256 => format!("lotse unknown user SCRAM-SHA-256 {user}"),
+    };
+    sha2::Sha512::digest(seed)[..16].to_vec()
+}
+
+#[test]
+fn a_keyed_made_up_salt_is_not_the_computable_one() {
+    // ADR 0163: with a salt key, the made-up salt of an unknown user, and
+    // of a user without a credential of the mechanism, is not what anyone
+    // computes from the name, is the same every time and on every node with
+    // the key, differs between keys and mechanisms, and the answer keeps
+    // its form.
+    let (k1, k2) = (SaltKey([7; 32]), SaltKey([8; 32]));
+    for hash in [ScramHash::Sha512, ScramHash::Sha256] {
+        let a = first_keyed(hash, "mallory", Some(k1), None);
+        let salt = salt_of(&a);
+        assert_eq!(salt.len(), 16, "as long as a drawn salt");
+        assert_ne!(salt, unkeyed(hash, "mallory"), "{hash:?}: not computable from the name");
+        assert_eq!(a, first_keyed(hash, "mallory", Some(k1), None), "{hash:?}: stable");
+        assert_eq!(a, first_keyed(hash, "mallory", Some(SaltKey([7; 32])), None), "{hash:?}: the same key alike");
+        assert_ne!(salt, salt_of(&first_keyed(hash, "mallory", Some(k2), None)), "{hash:?}: another key");
+        assert_ne!(salt, salt_of(&first_keyed(hash, "trudy", Some(k1), None)), "{hash:?}: another name");
+        assert!(a.starts_with("r=n1n2,s=") && a.ends_with(",i=4096"), "{a}");
+        // Unkeyed, the old salt, byte for byte.
+        assert_eq!(salt_of(&first_keyed(hash, "mallory", None, None)), unkeyed(hash, "mallory"), "{hash:?}");
+    }
+    assert_ne!(
+        salt_of(&first_keyed(ScramHash::Sha512, "mallory", Some(k1), None)),
+        salt_of(&first_keyed(ScramHash::Sha256, "mallory", Some(k1), None)),
+        "the mechanisms' salts differ"
+    );
+    // A user with only a SHA-512 credential asked for SHA-256 gets the
+    // keyed made-up salt, the answer an unknown user gets.
+    assert_eq!(
+        first_keyed(ScramHash::Sha256, "alice", Some(k1), Some(cred("s3cret"))),
+        first_keyed(ScramHash::Sha256, "alice", Some(k1), None)
+    );
+    assert_ne!(
+        salt_of(&first_keyed(ScramHash::Sha256, "alice", Some(k1), Some(cred("s3cret")))),
+        unkeyed(ScramHash::Sha256, "alice")
+    );
+}
+
+#[test]
+fn a_salt_key_leaves_known_users_alone() {
+    // A known user's salt is their own, keyed or not, and they sign in.
+    let stored = cred("s3cret");
+    let keyed = first_keyed(ScramHash::Sha512, "alice", Some(SaltKey([7; 32])), Some(stored.clone()));
+    assert_eq!(salt_of(&keyed), stored.salt);
+    let mut c = ScramClient::new(ScramHash::Sha512, "alice", "s3cret", "n1");
+    let mut s = ScramServer::new(ScramHash::Sha512).with_salt_key(Some(SaltKey([7; 32])));
+    let first = s.first(&c.first(), |_| Some(stored), "n2").unwrap();
+    let (who, fin) = s.last(&c.respond(&first).unwrap()).unwrap();
+    c.verify(&fin).unwrap();
+    assert_eq!(who, "alice");
+    assert_eq!(format!("{:?}", SaltKey([7; 32])), "SaltKey(..)", "the key is not shown");
 }

@@ -46,7 +46,7 @@ Lotse has access tokens ([ADR 0133](0133-access-tokens-with-fixed-lifetimes.md))
 ### What is hidden and what is not
 
 - **Hidden:** the secret and the text are never stored, logged or audited: the record and the snapshot hold the SHA-256 of the secret and SCRAM credentials (salts, stored keys and server keys), none of which signs anyone in without the text; the audit log names a token's id, owner, expiry and that it signs in over SCRAM, never a salt, key or hash. Whether a guessed password is right is learnt only from the proof. Ids are drawn from 63 random bits, so an id is not found by guessing.
-- **Not hidden:** an id is not secret. The audit log, `DescribeTokens` (to whoever may list the token) and the answer to the create name it. Whoever knows an id can tell from the first SCRAM answer whether that token is live: a live token's salt is its own, every other id's is the computable made-up salt of ADR 0157's known gap. The proof still fails without the text. This does not widen that gap; a keyed made-up salt would close both.
+- **Not hidden:** an id is not secret. The audit log, `DescribeTokens` (to whoever may list the token) and the answer to the create name it. Whoever knows an id can tell from the first SCRAM answer whether that token is live: a live token's salt is its own, every other id's is the computable made-up salt of ADR 0157's known gap. The proof still fails without the text. This does not widen that gap; a keyed made-up salt would close both. (Note, 2026-12-15: closed by [ADR 0163](0163-scram-made-up-salts-are-keyed-under-a-cluster-secret.md): from cluster version 0.5 every other id's made-up salt is keyed, so an id's salt no longer tells whether its token lives.)
 
 ### Around it
 

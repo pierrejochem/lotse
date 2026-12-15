@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lotse_auth::acl::{Acl, AclOperation, Acls, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Role, RoleBinding, Subject};
-use lotse_auth::scram::{ScramCredential, ScramHash};
+use lotse_auth::scram::{SaltKey, ScramCredential, ScramHash};
 use lotse_raft::NodeId;
 use lotse_route::{Binding, ExchangeKind};
 
@@ -297,6 +297,12 @@ pub(crate) enum Change {
         out_bps: Option<u64>,
         by_cluster_admin: bool,
     },
+    /// The key SCRAM's made-up salts are keyed under (ADR 0163), drawn by
+    /// the metadata leader once the cluster version allows it. The first
+    /// one applied stays: a second, from a leader that drew before it
+    /// applied the first, does nothing, so every node holds the same key.
+    /// Written only from cluster version 0.5, as tag 51.
+    ScramSaltKey { key: SaltKey },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -772,6 +778,10 @@ pub(crate) struct MetadataState {
     pub(crate) turn: Option<Turn>,
     /// Whether restart turns are paused (ADR 0127).
     pub(crate) turns_held: bool,
+    /// The key SCRAM's made-up salts are keyed under (ADR 0163); `None`
+    /// until the metadata leader drew it, which it does once the cluster
+    /// version is at least 0.5. Never shown to anyone.
+    pub(crate) scram_salt_key: Option<SaltKey>,
 }
 
 /// An access token as the state keeps it (ADR 0133): the SHA-256 hash of
@@ -1082,6 +1092,9 @@ impl MetadataState {
         let id = resource_id(index);
         match change {
             Change::Attributed { .. } => return Err("an attributed metadata change inside another".into()),
+            Change::ScramSaltKey { key } => {
+                self.scram_salt_key.get_or_insert(key);
+            }
             Change::AuditCopied { index: copied } => {
                 if copied >= self.audit_copied {
                     self.audit_copied = copied;
@@ -1732,7 +1745,8 @@ impl MetadataState {
         // copy (ADR 0149, the same), streams' stored Kafka configs (ADR 0150,
         // the same), Kafka ACLs (ADR 0156, the same), users' SCRAM-SHA-256
         // credentials (ADR 0157, the same), Kafka delegation tokens' SCRAM
-        // credentials (ADR 0159, the same). A later section needs
+        // credentials (ADR 0159, the same), the made-up salt key (ADR
+        // 0163, the same). A later section needs
         // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
@@ -1759,7 +1773,9 @@ impl MetadataState {
             self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
         let token_scram: Vec<(&u64, &TokenScram)> =
             self.tokens.iter().filter_map(|(id, t)| Some((id, t.scram.as_deref()?))).collect();
-        let sections = if !token_scram.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let sections = if self.scram_salt_key.is_some() && self.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
+            28
+        } else if !token_scram.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             27
         } else if !sha256.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             26
@@ -2045,6 +2061,10 @@ impl MetadataState {
                 put_credential(&mut b, &c.sha256);
                 put_credential(&mut b, &c.sha512);
             }
+        }
+        if sections >= 28 {
+            // Only written while it holds one.
+            b.put_slice(&self.scram_salt_key.expect("a salt key").0);
         }
         b.freeze()
     }
@@ -2384,6 +2404,12 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
+            need(b, 32)?;
+            let mut key = [0; 32];
+            b.copy_to_slice(&mut key);
+            s.scram_salt_key = Some(SaltKey(key));
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2555,6 +2581,10 @@ fn change_bytes(change: &Change) -> Bytes {
             put_str(&mut b, tenant);
             put_opt_subject(&mut b, subject.as_ref());
             put_rate(&mut b, *in_bps, *out_bps, *by_cluster_admin);
+        }
+        Change::ScramSaltKey { key } => {
+            b.put_u8(51);
+            b.put_slice(&key.0);
         }
         Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin } => {
             b.put_u8(49);
@@ -3233,6 +3263,12 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             }
             let (in_bps, out_bps, by_cluster_admin) = get_rate(b)?;
             Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin }
+        }
+        51 => {
+            need(b, 32)?;
+            let mut key = [0; 32];
+            b.copy_to_slice(&mut key);
+            Change::ScramSaltKey { key: SaltKey(key) }
         }
         _ => return Err("unknown metadata change".into()),
     };

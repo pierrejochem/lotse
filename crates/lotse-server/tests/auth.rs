@@ -2447,3 +2447,127 @@ fn a_native_client_cannot_send_a_kafka_token() {
         });
     });
 }
+
+// The made-up salt of a user without a credential (ADR 0163).
+
+/// The salt node `node` shows `user` in SCRAM-SHA-512's first answer, from a
+/// connection of its own.
+async fn made_up_salt_from(rt: &SimRuntime, host: &str, node: NodeId, user: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let conn = rt.node(host).connect(&format!("n{node}:9000"), Link::Client).await.unwrap();
+    let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
+    assert!(matches!(call(rt, &conn, 1, &hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
+    let mut c = ScramClient::new(ScramHash::Sha512, user, "whatever", "rawclientnonce");
+    let first = Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(c.first()) });
+    let Response::SaslAuthenticate(r) = call(rt, &conn, 2, &first).await else { panic!("not an answer") };
+    assert_eq!(r.error, ErrorCode::NONE, "{r:?}");
+    let text = String::from_utf8(r.auth_bytes.to_vec()).unwrap();
+    assert!(text.starts_with("r=rawclientnonce") && text.ends_with(",i=4096"), "the answer's form: {text}");
+    let salt = text.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt");
+    base64::engine::general_purpose::STANDARD.decode(salt).unwrap()
+}
+
+/// The unkeyed made-up salt of ADR 0038, written out here: what anyone
+/// computes from the name.
+fn computable_salt(user: &str) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha512::digest(format!("lotse unknown user {user}"))[..16].to_vec()
+}
+
+/// Waits until every node shows `user` a salt other than the computable one:
+/// each has applied the cluster's salt key.
+async fn keyed_everywhere(rt: &SimRuntime, user: &str) {
+    for _ in 0..200 {
+        let mut keyed = true;
+        for node in 1..=3 {
+            keyed &= made_up_salt_from(rt, "probe", node, user).await != computable_salt(user);
+        }
+        if keyed {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("a node still shows the computable salt");
+}
+
+/// With cluster version 0.5 in force, an unknown user's made-up salt is
+/// keyed under the cluster's key: not what anyone computes from the name,
+/// the same on every node and every time, another for another name, and a
+/// known user still signs in.
+#[test]
+fn an_unknown_users_salt_is_keyed_and_alike_on_every_node() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
+            keyed_everywhere(&rt, "mallory").await;
+            let one = made_up_salt_from(&rt, "a", 1, "mallory").await;
+            assert_eq!(one.len(), 16);
+            for node in 1..=3 {
+                assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, one, "node {node} answers alike");
+            }
+            let other = made_up_salt_from(&rt, "a", 2, "trudy").await;
+            assert_ne!(other, one, "another name, another salt");
+            assert_ne!(other, computable_salt("trudy"));
+            // A known user is shown their own salt and signs in.
+            admin.set_user_password("eve", "eve-pw").await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let conn = raw(&rt, "r1").await;
+            login(&rt, &conn, "eve", "eve-pw").await.expect("eve signs in");
+            assert_ne!(made_up_salt_from(&rt, "a", 3, "eve").await, made_up_salt_from(&rt, "a", 3, "mallory").await);
+            stop(nodes).await;
+        });
+    });
+}
+
+/// The keyed salt follows the cluster version (ADR 0163, ADR 0127): while
+/// 0.4 is in force every node answers the unkeyed salt, as nodes of 0.4 do,
+/// so a client that asks two nodes of a cluster being upgraded is shown one
+/// salt; once the version is raised to 0.5 every node answers the keyed one.
+#[test]
+fn the_keyed_salt_waits_for_cluster_version_0_5() {
+    use lotse_proto::cluster_version::of;
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // Nodes of this release in a cluster that runs at 0.4.
+            let at_0_4 = lotse_server::version::Versions { newest: of(0, 4), ..Default::default() };
+            let nodes = cluster_on(&rt, auth(), at_0_4).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_is(&rt, &admin, of(0, 4)).await;
+            rt.sleep(TICK * 100).await;
+            for node in 1..=3 {
+                assert_eq!(
+                    made_up_salt_from(&rt, "a", node, "mallory").await,
+                    computable_salt("mallory"),
+                    "node {node} at 0.4: the salt nodes of 0.4 answer"
+                );
+            }
+            // Every node restarts with 0.5 among its versions, and the
+            // cluster admin raises the cluster version.
+            stop(nodes).await;
+            let mut nodes = Vec::new();
+            for id in 1..=3 {
+                let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+                nodes.push(Node::start(host, config(id, auth()), |_| Nothing).await.unwrap());
+            }
+            let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
+            let mut raised = false;
+            for _ in 0..200 {
+                if admin.alter_upgrade(raise).await.is_ok() {
+                    raised = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(raised, "the cluster version was raised to 0.5");
+            cluster_version_is(&rt, &admin, of(0, 5)).await;
+            keyed_everywhere(&rt, "mallory").await;
+            let one = made_up_salt_from(&rt, "a", 1, "mallory").await;
+            for node in 2..=3 {
+                assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, one, "node {node} answers alike");
+            }
+            stop(nodes).await;
+        });
+    });
+}

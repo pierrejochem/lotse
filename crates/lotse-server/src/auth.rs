@@ -310,6 +310,9 @@ pub(crate) struct Auth<R> {
     plain_budget: Mutex<PlainBudget>,
     /// Runtime SCRAM users, as the metadata group last applied them.
     users: Mutex<BTreeMap<String, UserCredentials>>,
+    /// The key SCRAM's made-up salts are keyed under, once the metadata
+    /// group applied one (ADR 0163).
+    salt_key: Mutex<Option<lotse_auth::scram::SaltKey>>,
     /// Revoked sessions as the metadata group last applied them (ADR
     /// 0070), and the signal set when they change, which connections wait
     /// on.
@@ -453,6 +456,7 @@ impl<R: Clock + Http + Clone> Auth<R> {
             cfg,
             plain_budget: Mutex::new(PlainBudget::default()),
             users: Mutex::new(BTreeMap::new()),
+            salt_key: Mutex::new(None),
             revocations: Mutex::new((BTreeMap::new(), Signal::default())),
             certs: Mutex::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
@@ -564,6 +568,19 @@ impl<R: Clock + Http + Clone> Auth<R> {
         let tokens = self.tokens.lock().expect("tokens lock");
         let t = tokens.get(&id).filter(|t| t.expires_at_ms > now_ms)?;
         t.scram.as_ref().map(|s| s.get(hash).clone())
+    }
+
+    /// Publishes the made-up salt key the metadata group applied
+    /// (ADR 0163).
+    pub(crate) fn set_salt_key(&self, key: Option<lotse_auth::scram::SaltKey>) {
+        *self.salt_key.lock().expect("salt key lock") = key;
+    }
+
+    /// The key a SCRAM exchange makes up a salt under: the metadata group's,
+    /// as last applied; until it holds one, none, and the salt is the
+    /// unkeyed one nodes of the release before answer too (ADR 0163).
+    pub(crate) fn salt_key(&self) -> Option<lotse_auth::scram::SaltKey> {
+        *self.salt_key.lock().expect("salt key lock")
     }
 
     /// Publishes the runtime users the metadata group applied.

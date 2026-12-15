@@ -65,6 +65,11 @@ pub const AUDIT_SINCE: u32 = cluster_version::of(0, 4);
 /// cluster version in force is at least this (ADR 0127).
 pub const KAFKA_SINCE: u32 = cluster_version::of(0, 5);
 
+/// The cluster version from which the metadata leader draws the key SCRAM's
+/// made-up salts are keyed under and writes its record (ADR 0163); before
+/// it, nodes answer the unkeyed salt, as the release before does.
+pub const SCRAM_SALT_KEY_SINCE: u32 = KAFKA_SINCE;
+
 /// What a frame keeps besides one entry or batch at the cluster's limit:
 /// a node link's frame and message headers, a fetch answer's response,
 /// resource and partition fields (ADR 0150).
