@@ -1961,3 +1961,22 @@ fn releasing_pins_survive_a_snapshot_in_section_29_only_from_0_5() {
     assert_eq!(at_0_4.pins, s.pins);
     assert!(at_0_4.releasing_pins.is_empty());
 }
+
+#[test]
+fn a_salt_key_and_releasing_pins_survive_a_snapshot_together() {
+    use lotse_auth::scram::SaltKey;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&Change::ScramSaltKey { key: SaltKey::from_bytes([5; 32]) })).unwrap();
+    s.apply(3, &payload(&pin(7, Some(3), true))).unwrap();
+    let bytes = s.encode();
+    let decoded = MetadataState::decode(&bytes).unwrap();
+    assert_eq!(decoded, s);
+    assert_eq!(decoded.scram_salt_key, Some(SaltKey::from_bytes([5; 32])));
+    assert!(decoded.releasing_pins.contains(&7));
+    // Section 28 ends in the flag 1 and the key, then section 29: cut off
+    // whole, 29 leaves the key as it was.
+    let stripped = MetadataState::decode(&bytes[..bytes.len() - (4 + 8)]).unwrap();
+    assert_eq!(stripped.scram_salt_key, s.scram_salt_key);
+    assert!(stripped.releasing_pins.is_empty());
+    assert_eq!(bytes[bytes.len() - (4 + 8) - 33], 1, "the key's flag");
+}

@@ -15,7 +15,9 @@
 //!
 //! A preferred election (type 0) pins the partition to its preferred leader, the voter every node computes for it to
 //! spread leadership (ADR 0113, a pin included), which Kafka's `Metadata` lists as the first replica:
-//! `ELECTION_NOT_NEEDED` when that voter leads already. Lotse never elects outside the
+//! `ELECTION_NOT_NEEDED` when that voter leads already. From cluster version 0.5 the metadata leader releases that
+//! pin once the voter leads, so the partition goes back to the automatic spreading; an operator's pin stays, and an
+//! election on a partition pinned already writes nothing. Lotse never elects outside the
 //! voters that hold the committed log, so an unclean election (type 1) is `ELECTION_NOT_NEEDED` for a partition with
 //! a leader, as Kafka's controller answers it, and `ELIGIBLE_LEADERS_NOT_AVAILABLE` for one without. A null topic
 //! list asks for every partition of the tenant's streams the principal may see, and, as Kafka's controller answers

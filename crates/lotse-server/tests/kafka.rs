@@ -16014,14 +16014,15 @@ fn a_null_topic_list_elects_for_every_partition_of_the_tenant() {
             assert_eq!(ongoing(&l), Vec::<Ongoing>::new());
             let e = alice.elect_leaders(2, 0, None).await.unwrap();
             assert_eq!(elected(&e), [part_row("a", 0, 0), part_row("b", 0, 0)], "{e:?}");
-            pinned_to(&rt, &root, "a", 0, fa as u32).await;
-            pinned_to(&rt, &root, "b", 0, fb as u32).await;
-            // Its pin and placement; its voters may still be moving to the placement.
-            let (_, pin, placed) = native_partition(&rt, &theirs, "o", 0).await;
-            assert_eq!((pin, placed), (o_last, true), "the other tenant's stays");
-            // Once the preferred voters lead, no election is needed, and every partition is left out.
+            // Each led by its preferred voter, the elections' pins then released (ADR 0160).
             led_by(&rt, &nodes, &[1, 2], ga, fa).await;
             led_by(&rt, &nodes, &[3, 4], gb, fb).await;
+            pinned_to(&rt, &root, "a", 0, 0).await;
+            pinned_to(&rt, &root, "b", 0, 0).await;
+            // The other tenant's operator pin and placement stay; its voters may still be moving to the placement.
+            let (_, pin, placed) = native_partition(&rt, &theirs, "o", 0).await;
+            assert_eq!((pin, placed), (o_last, true), "the other tenant's stays");
+            // With the preferred voters leading, no election is needed, and every partition is left out.
             let mut e = alice.elect_leaders(2, 0, None).await.unwrap();
             let none_needed = |e: &lotse_kafka::messages::ElectLeadersResponse| {
                 e.replica_election_results.iter().all(|t| t.partition_result.is_empty())
@@ -17939,6 +17940,38 @@ fn an_elections_pin_waits_for_its_voter_across_a_metadata_leader_change() {
             rt.net().reconnect(&format!("n{preferred}"));
             led_by(&rt, &nodes, &voters, g, preferred).await;
             pinned_to(&rt, &root, "w", 0, 0).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: an election on a partition an operator pinned to a voter that does not lead yet writes nothing: the
+/// operator's pin is not turned into an election's, and it is never released once its voter leads.
+#[test]
+fn an_election_leaves_an_operators_pin_as_it_is() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "q", &voters).await;
+            keep_on(&rt, &root, "q", &voters).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let led = leader_of(&nodes, &voters, g).map(|(l, _)| l);
+            // A voter that leads neither the partition nor the metadata group, cut off so it cannot take over.
+            let to = *voters.iter().find(|v| Some(**v) != led && **v != leader).expect("a third voter");
+            rt.net().isolate(&format!("n{to}"));
+            root.move_leader("q", 0, Some(to)).await.unwrap();
+            pinned_to(&rt, &root, "q", 0, to as u32).await;
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            let e = alice.elect_leaders(1, 0, Some(vec![("q", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("q", 0, 0)], "the hand-over under way: {e:?}");
+            // Back: it leads, and the operator's pin stays through many passes.
+            rt.net().reconnect(&format!("n{to}"));
+            led_by(&rt, &nodes, &voters, g, to).await;
+            rt.sleep(TICK * 500).await;
+            assert_eq!(native_partition(&rt, &root, "q", 0).await.1, to as u32, "an operator's pin stays");
             stop_all(nodes).await;
         })
     });
