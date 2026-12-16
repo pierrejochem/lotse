@@ -298,27 +298,31 @@ fn nothing_rebalances_while_a_node_drains_or_when_nearly_even() {
 #[test]
 fn preferred_leaders_spread_over_the_voters() {
     let managed: Vec<(GroupId, Vec<NodeId>)> = (0..9).map(|g| (g, vec![1, 2, 3])).collect();
-    let preferred = preferred_leaders(&managed, &BTreeMap::new());
+    let preferred = preferred_leaders(&managed, &BTreeMap::new(), &BTreeSet::new());
     let mut count: BTreeMap<NodeId, usize> = BTreeMap::new();
     for n in preferred.values() {
         *count.entry(*n).or_default() += 1;
     }
     assert_eq!(count, BTreeMap::from([(1, 3), (2, 3), (3, 3)]));
-    assert_eq!(preferred_leaders(&managed, &BTreeMap::new()), preferred, "every node computes the same");
+    assert_eq!(
+        preferred_leaders(&managed, &BTreeMap::new(), &BTreeSet::new()),
+        preferred,
+        "every node computes the same"
+    );
     // Always one of the group's voters.
     let mixed = vec![(1, vec![4, 5, 6]), (2, vec![1, 5, 6])];
-    let p = preferred_leaders(&mixed, &BTreeMap::new());
+    let p = preferred_leaders(&mixed, &BTreeMap::new(), &BTreeSet::new());
     assert!(mixed.iter().all(|(g, v)| v.contains(&p[g])));
 }
 
 #[test]
 fn a_pinned_group_prefers_its_pin_while_it_is_a_voter() {
     let managed: Vec<(GroupId, Vec<NodeId>)> = (0..6).map(|g| (g, vec![1, 2, 3])).collect();
-    let free = preferred_leaders(&managed, &BTreeMap::new());
+    let free = preferred_leaders(&managed, &BTreeMap::new(), &BTreeSet::new());
     assert_eq!(free[&0], 1);
     // Group 0 pinned to node 3: it prefers node 3, and the rest still spread
     // evenly around it.
-    let pinned = preferred_leaders(&managed, &BTreeMap::from([(0, 3)]));
+    let pinned = preferred_leaders(&managed, &BTreeMap::from([(0, 3)]), &BTreeSet::new());
     assert_eq!(pinned[&0], 3);
     let mut count: BTreeMap<NodeId, usize> = BTreeMap::new();
     for n in pinned.values() {
@@ -326,13 +330,13 @@ fn a_pinned_group_prefers_its_pin_while_it_is_a_voter() {
     }
     assert_eq!(count, BTreeMap::from([(1, 2), (2, 2), (3, 2)]));
     // A pin to a node that is not a voter counts for nothing.
-    assert_eq!(preferred_leaders(&managed, &BTreeMap::from([(0, 9)])), free);
+    assert_eq!(preferred_leaders(&managed, &BTreeMap::from([(0, 9)]), &BTreeSet::new()), free);
 }
 
 #[test]
 fn pins_are_kept_in_the_state_and_go_with_their_group_and_node() {
     let mut st = MetadataState::default();
-    let pin = |g, n| crate::metadata::Change::PinLeader { group: g, node: n };
+    let pin = |g, n| crate::metadata::Change::PinLeader { group: g, node: n, releases: false };
     st.apply(1, &record_payload(&pin(7, Some(2)))).unwrap();
     st.apply(2, &record_payload(&pin(8, Some(3)))).unwrap();
     assert_eq!(st.pins, BTreeMap::from([(7, 2), (8, 3)]));
@@ -656,10 +660,10 @@ fn a_placement_drops_a_pin_on_a_node_it_leaves() {
     let mut s = with_stream(&[&[1, 2, 3]]);
     let g = managed_groups(&s, &[], &[])[0].0;
     let mut at = 100;
-    apply_all(&mut s, &mut at, &[Change::PinLeader { group: g, node: Some(3) }]);
+    apply_all(&mut s, &mut at, &[Change::PinLeader { group: g, node: Some(3), releases: false }]);
     apply_all(&mut s, &mut at, &[Change::Reassign { group: g, voters: vec![1, 2, 4] }]);
     assert!(!s.pins.contains_key(&g));
-    apply_all(&mut s, &mut at, &[Change::PinLeader { group: g, node: Some(4) }]);
+    apply_all(&mut s, &mut at, &[Change::PinLeader { group: g, node: Some(4), releases: false }]);
     apply_all(&mut s, &mut at, &[Change::Reassign { group: g, voters: vec![2, 4, 5] }]);
     assert_eq!(s.pins.get(&g), Some(&4), "a pin on a node it keeps stays");
 }
@@ -684,4 +688,44 @@ fn replication_factors_and_placements_survive_a_snapshot_and_a_delete() {
     assert!(back.placed.contains(&g));
     apply_all(&mut s, &mut at, &[Change::Delete { resource_id: id }]);
     assert!(s.replication.is_empty() && s.placed.is_empty());
+}
+
+#[test]
+fn only_a_releasing_pin_whose_node_leads_is_released() {
+    let mut s = MetadataState::default();
+    s.pins.insert(7, 3);
+    s.pins.insert(8, 4);
+    s.pins.insert(9, 5);
+    s.releasing_pins.insert(7);
+    s.releasing_pins.insert(9);
+    // 7 led by its pin: released; 8 an operator's pin, led by it: kept; 9
+    // led by another node, or by nobody known: kept.
+    let leads = |g: GroupId| match g {
+        7 => Some(3),
+        8 => Some(4),
+        9 => Some(1),
+        _ => None,
+    };
+    assert_eq!(pins_to_release(&s, leads), [Change::ReleasePin { group: 7, node: 3 }]);
+    assert!(pins_to_release(&s, |_| None).is_empty());
+}
+
+#[test]
+fn an_elections_pin_on_the_spread_choice_moves_no_other_groups_choice() {
+    // Three node groups and a stream's three partitions on the same three
+    // nodes: one of each per node.
+    let managed: Vec<(GroupId, Vec<NodeId>)> = [1, 2, 3, 10, 11, 12].map(|g| (g, vec![1, 2, 3])).to_vec();
+    let free = preferred_leaders(&managed, &BTreeMap::new(), &BTreeSet::new());
+    // Elections pinned partitions 11 and 12 to their own choices; 10's pin
+    // was released already. Counted in place, nothing moves.
+    let pins = BTreeMap::from([(11, free[&11]), (12, free[&12])]);
+    let releasing = BTreeSet::from([11, 12]);
+    assert_eq!(preferred_leaders(&managed, &pins, &releasing), free);
+    // The same pins counted first, as an operator's are, move 10's choice:
+    // what made a released partition's leader move while the others were
+    // still pinned.
+    assert_ne!(preferred_leaders(&managed, &pins, &BTreeSet::new())[&10], free[&10]);
+    // A releasing pin still decides its own group, also off the spread.
+    let elsewhere = BTreeMap::from([(10, 3)]);
+    assert_eq!(preferred_leaders(&managed, &elsewhere, &BTreeSet::from([10]))[&10], 3);
 }

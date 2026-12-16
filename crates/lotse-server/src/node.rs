@@ -461,6 +461,7 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     let preferred = crate::membership::preferred_leaders(
         &crate::client::managed_groups(state, &core, configured_voters),
         &state.pins,
+        &state.releasing_pins,
     );
     let now = rt.now();
     moves.steadiness.retain(|g, _| groups.contains_key(g));
@@ -588,6 +589,44 @@ fn membership_pass<R: Runtime, S: StateMachine>(
         let _ = meta.propose_internal(own(change));
     }
     *shared.quota_usage.lock().expect("usage lock") = Some(Arc::new((at, usage)));
+}
+
+/// The metadata leader removes the pin of a Kafka preferred election once
+/// its node leads the group (ADR 0160): who leads it this node knows from
+/// its own replica of the group, else from the leader reports (ADR 0151).
+/// As the planner, one batch at a time: only once everything it proposed
+/// has applied, so a release is not written twice.
+fn release_pins<R: Runtime, S: StateMachine>(
+    rt: &R,
+    cfg: &NodeConfig,
+    groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+    known: &Known,
+    leaders: &crate::leaders::Leaders,
+) {
+    let state = &known.state;
+    if state.releasing_pins.is_empty() || !state.writes(crate::version::KAFKA_SINCE) {
+        return;
+    }
+    let Some(meta) = cfg.metadata.and_then(|g| groups.get(&g)) else { return };
+    let raft = meta.raft_ref();
+    let caught_up = raft.role() == Role::Leader
+        && raft.log().term_at(meta.applied()) == Some(raft.term())
+        && meta.applied() == raft.last_index();
+    if !caught_up || meta.applied() != known.applied {
+        return;
+    }
+    let now = rt.now();
+    let leads = |g: GroupId| match groups.get(&g) {
+        Some(r) => r.raft_ref().leader(),
+        None => leaders.leader(g, now).map(|(n, _)| n),
+    };
+    let releases = crate::membership::pins_to_release(state, leads);
+    let Some(meta) = cfg.metadata.and_then(|g| groups.get_mut(&g)) else { return };
+    // The node's own changes are attributed to it (ADR 0149).
+    let me = crate::audit::Actor { principal: format!("node:{}", cfg.id), mechanism: None, group: None };
+    for change in releases {
+        let _ = meta.propose_internal(crate::metadata::record(&crate::audit::changes::attribute(state, &me, change)));
+    }
 }
 
 /// Tells the metadata group that this node went low on disk or back, as
@@ -2220,6 +2259,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;
             membership_pass(rt, cfg, groups, &known, &configured_voters, &mut moves, &marker_client, shared, jobs);
+            release_pins(rt, cfg, groups, &known, &clients.leaders);
             report_certificates(rt, &known, auth, &marker_client, shared, jobs);
         }
         if let Some(within) = *shared.leaving.lock().expect("leaving lock") {
@@ -2944,6 +2984,7 @@ impl Known {
                         crate::membership::preferred_leaders(
                             &crate::client::managed_groups(&state, &core_groups(cfg), configured_voters),
                             &state.pins,
+                            &state.releasing_pins,
                         )
                     });
                     match preferred.get(&g) {

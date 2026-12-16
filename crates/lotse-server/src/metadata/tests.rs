@@ -1868,10 +1868,11 @@ fn the_salt_key_survives_a_snapshot_in_section_28_only_from_0_5() {
     let decoded = MetadataState::decode(&with).unwrap();
     assert_eq!(decoded.scram_salt_key, Some(SaltKey::from_bytes([6; 32])));
     assert_eq!(decoded, s);
-    // The section is the key alone, after 27 empty ones; cut off whole, the
-    // rest reads as the state without it, and any other cut does not read.
-    assert!(MetadataState::decode(&with[..with.len() - 32]).unwrap().scram_salt_key.is_none());
-    for cut in 1..32 {
+    // The section is a flag and the key, after 27 empty ones; cut off
+    // whole, the rest reads as the state without it, and any other cut does
+    // not read.
+    assert!(MetadataState::decode(&with[..with.len() - 33]).unwrap().scram_salt_key.is_none());
+    for cut in 1..33 {
         assert!(MetadataState::decode(&with[..with.len() - cut]).is_err(), "cut {cut} reads");
     }
     assert!(with.len() > without.len());
@@ -1881,4 +1882,82 @@ fn the_salt_key_survives_a_snapshot_in_section_28_only_from_0_5() {
     let at_0_4 = s.encode();
     s.scram_salt_key = None;
     assert_eq!(at_0_4, s.encode(), "no section for the key at 0.4");
+}
+
+fn pin(group: u64, node: Option<u64>, releases: bool) -> Change {
+    Change::PinLeader { group, node, releases }
+}
+
+#[test]
+fn a_releasing_pin_record_is_flag_2_of_tag_17_and_a_release_tag_52() {
+    let releasing = pin(7, Some(3), true);
+    let bytes = super::change_bytes(&releasing);
+    assert_eq!((bytes[1], bytes[10]), (17, 2));
+    assert_eq!(super::decode_change(&bytes).unwrap(), releasing);
+    // A pin and an unpin are written as before.
+    assert_eq!(super::change_bytes(&pin(7, Some(3), false))[10], 1);
+    assert_eq!(super::change_bytes(&pin(7, None, false))[10], 0);
+    // A release that reads only whether the flag is set takes flag 2 as a
+    // pin, so a node of 0.4 would keep it as one.
+    let release = Change::ReleasePin { group: 7, node: 3 };
+    let bytes = super::change_bytes(&release);
+    assert_eq!(bytes[1], 52);
+    assert_eq!(super::decode_change(&bytes).unwrap(), release);
+    let mut bad = super::change_bytes(&releasing).to_vec();
+    bad[10] = 3;
+    assert!(super::decode_change(&bad).is_err(), "an unknown flag");
+}
+
+#[test]
+fn a_release_removes_only_the_releasing_pin_it_names() {
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&pin(7, Some(3), true))).unwrap();
+    assert!(s.releasing_pins.contains(&7));
+    // Another node: nothing.
+    s.apply(3, &payload(&Change::ReleasePin { group: 7, node: 4 })).unwrap();
+    assert_eq!(s.pins.get(&7), Some(&3));
+    // Its node: the pin goes, and its mark.
+    s.apply(4, &payload(&Change::ReleasePin { group: 7, node: 3 })).unwrap();
+    assert_eq!(s.pins.get(&7), None);
+    assert!(s.releasing_pins.is_empty());
+    // An operator's pin, also one that replaced a releasing pin, stays.
+    s.apply(5, &payload(&pin(8, Some(3), true))).unwrap();
+    s.apply(6, &payload(&pin(8, Some(3), false))).unwrap();
+    s.apply(7, &payload(&Change::ReleasePin { group: 8, node: 3 })).unwrap();
+    assert_eq!(s.pins.get(&8), Some(&3), "an operator's pin is never released");
+    assert!(s.releasing_pins.is_empty());
+    // A releasing pin removed another way takes its mark with it, so a
+    // later operator's pin is not taken for one.
+    s.apply(8, &payload(&pin(9, Some(2), true))).unwrap();
+    s.apply(9, &payload(&Change::ForgetNode { id: 2 })).unwrap();
+    assert!(s.releasing_pins.is_empty());
+    s.apply(10, &payload(&pin(9, Some(5), false))).unwrap();
+    s.apply(11, &payload(&Change::ReleasePin { group: 9, node: 5 })).unwrap();
+    assert_eq!(s.pins.get(&9), Some(&5));
+}
+
+#[test]
+fn releasing_pins_survive_a_snapshot_in_section_29_only_from_0_5() {
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&pin(7, Some(3), true))).unwrap();
+    s.apply(3, &payload(&pin(8, Some(4), false))).unwrap();
+    let with = s.encode();
+    let decoded = MetadataState::decode(&with).unwrap();
+    assert_eq!(decoded, s);
+    assert_eq!(decoded.releasing_pins.iter().copied().collect::<Vec<_>>(), [7]);
+    // Section 28 is written without a key (one flag byte) so that 29 can
+    // follow; cut off whole, 29 leaves the pins as they are, unmarked.
+    let section = 4 + 8;
+    let stripped = MetadataState::decode(&with[..with.len() - section]).unwrap();
+    assert_eq!(stripped.pins, s.pins);
+    assert!(stripped.releasing_pins.is_empty());
+    for cut in 1..section {
+        assert!(MetadataState::decode(&with[..with.len() - cut]).is_err(), "cut {cut} reads");
+    }
+    // Below 0.5 neither section is written: a node of 0.4 reads it, the
+    // pin then permanent there.
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let at_0_4 = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(at_0_4.pins, s.pins);
+    assert!(at_0_4.releasing_pins.is_empty());
 }

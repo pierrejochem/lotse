@@ -15814,10 +15814,27 @@ fn a_preferred_election_pins_the_leader_to_the_preferred_voter() {
             let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
             let e = alice.elect_leaders(1, 0, Some(vec![("p", vec![0])])).await.unwrap();
             assert_eq!((e.error_code, elected(&e)), (0, vec![part_row("p", 0, 0)]), "{e:?}");
-            // The pin is on the preferred voter, its leader handed over, and Kafka still lists it first.
-            pinned_to(&rt, &root, "p", 0, preferred as u32).await;
+            // Its leader handed over to the preferred voter, the pin went once that voter led, so the partition is
+            // back in the automatic spreading, and Kafka still lists that voter first.
             led_by(&rt, &nodes, &[2, 3, 4], g, preferred).await;
+            pinned_to(&rt, &root, "p", 0, 0).await;
             assert_eq!(first_replica(&rt, &conn, &mut cid, "p", 0).await, preferred);
+            // The audit log shows the pin set to go and its release, both on the preferred voter.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.action == "release_pin") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let pin = log
+                .iter()
+                .find(|r| r.action == "pin_leader" && r.after.contains("\"releases\":true"))
+                .expect("the election's pin, set to go");
+            assert!(pin.after.contains(&format!("\"node\":{preferred}")), "{pin:?}");
+            let release = log.iter().find(|r| r.action == "release_pin").expect("its release");
+            assert!(release.after.contains(&format!("\"led_by\":{preferred}")), "{release:?}");
             let e = alice.elect_leaders(1, 0, Some(vec![("p", vec![0])])).await.unwrap();
             assert_eq!(elected(&e), [part_row("p", 0, ELECTION_NOT_NEEDED)], "{e:?}");
             stop_all(nodes).await;
@@ -15865,7 +15882,6 @@ fn preferred_elections_spread_leaders_over_the_nodes() {
             let e = alice.elect_leaders(2, 0, None).await.unwrap();
             for (_, partition, code) in elected(&e) {
                 assert!(code == 0, "partition {partition}: {e:?}");
-                pinned_to(&rt, &root, "s", partition as usize, firsts[partition as usize] as u32).await;
             }
             // Every partition ends up led by its own preferred voter: three leaders, one a node.
             let mut leaders = Vec::new();
@@ -15879,6 +15895,10 @@ fn preferred_elections_spread_leaders_over_the_nodes() {
                 rt.sleep(TICK * 10).await;
             }
             assert_eq!(leaders, firsts, "each partition led by its preferred voter");
+            // And the elections' pins went once their voters led (ADR 0160).
+            for i in 0..3 {
+                pinned_to(&rt, &root, "s", i, 0).await;
+            }
             stop_all(nodes).await;
         })
     });
@@ -16321,6 +16341,22 @@ fn below_0_5_only_the_metadata_leader_takes_an_election() {
             let e = near.elect_leaders(2, 0, Some(vec![("v", vec![0])])).await.unwrap();
             assert_eq!(elected(&e), [part_row("v", 0, 0)], "{e:?}");
             pinned_to(&rt, &root, "v", 0, preferred as u32).await;
+            // With 0.4 in force the pin is written as 0.4 writes it: it stays once its voter leads (ADR 0160).
+            led_by(&rt, &nodes, &[2, 3], g, preferred).await;
+            rt.sleep(TICK * 300).await;
+            assert_eq!(native_partition(&rt, &root, "v", 0).await.1, preferred as u32, "still pinned at 0.4");
+            // And the record is 0.4's pin: nothing in the audit log marks it to go.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.action == "pin_leader" && r.after.contains(&format!("\"node\":{preferred}"))) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let pins: Vec<_> = log.iter().filter(|r| r.action == "pin_leader").collect();
+            assert!(pins.iter().any(|r| r.after.contains(&format!("\"node\":{preferred}"))), "{pins:?}");
+            assert!(pins.iter().all(|r| !r.after.contains("releases")), "{pins:?}");
             let a = near.alter_partition_reassignments(1, true, vec![("v", vec![(0, None)])]).await.unwrap();
             assert_eq!(reassigned(&a), [part_row("v", 0, 0)], "{a:?}");
             let mut placed = true;
@@ -17835,6 +17871,75 @@ fn describe_answers_stay_within_the_listeners_tenant() {
             let listed: Vec<&str> = r.config_resources.iter().map(|c| c.resource_name.as_str()).collect();
             assert_eq!(listed, ["invoices"]);
             stop(node).await;
+        })
+    });
+}
+
+/// ADR 0160: an operator's pin (native `MoveLeader`) stays once its voter leads; only an election's pin goes.
+#[test]
+fn an_operators_pin_is_never_released() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "o", &[2, 3]).await;
+            keep_on(&rt, &root, "o", &[2, 3]).await;
+            let to = leader_of(&nodes, &[2, 3], g).map_or(2, |(l, _)| if l == 2 { 3 } else { 2 });
+            root.move_leader("o", 0, Some(to)).await.unwrap();
+            led_by(&rt, &nodes, &[2, 3], g, to).await;
+            // Many membership passes later the pin holds.
+            rt.sleep(TICK * 500).await;
+            assert_eq!(native_partition(&rt, &root, "o", 0).await.1, to as u32, "an operator's pin stays");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: an election's pin whose voter cannot take over stays as it is, also across a change of the metadata
+/// leader, and goes once the voter leads: the new metadata leader releases it from the state it applied.
+#[test]
+fn an_elections_pin_waits_for_its_voter_across_a_metadata_leader_change() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // Five nodes, so the metadata group keeps a quorum with the preferred voter cut off and its leader gone.
+            let nodes = cluster_of(&rt, 5, |_| Default::default()).await;
+            let root = Client::new(
+                rt.node("admin"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new((1..=5).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            // The partition lives on three nodes other than the metadata leader.
+            let voters: Vec<NodeId> = (1..=5).filter(|n| *n != leader).take(3).collect();
+            let g = placed_stream(&rt, &root, &nodes, "w", &voters).await;
+            keep_on(&rt, &root, "w", &voters).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let preferred = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "w", &voters, g).await;
+            // The preferred voter cut off: the election pins it, and it cannot take over.
+            rt.net().isolate(&format!("n{preferred}"));
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            let e = alice.elect_leaders(1, 0, Some(vec![("w", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("w", 0, 0)], "{e:?}");
+            pinned_to(&rt, &root, "w", 0, preferred as u32).await;
+            // The metadata leader stops; another takes over, and the pin stays while its voter is away.
+            let mut nodes = nodes;
+            let gone = nodes.remove(&leader).expect("the metadata leader");
+            gone.handle().stop();
+            gone.join().await.unwrap();
+            rt.sleep(TICK * 300).await;
+            assert_eq!(native_partition(&rt, &root, "w", 0).await.1, preferred as u32, "waits for its voter");
+            assert_ne!(leader_of(&nodes, &voters, g).map(|(l, _)| l), Some(preferred));
+            // Back: it takes over, and the new metadata leader releases the pin.
+            rt.net().reconnect(&format!("n{preferred}"));
+            led_by(&rt, &nodes, &voters, g, preferred).await;
+            pinned_to(&rt, &root, "w", 0, 0).await;
+            stop_all(nodes).await;
         })
     });
 }

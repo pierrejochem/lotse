@@ -54,7 +54,8 @@ pub(crate) fn moving(state: &MetadataState, g: GroupId, voters: &[NodeId]) -> bo
 /// pins (ADR 0160).
 pub(crate) fn preferred_leaders(state: &MetadataState, view: &ClusterView<'_>) -> BTreeMap<GroupId, NodeId> {
     let core: Vec<GroupId> = view.admin.metadata.into_iter().chain(view.coordinator).chain(view.admin.audit).collect();
-    crate::membership::preferred_leaders(&managed_groups(state, &core, view.admin.configured_voters), &state.pins)
+    let managed = managed_groups(state, &core, view.admin.configured_voters);
+    crate::membership::preferred_leaders(&managed, &state.pins, &state.releasing_pins)
 }
 
 fn valid_address(a: &str) -> bool {
@@ -179,7 +180,9 @@ impl Clients {
         if translated {
             let preferred = preferred_leaders(state, view).get(&group).copied();
             let pin = state.pins.get(&group).copied();
-            return self.elect_preferred(outbox, id, (group, preferred, pin), view, groups);
+            // From 0.5 the election's pin goes once its node leads (ADR 0160); before, it stays, as 0.4 wrote it.
+            let releases = state.writes(crate::version::KAFKA_SINCE);
+            return self.elect_preferred(outbox, id, (group, preferred, pin, releases), view, groups);
         }
         let node = (req.node_id != 0).then_some(req.node_id);
         if let Some(n) = node {
@@ -189,20 +192,21 @@ impl Clients {
                 return outbox.push(id, &admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None));
             }
         }
-        let change = Change::PinLeader { group, node };
+        let change = Change::PinLeader { group, node, releases: false };
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }
 
     /// Kafka's preferred election of `group` on the metadata leader (ADR
     /// 0160): `preferred` its preferred leader (ADR 0113, a pin included) and
-    /// `pin` its pin, both from the leader's applied state. Who leads the
+    /// `pin` its pin, both from the leader's applied state; `releases`
+    /// whether the pin it writes goes once its node leads (from 0.5). Who leads the
     /// group the leader knows from its own replica of it, else from the
     /// leader reports (ADR 0151).
     fn elect_preferred<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
-        (group, preferred, pin): (GroupId, Option<NodeId>, Option<NodeId>),
+        (group, preferred, pin, releases): (GroupId, Option<NodeId>, Option<NodeId>, bool),
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
@@ -226,7 +230,7 @@ impl Clients {
             Ok(r) => r,
             Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
         };
-        let change = Change::PinLeader { group, node: Some(preferred) };
+        let change = Change::PinLeader { group, node: Some(preferred), releases };
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Pinned { group, node: preferred });
     }
 

@@ -99,8 +99,12 @@ pub(crate) enum Change {
     /// one else) in its Raft membership.
     Settled { group: GroupId, voters: Vec<NodeId> },
     /// An operator pins a group's preferred leader to a node, or unpins it
-    /// with `None` (ADR 0065).
-    PinLeader { group: GroupId, node: Option<NodeId> },
+    /// with `None` (ADR 0065). A pin with `releases` is a Kafka preferred
+    /// election's (ADR 0160): the metadata leader removes it with
+    /// [`Change::ReleasePin`] once the node leads the group. Such a pin is
+    /// written only from cluster version 0.5, as tag 17 with the flag 2;
+    /// every other pin, and an unpin, replaces it.
+    PinLeader { group: GroupId, node: Option<NodeId>, releases: bool },
     /// Sessions of a user or group authenticated before `before_ms`, and
     /// its tokens issued before it, no longer count (ADR 0070).
     RevokeSessions { subject: Subject, before_ms: u64 },
@@ -297,6 +301,11 @@ pub(crate) enum Change {
         out_bps: Option<u64>,
         by_cluster_admin: bool,
     },
+    /// Removes `group`'s pin if it is still the releasing pin of a Kafka
+    /// preferred election on `node` (ADR 0160): the metadata leader saw
+    /// `node` lead the group. Any other pin stays. Written only from cluster
+    /// version 0.5, as tag 52.
+    ReleasePin { group: GroupId, node: NodeId },
     /// The key SCRAM's made-up salts are keyed under (ADR 0163), drawn by
     /// the metadata leader once the cluster version allows it. The first
     /// one applied stays: a second, from a leader that drew before it
@@ -733,6 +742,10 @@ pub(crate) struct MetadataState {
     /// Groups whose preferred leader an operator chose (ADR 0065); it
     /// counts only while the node is one of the group's voters.
     pub(crate) pins: BTreeMap<GroupId, NodeId>,
+    /// The pins of [`MetadataState::pins`] that a Kafka preferred election
+    /// set and that go once their node leads (ADR 0160); every other pin
+    /// stays until an operator removes it.
+    pub(crate) releasing_pins: BTreeSet<GroupId>,
     /// Runtime resources' `replication.factor`, where one is set
     /// (ADR 0115).
     pub(crate) replication: BTreeMap<u64, u32>,
@@ -1085,6 +1098,15 @@ impl MetadataState {
 
     /// Applies a committed `Metadata` record at `index`.
     pub(crate) fn apply(&mut self, index: u64, payload: &[u8]) -> Result<(), String> {
+        let applied = self.apply_change(index, payload);
+        // A pin removed in any way (a deleted resource, a forgotten node, a
+        // placement elsewhere) takes its releasing mark with it.
+        let pins = &self.pins;
+        self.releasing_pins.retain(|g| pins.contains_key(g));
+        applied
+    }
+
+    fn apply_change(&mut self, index: u64, payload: &[u8]) -> Result<(), String> {
         let change = match decode_change(payload)? {
             Change::Attributed { change, .. } => *change,
             change => change,
@@ -1527,14 +1549,24 @@ impl MetadataState {
                 }
                 self.settled.insert(group, voters);
             }
-            Change::PinLeader { group, node } => match node {
+            Change::PinLeader { group, node, releases } => match node {
                 Some(n) => {
                     self.pins.insert(group, n);
+                    if releases {
+                        self.releasing_pins.insert(group);
+                    } else {
+                        self.releasing_pins.remove(&group);
+                    }
                 }
                 None => {
                     self.pins.remove(&group);
                 }
             },
+            Change::ReleasePin { group, node } => {
+                if self.releasing_pins.contains(&group) && self.pins.get(&group) == Some(&node) {
+                    self.pins.remove(&group);
+                }
+            }
             Change::AddPartitions { resource_id, partitions } => {
                 // A stream deleted since, or one that would pass the limit,
                 // stays as it is. The groups keep the stream's own index,
@@ -1746,7 +1778,8 @@ impl MetadataState {
         // the same), Kafka ACLs (ADR 0156, the same), users' SCRAM-SHA-256
         // credentials (ADR 0157, the same), Kafka delegation tokens' SCRAM
         // credentials (ADR 0159, the same), the made-up salt key (ADR
-        // 0163, the same). A later section needs
+        // 0163, the same), the pins a Kafka preferred election set, which
+        // go once their node leads (ADR 0160, the same). A later section needs
         // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
@@ -1773,7 +1806,9 @@ impl MetadataState {
             self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
         let token_scram: Vec<(&u64, &TokenScram)> =
             self.tokens.iter().filter_map(|(id, t)| Some((id, t.scram.as_deref()?))).collect();
-        let sections = if self.scram_salt_key.is_some() && self.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
+        let sections = if !self.releasing_pins.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            29
+        } else if self.scram_salt_key.is_some() && self.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
             28
         } else if !token_scram.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             27
@@ -2063,8 +2098,17 @@ impl MetadataState {
             }
         }
         if sections >= 28 {
-            // Only written while it holds one.
-            b.put_slice(self.scram_salt_key.expect("a salt key").as_bytes());
+            // Whether a key is held, then the key.
+            b.put_u8(u8::from(self.scram_salt_key.is_some()));
+            if let Some(key) = &self.scram_salt_key {
+                b.put_slice(key.as_bytes());
+            }
+        }
+        if sections >= 29 {
+            b.put_u32_le(self.releasing_pins.len() as u32);
+            for g in &self.releasing_pins {
+                b.put_u64_le(*g);
+            }
         }
         b.freeze()
     }
@@ -2404,10 +2448,27 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
-            need(b, 32)?;
-            let mut key = [0; 32];
-            b.copy_to_slice(&mut key);
-            s.scram_salt_key = Some(SaltKey::from_bytes(key));
+            need(b, 1)?;
+            match b.get_u8() {
+                0 => {}
+                1 => {
+                    need(b, 32)?;
+                    let mut key = [0; 32];
+                    b.copy_to_slice(&mut key);
+                    s.scram_salt_key = Some(SaltKey::from_bytes(key));
+                }
+                _ => return Err("bad salt key flag".into()),
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                need(b, 8)?;
+                let g = b.get_u64_le();
+                if !s.pins.contains_key(&g) {
+                    return Err("a releasing pin that is no pin".into());
+                }
+                s.releasing_pins.insert(g);
+            }
         }
         if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
@@ -2561,11 +2622,22 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u64_le(*group);
             put_nodes(&mut b, voters);
         }
-        Change::PinLeader { group, node } => {
+        Change::PinLeader { group, node, releases } => {
             b.put_u8(17);
             b.put_u64_le(*group);
-            b.put_u8(u8::from(node.is_some()));
+            // 0 an unpin, 1 a pin, 2 a releasing pin (ADR 0160), which a
+            // release that reads only `!= 0` takes as a pin.
+            b.put_u8(match (node, releases) {
+                (None, _) => 0,
+                (Some(_), false) => 1,
+                (Some(_), true) => 2,
+            });
             b.put_u64_le(node.unwrap_or(0));
+        }
+        Change::ReleasePin { group, node } => {
+            b.put_u8(52);
+            b.put_u64_le(*group);
+            b.put_u64_le(*node);
         }
         Change::SetQuota { tenant, prefix, bytes, by_cluster_admin } => {
             b.put_u8(38);
@@ -3020,9 +3092,12 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
         17 => {
             need(b, 17)?;
             let group = b.get_u64_le();
-            let pinned = b.get_u8() != 0;
+            let flag = b.get_u8();
+            if flag > 2 {
+                return Err("bad pin flag".into());
+            }
             let node = b.get_u64_le();
-            Change::PinLeader { group, node: pinned.then_some(node) }
+            Change::PinLeader { group, node: (flag != 0).then_some(node), releases: flag == 2 }
         }
         19 => {
             need(b, 8)?;
@@ -3263,6 +3338,10 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             }
             let (in_bps, out_bps, by_cluster_admin) = get_rate(b)?;
             Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin }
+        }
+        52 => {
+            need(b, 16)?;
+            Change::ReleasePin { group: b.get_u64_le(), node: b.get_u64_le() }
         }
         51 => {
             need(b, 32)?;

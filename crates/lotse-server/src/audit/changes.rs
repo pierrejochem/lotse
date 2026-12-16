@@ -263,9 +263,15 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             let before = state.targets.get(g).map_or(Value::Null, |v| json!({ "voters": v }));
             d(&tenant, action, name, before, json!({ "voters": voters }))
         }
-        Change::PinLeader { group: g, node } => {
+        Change::PinLeader { group: g, node, releases } => {
             let (name, tenant) = group(state, *g);
-            d(&tenant, "pin_leader", name, json!({ "node": state.pins.get(g) }), json!({ "node": node }))
+            // A Kafka preferred election's pin says it goes once its node leads (ADR 0160).
+            let after = if *releases { json!({ "node": node, "releases": true }) } else { json!({ "node": node }) };
+            d(&tenant, "pin_leader", name, json!({ "node": state.pins.get(g) }), after)
+        }
+        Change::ReleasePin { group: g, node } => {
+            let (name, tenant) = group(state, *g);
+            d(&tenant, "release_pin", name, json!({ "node": state.pins.get(g) }), json!({ "led_by": node }))
         }
         Change::RevokeSessions { subject: s, before_ms } => {
             d("", "revoke_sessions", subject_name(s), Value::Null, json!({ "before_ms": before_ms }))
