@@ -417,7 +417,7 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
 }
 
 /// Kafka's `offset.metadata.max.bytes`: the longest metadata a commit may carry.
-const MAX_METADATA_BYTES: usize = 4_096;
+pub(super) const MAX_METADATA_BYTES: usize = 4_096;
 
 /// What an `OffsetCommit` comes to once the translation has checked it: what the coordinator checks against the
 /// group and writes.
@@ -634,6 +634,7 @@ pub(super) fn offset_commit<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
             instance_id: r.group_instance_id,
             generation: r.generation_id_or_member_epoch,
             version,
+            transactional: false,
         };
         Then::Commit(Box::new(KafkaCommit { key, by, offsets, ctx }))
     };

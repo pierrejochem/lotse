@@ -136,11 +136,16 @@ fn batches() -> Vec<(String, Bytes)> {
 
     add(
         "control-commit",
-        stamped(lotse_record::control_batch(17, 3, ControlType::Commit, 9, TS).expect("batch"), 204, 2),
+        stamped(lotse_record::control_batch(17, 3, ControlType::Commit, 9, None, TS).expect("batch"), 204, 2),
     );
     add(
         "control-abort",
-        stamped(lotse_record::control_batch(18, 0, ControlType::Abort, 0, TS).expect("batch"), 205, 2),
+        stamped(lotse_record::control_batch(18, 0, ControlType::Abort, 0, None, TS).expect("batch"), 205, 2),
+    );
+    // Marker record version 1 (ADR 0155): key version 1, the coordinator epoch and the decision.
+    add(
+        "control-commit-decision",
+        stamped(lotse_record::control_batch(19, 4, ControlType::Commit, 9, Some(3), TS).expect("batch"), 206, 2),
     );
     add(
         "raft-noop",

@@ -288,7 +288,16 @@ async fn serve_frame<R: Runtime>(
     match request {
         // Which versions a node speaks is no secret: a client asks before it signs in.
         KafkaRequest::ApiVersions(_) => {
-            let answer = ApiVersionsResponse { api_keys: frame::api_versions_table(), ..Default::default() };
+            // The features from version 3, as the answer's tagged fields: Kafka's clients choose their transaction
+            // version by them (ADR 0155).
+            let (supported_features, finalized_features_epoch, finalized_features) = frame::features();
+            let answer = ApiVersionsResponse {
+                api_keys: frame::api_versions_table(),
+                supported_features,
+                finalized_features_epoch,
+                finalized_features,
+                ..Default::default()
+            };
             push(&c.outbox, &header, &KafkaResponse::ApiVersions(answer));
         }
         KafkaRequest::SaslHandshake(req) => {
@@ -386,6 +395,10 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         KafkaRequest::ListOffsets(_)
         | KafkaRequest::OffsetForLeaderEpoch(_)
         | KafkaRequest::InitProducerId(_)
+        | KafkaRequest::AddPartitionsToTxn(_)
+        | KafkaRequest::EndTxn(_)
+        | KafkaRequest::AddOffsetsToTxn(_)
+        | KafkaRequest::TxnOffsetCommit(_)
         | KafkaRequest::ApiVersions(_)
         | KafkaRequest::SaslHandshake(_)
         | KafkaRequest::SaslAuthenticate(_)

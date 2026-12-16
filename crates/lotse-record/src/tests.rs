@@ -74,7 +74,7 @@ fn a_batch_that_is_not_compacted_keeps_the_strict_rules() {
     put_u32(&mut plain, 21, crc);
     assert!(matches!(Batch::parse(&plain.freeze()), Err(Error::Malformed(_))));
     // A control batch is never compacted.
-    let marker = control_batch(7, 1, ControlType::Commit, 3, 0).unwrap();
+    let marker = control_batch(7, 1, ControlType::Commit, 3, None, 0).unwrap();
     let (m, _) = Batch::parse(&marker).unwrap();
     assert!(compact(&m, |_| false).unwrap().is_none());
     let mut forged = BytesMut::from(&marker[..]);
@@ -299,12 +299,86 @@ fn a_compressed_block_with_fewer_records_than_its_header_is_refused() {
 #[test]
 fn control_markers_roundtrip() {
     for marker in [ControlType::Commit, ControlType::Abort] {
-        let bytes = control_batch(11, 2, marker, 5, 1_700).unwrap();
+        let bytes = control_batch(11, 2, marker, 5, None, 1_700).unwrap();
         let (batch, _) = Batch::parse(&bytes).unwrap();
         assert!(batch.attributes().control);
         assert!(batch.attributes().transactional);
         assert_eq!(control_marker(&batch).unwrap(), (marker, 5));
     }
+}
+
+/// A marker record built by hand: `version` in its key, `value` as given.
+fn marker_with(version: u16, value: &[u8]) -> Batch {
+    Batch::parse(&marker_with_bytes(version, value, 0)).unwrap().0
+}
+
+/// Marker record version 1 (ADR 0155): key version 1, the value the
+/// coordinator epoch and then the decision, both little-endian.
+#[test]
+fn a_marker_with_a_decision_round_trips() {
+    for marker in [ControlType::Commit, ControlType::Abort] {
+        let bytes = control_batch(11, 2, marker, 5, Some(1 << 40 | 3), 1_700).unwrap();
+        let (batch, _) = Batch::parse(&bytes).unwrap();
+        assert!(batch.attributes().control && batch.attributes().transactional);
+        assert_eq!(control_marker(&batch).unwrap(), (marker, 5));
+        assert_eq!(control(&batch).unwrap(), Some(Control::Marker(marker, 5)));
+        assert_eq!(marker_decision(&batch).unwrap(), Some(1 << 40 | 3));
+        let rec = batch.records().unwrap().remove(0);
+        assert_eq!(&rec.key.unwrap()[..2], &1u16.to_le_bytes(), "key version 1");
+        let value = rec.value.unwrap();
+        assert_eq!(value.len(), 12);
+        assert_eq!(&value[..4], &5u32.to_le_bytes());
+        assert_eq!(&value[4..], &(1u64 << 40 | 3).to_le_bytes());
+    }
+}
+
+/// Without a decision a marker is written exactly as before: version 0, the
+/// coordinator epoch alone.
+#[test]
+fn a_marker_without_a_decision_is_version_0() {
+    let bytes = control_batch(11, 2, ControlType::Commit, 5, None, 1_700).unwrap();
+    let (batch, _) = Batch::parse(&bytes).unwrap();
+    let rec = batch.records().unwrap().remove(0);
+    assert_eq!(&rec.key.unwrap()[..2], &[0, 0], "key version 0");
+    assert_eq!(rec.value.unwrap().len(), 4);
+    assert_eq!(marker_decision(&batch).unwrap(), None);
+    assert_eq!(control_marker(&batch).unwrap(), (ControlType::Commit, 5));
+    assert_eq!(bytes, marker_with_bytes(0, &5u32.to_le_bytes(), 1_700), "the same bytes as version 0 always had");
+}
+
+fn marker_with_bytes(version: u16, value: &[u8], ts: i64) -> Bytes {
+    let mut b = BatchBuilder::new(BatchOptions {
+        attributes: Attributes {
+            compression: Compression::None,
+            transactional: true,
+            control: true,
+            kind: BatchKind::Data,
+        },
+        producer_id: 11,
+        producer_epoch: 2,
+        base_sequence: -1,
+    });
+    let mut key = [0u8; 4];
+    key[..2].copy_from_slice(&version.to_le_bytes());
+    key[2..].copy_from_slice(&1u16.to_le_bytes());
+    b.push(ts, Some(&key), Some(value), &[]);
+    b.finish().unwrap()
+}
+
+#[test]
+fn a_marker_whose_value_does_not_fit_its_version_is_malformed() {
+    let twelve = [0u8; 12];
+    let four = [0u8; 4];
+    for (version, value) in [(0u16, &twelve[..]), (1, &four[..]), (2, &four[..]), (2, &twelve[..]), (1, &[][..])] {
+        let batch = marker_with(version, value);
+        assert!(control_marker(&batch).is_err(), "version {version}, {} bytes", value.len());
+        assert!(control(&batch).is_err(), "version {version}, {} bytes", value.len());
+        assert!(marker_decision(&batch).is_err(), "version {version}, {} bytes", value.len());
+    }
+    assert!(control_marker(&marker_with(0, &four)).is_ok());
+    assert!(control_marker(&marker_with(1, &twelve)).is_ok());
+    let raft = Batch::parse(&raft_control_batch(RaftControl::Noop, &[]).unwrap()).unwrap().0;
+    assert!(marker_decision(&raft).is_err(), "not a transaction marker");
 }
 
 #[test]
@@ -441,7 +515,7 @@ fn raft_control_batches_round_trip_and_are_not_transaction_markers() {
         assert_eq!(raft_control(&batch).unwrap(), Some((kind, Bytes::copy_from_slice(payload))));
         assert!(control_marker(&batch).is_err(), "not a transaction marker");
     }
-    let marker = control_batch(9, 1, ControlType::Commit, 3, 0).unwrap();
+    let marker = control_batch(9, 1, ControlType::Commit, 3, None, 0).unwrap();
     let (batch, _) = Batch::parse(&marker).unwrap();
     assert_eq!(raft_control(&batch).unwrap(), None);
 }
@@ -461,7 +535,7 @@ fn producer_fields_can_be_set_after_building() {
 
 #[test]
 fn control_batches_are_classified() {
-    let marker = control_batch(9, 2, ControlType::Commit, 7, 0).unwrap();
+    let marker = control_batch(9, 2, ControlType::Commit, 7, None, 0).unwrap();
     let (m, _) = Batch::parse(&marker).unwrap();
     assert_eq!(control(&m).unwrap(), Some(Control::Marker(ControlType::Commit, 7)));
     let noop = raft_control_batch(RaftControl::Noop, &[]).unwrap();

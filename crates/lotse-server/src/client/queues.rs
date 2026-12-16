@@ -530,6 +530,7 @@ impl Clients {
                     producer_epoch: epoch,
                     resource_id: req.queue_id,
                     partition: 0,
+                    add: false,
                 };
                 self.verify.wait(key, request, ack);
             }

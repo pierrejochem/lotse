@@ -180,6 +180,7 @@ const MARKER_RECORD_LEN: usize = 17;
 /// and timestamp delta 0 without headers, its key Kafka's `ControlRecordType` (version 0 and type, 0 abort and
 /// 1 commit, each an int16) and its value Kafka's `EndTransactionMarker` (version 0, an int16, and the
 /// coordinator epoch, an int32, here 0: consumers do not read it), all big-endian; varints zigzag-encoded.
+/// Either marker record version is read; version 1's decision (ADR 0155) is Lotse's alone and stays out.
 fn marker_record(batch: &Batch) -> Result<[u8; MARKER_RECORD_LEN], BatchError> {
     let (marker, _) = lotse_record::control_marker(batch)
         .map_err(|_| BatchError::Malformed("a transaction marker without its record"))?;

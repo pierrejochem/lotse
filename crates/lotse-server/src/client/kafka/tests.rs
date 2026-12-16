@@ -547,3 +547,60 @@ fn a_node_hosting_the_coordinator_group_names_its_replica_s_leader() {
         );
     });
 }
+
+/// Kafka's transaction version 2 is spoken from `EndTxn` 5 and `TxnOffsetCommit` 5, never by `AddPartitionsToTxn`
+/// up to 3, `AddOffsetsToTxn` or `InitProducerId` (a `Produce` names its version through `Dialect::Translated`).
+#[test]
+fn transaction_version_2_by_request_and_version() {
+    use crate::client::coord::KafkaTxn;
+    let tv2 = |api_key, version| KafkaTxn { api_key, version }.tv2();
+    assert!(!tv2(26, 4) && tv2(26, 5));
+    assert!(!tv2(28, 4) && tv2(28, 5));
+    for version in 0..=5 {
+        assert!(!tv2(22, version) && !tv2(25, version), "{version}");
+    }
+    for version in 0..=3 {
+        assert!(!tv2(24, version), "{version}");
+    }
+}
+
+/// A fenced producer is told `PRODUCER_FENCED` from the versions that have it and `INVALID_PRODUCER_EPOCH` before,
+/// and always for `TxnOffsetCommit`; the coordinator's own states take Kafka's coordinator codes.
+#[test]
+fn transaction_codes_follow_kafka_s_versions() {
+    use crate::client::coord::TxnRefusal;
+    use txn::{refusal_code, txn_code};
+    let fenced = ErrorCode::PRODUCER_FENCED;
+    assert_eq!(txn_code(fenced, 22, 3), code::INVALID_PRODUCER_EPOCH);
+    assert_eq!(txn_code(fenced, 22, 4), code::PRODUCER_FENCED);
+    for api_key in [24, 25, 26] {
+        assert_eq!(txn_code(fenced, api_key, 1), code::INVALID_PRODUCER_EPOCH, "{api_key}");
+        assert_eq!(txn_code(fenced, api_key, 2), code::PRODUCER_FENCED, "{api_key}");
+    }
+    for version in 0..=5 {
+        assert_eq!(txn_code(fenced, 28, version), code::INVALID_PRODUCER_EPOCH, "{version}");
+    }
+    assert_eq!(txn_code(ErrorCode::NOT_LEADER, 22, 4), code::NOT_COORDINATOR);
+    assert_eq!(txn_code(ErrorCode::COORDINATOR_NOT_AVAILABLE, 22, 4), code::COORDINATOR_LOAD_IN_PROGRESS);
+    assert_eq!(txn_code(ErrorCode::REQUEST_TIMED_OUT, 22, 4), code::COORDINATOR_NOT_AVAILABLE);
+    assert_eq!(txn_code(ErrorCode::CONCURRENT_TRANSACTIONS, 22, 4), code::CONCURRENT_TRANSACTIONS);
+    assert_eq!(txn_code(ErrorCode::INVALID_TXN_STATE, 26, 4), code::INVALID_TXN_STATE);
+    assert_eq!(txn_code(ErrorCode::UNAUTHORIZED, 22, 4), code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
+    assert_eq!(txn_code(ErrorCode::NONE, 22, 4), code::NONE);
+    for r in [TxnRefusal::UnknownId, TxnRefusal::OtherProducer] {
+        assert_eq!(refusal_code(r, 24, 4), code::INVALID_PRODUCER_ID_MAPPING, "{r:?}");
+    }
+    assert_eq!(refusal_code(TxnRefusal::Fenced, 24, 1), code::INVALID_PRODUCER_EPOCH);
+    assert_eq!(refusal_code(TxnRefusal::Fenced, 24, 2), code::PRODUCER_FENCED);
+    assert_eq!(refusal_code(TxnRefusal::Fenced, 28, 5), code::INVALID_PRODUCER_EPOCH);
+    assert_eq!(refusal_code(TxnRefusal::Concurrent, 26, 3), code::CONCURRENT_TRANSACTIONS);
+}
+
+/// A coordinator record too long for its group is `UNKNOWN_SERVER_ERROR` to a Kafka client, as Kafka's
+/// `TransactionStateManager` answers a transaction log append refused with `MESSAGE_TOO_LARGE`.
+#[test]
+fn a_coordinator_record_too_large_is_unknown_server_error_to_kafka() {
+    for api_key in [22, 24, 26] {
+        assert_eq!(txn::txn_code(ErrorCode::MESSAGE_TOO_LARGE, api_key, 3), code::UNKNOWN_SERVER_ERROR, "{api_key}");
+    }
+}

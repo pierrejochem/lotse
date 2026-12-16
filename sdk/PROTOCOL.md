@@ -120,7 +120,7 @@ length varint | attributes i8 (0) | ts_delta varint | offset_delta varint
 
 **Several batches in a row** (the records of a `Fetch` partition, a log segment): read `batch_len`, add 12, cut, repeat.  A fetch response holds whole batches.
 
-**Control batches.** One record. Key: `version u16 (0) | type u16`. Types 0 abort and 1 commit are transaction markers whose value is the coordinator epoch as a `u32`. Types 2 and 3 are Raft's own entries, 4 to 8 the coordinator and metadata groups' records. Consumers skip all of them. A `read_committed` consumer uses the fetch response's aborted-transaction list and the markers to hide aborted data.
+**Control batches.** One record. Key: `version u16 | type u16`, the version 0 except for markers of version 1. Types 0 abort and 1 commit are transaction markers whose value is the coordinator epoch as a `u32`; a version-1 marker (from cluster version 0.5, for Kafka's version-1 transactions) has a 12-byte value, the coordinator epoch followed by the broker's decision number as a `u64`, which clients do not need. A version-0 key with 12 bytes, a version-1 key with 4, or a higher version is malformed. Types 2 and 3 are Raft's own entries, 4 to 8 the coordinator and metadata groups' records. Consumers skip all of them. A `read_committed` consumer uses the fetch response's aborted-transaction list and the markers to hide aborted data.
 
 ## Connections
 

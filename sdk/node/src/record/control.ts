@@ -68,6 +68,20 @@ function controlCode(key: Uint8Array): number {
   return (key[2] as number) | ((key[3] as number) << 8);
 }
 
+/**
+ * Checks a marker's value against its key's version: version 0 holds the coordinator epoch (4 bytes), version 1
+ * also the broker's decision number (12 bytes), which a client does not need.
+ */
+function checkMarkerValue(key: Uint8Array, value: Uint8Array): void {
+  const version = (key[0] as number) | ((key[1] as number) << 8);
+  if (version > 1) {
+    throw RecordFormatError.malformed("unknown marker version");
+  }
+  if (value.length !== (version === 0 ? 4 : 12)) {
+    throw RecordFormatError.malformed("marker value has the wrong size");
+  }
+}
+
 /** The kind of a control batch, or `null` for a batch that is not one. */
 export function controlKind(batch: Batch): ControlKind | null {
   if (!batch.attributes.control) {
@@ -85,14 +99,12 @@ export function controlKind(batch: Batch): ControlKind | null {
     throw RecordFormatError.malformed("unknown control type");
   }
   if (code === ControlKind.ABORT_MARKER || code === ControlKind.COMMIT_MARKER) {
-    if ((rec.value ?? new Uint8Array(0)).length !== 4) {
-      throw RecordFormatError.malformed("marker value has the wrong size");
-    }
+    checkMarkerValue(rec.key, rec.value ?? new Uint8Array(0));
   }
   return code as ControlKind;
 }
 
-/** Reads a commit or abort marker. */
+/** Reads a commit or abort marker, of marker record version 0 or 1. */
 export function readMarker(batch: Batch): ControlMarker {
   if (!batch.attributes.control) {
     throw RecordFormatError.malformed("not a control batch");
@@ -104,12 +116,13 @@ export function readMarker(batch: Batch): ControlMarker {
   if (rec.value === null) {
     throw RecordFormatError.malformed("control record without value");
   }
-  if (rec.key.length !== 4 || rec.value.length !== 4) {
+  if (rec.key.length !== 4) {
     throw RecordFormatError.malformed("control record has the wrong size");
   }
   const code = controlCode(rec.key);
   if (code !== ControlType.ABORT && code !== ControlType.COMMIT) {
     throw RecordFormatError.malformed("unknown control type");
   }
+  checkMarkerValue(rec.key, rec.value);
   return { type: code, coordinatorEpoch: getU32(rec.value, 0) };
 }

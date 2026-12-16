@@ -828,12 +828,23 @@ pub enum ControlType {
     Commit,
 }
 
+/// Length of a marker record's value at version 0: the coordinator epoch.
+const MARKER_V0_VALUE: usize = 4;
+/// Length at version 1: the coordinator epoch, then the decision.
+const MARKER_V1_VALUE: usize = 12;
+
 /// Builds a control batch (transaction marker) for `producer_id`.
+///
+/// With a `decision` (a version-1 Kafka transaction's decision number, ADR
+/// 0155) the record is version 1: key version 1, the value the coordinator
+/// epoch then the decision, both little-endian. Without one it is version 0,
+/// the value the coordinator epoch alone.
 pub fn control_batch(
     producer_id: u64,
     producer_epoch: u16,
     marker: ControlType,
     coordinator_epoch: u32,
+    decision: Option<u64>,
     timestamp: i64,
 ) -> Result<Bytes, Error> {
     let mut b = BatchBuilder::new(BatchOptions {
@@ -853,8 +864,34 @@ pub fn control_batch(
     };
     let mut key = [0u8; 4]; // version u16 | type u16
     key[2..].copy_from_slice(&ty.to_le_bytes());
-    b.push(timestamp, Some(&key), Some(&coordinator_epoch.to_le_bytes()), &[]);
+    let mut value = [0u8; MARKER_V1_VALUE];
+    value[..4].copy_from_slice(&coordinator_epoch.to_le_bytes());
+    let len = match decision {
+        Some(d) => {
+            key[..2].copy_from_slice(&1u16.to_le_bytes());
+            value[4..].copy_from_slice(&d.to_le_bytes());
+            MARKER_V1_VALUE
+        }
+        None => MARKER_V0_VALUE,
+    };
+    b.push(timestamp, Some(&key), Some(&value[..len]), &[]);
     b.finish()
+}
+
+/// The coordinator epoch and the decision of a marker record, whose key
+/// carries `version`: version 0 has 4 bytes and no decision, version 1 has
+/// 12; anything else is malformed.
+fn marker_value(version: u16, value: &[u8]) -> Result<(u32, Option<u64>), Error> {
+    let wrong = || Error::Malformed("marker value has the wrong size");
+    let epoch = |v: &[u8]| u32::from_le_bytes(v[..4].try_into().expect("four bytes"));
+    match (version, value.len()) {
+        (0, MARKER_V0_VALUE) => Ok((epoch(value), None)),
+        (1, MARKER_V1_VALUE) => {
+            Ok((epoch(value), Some(u64::from_le_bytes(value[4..].try_into().expect("eight bytes")))))
+        }
+        (0 | 1, _) => Err(wrong()),
+        _ => Err(Error::Malformed("unknown marker version")),
+    }
 }
 
 /// Raft's own entries, stored as control batches that readers skip.
@@ -1446,10 +1483,9 @@ pub fn control(batch: &Batch) -> Result<Option<Control>, Error> {
     let value = rec.value.unwrap_or_default();
     Ok(Some(match u16::from_le_bytes([key[2], key[3]]) {
         ty @ (0 | 1) => {
-            let epoch: [u8; 4] =
-                value[..].try_into().map_err(|_| Error::Malformed("marker value has the wrong size"))?;
+            let (epoch, _) = marker_value(u16::from_le_bytes([key[0], key[1]]), &value)?;
             let marker = if ty == 0 { ControlType::Abort } else { ControlType::Commit };
-            Control::Marker(marker, u32::from_le_bytes(epoch))
+            Control::Marker(marker, epoch)
         }
         2 => Control::Raft(RaftControl::Noop, value),
         3 => Control::Raft(RaftControl::Config, value),
@@ -1480,15 +1516,15 @@ pub fn set_transactional(batch: &mut [u8], transactional: bool) -> Result<(), Er
     Ok(())
 }
 
-/// Reads the marker of a control batch.
-pub fn control_marker(batch: &Batch) -> Result<(ControlType, u32), Error> {
+/// The key and value of a transaction marker's record, its type read.
+fn marker_record(batch: &Batch) -> Result<(ControlType, u32, Option<u64>), Error> {
     if !batch.attributes().control {
         return Err(Error::Malformed("not a control batch"));
     }
     let rec = batch.records()?.into_iter().next().ok_or(Error::Malformed("empty control batch"))?;
     let key = rec.key.ok_or(Error::Malformed("control record without key"))?;
     let value = rec.value.ok_or(Error::Malformed("control record without value"))?;
-    if key.len() != 4 || value.len() != 4 {
+    if key.len() != 4 {
         return Err(Error::Malformed("control record has the wrong size"));
     }
     let marker = match u16::from_le_bytes([key[2], key[3]]) {
@@ -1496,7 +1532,20 @@ pub fn control_marker(batch: &Batch) -> Result<(ControlType, u32), Error> {
         1 => ControlType::Commit,
         _ => return Err(Error::Malformed("unknown control type")),
     };
-    Ok((marker, u32::from_le_bytes([value[0], value[1], value[2], value[3]])))
+    let (epoch, decision) = marker_value(u16::from_le_bytes([key[0], key[1]]), &value)?;
+    Ok((marker, epoch, decision))
+}
+
+/// Reads the marker of a control batch: its type and coordinator epoch, of
+/// either record version.
+pub fn control_marker(batch: &Batch) -> Result<(ControlType, u32), Error> {
+    marker_record(batch).map(|(marker, epoch, _)| (marker, epoch))
+}
+
+/// The decision a transaction marker carries: `Some` for record version 1
+/// (ADR 0155), `None` for version 0. Fails for anything but a marker.
+pub fn marker_decision(batch: &Batch) -> Result<Option<u64>, Error> {
+    marker_record(batch).map(|(_, _, decision)| decision)
 }
 
 struct Cursor<'a> {

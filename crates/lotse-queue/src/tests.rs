@@ -34,7 +34,7 @@ fn ack(base: u64, ranges: &[(u64, u64)]) -> Batch {
 
 fn marker(base: u64, producer: u64, commit: bool) -> Batch {
     let ty = if commit { ControlType::Commit } else { ControlType::Abort };
-    stamped(lotse_record::control_batch(producer, 1, ty, 1, 0).unwrap(), base)
+    stamped(lotse_record::control_batch(producer, 1, ty, 1, None, 0).unwrap(), base)
 }
 
 #[test]

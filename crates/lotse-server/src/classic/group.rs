@@ -517,12 +517,18 @@ impl<W: Clone> ClassicGroup<W> {
     /// assignment. During `PreparingRebalance` the generation is still the current one and its members still hold
     /// their partitions, so their commits are taken: Kafka's consumers commit there before they rejoin. A commit of
     /// a member in `Stable` or `PreparingRebalance` renews its session, as Kafka's coordinator does.
+    ///
+    /// A `TxnOffsetCommit` (`transactional`) is checked the same way where it names a member, so a zombie of a
+    /// generation that is gone is refused and its transaction must abort; without member fields it is taken whatever
+    /// the group's state, and it is not refused during `CompletingRebalance`, as Kafka checks a transactional commit.
+    /// It renews no session: Kafka's `commitTransactionalOffset` schedules no heartbeat.
     pub(crate) fn commit_check(
         &mut self,
         now: u64,
         member_id: &str,
         instance_id: Option<&str>,
         generation: i32,
+        transactional: bool,
     ) -> Result<(), i16> {
         if generation < 0 && self.state == ClassicState::Empty {
             return Ok(());
@@ -532,8 +538,11 @@ impl<W: Clone> ClassicGroup<W> {
             if generation != self.stable.generation {
                 return Err(ILLEGAL_GENERATION);
             }
-        } else if self.state != ClassicState::Empty {
+        } else if !transactional && self.state != ClassicState::Empty {
             return Err(UNKNOWN_MEMBER_ID);
+        }
+        if transactional {
+            return Ok(());
         }
         match self.state {
             ClassicState::CompletingRebalance => Err(REBALANCE_IN_PROGRESS),

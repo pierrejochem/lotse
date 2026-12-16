@@ -14,10 +14,21 @@
 //!
 //! A queue's transactional ack (ADR 0075) waits for the same question when
 //! its producer has no transaction open in the queue yet.
+//!
+//! A Kafka client of transaction version 2 adds no partitions itself: its
+//! batch's question asks the coordinator to add the partition (`add`, ADR
+//! 0155). While the producer's previous transaction is being decided the
+//! coordinator answers `CONCURRENT_TRANSACTIONS`, which is the normal case
+//! right after an `EndTxn`, so the question is asked again, after 20 ms and
+//! then twice as long each time up to 100 ms (Kafka's
+//! `add.partitions.to.txn.retry.backoff.ms` and `.max.ms`), for as long as a
+//! produce holds a batch for it; a produce whose timeout passes first is
+//! answered `REQUEST_TIMED_OUT` with nothing written. So the batch joins the
+//! next transaction, never the one being decided.
 
 use std::collections::{BTreeMap, BTreeSet};
-
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use lotse_proto::{ErrorCode, OutcomeResponse, Response, VerifyTxnRequest};
@@ -47,10 +58,20 @@ pub(crate) struct Held {
     pub(crate) bytes: u64,
 }
 
+/// The first pause before a question that adds is asked again (Kafka's
+/// `add.partitions.to.txn.retry.backoff.ms`).
+pub(crate) const ADD_BACKOFF: Duration = Duration::from_millis(20);
+/// The longest pause between them (Kafka's
+/// `add.partitions.to.txn.retry.backoff.max.ms`).
+pub(crate) const ADD_BACKOFF_MAX: Duration = Duration::from_millis(100);
+
 /// A question for the node to send.
 pub(crate) struct VerifyJob {
     pub(crate) key: Key,
     pub(crate) request: VerifyTxnRequest,
+    /// How long the node waits before it sends it: zero, or the pause before
+    /// a question that adds is asked again.
+    pub(crate) delay: Duration,
 }
 
 /// A queue's transactional ack waiting for the coordinator's answer
@@ -72,6 +93,9 @@ pub(crate) struct Verifying {
     jobs: Vec<VerifyJob>,
     /// Transactional acks waiting for an answer, with their question.
     acks: Vec<(Key, WaitingAck)>,
+    /// The questions out that add, with the pause before the next time each
+    /// is asked again.
+    adding: BTreeMap<Key, (VerifyTxnRequest, Duration)>,
 }
 
 impl Verifying {
@@ -84,8 +108,21 @@ impl Verifying {
     /// Asks about `key`, unless that question is out already.
     pub(crate) fn ask(&mut self, key: Key, request: VerifyTxnRequest) {
         if self.asked.insert(key) {
-            self.jobs.push(VerifyJob { key, request });
+            if request.add {
+                self.adding.insert(key, (request.clone(), ADD_BACKOFF));
+            }
+            self.jobs.push(VerifyJob { key, request, delay: Duration::ZERO });
         }
+    }
+
+    /// The question about `key` that adds, after a `CONCURRENT_TRANSACTIONS`: asked again after its pause, which
+    /// doubles up to [`ADD_BACKOFF_MAX`]. False if the question does not add.
+    fn ask_again(&mut self, key: Key) -> bool {
+        let Some((request, pause)) = self.adding.get_mut(&key) else { return false };
+        let delay = *pause;
+        *pause = (*pause * 2).min(ADD_BACKOFF_MAX);
+        self.jobs.push(VerifyJob { key, request: request.clone(), delay });
+        true
     }
 }
 
@@ -105,6 +142,12 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
+        // The producer's previous transaction is being decided: asked again while a produce waits for the answer.
+        let waited_for = self.produces.iter().any(|p| p.held.iter().any(|h| h.key == key));
+        if error == ErrorCode::CONCURRENT_TRANSACTIONS && waited_for && self.verify.ask_again(key) {
+            return;
+        }
+        self.verify.adding.remove(&key);
         self.verify.asked.remove(&key);
         let (now_acks, rest): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.verify.acks).into_iter().partition(|(k, _)| *k == key);

@@ -293,6 +293,8 @@ pub(crate) struct KafkaCommitter {
     pub(crate) generation: i32,
     /// The request's version.
     pub(crate) version: i16,
+    /// A `TxnOffsetCommit`, checked as Kafka's `validateTransactionalOffsetCommit` checks it.
+    pub(crate) transactional: bool,
 }
 
 impl Clients {
@@ -308,6 +310,12 @@ impl Clients {
     /// - No group: taken with generation −1 and creating none; otherwise `GROUP_ID_NOT_FOUND` from version 9 and
     ///   `ILLEGAL_GENERATION` before, as Kafka answers.
     ///
+    /// A `TxnOffsetCommit` (`by.transactional`, ADR 0155) is checked as Kafka's `validateTransactionalOffsetCommit`
+    /// does: with no member fields at all (generation −1, no member id, no instance id) it is taken whatever the group
+    /// holds; fields that are given are checked as above, but any version may commit for a KIP-848 member, a stale
+    /// epoch is `ILLEGAL_GENERATION` below version 6, and a missing group with a generation is `GROUP_ID_NOT_FOUND`
+    /// from version 6 and `ILLEGAL_GENERATION` before.
+    ///
     /// The native state comes first: a classic group left empty beside one that took native members since keeps
     /// no claim to the id.
     pub(super) fn kafka_commit_check(
@@ -318,21 +326,31 @@ impl Clients {
         state: &GroupsState,
         now: u64,
     ) -> Result<(), i16> {
+        if by.transactional && by.generation == -1 && by.member_id.is_empty() && by.instance_id.is_none() {
+            return Ok(());
+        }
+        // The version from which a refusal takes the newer code: `OffsetCommit` 9, `TxnOffsetCommit` 6.
+        let newer = by.version >= if by.transactional { 6 } else { 9 };
         if let Some(g) = state.groups.get(key) {
             let m = g.members.get(&by.member_id).ok_or(kafka_code::UNKNOWN_MEMBER_ID)?;
-            if g.kind == GroupKind::Kafka && by.version < 9 {
+            if g.kind == GroupKind::Kafka && !by.transactional && by.version < 9 {
                 return Err(kafka_code::UNSUPPORTED_VERSION);
             }
             if by.generation != m.epoch || !tps.iter().all(|tp| m.holds(tp)) {
-                return Err(kafka_code::STALE_MEMBER_EPOCH);
+                let stale = if by.transactional && !newer {
+                    kafka_code::ILLEGAL_GENERATION
+                } else {
+                    kafka_code::STALE_MEMBER_EPOCH
+                };
+                return Err(stale);
             }
             return Ok(());
         }
         let (member, instance) = (by.member_id.as_str(), by.instance_id.as_deref());
-        match self.classic.commit_check(key, now, member, instance, by.generation) {
+        match self.classic.commit_check(key, now, member, instance, by.generation, by.transactional) {
             Some(checked) => checked,
             None if by.generation < 0 => Ok(()),
-            None if by.version >= 9 => Err(kafka_code::GROUP_ID_NOT_FOUND),
+            None if newer => Err(kafka_code::GROUP_ID_NOT_FOUND),
             None => Err(kafka_code::ILLEGAL_GENERATION),
         }
     }
@@ -745,6 +763,12 @@ impl Clients {
         Self::read_replica(view, groups, g, at_least)
     }
 
+    /// `AddOffsetsToTxn`: the offsets go into the transaction and become the group's committed offsets when it
+    /// commits. A native caller's member must hold every partition ([`check_owner`]). A Kafka client's
+    /// `AddOffsetsToTxn` or `TxnOffsetCommit` (`kafka`, ADR 0155) was checked against the group by Kafka's rules
+    /// before ([`Clients::kafka_txn`]); a Kafka `AddOffsetsToTxn` names no offsets and is answered with an outcome
+    /// alone, `NONE` once its record is written.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_offsets_to_txn<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -752,33 +776,33 @@ impl Clients {
         req: AddOffsetsToTxnRequest,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
+        kafka: bool,
     ) {
         let mut resp = commit_answer(&req.resources);
+        // With no offsets, only an outcome carries a refusal.
+        let outcome = kafka && req.resources.is_empty();
+        let fail = |resp: &mut CommitOffsetsResponse, error| {
+            if outcome {
+                Response::Outcome(lotse_proto::OutcomeResponse { error, leader_hint: None })
+            } else {
+                set_all(resp, error);
+                Response::CommitOffsets(resp.clone())
+            }
+        };
+        let writes_kafka = writes_kafka(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
-            Err((code, _)) => {
-                set_all(&mut resp, code);
-                return outbox.push(id, &Response::CommitOffsets(resp));
-            }
+            Err((code, _)) => return outbox.push(id, &fail(&mut resp, code)),
         };
         let current = replica.coordinator().get(&req.txn_id).cloned();
-        let error = match &current {
-            _ if self.busy.contains(&Busy::Txn(req.txn_id.clone())) => Some(ErrorCode::CONCURRENT_TRANSACTIONS),
-            None => Some(ErrorCode::INVALID_TXN_STATE),
-            Some(m) if m.producer_id != req.producer_id || m.epoch != req.producer_epoch => {
-                Some(ErrorCode::PRODUCER_FENCED)
-            }
-            Some(m) if m.phase.preparing().is_some() => Some(ErrorCode::CONCURRENT_TRANSACTIONS),
-            Some(_) => None,
-        };
-        if let Some(e) = error {
-            set_all(&mut resp, e);
-            return outbox.push(id, &Response::CommitOffsets(resp));
+        let busy = self.busy.contains(&Busy::Txn(req.txn_id.clone()));
+        if let Some(refusal) = super::coord::txn_refusal(current.as_ref(), busy, req.producer_id, req.producer_epoch) {
+            return outbox.push(id, &fail(&mut resp, refusal.native()));
         }
         // A member that no longer holds a partition is fenced: its
         // transaction must abort, so a zombie cannot move the group's offsets.
         let group = replica.coordinator().groups().groups.get(&req.group_id);
-        if check_owner(group, &req.member_id, &req.resources, &mut resp) {
+        if !kafka && check_owner(group, &req.member_id, &req.resources, &mut resp) {
             return outbox.push(id, &Response::CommitOffsets(resp));
         }
         let m = current.expect("checked");
@@ -788,15 +812,17 @@ impl Clients {
             offsets.insert((req.group_id.clone(), r, p), c);
         }
         let partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, ..m };
+        // A new transaction, if it was not ongoing: the last decision's flag stays with that one (ADR 0155).
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
         // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
         // commit outside one is (`offsets_record`).
-        let Some(record) = crate::coordinator::record(&req.txn_id, &meta) else {
-            set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
-            return outbox.push(id, &Response::CommitOffsets(resp));
+        let record = match super::coord::txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+            Ok(record) => record,
+            Err(why) => return outbox.push(id, &fail(&mut resp, super::coord::unwritten(why))),
         };
         let key = Busy::Txn(req.txn_id.clone());
-        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Offsets(resp));
+        let then = if outcome { Then::Verified } else { Then::Offsets(resp) };
+        self.propose_record(replica, view.now, record, key, Some((outbox, id)), then);
     }
 
     /// Removes members past their session or rebalance timeout. Runs every

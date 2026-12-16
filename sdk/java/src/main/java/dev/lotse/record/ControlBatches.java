@@ -51,16 +51,27 @@ public final class ControlBatches {
         }
         ControlKind kind = ControlKind.fromCode(key.at(2) | key.at(3) << 8);
         if (kind == ControlKind.ABORT_MARKER || kind == ControlKind.COMMIT_MARKER) {
-            ByteString value = rec.value() == null ? ByteString.EMPTY : rec.value();
-            if (value.size() != 4) {
-                throw RecordFormatException.malformed("marker value has the wrong size");
-            }
+            checkMarkerValue(key, rec.value() == null ? ByteString.EMPTY : rec.value());
         }
         return kind;
     }
 
     /**
-     * Reads the marker of a transaction control batch.
+     * Checks a marker's value against its key's version: version 0 holds the coordinator epoch (4 bytes), version 1
+     * also the broker's decision number (12 bytes), which a client does not need.
+     */
+    private static void checkMarkerValue(ByteString key, ByteString value) {
+        int version = key.at(0) | key.at(1) << 8;
+        if (version > 1) {
+            throw RecordFormatException.malformed("unknown marker version");
+        }
+        if (value.size() != (version == 0 ? 4 : 12)) {
+            throw RecordFormatException.malformed("marker value has the wrong size");
+        }
+    }
+
+    /**
+     * Reads the marker of a transaction control batch, of marker record version 0 or 1.
      *
      * @throws RecordFormatException if the batch is not a control batch, or its record is not a marker
      */
@@ -77,7 +88,7 @@ public final class ControlBatches {
         if (value == null) {
             throw RecordFormatException.malformed("control record without value");
         }
-        if (key.size() != 4 || value.size() != 4) {
+        if (key.size() != 4) {
             throw RecordFormatException.malformed("control record has the wrong size");
         }
         ControlType type;
@@ -86,6 +97,7 @@ public final class ControlBatches {
             case 1 -> type = ControlType.COMMIT;
             default -> throw RecordFormatException.malformed("unknown control type");
         }
+        checkMarkerValue(key, value);
         byte[] v = value.toByteArray();
         return new ControlMarker(type, Batch.getU32(v, 0));
     }

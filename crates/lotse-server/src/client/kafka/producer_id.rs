@@ -10,8 +10,8 @@
 //! epoch 0: Lotse's coordinator hands out ids, not epochs of an id, and a
 //! new id serves the client the same, its sequences starting again at 0.
 //!
-//! A transactional id is answered `COORDINATOR_NOT_AVAILABLE`, which
-//! clients retry, until Kafka transactions arrive.
+//! A transactional id, the empty one too, is a transactional producer's, which the transaction coordinator serves
+//! itself ([`super::txn`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use lotse_kafka::frame::{self, KafkaResponse, RequestHeader};
 use lotse_kafka::messages::{InitProducerIdRequest, InitProducerIdResponse};
 use lotse_proto::ErrorCode;
 
-use super::{Plan, Reply, Then, code, kafka_error};
+use super::{Plan, Reply, Then, Translating, code, kafka_error};
 use crate::client::{Clients, Outbox};
 
 /// A producer id for the node to get from the coordinator.
@@ -38,15 +38,15 @@ pub(crate) struct ProducerIds {
     jobs: Vec<ProducerIdJob>,
 }
 
-/// `InitProducerId`: without a transactional id, a job for the node; with
-/// one, `COORDINATOR_NOT_AVAILABLE` at once.
-pub(super) fn init_producer_id(header: RequestHeader, req: InitProducerIdRequest) -> Plan {
-    if req.transactional_id.as_deref().is_some_and(|id| !id.is_empty()) {
-        let why = "Kafka transactions are not served yet; ask again later";
-        let frame = answer(&header, Err((code::COORDINATOR_NOT_AVAILABLE, why.to_string())));
-        return Plan { side: Vec::new(), then: Then::Answer(Reply::Frame(frame)), denied: Vec::new() };
+/// `InitProducerId`: without a transactional id, a job for the node; with one, the transaction coordinator's.
+pub(super) fn init_producer_id<R: lotse_rt::Runtime, S: crate::replica::StateMachine>(
+    at: Translating<'_, R, S>,
+    req: InitProducerIdRequest,
+) -> Plan {
+    if req.transactional_id.is_some() {
+        return super::txn::init_producer_id_txn(at, req);
     }
-    Plan { side: Vec::new(), then: Then::ProducerId(header), denied: Vec::new() }
+    Plan { side: Vec::new(), then: Then::ProducerId(at.header), denied: Vec::new() }
 }
 
 /// Kafka's answer: the id and epoch, or the code and why.

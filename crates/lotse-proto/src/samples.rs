@@ -221,16 +221,28 @@ pub fn requests() -> Vec<Request> {
             producer_epoch: 3,
             resource_id: 1_099_511_627_776,
             partition: 2,
+            add: false,
         }),
         Request::CheckEmpty(CheckEmptyRequest { resource_id: 1_099_511_627_776, partition: 3 }),
         Request::WriteTxnMarkers(WriteTxnMarkersRequest {
-            markers: vec![TxnMarker {
-                producer_id: 17,
-                producer_epoch: 3,
-                commit: false,
-                coordinator_epoch: 9,
-                resources: vec![TxnResource { resource_id: 7, partitions: vec![1] }],
-            }],
+            markers: vec![
+                TxnMarker {
+                    producer_id: 17,
+                    producer_epoch: 3,
+                    commit: false,
+                    coordinator_epoch: 9,
+                    decision: None,
+                    resources: vec![TxnResource { resource_id: 7, partitions: vec![1] }],
+                },
+                TxnMarker {
+                    producer_id: 18,
+                    producer_epoch: 3,
+                    commit: true,
+                    coordinator_epoch: 9,
+                    decision: Some(1 << 40 | 2),
+                    resources: vec![TxnResource { resource_id: 7, partitions: vec![1] }],
+                },
+            ],
         }),
         Request::Fetch(FetchRequest {
             max_wait_ms: 500,

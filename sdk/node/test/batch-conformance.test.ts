@@ -257,6 +257,14 @@ test("batches: control markers are read", () => {
   assert.equal(data.attributes.control, false);
 });
 
+test("batches: reads_a_version_1_marker", () => {
+  // Marker record version 1: the broker's decision number follows the coordinator epoch; clients skip it.
+  const m = parse(batches().get("control-commit-decision") as Uint8Array);
+  assert.deepEqual(readMarker(m), { type: ControlType.COMMIT, coordinatorEpoch: 9 });
+  assert.equal(controlKind(m), ControlKind.COMMIT_MARKER);
+  assert.equal(m.producerId, 19n);
+});
+
 test("batches: the kinds of the queue log", () => {
   const b = batches();
   const kind = (label: string): number => parse(b.get(label) as Uint8Array).attributes.kind;

@@ -236,8 +236,9 @@ impl ClassicGroups {
         member_id: &str,
         instance_id: Option<&str>,
         generation: i32,
+        transactional: bool,
     ) -> Option<Result<(), i16>> {
-        Some(self.groups.get_mut(key)?.commit_check(now, member_id, instance_id, generation))
+        Some(self.groups.get_mut(key)?.commit_check(now, member_id, instance_id, generation, transactional))
     }
 }
 

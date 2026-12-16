@@ -244,6 +244,11 @@ pub(crate) enum Dialect {
         /// A `GroupHeartbeat` made from a KIP-848 `ConsumerGroupHeartbeat`:
         /// the member id it chose and what it tells of itself (ADR 0154).
         member: Option<Box<groups::KafkaMember>>,
+        /// The Kafka `Produce` version of a produce with a transactional id:
+        /// from 12 its client speaks transaction version 2, and the
+        /// partition's leader adds the partition to the transaction (ADR
+        /// 0155).
+        txn_version: Option<i16>,
     },
 }
 
@@ -644,6 +649,18 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         // Only a Kafka client's is ever denied; the listener names the tenant.
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
+        Request::InitProducer(r) => (r.txn_id.clone().unwrap_or_default(), r.tenant.clone()),
+        // A Kafka client's is denied with one topic for a topic it may not write, and with none for the transactional
+        // id.
+        Request::AddPartitionsToTxn(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.txn_id.clone(), r.tenant.clone()),
+        },
+        Request::EndTxn(r) => (r.txn_id.clone(), r.tenant.clone()),
+        Request::AddOffsetsToTxn(r) => match r.resources.first() {
+            Some(x) => by_id(x.resource_id),
+            None => (r.txn_id.clone(), r.tenant.clone()),
+        },
         // A Kafka client's classic group request is denied as the native request of the same meaning.
         Request::GroupHeartbeat(r) => (r.group_id.clone(), r.tenant.clone()),
         // The topic a commit or fetch names, or the group when it names none: a Kafka client's is denied with one
@@ -808,6 +825,9 @@ pub(crate) fn preferred_replica(
 /// Requests in flight.
 #[derive(Default)]
 pub(crate) struct Clients {
+    /// Same-epoch markers (ADR 0155) that reached a partition this node
+    /// leads once more, after a copy was written: for tests.
+    pub(crate) markers_again: u64,
     produces: Vec<PendingProduce>,
     inits: Vec<PendingInit>,
     fetches: Vec<PendingFetch>,
@@ -942,9 +962,9 @@ impl Clients {
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
         // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150); a KIP-848 member's
         // heartbeat carries what the native request has no room for (ADR 0154).
-        let (acks_all, kafka_member) = match dialect {
-            Dialect::Translated { acks_all, member } => (acks_all, member.map(|m| *m)),
-            _ => (true, None),
+        let (acks_all, kafka_member, txn_version) = match dialect {
+            Dialect::Translated { acks_all, member, txn_version } => (acks_all, member.map(|m| *m), txn_version),
+            _ => (true, None, None),
         };
         let id = header.correlation_id;
         // A zone read names the index of its group the client saw; any
@@ -993,17 +1013,17 @@ impl Clients {
                 }),
             ),
             Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
-            Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all), view, groups),
+            Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all, txn_version), view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
             }
             Request::InitProducer(req) => match req.txn_id.clone() {
-                Some(txn_id) => self.init_transactional(outbox, id, req, txn_id, view, groups),
+                Some(txn_id) => self.init_transactional(outbox, id, req, txn_id, view, groups, None),
                 None => self.init_producer(outbox, id, view, groups),
             },
             Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
-            Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups),
+            Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, None),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
             Request::Subscribe(req) => self.subscribe(outbox, id, req, &principal, view, groups),
             Request::Credit(req) => self.credit(&outbox, req),
@@ -1017,7 +1037,7 @@ impl Clients {
             Request::Publish(req) => self.publish(outbox, id, req, &principal, view),
             Request::CommitOffsets(req) => self.commit_offsets(outbox, id, req, view, groups),
             Request::OffsetFetch(req) => self.offset_fetch(outbox, id, req, offsets_at_least, view, groups),
-            Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups),
+            Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups, false),
             Request::DeleteGroups(req) => self.delete_groups(outbox, id, req, view, groups),
             Request::DeleteOffsets(req) => self.delete_offsets(outbox, id, req, view, groups),
             Request::CreateStream(req) => self.create_stream(outbox, id, req, view, groups),
@@ -1117,6 +1137,40 @@ impl Clients {
         {
             e.resource = refused.clone();
         }
+        // `AddPartitionsToTxn` is refused for its transactional id or a resource: it names the one refused.
+        if let Request::AddPartitionsToTxn(r) = request {
+            let probe = |resources| {
+                Request::AddPartitionsToTxn(lotse_proto::AddPartitionsToTxnRequest { resources, ..r.clone() })
+            };
+            if view.access.check(principal, &probe(Vec::new())).is_err() {
+                (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
+            } else if let Some(one) =
+                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            {
+                (e.resource, e.tenant) = request_resource(&one, view.access);
+            }
+        }
+        // `AddOffsetsToTxn` is refused for its transactional id, its group or a resource: it names the one refused.
+        if let Request::AddOffsetsToTxn(r) = request {
+            let txn = Request::EndTxn(lotse_proto::EndTxnRequest {
+                tenant: r.tenant.clone(),
+                txn_id: r.txn_id.clone(),
+                producer_id: 0,
+                producer_epoch: 0,
+                commit: false,
+            });
+            let probe =
+                |resources| Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest { resources, ..r.clone() });
+            if view.access.check(principal, &txn).is_err() {
+                (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
+            } else if view.access.check_group_id(principal, &r.tenant, &r.group_id).is_err() {
+                (e.resource, e.tenant) = (r.group_id.clone(), r.tenant.clone());
+            } else if let Some(one) =
+                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            {
+                (e.resource, e.tenant) = request_resource(&one, view.access);
+            }
+        }
         // A Kafka listener acts in one tenant, which a request that names none (a coordinator key) is in.
         if e.tenant.is_empty()
             && let Some(tenant) = tenant
@@ -1132,12 +1186,16 @@ impl Clients {
         outbox: Arc<Outbox>,
         correlation_id: u32,
         req: ProduceRequest,
-        (principal, acks_all): (&Principal, bool),
+        (principal, acks_all, txn_version): (&Principal, bool, Option<i16>),
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
         let mut response = ProduceResponse { throttle_ms: 0, resources: Vec::new() };
         let cluster_version = cluster_version(view, groups);
+        // A Kafka client of transaction version 2 adds no partitions itself: the leader asks the coordinator to add
+        // them, a question nodes of the previous release do not know, so only while 0.5 is in force (ADR 0155).
+        let adds =
+            txn_version.is_some_and(|v| v >= 12) && cluster_version.is_some_and(|v| v >= crate::version::KAFKA_SINCE);
         // The batches this leader takes, per tenant, for the byte rates
         // (ADR 0148).
         let mut charges: Vec<(String, u64)> = Vec::new();
@@ -1182,6 +1240,7 @@ impl Clients {
                                         producer_epoch: epoch,
                                         resource_id: res.resource_id,
                                         partition: p.partition,
+                                        add: adds,
                                     },
                                 );
                                 let bytes = p.batch.len() as u64;
@@ -1268,13 +1327,26 @@ impl Clients {
                     let error = match group.and_then(|g| groups.get_mut(&g).map(|x| (g, x))) {
                         None => view.absent(r.resource_id, group),
                         Some((g, replica)) => {
-                            match replica.propose_marker(m.producer_id, m.producer_epoch, m.commit, m.coordinator_epoch)
-                            {
+                            match replica.propose_marker(
+                                m.producer_id,
+                                m.producer_epoch,
+                                m.commit,
+                                m.coordinator_epoch,
+                                m.decision,
+                            ) {
                                 Ok(MarkerOutcome::Proposed { last, term }) => {
                                     waiting.push((mi, ri, pi, g, last, term));
                                     ErrorCode::NONE
                                 }
-                                Ok(MarkerOutcome::Done) => ErrorCode::NONE,
+                                Ok(MarkerOutcome::Covered { last, term }) => {
+                                    self.markers_again += u64::from(m.decision.is_some());
+                                    waiting.push((mi, ri, pi, g, last, term));
+                                    ErrorCode::NONE
+                                }
+                                Ok(MarkerOutcome::Done) => {
+                                    self.markers_again += u64::from(m.decision.is_some());
+                                    ErrorCode::NONE
+                                }
                                 Ok(MarkerOutcome::StaleCoordinator) => ErrorCode::COORDINATOR_FENCED,
                                 Err(ProposeError::NotLeader(_)) => ErrorCode::NOT_LEADER,
                                 Err(_) => ErrorCode::CORRUPT_BATCH,

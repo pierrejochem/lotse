@@ -459,7 +459,7 @@ fn retention_stops_at_an_open_transaction() {
 
         // Committed, it may go like the rest.
         // A marker carries the next epoch (ADR 0029).
-        r.propose_marker(9, 1, true, 0).unwrap();
+        r.propose_marker(9, 1, true, 0, None).unwrap();
         r.process().await.unwrap();
         r.process().await.unwrap();
         r.retain(0).await.unwrap().expect("now it goes");
@@ -699,7 +699,7 @@ fn compaction_keeps_the_newest_record_of_each_key_and_every_batch() {
         lotse_record::set_transactional(&mut txn, true).unwrap();
         commit(&mut r, txn.freeze()).await;
         // A marker carries the next epoch (ADR 0029).
-        match r.propose_marker(9, 1, false, 0).unwrap() {
+        match r.propose_marker(9, 1, false, 0, None).unwrap() {
             MarkerOutcome::Proposed { .. } => {}
             other => panic!("{other:?}"),
         }

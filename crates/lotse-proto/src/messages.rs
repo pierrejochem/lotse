@@ -31,6 +31,8 @@ const TAG_RESUME: u64 = 2;
 const TAG_CONSUMER: u64 = 2;
 /// The messages a resuming consumer holds (ADR 0112).
 const TAG_HELD: u64 = 3;
+/// `VerifyTxn` asks the coordinator to add the partition (ADR 0155).
+const TAG_VERIFY_ADD: u64 = 2;
 /// The metadata index through which a node has removed the files of every
 /// deleted resource (ADR 0100), in its `DescribeMetrics` answer.
 const TAG_REMOVED_THROUGH: u64 = 1;
@@ -1121,9 +1123,17 @@ pub struct TxnMarker {
     pub commit: bool,
     /// The coordinator's epoch (its group's Raft term).
     pub coordinator_epoch: u32,
+    /// Tag 0: the decision's number when the decision kept the epoch (a
+    /// version-1 Kafka `EndTxn`, ADR 0155); absent otherwise. The marker
+    /// closes a transaction of its own epoch only with a decision newer than
+    /// the last one the partition applied for the producer.
+    pub decision: Option<u64>,
     /// Where.
     pub resources: Vec<TxnResource>,
 }
+
+/// `TxnMarker`: the decision of a same-epoch transaction end.
+const TAG_DECISION: u64 = 0;
 
 /// Internal: writes transaction markers into partitions led by this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1140,20 +1150,35 @@ impl WriteTxnMarkersRequest {
             w.u8(u8::from(m.commit));
             w.u32(m.coordinator_epoch);
             put_txn_resources(w, &m.resources);
-            w.no_tags();
+            match m.decision {
+                Some(d) => {
+                    let mut v = Writer::new();
+                    v.u64(d);
+                    w.tags(&[(TAG_DECISION, v.finish())]);
+                }
+                None => w.no_tags(),
+            }
         });
         w.no_tags();
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let markers = r.array(17, |r| {
-            let m = TxnMarker {
+            let mut m = TxnMarker {
                 producer_id: r.u64()?,
                 producer_epoch: r.u16()?,
                 commit: r.u8()? != 0,
                 coordinator_epoch: r.u32()?,
+                decision: None,
                 resources: get_txn_resources(r)?,
             };
-            r.tags()?;
+            for (tag, value) in r.tags()? {
+                if tag == TAG_DECISION {
+                    let mut v = Reader::new(value);
+                    m.decision = Some(v.u64()?);
+                    v.finish()?;
+                }
+                // Unknown tags come from newer versions: skipped.
+            }
             Ok(m)
         })?;
         r.tags()?;
@@ -5786,6 +5811,11 @@ pub struct VerifyTxnRequest {
     pub resource_id: u64,
     /// The partition.
     pub partition: u32,
+    /// Tag 2: add the partition to the transaction if it does not hold it
+    /// (Kafka's transaction version 2, ADR 0155), instead of only asking.
+    /// Absent when false; sent only while cluster version 0.5 is in force,
+    /// so a node of an earlier release never meets it.
+    pub add: bool,
 }
 
 impl VerifyTxnRequest {
@@ -5795,18 +5825,40 @@ impl VerifyTxnRequest {
         w.u16(self.producer_epoch);
         w.u64(self.resource_id);
         w.u32(self.partition);
-        put_tenant(w, &self.tenant);
+        if !self.add {
+            return put_tenant(w, &self.tenant);
+        }
+        let mut tags = Vec::new();
+        if self.tenant != DEFAULT_TENANT {
+            let mut v = Writer::new();
+            v.string(&self.tenant);
+            tags.push((TAG_TENANT, v.finish()));
+        }
+        let mut v = Writer::new();
+        v.u8(1);
+        tags.push((TAG_VERIFY_ADD, v.finish()));
+        w.tags(&tags);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let mut req = VerifyTxnRequest {
-            tenant: String::new(),
+            tenant: DEFAULT_TENANT.to_string(),
             txn_id: r.string()?,
             producer_id: r.u64()?,
             producer_epoch: r.u16()?,
             resource_id: r.u64()?,
             partition: r.u32()?,
+            add: false,
         };
-        req.tenant = get_tenant(r)?;
+        for (tag, value) in r.tags()? {
+            let mut v = Reader::new(value);
+            match tag {
+                TAG_TENANT => req.tenant = v.string()?,
+                TAG_VERIFY_ADD => req.add = v.u8()? != 0,
+                // Unknown tags come from newer versions: skipped.
+                _ => continue,
+            }
+            v.finish()?;
+        }
         Ok(req)
     }
 }
