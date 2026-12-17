@@ -35,7 +35,7 @@ Each SDK already has a way to add a codec: optional libraries in Java ([ADR 0061
 ### C#
 
 - **gzip is built into `Lotse.Client`** (`System.IO.Compression.GZipStream`), so it needs no package; `CompressionCodecs.Register` may still replace it, and a codec registered by hand gets no ISIZE check from the SDK.
-- **snappy comes from `Lotse.Client.Codecs`,** on Snappier (managed code, version 1.1.6, pinned), found the same way as zstd and lz4, and registered by `LotseCodecs.Register`. Without the package a snappy batch fails with `UnsupportedCompression` naming the package.
+- **snappy comes from `Lotse.Client.Codecs`,** on Snappier (managed code, version 1.3.3, pinned; at least 1.3.1, which fixes GHSA-pggp-6c3x-2xmx in `SnappyStream`, a framed-format reader Lotse does not use), found the same way as zstd and lz4, and registered by `LotseCodecs.Register`. Without the package a snappy batch fails with `UnsupportedCompression` naming the package.
 - **For snappy an `IBlockCodec` sees one raw block at a time,** with its stated length as `limit`: `Lotse.Client` reads the xerial framing and the stated lengths itself, so the 16 MiB limit holds for any codec registered by hand, and a codec's output of another length than stated is malformed.
 
 ### Node.js

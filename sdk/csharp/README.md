@@ -19,7 +19,7 @@ Two packages, two projects:
 | Project | What | Dependencies |
 | --- | --- | --- |
 | `src/Lotse.Client` (`Lotse.Client`) | Everything above | none beyond the base class library |
-| `src/Lotse.Client.Codecs` (`Lotse.Client.Codecs`) | zstd, LZ4 and snappy for compressed batches, optional ([ADR 0084](../../docs/adr/0084-codecs-in-the-csharp-sdk.md), [ADR 0162](../../docs/adr/0162-gzip-and-snappy-in-the-sdks.md)) | ZstdSharp.Port 0.9.1, K4os.Compression.LZ4.Streams 1.3.8, Snappier 1.1.6 |
+| `src/Lotse.Client.Codecs` (`Lotse.Client.Codecs`) | zstd, LZ4 and snappy for compressed batches, optional ([ADR 0084](../../docs/adr/0084-codecs-in-the-csharp-sdk.md), [ADR 0162](../../docs/adr/0162-gzip-and-snappy-in-the-sdks.md)) | ZstdSharp.Port 0.9.1, K4os.Compression.LZ4.Streams 1.3.8, Snappier 1.3.3 |
 
 | `examples/Lotse.Client.Examples` | Four programs to run against a cluster, see [Examples](#examples) | the client |
 
