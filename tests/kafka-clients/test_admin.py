@@ -5,13 +5,15 @@ DescribeTransactions, ListTransactions, DescribeClientQuotas and AlterClientQuot
 Kafka client written independently of librdkafka and of Lotse; for the client quotas, which kafka-python's admin
 client has no call for either, its own message classes sent through its admin client's connection manager.
 
-run.sh starts the cluster and passes it in the environment, as for test_basic.py, and four users whose passwords an
+run.sh starts the cluster and passes it in the environment, as for test_basic.py, and five users whose passwords an
 admin set (each with SCRAM-SHA-512's and SCRAM-SHA-256's credential):
 
   LOTSE_KAFKA_USER, LOTSE_KAFKA_PASSWORD              signs in with SCRAM-SHA-512, a cluster admin
   LOTSE_KAFKA_USER_256, LOTSE_KAFKA_PASSWORD_256      signs in with SCRAM-SHA-256
   LOTSE_KAFKA_USER_PLAIN, LOTSE_KAFKA_PASSWORD_PLAIN  signs in with PLAIN
   LOTSE_KAFKA_USER_QUOTA, LOTSE_KAFKA_PASSWORD_QUOTA  gets a producer byte rate
+  LOTSE_KAFKA_USER_APP, LOTSE_KAFKA_PASSWORD_APP      no admin: producer and consumer of `app-*`, consumer of
+                                                      `readonly-*` and of the groups `reader-*`, by role bindings
 
 Each test expects what Apache Kafka 4.4.0 answers. Where Lotse answers otherwise, the broker is fixed, never the test.
 """
@@ -49,6 +51,8 @@ USER_PLAIN = os.environ["LOTSE_KAFKA_USER_PLAIN"]
 PASSWORD_PLAIN = os.environ["LOTSE_KAFKA_PASSWORD_PLAIN"]
 USER_QUOTA = os.environ["LOTSE_KAFKA_USER_QUOTA"]
 PASSWORD_QUOTA = os.environ["LOTSE_KAFKA_PASSWORD_QUOTA"]
+USER_APP = os.environ["LOTSE_KAFKA_USER_APP"]
+PASSWORD_APP = os.environ["LOTSE_KAFKA_PASSWORD_APP"]
 
 # How long a test waits for the cluster, s; generous for loaded CI runners.
 WAIT = 60
@@ -251,6 +255,43 @@ class AdminTest(unittest.TestCase):
         [deleted] = self.admin.delete_acls([f], request_timeout=WAIT).values()
         self.assertEqual(deleted.result(timeout=WAIT), [deny])
         eventually(lambda: produce(Producer(settings), topic, [b"after"]) == [None], "the produce is still refused")
+
+    def test_a_user_without_admin_roles_gets_what_its_role_bindings_allow(self):
+        # unique() names start with the name and a dash: the user's bindings are on the prefixes app-, readonly- and
+        # (for read_all's group) reader-, and none on hidden-.
+        mine, readonly, hidden = unique("app"), unique("readonly"), unique("hidden")
+        for topic in (mine, readonly, hidden):
+            create_topic(self.admin, topic)
+        self.assertEqual(produce(Producer(config()), readonly, [b"from-admin"]), [None])
+        app = config(USER_APP, PASSWORD_APP)
+        settings = config(USER_APP, PASSWORD_APP, **{"enable.idempotence": False, "acks": "all", "retries": 0})
+
+        # Producer and consumer of app-*: it writes and reads there.
+        self.assertEqual(produce(Producer(settings), mine, [b"mine"]), [None])
+        self.assertEqual(read_all(app, mine, 1), [b"mine"])
+
+        # Only a consumer of readonly-*: it reads there, and its write is refused with 29, as Kafka refuses a Write
+        # to a topic the principal may describe but not write.
+        [err] = produce(Producer(settings), readonly, [b"denied"])
+        self.assertIsNotNone(err, "a consumer's write was taken")
+        self.assertEqual(err.code(), KafkaError.TOPIC_AUTHORIZATION_FAILED, err)
+        self.assertEqual(read_all(app, readonly, 1), [b"from-admin"])
+
+        # Listing every topic shows only those it may describe, as Kafka leaves the others out.
+        admin = AdminClient(app)
+        listed = admin.list_topics(timeout=WAIT).topics
+        self.assertIn(mine, listed)
+        self.assertIn(readonly, listed)
+        self.assertNotIn(hidden, listed)
+
+        # Nothing an admin may: creating a topic outside its bindings is refused with 29, as Kafka refuses a create
+        # without Create on the cluster or the topic.
+        refused = admin.create_topics([NewTopic(unique("other"), num_partitions=1, replication_factor=3)],
+                                      operation_timeout=WAIT, request_timeout=WAIT)
+        [future] = refused.values()
+        with self.assertRaises(KafkaException) as caught:
+            future.result(timeout=WAIT)
+        self.assertEqual(caught.exception.args[0].code(), KafkaError.TOPIC_AUTHORIZATION_FAILED)
 
     # -- Sign-in (ADR 0157) ----------------------------------------------------------------------------------------
 
