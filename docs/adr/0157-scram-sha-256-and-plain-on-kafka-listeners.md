@@ -71,5 +71,5 @@ Kafka admin tools (`kafka-configs --alter --add-config 'SCRAM-SHA-256=[...],SCRA
 - Kafka clients configured for SCRAM-SHA-256 sign in once their user's password was set from 0.5. After an upgrade, users set before need their password set again for SCRAM-SHA-256; until then they sign in with SCRAM-SHA-512 or PLAIN.
 - A Kafka listener on plain TCP (loopback only) offers no PLAIN: clients there use SCRAM.
 - Setting a password costs the client a second PBKDF2 derivation.
-- The SDKs (Java, Kotlin, C#, Node.js) still send SHA-512's credential alone: a password they set does not sign in with SCRAM-SHA-256 until they send the tag too. The golden vectors leave the tag out until they do.
+- The SDKs (Java, Kotlin, C#, Node.js) send the tag too: `setUserPassword` derives both credentials, each with a salt of its own, and `ScramCredential.alterUser` takes the SHA-256 credential as an optional second argument (until then a password they set did not sign in with SCRAM-SHA-256). The golden vectors still leave the tag out; each SDK's tests check it against the bytes `lotse-proto` writes.
 - `lotse mcp` gains no tools: signing in is not something an agent asks a cluster to do, and setting a password already goes through the client, which sends both credentials.

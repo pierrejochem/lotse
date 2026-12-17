@@ -217,8 +217,9 @@ public sealed partial class LotseClient
     // ---- users ----
 
     /// <summary>
-    /// Sets <paramref name="user"/>'s SCRAM-SHA-512 password, creating the user if needed. Only a salted credential
-    /// leaves the client; the password does not.
+    /// Sets <paramref name="user"/>'s password, creating the user if needed: SCRAM-SHA-512's credential and, beside it,
+    /// SCRAM-SHA-256's for Kafka clients (ADR 0157; a node keeps it from cluster version 0.5), as <c>lotse-client</c>
+    /// sets both. Only salted credentials leave the client (a fresh 16-byte salt for each); the password does not.
     /// </summary>
     /// <param name="user">The user.</param>
     /// <param name="password">The password, used as its UTF-8 bytes.</param>
@@ -228,7 +229,8 @@ public sealed partial class LotseClient
         CheckOpen();
         ArgumentNullException.ThrowIfNull(user);
         ArgumentNullException.ThrowIfNull(password);
-        return AdminChangeAsync(ScramCredential.ForPassword(password).AlterUser(user), cancellationToken);
+        var request = ScramCredential.ForPassword(password).AlterUser(user, ScramCredential.ForPasswordSha256(password));
+        return AdminChangeAsync(request, cancellationToken);
     }
 
     /// <summary>

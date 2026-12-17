@@ -280,8 +280,8 @@ pub fn requests() -> Vec<Request> {
                 server_key: Bytes::from(vec![2u8; 64]),
             }),
             // The SHA-256 credential's tag is left out of the golden vectors
-            // until the SDKs write it (ADR 0157); `lotse-proto`'s tests
-            // cover it.
+            // (ADR 0157): `lotse-proto`'s tests cover it, and each SDK's
+            // tests check it against the bytes `encode_request` writes.
             credential_256: None,
             // Tag 1 too (ADR 0157), which only nodes send.
             mechanisms: None,

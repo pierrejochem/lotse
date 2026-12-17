@@ -2190,12 +2190,15 @@ export class LotseClient {
   }
 
   /**
-   * Sets `user`'s SCRAM-SHA-512 password, creating the user if needed. Only a salted credential leaves the client (a
-   * fresh 16-byte salt each time); the password does not. Needs the cluster-admin role.
+   * Sets `user`'s password, creating the user if needed: SCRAM-SHA-512's credential and, beside it, SCRAM-SHA-256's
+   * for Kafka clients (ADR 0157; a node keeps it from cluster version 0.5), as `lotse-client` sets both. Only salted
+   * credentials leave the client (a fresh 16-byte salt for each, each time); the password does not. Needs the
+   * cluster-admin role.
    */
   async setUserPassword(user: string, password: string, options: CallOptions = {}): Promise<void> {
     this.checkOpen();
-    return this.adminChange(ScramCredential.forPassword(password).alterUser(user), options.signal);
+    const request = ScramCredential.forPassword(password).alterUser(user, ScramCredential.forPasswordSha256(password));
+    return this.adminChange(request, options.signal);
   }
 
   /**

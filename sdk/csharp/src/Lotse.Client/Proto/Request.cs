@@ -1846,9 +1846,18 @@ public abstract record Request
 
     /// <summary>Sets or removes a user's SCRAM credential (admin).</summary>
     /// <param name="User">The user.</param>
-    /// <param name="Credential">The credential to set, or <c>null</c> to remove the user's.</param>
-    public sealed record AlterUser(string User, ScramCredentialData? Credential) : Request
+    /// <param name="Credential">The SCRAM-SHA-512 credential to set, or <c>null</c> to remove the user's credentials.</param>
+    /// <param name="Credential256">
+    /// Tag 0: a SCRAM-SHA-256 credential beside it, with its own salt, for Kafka clients (ADR 0157); only with
+    /// <paramref name="Credential"/>, <c>null</c> for none. A node keeps it from cluster version 0.5 and drops it before;
+    /// without it, a SCRAM-SHA-256 credential the user had goes.
+    /// </param>
+    public sealed record AlterUser(string User, ScramCredentialData? Credential, ScramCredentialData? Credential256 = null)
+        : Request
     {
+        /// <summary>Tag 0: the SCRAM-SHA-256 credential (ADR 0157).</summary>
+        internal const long TagCredential256 = 0;
+
         /// <inheritdoc/>
         public override ApiKey ApiKey => ApiKey.AlterUser;
 
@@ -1862,11 +1871,25 @@ public abstract record Request
             }
             else
             {
-                w.U8(1).U32(Credential.Iterations);
-                w.Bytes(Credential.Salt).Bytes(Credential.StoredKey).Bytes(Credential.ServerKey);
+                w.U8(1);
+                WriteCredential(w, Credential);
             }
-            w.NoTags();
+            if (Credential256 is null)
+            {
+                w.NoTags();
+            }
+            else
+            {
+                var v = new Writer();
+                WriteCredential(v, Credential256);
+                w.Tags(new[] { new Tag(TagCredential256, ByteString.CopyOf(v.ToByteArray())) });
+            }
         }
+
+        private static void WriteCredential(Writer w, ScramCredentialData c) =>
+            w.U32(c.Iterations).Bytes(c.Salt).Bytes(c.StoredKey).Bytes(c.ServerKey);
+
+        private static ScramCredentialData ReadCredential(Reader r) => new(r.U32(), r.Bytes(), r.Bytes(), r.Bytes());
 
         internal static AlterUser Read(Reader r)
         {
@@ -1878,13 +1901,22 @@ public abstract record Request
                     credential = null;
                     break;
                 case 1:
-                    credential = new ScramCredentialData(r.U32(), r.Bytes(), r.Bytes(), r.Bytes());
+                    credential = ReadCredential(r);
                     break;
                 default:
                     throw DecodeException.Malformed("credential flag is neither 0 nor 1");
             }
-            r.Tags();
-            return new AlterUser(user, credential);
+            ScramCredentialData? credential256 = null;
+            foreach (Tag t in r.Tags())
+            {
+                if (t.Number == TagCredential256)
+                {
+                    var vr = new Reader(t.Value.ToByteArray());
+                    credential256 = ReadCredential(vr);
+                    vr.Finish();
+                }
+            }
+            return new AlterUser(user, credential, credential256);
         }
     }
 

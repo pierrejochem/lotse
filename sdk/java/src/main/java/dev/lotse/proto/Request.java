@@ -2255,9 +2255,26 @@ public sealed interface Request {
      * Sets or removes a user's SCRAM credential (admin).
      *
      * @param user the user name
-     * @param credential the new credential; {@code null} removes the user's
+     * @param credential the new SCRAM-SHA-512 credential; {@code null} removes the user's credentials
+     * @param credential256 tag 0: a SCRAM-SHA-256 credential beside it, with its own salt, for Kafka clients (ADR
+     *     0157); only with {@code credential}, {@code null} for none. A node keeps it from cluster version 0.5 and
+     *     drops it before; without it, a SCRAM-SHA-256 credential the user had goes
      */
-    record AlterUser(String user, ScramCredentialData credential) implements Request {
+    record AlterUser(String user, ScramCredentialData credential, ScramCredentialData credential256)
+            implements Request {
+        /** Tag 0: the SCRAM-SHA-256 credential (ADR 0157). */
+        static final long TAG_CREDENTIAL_256 = 0;
+
+        /**
+         * Sets {@code credential} alone, or with {@code null} removes the user's credentials.
+         *
+         * @param user the user name
+         * @param credential the new SCRAM-SHA-512 credential; {@code null} removes the user's credentials
+         */
+        public AlterUser(String user, ScramCredentialData credential) {
+            this(user, credential, null);
+        }
+
         @Override
         public ApiKey apiKey() {
             return ApiKey.ALTER_USER;
@@ -2269,10 +2286,24 @@ public sealed interface Request {
             if (credential == null) {
                 w.u8(0);
             } else {
-                w.u8(1).u32(credential.iterations());
-                w.bytes(credential.salt()).bytes(credential.storedKey()).bytes(credential.serverKey());
+                w.u8(1);
+                writeCredential(w, credential);
             }
-            w.noTags();
+            if (credential256 == null) {
+                w.noTags();
+            } else {
+                Writer v = new Writer();
+                writeCredential(v, credential256);
+                w.tags(List.of(new Tag(TAG_CREDENTIAL_256, ByteString.copyOf(v.toByteArray()))));
+            }
+        }
+
+        private static void writeCredential(Writer w, ScramCredentialData c) {
+            w.u32(c.iterations()).bytes(c.salt()).bytes(c.storedKey()).bytes(c.serverKey());
+        }
+
+        private static ScramCredentialData readCredential(Reader r) {
+            return new ScramCredentialData(r.u32(), r.bytes(), r.bytes(), r.bytes());
         }
 
         static AlterUser read(Reader r) {
@@ -2280,12 +2311,19 @@ public sealed interface Request {
             ScramCredentialData credential;
             switch (r.u8()) {
                 case 0 -> credential = null;
-                case 1 -> credential = new ScramCredentialData(r.u32(), r.bytes(), r.bytes(), r.bytes());
+                case 1 -> credential = readCredential(r);
                 default -> throw new DecodeException(
                         DecodeException.Kind.MALFORMED, "malformed frame: credential flag is neither 0 nor 1");
             }
-            r.tags();
-            return new AlterUser(user, credential);
+            ScramCredentialData credential256 = null;
+            for (Tag t : r.tags()) {
+                if (t.tag() == TAG_CREDENTIAL_256) {
+                    Reader v = new Reader(t.value().toByteArray());
+                    credential256 = readCredential(v);
+                    v.finish();
+                }
+            }
+            return new AlterUser(user, credential, credential256);
         }
     }
 

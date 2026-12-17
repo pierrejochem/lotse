@@ -1724,12 +1724,15 @@ public final class LotseClient implements AutoCloseable {
     }
 
     /**
-     * Sets {@code user}'s SCRAM-SHA-512 password, creating the user if needed. Only a salted credential leaves the
-     * client; the password does not.
+     * Sets {@code user}'s password, creating the user if needed: SCRAM-SHA-512's credential and, beside it,
+     * SCRAM-SHA-256's for Kafka clients (ADR 0157; a node keeps it from cluster version 0.5), as {@code lotse-client}
+     * sets both. Only salted credentials leave the client (a fresh 16-byte salt for each); the password does not.
      */
     public void setUserPassword(String user, String password) {
         checkOpen();
-        adminChange(ScramCredential.forPassword(password, new SecureRandom()).alterUser(user));
+        SecureRandom random = new SecureRandom();
+        adminChange(ScramCredential.forPassword(password, random)
+                .alterUser(user, ScramCredential.forPasswordSha256(password, random)));
     }
 
     /**

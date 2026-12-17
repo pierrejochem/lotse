@@ -483,8 +483,14 @@ export interface SaslAuthenticateRequest {
 export interface AlterUserRequest {
   readonly type: "AlterUser";
   readonly user: string;
-  /** `null` removes the user's credential. */
+  /** The SCRAM-SHA-512 credential; `null` removes the user's credentials. */
   readonly credential: m.ScramCredentialData | null;
+  /**
+   * Tag 0: a SCRAM-SHA-256 credential beside it, with its own salt, for Kafka clients (ADR 0157); only with
+   * `credential`. A node keeps it from cluster version 0.5 and drops it before; without it, a SHA-256 credential the
+   * user had goes. Left out when not set.
+   */
+  readonly credential256?: m.ScramCredentialData;
 }
 export interface DescribeUsersRequest {
   readonly type: "DescribeUsers";
@@ -673,6 +679,17 @@ const KEYS: { readonly [T in Request["type"]]: number } = {
 };
 
 /** The API key a request is sent under. */
+/** `AlterUser` tag: the SCRAM-SHA-256 credential (ADR 0157). */
+const TAG_ALTER_USER_CREDENTIAL_256 = 0;
+
+function writeCredential(w: Writer, c: m.ScramCredentialData): void {
+  w.u32(c.iterations).bytes(c.salt).bytes(c.storedKey).bytes(c.serverKey);
+}
+
+function readCredential(r: Reader): m.ScramCredentialData {
+  return { iterations: r.u32(), salt: r.bytes(), storedKey: r.bytes(), serverKey: r.bytes() };
+}
+
 export function requestApiKey(req: Request): number {
   if (req.type === "QueueAction") {
     return req.requeue ? ApiKey.REQUEUE : ApiKey.PURGE_QUEUE;
@@ -1063,10 +1080,16 @@ export function writeRequest(w: Writer, req: Request): void {
       if (req.credential === null) {
         w.u8(0);
       } else {
-        w.u8(1).u32(req.credential.iterations);
-        w.bytes(req.credential.salt).bytes(req.credential.storedKey).bytes(req.credential.serverKey);
+        w.u8(1);
+        writeCredential(w, req.credential);
       }
-      w.noTags();
+      if (req.credential256 === undefined) {
+        w.noTags();
+      } else {
+        const v = new Writer();
+        writeCredential(v, req.credential256);
+        w.tags([{ tag: TAG_ALTER_USER_CREDENTIAL_256, value: v.toBytes() }]);
+      }
       return;
     case "CreateTenant":
     case "DeleteTenant":
@@ -1631,13 +1654,20 @@ export function readRequest(apiKey: number, r: Reader): Request {
           credential = null;
           break;
         case 1:
-          credential = { iterations: r.u32(), salt: r.bytes(), storedKey: r.bytes(), serverKey: r.bytes() };
+          credential = readCredential(r);
           break;
         default:
           throw DecodeError.malformed("credential flag is neither 0 nor 1");
       }
-      r.tags();
-      return { type: "AlterUser", user, credential };
+      let credential256: m.ScramCredentialData | undefined;
+      for (const t of r.tags()) {
+        if (t.tag === TAG_ALTER_USER_CREDENTIAL_256) {
+          const vr = new Reader(t.value);
+          credential256 = readCredential(vr);
+          vr.finish();
+        }
+      }
+      return { type: "AlterUser", user, credential, ...(credential256 !== undefined ? { credential256 } : {}) };
     }
     case ApiKey.DESCRIBE_USERS:
       r.tags();

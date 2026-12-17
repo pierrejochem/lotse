@@ -215,7 +215,10 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
     /** A resource's settings with where each value comes from. */
     public suspend fun describeConfigs(name: String): List<Messages.ConfigEntry> = io { java.describeConfigs(name) }
 
-    /** Sets a user's SCRAM-SHA-512 password; only a salted credential leaves the client. */
+    /**
+     * Sets a user's password: SCRAM-SHA-512's credential and SCRAM-SHA-256's beside it for Kafka clients (ADR 0157),
+     * as the Java client sets both; only salted credentials leave the client.
+     */
     public suspend fun setUserPassword(user: String, password: String): Unit =
         io { java.setUserPassword(user, password) }
 

@@ -17,6 +17,23 @@ export function sha512(data: Uint8Array): Uint8Array {
   return createHash("sha512").update(data).digest();
 }
 
+/**
+ * SCRAM-SHA-256's primitives, for the credential a node keeps for Kafka clients (ADR 0157); native listeners sign in
+ * with SCRAM-SHA-512 alone.
+ */
+export function hmac256(key: Uint8Array, data: Uint8Array): Uint8Array {
+  return createHmac("sha256", key).update(data).digest();
+}
+
+export function sha256(data: Uint8Array): Uint8Array {
+  return createHash("sha256").update(data).digest();
+}
+
+/** PBKDF2-HMAC-SHA256 with a 32-byte output. Blocks for the iterations. */
+export function saltedPassword256Sync(password: Uint8Array, salt: Uint8Array, iterations: number): Uint8Array {
+  return pbkdf2Sync(password, salt, iterations, 32, "sha256");
+}
+
 /** PBKDF2-HMAC-SHA512 with a 64-byte output. Blocks for the iterations: up to a second or two at the maximum. */
 export function saltedPasswordSync(password: Uint8Array, salt: Uint8Array, iterations: number): Uint8Array {
   return pbkdf2Sync(password, salt, iterations, 64, "sha512");

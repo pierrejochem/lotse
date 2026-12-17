@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { test } from "node:test";
+import { decodeRequest, encodeRequest, type Request } from "../src/proto/index.js";
 import { MIN_ITERATIONS, ScramClient, ScramCredential, ScramError, type ScramErrorKind } from "../src/auth/index.js";
 import { field, hex, lines, toHex } from "./vectors.js";
 import { TestScramServer, Failed } from "./support/scram-server.js";
@@ -143,6 +145,67 @@ test("the steps must come in order", async () => {
   assert.throws(() => d.verify(bytes("v=")), (e: unknown) => e instanceof ScramError && e.kind === "OUT_OF_ORDER", "verify before respond");
   await d.respond(serverFirst("cnx", 4096));
   await rejectsWith(d.respond(serverFirst("cnx", 4096)), "OUT_OF_ORDER", "respond twice");
+});
+
+/** RFC 7677's example exchange: user "user", password "pencil". */
+const RFC7677 = {
+  salt: Buffer.from("W22ZaJ0SNY7soEsUEjb6gQ==", "base64"),
+  authMessage:
+    "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==," +
+    "i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0",
+  clientProof: Buffer.from("dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=", "base64"),
+  serverSignature: Buffer.from("6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", "base64"),
+};
+
+test("a SCRAM-SHA-256 credential is RFC 7677's", () => {
+  const c = ScramCredential.ofSha256("pencil", RFC7677.salt, 4096);
+  assert.equal(c.storedKey.length, 32);
+  assert.equal(c.serverKey.length, 32);
+  const auth = Buffer.from(RFC7677.authMessage, "utf8");
+  // ServerSignature = HMAC(ServerKey, AuthMessage).
+  assert.deepEqual(createHmac("sha256", c.serverKey).update(auth).digest(), RFC7677.serverSignature);
+  // ClientKey = ClientProof XOR HMAC(StoredKey, AuthMessage), and StoredKey = H(ClientKey).
+  const signature = createHmac("sha256", c.storedKey).update(auth).digest();
+  const clientKey = Buffer.from(RFC7677.clientProof.map((b, i) => b ^ (signature[i] as number)));
+  assert.deepEqual(createHash("sha256").update(clientKey).digest(), Buffer.from(c.storedKey));
+  assert.throws(() => ScramCredential.ofSha256("pw", SALT, 4095), RangeError);
+  const fresh = ScramCredential.forPasswordSha256("pw");
+  assert.equal(fresh.salt.length, 16);
+  assert.equal(fresh.iterations, MIN_ITERATIONS);
+  assert.notDeepEqual(fresh.salt, ScramCredential.forPasswordSha256("pw").salt);
+});
+
+test("AlterUser carries a SCRAM-SHA-256 credential in tag 0, as lotse-proto writes it", () => {
+  const a = ScramCredential.forPassword("pw");
+  const b = ScramCredential.forPasswordSha256("pw");
+  const req = a.alterUser("bob", b);
+  assert.deepEqual(req.credential256, { iterations: 4096, salt: b.salt, storedKey: b.storedKey, serverKey: b.serverKey });
+  assert.equal(JSON.stringify(req).includes("pw"), false);
+  assert.equal("credential256" in a.alterUser("bob"), false, "left out without it");
+  // A SCRAM-SHA-512 credential is not taken for SCRAM-SHA-256's.
+  assert.throws(() => a.alterUser("bob", ScramCredential.forPassword("pw")), RangeError);
+
+  // The bytes lotse-proto's encode_request writes for this request (crates/lotse-proto/src/tests.rs builds it the same
+  // way): SCRAM-SHA-512's credential, then tag 0 with SCRAM-SHA-256's.
+  const data = (len: number, fill: number) => ({
+    iterations: 4096,
+    salt: new Uint8Array(16).fill(fill),
+    storedKey: new Uint8Array(len).fill(fill),
+    serverKey: new Uint8Array(len).fill(fill + 1),
+  });
+  const both: Request = { type: "AlterUser", user: "alice", credential: data(64, 1), credential256: data(32, 7) };
+  const rust =
+    "20000000050000000000000500616c6963650100100000100000000101010101010101010101010101010140000000010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101014000000002020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020060000000001000001000000007070707070707070707070707070707200000000707070707070707070707070707070707070707070707070707070707070707200000000808080808080808080808080808080808080808080808080808080808080808";
+  assert.equal(toHex(encodeRequest(5, both)), rust);
+  const back = decodeRequest(hex(rust)).request;
+  assert.ok(back.type === "AlterUser" && back.credential256 !== undefined, "tag 0 is read");
+  assert.deepEqual(Buffer.from(back.credential256.storedKey), Buffer.alloc(32, 7));
+  assert.deepEqual(Buffer.from(back.credential256.serverKey), Buffer.alloc(32, 8));
+  assert.equal(toHex(encodeRequest(5, back)), rust, "and written again to the same bytes");
+  const plain: Request = { type: "AlterUser", user: "alice", credential: data(64, 1) };
+  const before = encodeRequest(5, plain);
+  assert.equal(before[before.length - 1], 0, "no tags without it");
+  assert.equal("credential256" in decodeRequest(before).request, false);
 });
 
 test("a credential is made with a fresh salt, and AlterUser carries no password", () => {
