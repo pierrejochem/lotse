@@ -448,3 +448,43 @@ fn a_leader_behind_asks_a_transaction_version_2_producer_to_retry() {
         });
     }
 }
+
+/// The same through the produce path with a real replica, whose own limit
+/// comes from the same view: 1 MiB while 0.5 is not in force there. A batch
+/// longer than that and within the configured limit is refused for good on a
+/// node whose view is current and with `NOT_LEADER` on one whose view may be
+/// behind, not with `MESSAGE_TOO_LARGE` by the replica before the admission
+/// sees it.
+#[test]
+fn a_leader_behind_refuses_a_long_produce_retriably() {
+    for behind in [false, true] {
+        Sim::new(16).run(move |rt| async move {
+            let mut groups = unversioned(&rt).await;
+            assert_eq!(groups[&G].batch_limit(), lotse_record::LEGACY_MAX_BATCH_LEN);
+            let mut b = BatchBuilder::new(BatchOptions::default());
+            b.push(0, None, Some(&vec![1u8; lotse_record::LEGACY_MAX_BATCH_LEN][..]), &[]);
+            let batch = b.finish_within(4 << 20).unwrap();
+            assert!(batch.len() > lotse_record::LEGACY_MAX_BATCH_LEN && batch.len() < 2 << 20);
+            let outbox = Arc::new(Outbox::default());
+            let req = ProduceRequest {
+                txn_id: None,
+                tenant: String::new(),
+                timeout_ms: 1_000,
+                resources: vec![ProduceResource {
+                    resource_id: 7,
+                    partitions: vec![ProducePartition { partition: 0, batch }],
+                }],
+            };
+            let mut v = view(rt.now(), behind);
+            v.admin.max_batch_bytes = 2 << 20;
+            let last = groups[&G].raft_ref().last_index();
+            let mut clients = Clients::default();
+            clients.produce(outbox.clone(), 3, req, (&Principal::Anonymous, true, None), &v, &mut groups);
+            let got = answers(&outbox);
+            let [Response::Produce(r)] = &got[..] else { panic!("one answer: {got:?}") };
+            let expected = if behind { ErrorCode::NOT_LEADER } else { ErrorCode::MESSAGE_TOO_LARGE };
+            assert_eq!(r.resources[0].partitions[0].error, expected, "behind {behind}");
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing proposed, behind {behind}");
+        });
+    }
+}

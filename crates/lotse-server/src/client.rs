@@ -1825,17 +1825,36 @@ impl<'a> Admission<'a> {
         Version::at(self.cluster_version, self.behind, since)
     }
 
+    /// The refusal of a batch `len` bytes long, longer than `limit`: for
+    /// good, unless cluster version 0.5 would take it and this leader cannot
+    /// tell whether 0.5 is in force, which is asked again (ADR 0164).
+    fn too_long(&self, len: usize, limit: usize) -> ProposeError {
+        if len <= self.max_len_at_0_5 && self.version(crate::version::KAFKA_SINCE) == Version::Unknown {
+            return ProposeError::NotLeader(lotse_raft::NotLeader { leader: None });
+        }
+        ProposeError::TooLarge { len, limit }
+    }
+
+    /// A refusal of the replica's own: its batch limit comes from the same
+    /// view as [`Admission::max_len`] and is 1 MiB until that view has 0.5
+    /// in force, so its refusal of a longer batch is answered as the
+    /// admission's (ADR 0164).
+    fn replica_refusal(&self, e: ProposeError) -> ProposeError {
+        match e {
+            ProposeError::TooLarge { len, limit } => self.too_long(len, limit),
+            e => e,
+        }
+    }
+
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
         // A refusal for a cluster version this leader cannot tell is in force:
         // asked again, never refused for good (ADR 0164).
         let unknown = || ProposeError::NotLeader(lotse_raft::NotLeader { leader: None });
         // A stream's `max.message.bytes` and the cluster's limit (ADR 0150);
-        // the replica refuses past the cluster's limit on its own too.
+        // the replica refuses past the cluster's limit on its own too, before
+        // this is asked ([`Admission::replica_refusal`]).
         if b.len() > self.max_len {
-            if b.len() <= self.max_len_at_0_5 && self.version(crate::version::KAFKA_SINCE) == Version::Unknown {
-                return Err(unknown());
-            }
-            return Err(ProposeError::TooLarge { len: b.len(), limit: self.max_len });
+            return Err(self.too_long(b.len(), self.max_len));
         }
         // gzip and snappy from cluster version 0.5 (ADR 0150): a node of the
         // release before could not read them.
@@ -1883,7 +1902,7 @@ fn propose_one<R: Runtime, S: StateMachine>(
     let parsed = Batch::parse(&batch).ok().map(|(b, _)| b);
     let records = parsed.as_ref().map_or(0, |b| b.record_count() as u64);
     let copies = admission.copies;
-    match replica.propose_admitted(batch, |b| admission.check(b)) {
+    match replica.propose_admitted(batch, |b| admission.check(b)).map_err(|e| admission.replica_refusal(e)) {
         Ok(Proposed { first, last, term, duplicate }) => {
             out.base_offset = first - 1;
             // A duplicate of an applied batch is written; anything else (new,
