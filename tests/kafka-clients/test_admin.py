@@ -1,6 +1,6 @@
 """Kafka's admin requests and sign-in mechanisms against a Lotse cluster's Kafka listener (ADR 0156 to 0161).
 
-librdkafka, through confluent-kafka 2.12, for everything it has a call for. Where it has none (DescribeProducers,
+librdkafka, through confluent-kafka 2.16, for everything it has a call for. Where it has none (DescribeProducers,
 DescribeTransactions, ListTransactions, DescribeClientQuotas and AlterClientQuotas), kafka-python 3.0.13, a second
 Kafka client written independently of librdkafka and of Lotse; for the client quotas, which kafka-python's admin
 client has no call for either, its own message classes sent through its admin client's connection manager.
@@ -143,10 +143,11 @@ def read_all(settings, topic, count, partition=0, wait=WAIT):
 
 
 def release(producer):
-    """Lets go of a librdkafka producer: confluent-kafka 2.12's `Producer` has no `close`; it is destroyed when the
-    last reference goes, after what it holds is delivered or dropped."""
+    """Lets go of a librdkafka producer: what it holds is delivered or dropped, then it is closed, so its threads and
+    connections end here rather than whenever its last reference goes."""
     producer.flush(WAIT)
     producer.purge()
+    producer.close()
 
 
 def eventually(check, what):

@@ -6,7 +6,7 @@ Real Kafka clients against real Lotse nodes, to prove that a Kafka listener (ADR
 
 `run.sh` builds `lotse` with the cargo feature `kafka`, makes the cluster's CA and node certificates with `lotse certs`, and starts three nodes on loopback, at 127.0.0.1, 127.0.0.2 and 127.0.0.3, each with a Kafka listener for the tenant `default` on the same port of its own address, as on three machines. An admin with a client certificate sets the passwords of four users, each getting a SCRAM-SHA-512 and a SCRAM-SHA-256 credential (`crates/lotse-node/examples/set_password.rs`): `kafka`, who the clients sign in as with SASL SCRAM-SHA-512, `kafka-256` (SCRAM-SHA-256), `kafka-plain` (PLAIN) and `kafka-quota` (under a client quota), all four bootstrap admins in the cluster file. Every connection is TLS, and the clients check the nodes' host names against the cluster's CA.
 
-`test_basic.py` uses librdkafka through confluent-kafka 2.12:
+`test_basic.py` uses librdkafka through confluent-kafka 2.16:
 
 | Test | What it checks |
 | --- | --- |
@@ -50,7 +50,7 @@ Real Kafka clients against real Lotse nodes, to prove that a Kafka listener (ADR
 
 The delegation token requests have no call in either Python client, so only Lotse's own test client (`crates/lotse-server/tests/kafka.rs`) speaks them.
 
-librdkafka 2.12 speaks Kafka's transaction version 1: it sends `EndTxn` v1, `AddPartitionsToTxn` v0, `AddOffsetsToTxn` v0, `TxnOffsetCommit` v3 and `Produce` v10, as `LOTSE_KAFKA_DEBUG=protocol,eos` shows.
+librdkafka 2.16 speaks Kafka's transaction version 1: it sends `EndTxn` v1, `AddPartitionsToTxn` v0, `AddOffsetsToTxn` v0, `TxnOffsetCommit` v3 and `Produce` v10, as `LOTSE_KAFKA_DEBUG=protocol,eos` shows.
 
 A Lotse partition's first offset need not be 0, as its log is its Raft log, so the tests compare commits with each partition's high watermark rather than with a count of messages.
 
@@ -59,7 +59,7 @@ Where Lotse answers otherwise than Kafka, the broker is fixed, never the test.
 ## Running
 
 ```sh
-pip install 'confluent-kafka==2.12.*' 'kafka-python==3.0.13'    # confluent-kafka's wheels bundle librdkafka
+pip install 'confluent-kafka==2.16.*' 'kafka-python==3.0.13'    # confluent-kafka's wheels bundle librdkafka
 make kafka-clients-test                  # or tests/kafka-clients/run.sh -k offsets, arguments go to unittest
 ```
 

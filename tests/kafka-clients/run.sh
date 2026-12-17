@@ -7,7 +7,7 @@
 # Kafka listener on the same port of its own address, as on three machines), sets the passwords of four users (each
 # gets SCRAM-SHA-512's and SCRAM-SHA-256's credential; the tests sign in as them with SCRAM-SHA-512, SCRAM-SHA-256,
 # PLAIN and under a client quota) and runs the tests over TLS. Needs Python 3 with confluent-kafka and kafka-python
-# (pip install 'confluent-kafka==2.12.*' 'kafka-python==3.0.13') and Linux, where all of 127.0.0.0/8 is loopback.
+# (pip install 'confluent-kafka==2.16.*' 'kafka-python==3.0.13') and Linux, where all of 127.0.0.0/8 is loopback.
 # Arguments go to unittest, e.g. `run.sh -k offsets`.
 set -euo pipefail
 

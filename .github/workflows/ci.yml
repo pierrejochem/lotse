@@ -208,7 +208,8 @@ jobs:
           shared-key: debug
           save-if: false
       # The runner's Python is managed by the system: the clients go into a venv. confluent-kafka's wheels bundle
-      # librdkafka.
+      # librdkafka. confluent-kafka before 2.16 drops a reference it does not own in AdminClient.delete_records,
+      # which frees the caller's list and crashes Python 3.14 (the runner's) later in the run.
       - run: python3 -m venv "$RUNNER_TEMP/venv" && echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-      - run: pip install 'confluent-kafka==2.12.*' 'kafka-python==3.0.13'
+      - run: pip install 'confluent-kafka==2.16.*' 'kafka-python==3.0.13'
       - run: make kafka-clients-test
