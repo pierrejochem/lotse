@@ -11676,7 +11676,10 @@ mod transactions_simulation {
     //! - (a) after the faults stop, a read_committed reader of every partition sees each transaction whose commit
     //!   was answered 0 whole, none whose commit was never asked for or was refused before it was written, and each
     //!   transaction whose outcome the client does not know whole or not at all, across partitions and topics;
-    //!   no record is there twice, and none that no transaction sent;
+    //!   no record is there twice, and none that no transaction sent. One exception, for Kafka's transaction version
+    //!   1 only: a transaction that a late copy of an earlier transaction's `EndTxn` of the same instance may have
+    //!   decided (`Txn::late_end`) may be visible in any part unless its own commit was answered 0, and in (c) and
+    //!   (d) counts as asked to commit;
     //! - (b) no record a fenced instance sent after the instance that fenced it was initialised is visible, and
     //!   nothing a fenced instance asks for afterwards (a produce, a commit) is answered 0;
     //! - (c) each input record below the group's committed offset is in the transformed output exactly once among
@@ -11806,6 +11809,18 @@ mod transactions_simulation {
         marker_epoch: Option<i16>,
         /// The consume-transform-producer's group, input partition and the offset it commits.
         ctp: Option<(&'static str, i32, i64)>,
+        /// Whether a late `EndTxn` may have decided it (Kafka's transaction version 1 only; ADR 0155). A version-1
+        /// instance keeps its producer id and epoch from one transaction to the next, and its `EndTxn` names nothing
+        /// else, so the coordinator cannot tell a copy of an earlier transaction's `EndTxn` from one of the open
+        /// transaction's, as Kafka's `endTransactionWithTV1` cannot. When an earlier transaction of the same instance
+        /// sent an `EndTxn` whose answer never came (the call may still have been answered 0 by a retry), that copy
+        /// may reach the coordinator later, while this transaction is open, and commit or abort it there and then,
+        /// with whatever partitions it holds at that moment; the instance's own later requests then start a new
+        /// transaction at the same epoch, which the client still counts as this one. So its client cannot know how
+        /// it ended, nor that it ended whole: unless its own commit was answered 0, the oracle accepts any part of it
+        /// visible, and its records seen before its client asked to commit. Version 2 raises the epoch with every
+        /// `EndTxn`, so a late copy is fenced, and its transactions are never marked.
+        late_end: bool,
     }
 
     /// One initialised producer instance of a transactional id.
@@ -11816,6 +11831,8 @@ mod transactions_simulation {
         producer: (i64, i16),
         /// When the next instance of its transactional id was initialised.
         fenced_at: Option<Instant>,
+        /// Whether one of its `EndTxn` calls sent a request whose answer never came ([`Txn::late_end`]).
+        end_unanswered: bool,
     }
 
     #[derive(Debug, Default)]
@@ -11828,6 +11845,8 @@ mod transactions_simulation {
         abandoned_committed: u64,
         unknown: u64,
         not_committed: u64,
+        /// Version-1 transactions a late `EndTxn` may have decided ([`Txn::late_end`]).
+        late_ends: u64,
         ctp_commits: u64,
         ctp_refusals: BTreeMap<i16, u64>,
         zombie_codes: BTreeMap<i16, u64>,
@@ -11871,7 +11890,7 @@ mod transactions_simulation {
                     assert!(producer.1 > b.producer.1, "(e) {slot}: {producer:?} after {:?}", b.producer);
                 }
             }
-            self.instances.push(Instance { slot, version, producer, fenced_at: None });
+            self.instances.push(Instance { slot, version, producer, fenced_at: None, end_unanswered: false });
             let i = self.instances.len() - 1;
             self.latest.insert(slot, i);
             i
@@ -11880,6 +11899,9 @@ mod transactions_simulation {
         fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16)) -> String {
             self.next_txn += 1;
             let id = format!("{slot}.{:06}", self.next_txn);
+            let i = &self.instances[instance];
+            let late_end = i.version == TxnVersion::V1 && i.end_unanswered;
+            self.stats.late_ends += u64::from(late_end);
             let t = Txn {
                 instance,
                 producer,
@@ -11888,6 +11910,7 @@ mod transactions_simulation {
                 end: End::Running,
                 marker_epoch: None,
                 ctp: None,
+                late_end,
             };
             self.txns.insert(id.clone(), t);
             id
@@ -11925,16 +11948,18 @@ mod transactions_simulation {
             self.instances[instance].fenced_at.is_some()
         }
 
-        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after.
+        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after, and whether the
+        /// call sent a request whose answer never came (`TxnProducer::sent_unanswered`).
         fn ended(
             &mut self,
             id: &str,
             commit: bool,
             r: &Result<(), KafkaError>,
-            after: (i64, i16),
+            (after, unanswered): ((i64, i16), bool),
             abandoned: bool,
         ) -> End {
             let t = self.txns.get_mut(id).expect("begun");
+            self.instances[t.instance].end_unanswered |= unanswered;
             let instance = &self.instances[t.instance];
             let zombie = instance.fenced_at.is_some();
             let code = match r {
@@ -12110,7 +12135,7 @@ mod transactions_simulation {
                 book.lock().unwrap().txns.get_mut(&id).expect("begun").commit_at = Some(rt.now());
                 let r = p.commit().await;
                 trace(&rt, format!("{id} zombie commit: {r:?}"));
-                book.lock().unwrap().ended(&id, true, &r, p.producer(), false);
+                book.lock().unwrap().ended(&id, true, &r, (p.producer(), p.sent_unanswered()), false);
                 // The successor ends its transaction.
                 let Some(id2) = open else { continue };
                 let commit = !rt.chance(1, 4);
@@ -12120,7 +12145,7 @@ mod transactions_simulation {
                 let r = if commit { q.commit().await } else { q.abort().await };
                 trace(&rt, format!("{id2} {}: {r:?} -> {:?}", if commit { "commit" } else { "abort" }, q.producer()));
                 let ok = r.is_ok();
-                book.lock().unwrap().ended(&id2, commit, &r, q.producer(), false);
+                book.lock().unwrap().ended(&id2, commit, &r, (q.producer(), q.sent_unanswered()), false);
                 if ok {
                     current = Some((q, i));
                 }
@@ -12140,7 +12165,7 @@ mod transactions_simulation {
             let r = if commit { p.commit().await } else { p.abort().await };
             trace(&rt, format!("{id} {}: {r:?} -> {:?}", if commit { "commit" } else { "abort" }, p.producer()));
             let ok = r.is_ok();
-            book.lock().unwrap().ended(&id, commit, &r, p.producer(), abandoned);
+            book.lock().unwrap().ended(&id, commit, &r, (p.producer(), p.sent_unanswered()), abandoned);
             if ok {
                 current = Some((p, instance));
             }
@@ -12314,7 +12339,7 @@ mod transactions_simulation {
             }
             let r = if commit { p_txn.commit().await } else { p_txn.abort().await };
             trace(&rt, format!("{id} {}: {r:?}", if commit { "commit" } else { "abort" }));
-            let end = book.lock().unwrap().ended(&id, commit, &r, p_txn.producer(), false);
+            let end = book.lock().unwrap().ended(&id, commit, &r, (p_txn.producer(), p_txn.sent_unanswered()), false);
             match end {
                 End::Committed => {
                     positions.as_mut().expect("read").insert(p, next);
@@ -12760,7 +12785,7 @@ mod transactions_simulation {
             let batch = t.batches.iter().find(|s| s.values.contains(v)).expect("its batch");
             assert_eq!(&batch.partition, p, "(a) {v} is visible in {p:?}, sent to {:?}", batch.partition);
             assert!(
-                matches!(t.end, End::Committed | End::Unknown),
+                matches!(t.end, End::Committed | End::Unknown) || t.late_end,
                 "(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}",
                 t.end
             );
@@ -12780,6 +12805,8 @@ mod transactions_simulation {
             let seen = sent.iter().filter(|v| visible.contains_key(**v)).count();
             match t.end {
                 End::Committed => assert_eq!(seen, sent.len(), "(a) {id} was committed and is not whole: {t:?}"),
+                // A late `EndTxn` of an earlier transaction may have decided any part of it ([`Txn::late_end`]).
+                _ if t.late_end => {}
                 End::Unknown => assert!(seen == 0 || seen == sent.len(), "(a) {id} is visible in part: {t:?}"),
                 _ => assert_eq!(seen, 0, "(a) {id} ended {:?} and is visible: {t:?}", t.end),
             }
@@ -12789,7 +12816,7 @@ mod transactions_simulation {
             let id = b.owner.get(v).unwrap_or_else(|| panic!("(d) {p:?}: {v} at {o} was read and never sent"));
             let t = &b.txns[id];
             assert!(
-                t.commit_at.is_some_and(|c| c < *at),
+                t.commit_at.is_some_and(|c| c < *at) || t.late_end,
                 "(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}"
             );
             assert_eq!(visible.get(v), Some(&(p.clone(), *o)), "(d) {p:?}: {v} was read at {o} and is not there after");
@@ -12891,7 +12918,7 @@ mod transactions_simulation {
                     for i in inputs[p].keys().filter(|i| *i < o) {
                         let from = out.get(&(*p, *i)).and_then(|vs| vs.first()).map(|v| &b.txns[&b.owner[*v]]);
                         assert!(
-                            from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at)),
+                            from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at) || t.late_end),
                             "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed before"
                         );
                     }

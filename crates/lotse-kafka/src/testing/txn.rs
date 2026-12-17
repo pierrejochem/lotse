@@ -16,7 +16,9 @@
 //! looking for the coordinator again, until `retry_for` runs out; any other code ends the call with it, so a test
 //! sees a fenced producer as Kafka's producer does. A call that fails says whether an earlier attempt may have acted
 //! (`maybe_written`): its answer was lost, or was `NOT_COORDINATOR` or `COORDINATOR_NOT_AVAILABLE`, which a
-//! coordinator also answers when its write was cut short or its term ended after it.
+//! coordinator also answers when its write was cut short or its term ended after it. Whether a call, failed or
+//! answered, sent a request whose answer never came, which may still reach the coordinator later, is
+//! [`TxnProducer::sent_unanswered`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -66,6 +68,8 @@ pub struct TxnProducer<R: Runtime> {
     added: BTreeSet<(String, i32)>,
     /// The next sequence per partition, for this producer id and epoch.
     sequences: BTreeMap<(String, i32), i32>,
+    /// Whether the last call to the coordinator sent a request whose answer did not come.
+    unanswered: bool,
 }
 
 impl<R: Runtime> std::fmt::Debug for TxnProducer<R> {
@@ -97,6 +101,7 @@ impl<R: Runtime> TxnProducer<R> {
             coordinator: None,
             added: BTreeSet::new(),
             sequences: BTreeMap::new(),
+            unanswered: false,
         };
         let req = InitProducerIdRequest {
             transactional_id: Some(transactional_id.to_string()),
@@ -114,6 +119,12 @@ impl<R: Runtime> TxnProducer<R> {
     /// The producer id and epoch it writes with.
     pub fn producer(&self) -> (i64, i16) {
         self.producer
+    }
+
+    /// Whether its last call to the coordinator (`commit`, `abort`, ...), whatever it returned, sent a request whose
+    /// answer did not come: that request may still reach the coordinator, later than any of the call's answers.
+    pub fn sent_unanswered(&self) -> bool {
+        self.unanswered
     }
 
     /// Writes `values` as one transactional batch to `partition` of `topic` in the open transaction (adding the
@@ -257,6 +268,7 @@ impl<R: Runtime> TxnProducer<R> {
     ) -> Result<A, KafkaError> {
         let deadline = self.client.rt.now() + self.client.config.retry_for;
         let (mut last, mut maybe_written) = (None, false);
+        self.unanswered = false;
         while self.client.rt.now() < deadline {
             let Some(addr) = self.find().await else {
                 self.client.rt.sleep(BACKOFF).await;
@@ -270,6 +282,7 @@ impl<R: Runtime> TxnProducer<R> {
                 Ok(a) => a,
                 Err(miss) => {
                     maybe_written |= matches!(miss, super::Miss::Lost);
+                    self.unanswered |= matches!(miss, super::Miss::Lost);
                     self.coordinator = None;
                     self.client.rt.sleep(BACKOFF).await;
                     continue;
