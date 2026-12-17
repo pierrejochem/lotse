@@ -278,6 +278,11 @@ class CompressionTest {
         return out.toByteArray();
     }
 
+    private static byte[] padded(byte[] head, int extra) {
+        byte[] out = java.util.Arrays.copyOf(head, head.length + extra);
+        return out;
+    }
+
     /** Snappy's xerial framing around raw blocks, as Kafka's Java client writes it. */
     private static byte[] xerial(byte[]... chunks) {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
@@ -291,9 +296,10 @@ class CompressionTest {
 
     @Test
     void aSnappyBlockThatStatesMoreThan16MibIsRefusedBeforeItIsDecoded() {
-        // Nothing follows the length: refused for the length, not for what is missing.
-        byte[] stated = varint(Batch.MAX_RECORDS_LEN + 1L);
-        byte[] nine = varint(9L * 1024 * 1024);
+        // The bytes after the length are never decoded: they only make the stated length plausible, since
+        // snappy-java 1.1.10.9 refuses a length above 64/3 of the block as malformed before we see it.
+        byte[] stated = padded(varint(Batch.MAX_RECORDS_LEN + 1L), 800_000);
+        byte[] nine = padded(varint(9L * 1024 * 1024), 500_000);
         for (byte[] block : List.of(stated, xerial(nine, nine))) {
             Batch b = Batch.parse(ByteString.copyOf(withBlock(Compression.SNAPPY, block))).batch();
             assertEquals(Kind.TOO_LARGE, assertThrows(RecordFormatException.class, b::records).kind());
