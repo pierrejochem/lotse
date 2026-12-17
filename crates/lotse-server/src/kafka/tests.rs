@@ -104,3 +104,24 @@ fn listeners_sharing_a_port_need_names() {
     let nameless = config(vec![listener("", None, &[])]);
     assert!(nameless.check(true).unwrap_err().contains("tenant"));
 }
+
+/// A throttled connection holds only produces and fetches (ADR 0148). The transaction requests are handed to the main
+/// loop in the step that reads their frame: the Kafka transactions simulation's oracle relies on it to tell when a
+/// request whose answer was lost can no longer reach the coordinator (`settled` in `tests/kafka.rs`, ADR 0155). If
+/// one of them is ever held, that oracle must wait for the hold too.
+#[test]
+fn transaction_requests_are_never_held() {
+    use lotse_kafka::messages::{
+        AddOffsetsToTxnRequest, AddPartitionsToTxnRequest, EndTxnRequest, InitProducerIdRequest, TxnOffsetCommitRequest,
+    };
+    let requests = [
+        KafkaRequest::InitProducerId(InitProducerIdRequest::default()),
+        KafkaRequest::AddPartitionsToTxn(AddPartitionsToTxnRequest::default()),
+        KafkaRequest::AddOffsetsToTxn(AddOffsetsToTxnRequest::default()),
+        KafkaRequest::TxnOffsetCommit(TxnOffsetCommitRequest::default()),
+        KafkaRequest::EndTxn(EndTxnRequest::default()),
+    ];
+    for request in &requests {
+        assert_eq!(direction(request), None, "{request:?} is held by a throttled connection");
+    }
+}

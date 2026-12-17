@@ -968,6 +968,10 @@ struct Shared {
     /// How many same-epoch markers reached a partition this node leads
     /// again, after a copy was written (ADR 0155), for tests.
     markers_again: std::sync::atomic::AtomicU64,
+    /// When the main loop last took the requests handed to it, of the takes
+    /// whose requests it has all handled since, for tests
+    /// ([`NodeHandle::handled_through`]).
+    handled_through: Mutex<Option<lotse_rt::Instant>>,
     work: Signal,
     stop: Signal,
 }
@@ -1062,6 +1066,19 @@ impl NodeHandle {
     /// started again by a new coordinator. Counted since the node started.
     pub fn markers_again(&self) -> u64 {
         self.shared.markers_again.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// When the main loop last took the client requests handed to it from
+    /// its queue, of the takes whose requests it has all handled since:
+    /// every request a connection handed over before then has been handled,
+    /// or this node instance stopped. A client connection hands a request
+    /// over in the step that reads its frame, unless it holds a throttled
+    /// data request (ADR 0148), so a simulation's oracle can tell from it,
+    /// and from the network's record of which frames were read when, that a
+    /// request whose answer was lost can no longer act (the Kafka
+    /// transactions simulation, ADR 0155). `None` before the first take.
+    pub fn handled_through(&self) -> Option<lotse_rt::Instant> {
+        *self.shared.handled_through.lock().expect("handled lock")
     }
 
     /// Asks the node to stop; its task finishes once everything is closed.
@@ -2013,6 +2030,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         for (from, led) in reports {
             clients.leaders.report(from, &led, rt.now());
         }
+        let taken_at = rt.now();
         let commands: Vec<Command> = shared.commands.lock().expect("commands lock").drain(..).collect();
         for command in commands {
             let (group, batch, reply) = match command {
@@ -2071,6 +2089,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 w.wake();
             }
         }
+        *shared.handled_through.lock().expect("handled lock") = Some(taken_at);
         let inbox: Vec<_> = shared.inbox.lock().expect("inbox lock").drain(..).collect();
         let core = core_groups(cfg);
         let mut stepped = BTreeSet::new();

@@ -62,6 +62,9 @@ struct NetState {
     /// Whether a connection whose end is dropped vanishes instead of
     /// breaking (see [`SimNet::set_silent_close`]).
     silent_close: bool,
+    /// When a frame from the first host was last read at the second
+    /// ([`SimNet::last_read`]).
+    reads: BTreeMap<(String, String), Instant>,
 }
 
 impl NetState {
@@ -114,6 +117,7 @@ impl SimNet {
                 max_latency: Duration::from_millis(5),
                 verify: false,
                 silent_close: false,
+                reads: BTreeMap::new(),
             })),
             exec,
             rng,
@@ -142,6 +146,24 @@ impl SimNet {
     /// send fails.
     pub fn set_silent_close(&self, on: bool) {
         self.state.lock().expect("net lock").silent_close = on;
+    }
+
+    /// Whether a frame `from` sent is still on its way: sent and neither
+    /// read nor lost, whether or not its time to arrive has come, also on a
+    /// connection whose sending end is gone (its reader still drains it).
+    /// Once this is false, every frame `from` sent so far has been read by
+    /// its receiver ([`SimNet::last_read`]) or will never be.
+    pub fn in_flight_from(&self, from: &str) -> bool {
+        let s = self.state.lock().expect("net lock");
+        s.pipes.values().any(|p| p.from == from && !p.broken && !p.frames.is_empty())
+    }
+
+    /// The hosts that have read frames `from` sent, each with when it last
+    /// read one: a frame leaves the network only in the step that hands it
+    /// to its reader.
+    pub fn last_read(&self, from: &str) -> Vec<(String, Instant)> {
+        let s = self.state.lock().expect("net lock");
+        s.reads.iter().filter(|((f, _), _)| f == from).map(|((_, to), at)| (to.clone(), *at)).collect()
     }
 
     /// Whether connections carry proved identities.
@@ -428,13 +450,19 @@ impl lotse_rt::Conn for SimConn {
         loop {
             let wait_until = {
                 let now = self.net.exec.now();
-                let mut s = self.net.state.lock().expect("net lock");
+                let mut guard = self.net.state.lock().expect("net lock");
+                let s = &mut *guard;
                 let Some(p) = s.pipes.get_mut(&self.rx) else { return Err(reset()) };
                 if p.broken {
                     return Err(reset());
                 }
                 match p.frames.front() {
-                    Some((at, _)) if *at <= now => return Ok(p.frames.pop_front().map(|f| f.1)),
+                    Some((at, _)) if *at <= now => {
+                        let frame = p.frames.pop_front().map(|f| f.1);
+                        let key = (p.from.clone(), p.to.clone());
+                        s.reads.insert(key, now);
+                        return Ok(frame);
+                    }
                     Some((at, _)) => Some(*at),
                     None if p.closed => return Ok(None),
                     None => None,

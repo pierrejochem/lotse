@@ -11725,10 +11725,6 @@ mod transactions_simulation {
     const TXN_TIMEOUT_MS: i32 = 2_000;
     /// While the network is slow, a frame takes from 300 ms to just under this to arrive ([`run`]).
     const SLOW_LATENCY_MS: u64 = 1_500;
-    /// How long after it was sent a request whose answer was lost may still be handled: the slow network's longest
-    /// latency, and half a second for the node to read it and handle it, which it does in the round it reads it
-    /// (measured over 64 seeds: at most 1.27 s from sending to handling, the latency included).
-    const LATE_COPY: Duration = Duration::from_millis(SLOW_LATENCY_MS + 500);
     const CLASSIC_SESSION_MS: i32 = 6_000;
     const CLASSIC_REBALANCE_MS: i32 = 3_000;
 
@@ -11817,19 +11813,19 @@ mod transactions_simulation {
         marker_epoch: Option<i16>,
         /// The consume-transform-producer's group, input partition and the offset it commits.
         ctp: Option<(&'static str, i32, i64)>,
-        /// Whether a late copy of an earlier transaction's `EndTxn` asking to commit may have reached the
-        /// coordinator while this one was open (Kafka's transaction version 1 only; ADR 0155). A version-1 instance
-        /// keeps its producer id and epoch from one transaction to the next, and its `EndTxn` names nothing else, so
-        /// the coordinator cannot tell a copy of an earlier transaction's `EndTxn` from one of the open
-        /// transaction's, as Kafka's `endTransactionWithTV1` cannot. When an earlier transaction of the same instance
-        /// sent an `EndTxn` whose answer never came (the call may still have been answered 0 by a retry), that copy
-        /// may reach the coordinator until [`LATE_COPY`] after it was sent; a transaction that began before then may
-        /// be open when it arrives, and the copy decides it there and then, with whatever partitions it holds at that
-        /// moment. The instance's own later requests start a new transaction at the same epoch, which the client still
-        /// counts as this one. A commit's copy makes the partitions held so far visible: unless its own commit was
-        /// answered 0 (then the rest follows, and it is whole), any part of it may be visible, and seen before its
-        /// client asked to commit. Version 2 raises the epoch with every `EndTxn`, so a late copy is fenced, and its
-        /// transactions are never marked.
+        /// Whether a late copy of an earlier transaction's `EndTxn` asking to commit may have reached the coordinator
+        /// while this one was open (Kafka's transaction version 1 only; ADR 0155). A version-1 instance keeps its
+        /// producer id and epoch from one transaction to the next, and its `EndTxn` names nothing else, so the
+        /// coordinator cannot tell a copy of an earlier transaction's `EndTxn` from one of the open transaction's, as
+        /// Kafka's `endTransactionWithTV1` cannot. When an earlier transaction of the same instance sent an `EndTxn`
+        /// whose answer never came (the call may still have been answered 0 by a retry), that copy may reach the
+        /// coordinator later, until [`settled`] says that no request of its host can any more; a transaction that began
+        /// before then may be open when it arrives, and the copy decides it there and then, with whatever partitions it
+        /// holds at that moment. The instance's own later requests start a new transaction at the same epoch, which the
+        /// client still counts as this one. A commit's copy makes the partitions held so far visible: unless its own
+        /// commit was answered 0 (then the rest follows, and it is whole), any part of it may be visible, and seen
+        /// before its client asked to commit. Version 2 raises the epoch with every `EndTxn`, so a late copy is fenced,
+        /// and its transactions are never marked.
         late_commit: bool,
         /// The same for a late copy asking to abort: it aborts the partitions held so far, so a commit answered 0
         /// leaves only those added after it visible, and an unknown outcome any part; nothing becomes visible that
@@ -11852,8 +11848,9 @@ mod transactions_simulation {
         producer: (i64, i16),
         /// When the next instance of its transactional id was initialised.
         fenced_at: Option<Instant>,
-        /// Until when a request of one of its `EndTxn` calls whose answer never came may reach the coordinator, and
-        /// whether it asked to commit ([`Txn::late_commit`], [`Txn::late_abort`]).
+        /// The requests of its `EndTxn` calls whose answer never came and that may still reach the coordinator,
+        /// each with when it was sent and whether it asked to commit ([`Txn::late_commit`], [`Txn::late_abort`]);
+        /// emptied when a transaction begins once [`settled`] says none can any more.
         late_copies: Vec<(Instant, bool)>,
     }
 
@@ -11871,6 +11868,11 @@ mod transactions_simulation {
         /// ([`Txn::late_commit`], [`Txn::late_abort`]).
         late_commits: u64,
         late_aborts: u64,
+        /// `EndTxn` calls of version-1 instances that sent a request whose answer never came.
+        lost_ends: u64,
+        /// The longest a lost `EndTxn` of a version-1 instance had been sent when a transaction of the instance began
+        /// while it could still arrive ([`settled`]): how long the copies the oracle had to allow for stayed live.
+        longest_live_copy: Duration,
         ctp_commits: u64,
         ctp_refusals: BTreeMap<i16, u64>,
         zombie_codes: BTreeMap<i16, u64>,
@@ -11920,15 +11922,21 @@ mod transactions_simulation {
             i
         }
 
-        /// A transaction of `instance` begun at `now`, before its first request.
-        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16), now: Instant) -> String {
+        /// A transaction of `instance` begun at `now`, before its first request; `settled` whether no request its
+        /// host sent before now can still be handled ([`settled`]).
+        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16), now: Instant, settled: bool) -> String {
             self.next_txn += 1;
             let id = format!("{slot}.{:06}", self.next_txn);
+            if settled {
+                self.instances[instance].late_copies.clear();
+            }
             let i = &self.instances[instance];
-            let late = |commit: bool| {
-                i.version == TxnVersion::V1 && i.late_copies.iter().any(|(until, c)| *c == commit && now < *until)
-            };
+            let v1 = i.version == TxnVersion::V1;
+            let late = |commit: bool| v1 && i.late_copies.iter().any(|(_, c)| *c == commit);
             let (late_commit, late_abort) = (late(true), late(false));
+            if v1 && let Some((sent, _)) = i.late_copies.first() {
+                self.stats.longest_live_copy = self.stats.longest_live_copy.max(now - *sent);
+            }
             self.stats.late_commits += u64::from(late_commit);
             self.stats.late_aborts += u64::from(late_abort);
             let t = Txn {
@@ -11990,7 +11998,8 @@ mod transactions_simulation {
         ) -> End {
             let t = self.txns.get_mut(id).expect("begun");
             if let Some(sent) = unanswered {
-                self.instances[t.instance].late_copies.push((sent + LATE_COPY, commit));
+                self.instances[t.instance].late_copies.push((sent, commit));
+                self.stats.lost_ends += u64::from(self.instances[t.instance].version == TxnVersion::V1);
             }
             let instance = &self.instances[t.instance];
             let zombie = instance.fenced_at.is_some();
@@ -12065,6 +12074,55 @@ mod transactions_simulation {
 
     type Shared = Arc<Mutex<Book>>;
 
+    /// What each node's host runs, for [`settled`]: kept by [`World`] as it starts and stops nodes.
+    #[derive(Clone)]
+    enum Life {
+        /// An instance is starting since then: it may read frames before its handle is known.
+        Starting(Instant),
+        /// An instance runs since then.
+        Running(NodeHandle, Instant),
+        /// No instance runs: the last one stopped, its tasks ended.
+        Stopped,
+    }
+
+    type Lives = Arc<Mutex<BTreeMap<String, Life>>>;
+
+    /// Whether no request `rt`'s host sent before now can still be handled by a node, so none can still decide a
+    /// transaction that begins now ([`Txn::late_commit`], [`Txn::late_abort`]). A fact of the run, not a bound on
+    /// time: a request goes from the client to a node's main loop in three steps, and each is observed.
+    ///
+    /// 1. On the network: a frame is on its way until its receiver reads it, or it is lost with a broken connection
+    ///    (`SimNet::in_flight_from`), however long the receiver leaves it, also on a connection the client dropped
+    ///    after its timeout, whose frames the node still reads.
+    /// 2. In the node: a Kafka connection hands each request to the main loop in the step that reads its frame,
+    ///    never holding it (`lotse_server`'s `kafka::direction` names no transaction request among those a
+    ///    throttled connection holds, which its unit test `transaction_requests_are_never_held` pins), so by
+    ///    `SimNet::last_read` a request is in the main loop's queue from when its frame was last read.
+    /// 3. The main loop decides a transaction request while it handles it (the coordinator proposes its record
+    ///    then, and refuses everything else of that transactional id until the record is decided), and
+    ///    `NodeHandle::handled_through` says when it last took requests from its queue that it has all handled
+    ///    since. A request read before then was handled. A node instance that stopped handles nothing more: its
+    ///    queue went with it, and one that started after the frame was read never had it.
+    ///
+    /// Any request handled before a transaction's first request was sent decides at most the transactions before it:
+    /// what it decides is fixed when it is handled, and its record, if it commits at all, is applied before anything a
+    /// later leader of the coordinator group decides, as a leader answers only once it applied an entry of its own
+    /// term. The check is coarser than one request: any frame of the host on its way keeps it false, and a version-1
+    /// instance's lost copies stay live until a transaction of it begins while this holds.
+    fn settled(rt: &SimRuntime, lives: &Lives) -> bool {
+        let net = rt.net();
+        if net.in_flight_from(rt.host()) {
+            return false;
+        }
+        let lives = lives.lock().unwrap();
+        net.last_read(rt.host()).into_iter().all(|(host, read)| match lives.get(&host) {
+            Some(Life::Stopped) => true,
+            Some(Life::Starting(since)) => read < *since,
+            Some(Life::Running(handle, since)) => read < *since || handle.handled_through().is_some_and(|t| t > read),
+            None => false,
+        })
+    }
+
     async fn init(
         rt: &SimRuntime,
         slot: &'static str,
@@ -12079,7 +12137,14 @@ mod transactions_simulation {
     }
 
     /// Runs transactions under the transactional id `slot`; see the module documentation.
-    async fn producer(rt: SimRuntime, slot: &'static str, version: TxnVersion, book: Shared, stop: Arc<AtomicBool>) {
+    async fn producer(
+        rt: SimRuntime,
+        slot: &'static str,
+        version: TxnVersion,
+        book: Shared,
+        lives: Lives,
+        stop: Arc<AtomicBool>,
+    ) {
         let mut current: Option<(TxnProducer<SimRuntime>, usize)> = None;
         while !stop.load(Ordering::SeqCst) {
             let (mut p, instance) = match current.take() {
@@ -12097,7 +12162,8 @@ mod transactions_simulation {
                     }
                 },
             };
-            let id = book.lock().unwrap().begin(slot, instance, p.producer(), rt.now());
+            let quiet = settled(&rt, &lives);
+            let id = book.lock().unwrap().begin(slot, instance, p.producer(), rt.now(), quiet);
             let n = 1 + rt.below(4);
             // Now and then a second instance starts while this transaction is open and opens a transaction of its
             // own, and this one goes on.
@@ -12115,7 +12181,8 @@ mod transactions_simulation {
                                 i
                             };
                             trace(&rt, format!("{slot} instance {i} {:?} fences {instance}", q.producer()));
-                            let id2 = book.lock().unwrap().begin(slot, i, q.producer(), rt.now());
+                            let quiet = settled(&rt, &lives);
+                            let id2 = book.lock().unwrap().begin(slot, i, q.producer(), rt.now(), quiet);
                             let partition = pick(&rt);
                             let values = book.lock().unwrap().sending(&id2, partition.clone(), 1, rt.now());
                             let r = q.produce(&partition.0, partition.1, &[Bytes::from(values[0].clone())]).await;
@@ -12219,6 +12286,7 @@ mod transactions_simulation {
         group: &'static str,
         version: TxnVersion,
         book: Shared,
+        lives: Lives,
         stop: Arc<AtomicBool>,
     ) {
         let mut current: Option<(TxnProducer<SimRuntime>, usize)> = None;
@@ -12330,7 +12398,8 @@ mod transactions_simulation {
                 continue;
             }
             let (mut p_txn, instance) = current.take().expect("initialised");
-            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer(), rt.now());
+            let quiet = settled(&rt, &lives);
+            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer(), rt.now(), quiet);
             book.lock().unwrap().txns.get_mut(&id).expect("begun").ctp = Some((group, p, next));
             let mut failed = false;
             for (o, v) in &taken {
@@ -12471,6 +12540,8 @@ mod transactions_simulation {
         hosts: BTreeMap<NodeId, SimRuntime>,
         cfgs: BTreeMap<NodeId, NodeConfig>,
         running: BTreeMap<NodeId, Option<(Node<SimRuntime>, NodeHandle)>>,
+        /// The same by host, for [`settled`].
+        lives: Lives,
         down_until: BTreeMap<NodeId, Instant>,
         crashes: u64,
         coordinator_crashes: u64,
@@ -12489,6 +12560,7 @@ mod transactions_simulation {
                     .collect(),
                 cfgs: (1..=NODES).map(|id| (id, node_config(id, log))).collect(),
                 running: BTreeMap::new(),
+                lives: Lives::default(),
                 down_until: BTreeMap::new(),
                 crashes: 0,
                 coordinator_crashes: 0,
@@ -12503,11 +12575,18 @@ mod transactions_simulation {
         }
 
         async fn start(&mut self, id: NodeId) {
+            let since = self.rt.now();
+            self.live(id, Life::Starting(since));
             let node = Node::start(self.hosts[&id].clone(), self.cfgs[&id].clone(), |_| Nothing)
                 .await
                 .unwrap_or_else(|e| panic!("node {id} cannot start from its disk: {e}"));
             let handle = node.handle();
+            self.live(id, Life::Running(handle.clone(), since));
             self.running.insert(id, Some((node, handle)));
+        }
+
+        fn live(&self, id: NodeId, life: Life) {
+            self.lives.lock().unwrap().insert(format!("n{id}"), life);
         }
 
         fn down_for_a_while(&mut self, id: NodeId) {
@@ -12524,6 +12603,7 @@ mod transactions_simulation {
             }
             handle.stop();
             let _ = node.join().await; // an error is the power loss itself
+            self.live(id, Life::Stopped);
             self.markers_again += handle.markers_again();
             host.crash();
             self.crashes += 1;
@@ -12536,6 +12616,7 @@ mod transactions_simulation {
             let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
             handle.leave(Duration::from_secs(2));
             let _ = node.join().await;
+            self.live(id, Life::Stopped);
             self.markers_again += handle.markers_again();
             trace(&self.rt, format!("handed over n{id}"));
             self.handovers += 1;
@@ -12643,10 +12724,11 @@ mod transactions_simulation {
         for (slot, version) in
             [("t1", TxnVersion::V1), ("t2", TxnVersion::V1), ("t3", TxnVersion::V2), ("t4", TxnVersion::V2)]
         {
-            tasks.push(rt.spawn(producer(rt.node(slot), slot, version, book.clone(), stop.clone())));
+            tasks.push(rt.spawn(producer(rt.node(slot), slot, version, book.clone(), w.lives.clone(), stop.clone())));
         }
         for (slot, group, version) in [("c1", "ctp-v1", TxnVersion::V1), ("c2", "ctp-v2", TxnVersion::V2)] {
-            tasks.push(rt.spawn(transformer(rt.node(slot), slot, group, version, book.clone(), stop.clone())));
+            let lives = w.lives.clone();
+            tasks.push(rt.spawn(transformer(rt.node(slot), slot, group, version, book.clone(), lives, stop.clone())));
         }
         // Both groups formed before the faults begin: a classic group's first join waits out its initial delay,
         // longer than the coordinator's leader stays in place under the faults.
