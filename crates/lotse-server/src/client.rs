@@ -2066,7 +2066,7 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                         out.error = ErrorCode::OFFSET_OUT_OF_RANGE;
                     } else {
                         // Below the last stable offset every transaction is decided.
-                        let lso = replica.txns().last_stable_offset(replica.applied()).min(hw);
+                        let lso = replica.last_stable_offset();
                         let limit = if req.isolation == isolation::COMMITTED { lso } else { hw };
                         if fp.fetch_offset < limit && budget > 0 {
                             let max = (fp.max_bytes as usize).min(budget);

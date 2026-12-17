@@ -776,8 +776,19 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// for read_committed the last stable offset below it. `Fetch` and
     /// `ListOffsets` bound what they answer by it.
     pub(crate) fn readable_end(&self, committed: bool) -> u64 {
+        if committed { self.last_stable_offset() } else { self.raft.commit() }
+    }
+
+    /// The last stable offset readers see: below the first open
+    /// transaction and the commit index, but never below the log start
+    /// (ADR 0161). A delete up to the high watermark may pass an open
+    /// transaction's first offset; what it deleted is decided for every
+    /// reader, as Kafka's `UnifiedLog.updateFirstUnstableOffset` raises
+    /// the first unstable offset to the log start. Above the log start the
+    /// open transaction still holds it back.
+    pub(crate) fn last_stable_offset(&self) -> u64 {
         let hw = self.raft.commit();
-        if committed { self.txns().last_stable_offset(self.applied).min(hw) } else { hw }
+        self.state.txns.last_stable_offset(self.applied).max(self.log_start()).min(hw)
     }
 
     /// The batch that holds `offset`, which the log holds.

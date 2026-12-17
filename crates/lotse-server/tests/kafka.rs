@@ -17210,6 +17210,47 @@ fn read_committed_fetches_are_unchanged_by_a_log_start() {
     });
 }
 
+/// Kafka's `UnifiedLog.updateFirstUnstableOffset` raises the first unstable offset to the log start: a delete up to
+/// the high watermark behind an open transaction leaves the last stable offset at the new start, not below it, and
+/// every reader says so alike.
+#[test]
+fn the_last_stable_offset_never_falls_below_the_log_start() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let open = p.produce("orders", 0, &[Bytes::from_static(b"open")]).await.unwrap();
+            plain.produce("orders", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            let mut reader = kafka_client(&rt, "c2");
+            let before = reader.fetch_committed_raw("orders", 0, 0).await.unwrap();
+            assert_eq!(before.last_stable_offset, open, "the open transaction holds it back");
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            let d = delete_records(&conn, 10, 2, "orders", 0, -1).await;
+            assert_eq!(d.error_code, 0, "{d:?}");
+            let start = d.low_watermark;
+            assert!(start > open, "{d:?}");
+            let after = reader.fetch_committed_raw("orders", 0, start).await.unwrap();
+            assert_eq!((after.log_start_offset, after.last_stable_offset), (start, start), "{after:?}");
+            // ListOffsets read_committed agrees, Kafka's and the native one.
+            let mut req = list_offsets_of("orders", -1, &[-1, -2]);
+            req.isolation_level = 1;
+            let got = offsets(&list_offsets(&conn, 11, 7, &req).await);
+            assert_eq!((got[0].0, got[0].1, got[1].0, got[1].1), (0, start, 0, start), "{got:?}");
+            let latest = root.list_offset("orders", 0, lotse_client::OffsetAt::Latest).await.unwrap();
+            assert_eq!(latest, start as u64);
+            // The commit lets it go on once its marker is written.
+            p.commit().await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let done = reader.fetch_committed_raw("orders", 0, start).await.unwrap();
+            assert!(done.last_stable_offset > start, "{done:?}");
+            assert_eq!(done.last_stable_offset, done.high_watermark, "{done:?}");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn delete_records_is_refused_with_35_while_0_4_is_in_force() {
     lotse_sim::check_few_seeds(2, |seed| {
