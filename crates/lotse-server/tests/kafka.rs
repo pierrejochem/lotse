@@ -11678,8 +11678,10 @@ mod transactions_simulation {
     //!   transaction whose outcome the client does not know whole or not at all, across partitions and topics;
     //!   no record is there twice, and none that no transaction sent. One exception, for Kafka's transaction version
     //!   1 only: a transaction that a late copy of an earlier transaction's `EndTxn` of the same instance may have
-    //!   decided (`Txn::late_end`) may be visible in any part unless its own commit was answered 0, and in (c) and
-    //!   (d) counts as asked to commit;
+    //!   reached while it was open (`Txn::late_commit`, `Txn::late_abort`) may be decided in part by that copy: a
+    //!   commit's copy may make any part visible unless its own commit was answered 0, and its records seen before
+    //!   its client asked to commit (d); an abort's copy may leave any part of a commit unseen; either may leave its
+    //!   inputs without output, or with it twice, in (c), and its markers deciding as the copy did in (e);
     //! - (b) no record a fenced instance sent after the instance that fenced it was initialised is visible, and
     //!   nothing a fenced instance asks for afterwards (a produce, a commit) is answered 0;
     //! - (c) each input record below the group's committed offset is in the transformed output exactly once among
@@ -11721,6 +11723,12 @@ mod transactions_simulation {
     const PARTITIONS: i32 = 3;
     /// The transaction timeout every producer asks for.
     const TXN_TIMEOUT_MS: i32 = 2_000;
+    /// While the network is slow, a frame takes from 300 ms to just under this to arrive ([`run`]).
+    const SLOW_LATENCY_MS: u64 = 1_500;
+    /// How long after it was sent a request whose answer was lost may still be handled: the slow network's longest
+    /// latency, and half a second for the node to read it and handle it, which it does in the round it reads it
+    /// (measured over 64 seeds: at most 1.27 s from sending to handling, the latency included).
+    const LATE_COPY: Duration = Duration::from_millis(SLOW_LATENCY_MS + 500);
     const CLASSIC_SESSION_MS: i32 = 6_000;
     const CLASSIC_REBALANCE_MS: i32 = 3_000;
 
@@ -11809,18 +11817,31 @@ mod transactions_simulation {
         marker_epoch: Option<i16>,
         /// The consume-transform-producer's group, input partition and the offset it commits.
         ctp: Option<(&'static str, i32, i64)>,
-        /// Whether a late `EndTxn` may have decided it (Kafka's transaction version 1 only; ADR 0155). A version-1
-        /// instance keeps its producer id and epoch from one transaction to the next, and its `EndTxn` names nothing
-        /// else, so the coordinator cannot tell a copy of an earlier transaction's `EndTxn` from one of the open
+        /// Whether a late copy of an earlier transaction's `EndTxn` asking to commit may have reached the
+        /// coordinator while this one was open (Kafka's transaction version 1 only; ADR 0155). A version-1 instance
+        /// keeps its producer id and epoch from one transaction to the next, and its `EndTxn` names nothing else, so
+        /// the coordinator cannot tell a copy of an earlier transaction's `EndTxn` from one of the open
         /// transaction's, as Kafka's `endTransactionWithTV1` cannot. When an earlier transaction of the same instance
         /// sent an `EndTxn` whose answer never came (the call may still have been answered 0 by a retry), that copy
-        /// may reach the coordinator later, while this transaction is open, and commit or abort it there and then,
-        /// with whatever partitions it holds at that moment; the instance's own later requests then start a new
-        /// transaction at the same epoch, which the client still counts as this one. So its client cannot know how
-        /// it ended, nor that it ended whole: unless its own commit was answered 0, the oracle accepts any part of it
-        /// visible, and its records seen before its client asked to commit. Version 2 raises the epoch with every
-        /// `EndTxn`, so a late copy is fenced, and its transactions are never marked.
-        late_end: bool,
+        /// may reach the coordinator until [`LATE_COPY`] after it was sent; a transaction that began before then may
+        /// be open when it arrives, and the copy decides it there and then, with whatever partitions it holds at that
+        /// moment. The instance's own later requests start a new transaction at the same epoch, which the client still
+        /// counts as this one. A commit's copy makes the partitions held so far visible: unless its own commit was
+        /// answered 0 (then the rest follows, and it is whole), any part of it may be visible, and seen before its
+        /// client asked to commit. Version 2 raises the epoch with every `EndTxn`, so a late copy is fenced, and its
+        /// transactions are never marked.
+        late_commit: bool,
+        /// The same for a late copy asking to abort: it aborts the partitions held so far, so a commit answered 0
+        /// leaves only those added after it visible, and an unknown outcome any part; nothing becomes visible that
+        /// its client did not ask to commit.
+        late_abort: bool,
+    }
+
+    impl Txn {
+        /// Whether a late copy of an earlier `EndTxn` may have decided a part of it.
+        fn late(&self) -> bool {
+            self.late_commit || self.late_abort
+        }
     }
 
     /// One initialised producer instance of a transactional id.
@@ -11831,8 +11852,9 @@ mod transactions_simulation {
         producer: (i64, i16),
         /// When the next instance of its transactional id was initialised.
         fenced_at: Option<Instant>,
-        /// Whether one of its `EndTxn` calls sent a request whose answer never came ([`Txn::late_end`]).
-        end_unanswered: bool,
+        /// Until when a request of one of its `EndTxn` calls whose answer never came may reach the coordinator, and
+        /// whether it asked to commit ([`Txn::late_commit`], [`Txn::late_abort`]).
+        late_copies: Vec<(Instant, bool)>,
     }
 
     #[derive(Debug, Default)]
@@ -11845,8 +11867,10 @@ mod transactions_simulation {
         abandoned_committed: u64,
         unknown: u64,
         not_committed: u64,
-        /// Version-1 transactions a late `EndTxn` may have decided ([`Txn::late_end`]).
-        late_ends: u64,
+        /// Version-1 transactions a late `EndTxn` asking to commit, or to abort, may have decided
+        /// ([`Txn::late_commit`], [`Txn::late_abort`]).
+        late_commits: u64,
+        late_aborts: u64,
         ctp_commits: u64,
         ctp_refusals: BTreeMap<i16, u64>,
         zombie_codes: BTreeMap<i16, u64>,
@@ -11890,18 +11914,23 @@ mod transactions_simulation {
                     assert!(producer.1 > b.producer.1, "(e) {slot}: {producer:?} after {:?}", b.producer);
                 }
             }
-            self.instances.push(Instance { slot, version, producer, fenced_at: None, end_unanswered: false });
+            self.instances.push(Instance { slot, version, producer, fenced_at: None, late_copies: Vec::new() });
             let i = self.instances.len() - 1;
             self.latest.insert(slot, i);
             i
         }
 
-        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16)) -> String {
+        /// A transaction of `instance` begun at `now`, before its first request.
+        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16), now: Instant) -> String {
             self.next_txn += 1;
             let id = format!("{slot}.{:06}", self.next_txn);
             let i = &self.instances[instance];
-            let late_end = i.version == TxnVersion::V1 && i.end_unanswered;
-            self.stats.late_ends += u64::from(late_end);
+            let late = |commit: bool| {
+                i.version == TxnVersion::V1 && i.late_copies.iter().any(|(until, c)| *c == commit && now < *until)
+            };
+            let (late_commit, late_abort) = (late(true), late(false));
+            self.stats.late_commits += u64::from(late_commit);
+            self.stats.late_aborts += u64::from(late_abort);
             let t = Txn {
                 instance,
                 producer,
@@ -11910,7 +11939,8 @@ mod transactions_simulation {
                 end: End::Running,
                 marker_epoch: None,
                 ctp: None,
-                late_end,
+                late_commit,
+                late_abort,
             };
             self.txns.insert(id.clone(), t);
             id
@@ -11948,18 +11978,20 @@ mod transactions_simulation {
             self.instances[instance].fenced_at.is_some()
         }
 
-        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after, and whether the
-        /// call sent a request whose answer never came (`TxnProducer::sent_unanswered`).
+        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after, and when the call
+        /// last sent a request whose answer never came (`TxnProducer::sent_unanswered`).
         fn ended(
             &mut self,
             id: &str,
             commit: bool,
             r: &Result<(), KafkaError>,
-            (after, unanswered): ((i64, i16), bool),
+            (after, unanswered): ((i64, i16), Option<Instant>),
             abandoned: bool,
         ) -> End {
             let t = self.txns.get_mut(id).expect("begun");
-            self.instances[t.instance].end_unanswered |= unanswered;
+            if let Some(sent) = unanswered {
+                self.instances[t.instance].late_copies.push((sent + LATE_COPY, commit));
+            }
             let instance = &self.instances[t.instance];
             let zombie = instance.fenced_at.is_some();
             let code = match r {
@@ -12065,7 +12097,7 @@ mod transactions_simulation {
                     }
                 },
             };
-            let id = book.lock().unwrap().begin(slot, instance, p.producer());
+            let id = book.lock().unwrap().begin(slot, instance, p.producer(), rt.now());
             let n = 1 + rt.below(4);
             // Now and then a second instance starts while this transaction is open and opens a transaction of its
             // own, and this one goes on.
@@ -12083,7 +12115,7 @@ mod transactions_simulation {
                                 i
                             };
                             trace(&rt, format!("{slot} instance {i} {:?} fences {instance}", q.producer()));
-                            let id2 = book.lock().unwrap().begin(slot, i, q.producer());
+                            let id2 = book.lock().unwrap().begin(slot, i, q.producer(), rt.now());
                             let partition = pick(&rt);
                             let values = book.lock().unwrap().sending(&id2, partition.clone(), 1, rt.now());
                             let r = q.produce(&partition.0, partition.1, &[Bytes::from(values[0].clone())]).await;
@@ -12298,7 +12330,7 @@ mod transactions_simulation {
                 continue;
             }
             let (mut p_txn, instance) = current.take().expect("initialised");
-            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer());
+            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer(), rt.now());
             book.lock().unwrap().txns.get_mut(&id).expect("begun").ctp = Some((group, p, next));
             let mut failed = false;
             for (o, v) in &taken {
@@ -12640,7 +12672,7 @@ mod transactions_simulation {
             // sent again on a new connection overtakes them, and they arrive after it, a marker among them after
             // the producer's next transaction began.
             if slow_until.is_none() && rt.chance(1, 100) {
-                rt.net().set_max_latency(Duration::from_millis(300 + rt.below(1_200)));
+                rt.net().set_max_latency(Duration::from_millis(300 + rt.below(SLOW_LATENCY_MS - 300)));
                 slow_until = Some(rt.now() + TICK * (5 + rt.below(25) as u32));
                 slowdowns += 1;
             }
@@ -12776,6 +12808,15 @@ mod transactions_simulation {
 
         // The oracle.
         let b = std::mem::take(&mut *book.lock().unwrap());
+        // A rule that a late copy of an earlier version-1 `EndTxn` may break (`late`, [`Txn::late_commit`],
+        // [`Txn::late_abort`]): asserted when no such copy can explain it, and counted by name when one does.
+        let mut excused: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut check = |holds: bool, late: bool, rule: &'static str, why: &dyn Fn() -> String| {
+            if !holds {
+                assert!(late, "{}", why());
+                *excused.entry(rule).or_default() += 1;
+            }
+        };
         for (v, (p, o)) in &visible {
             if v.starts_with("marker-") || v.starts_with("first-") {
                 continue;
@@ -12784,11 +12825,9 @@ mod transactions_simulation {
             let t = &b.txns[id];
             let batch = t.batches.iter().find(|s| s.values.contains(v)).expect("its batch");
             assert_eq!(&batch.partition, p, "(a) {v} is visible in {p:?}, sent to {:?}", batch.partition);
-            assert!(
-                matches!(t.end, End::Committed | End::Unknown) || t.late_end,
-                "(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}",
-                t.end
-            );
+            check(matches!(t.end, End::Committed | End::Unknown), t.late_commit, "(a) visible", &|| {
+                format!("(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}", t.end)
+            });
             // (b)
             let instance = &b.instances[t.instance];
             if let Some(fenced) = instance.fenced_at {
@@ -12803,22 +12842,27 @@ mod transactions_simulation {
             assert_ne!(t.end, End::Running, "{id} never ended");
             let sent: Vec<&String> = t.batches.iter().flat_map(|s| s.values.iter()).collect();
             let seen = sent.iter().filter(|v| visible.contains_key(**v)).count();
+            // A late commit's copy may have made the part it held visible, and a late abort's copy may have aborted
+            // it, the rest decided by the client's own `EndTxn`.
             match t.end {
-                End::Committed => assert_eq!(seen, sent.len(), "(a) {id} was committed and is not whole: {t:?}"),
-                // A late `EndTxn` of an earlier transaction may have decided any part of it ([`Txn::late_end`]).
-                _ if t.late_end => {}
-                End::Unknown => assert!(seen == 0 || seen == sent.len(), "(a) {id} is visible in part: {t:?}"),
-                _ => assert_eq!(seen, 0, "(a) {id} ended {:?} and is visible: {t:?}", t.end),
+                End::Committed => check(seen == sent.len(), t.late_abort, "(a) committed in part", &|| {
+                    format!("(a) {id} was committed and is not whole: {t:?}")
+                }),
+                End::Unknown => check(seen == 0 || seen == sent.len(), t.late(), "(a) unknown in part", &|| {
+                    format!("(a) {id} is visible in part: {t:?}")
+                }),
+                _ => check(seen == 0, t.late_commit, "(a) not committed", &|| {
+                    format!("(a) {id} ended {:?} and is visible: {t:?}", t.end)
+                }),
             }
         }
         // (d)
         for (p, o, v, at) in &b.reads {
             let id = b.owner.get(v).unwrap_or_else(|| panic!("(d) {p:?}: {v} at {o} was read and never sent"));
             let t = &b.txns[id];
-            assert!(
-                t.commit_at.is_some_and(|c| c < *at) || t.late_end,
-                "(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}"
-            );
+            check(t.commit_at.is_some_and(|c| c < *at), t.late_commit, "(d) read early", &|| {
+                format!("(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}")
+            });
             assert_eq!(visible.get(v), Some(&(p.clone(), *o)), "(d) {p:?}: {v} was read at {o} and is not there after");
         }
         // (e): the markers that close each transaction its client ended, in the log as written.
@@ -12872,11 +12916,12 @@ mod transactions_simulation {
                         panic!("(e) {id}: no marker after its batch at {} in {p:?}: {around:?}", last.base_offset)
                     });
                 let commit = marker.records.first().and_then(|r| r.key.as_deref()) == Some(&[0, 0, 0, 1]);
-                assert_eq!(
-                    commit,
-                    t.end == End::Committed,
-                    "(e) {id}: the marker in {p:?} decides otherwise: {marker:?}"
-                );
+                // A late copy of an earlier `EndTxn` may have decided the partitions held when it came
+                // ([`Txn::late_commit`], [`Txn::late_abort`]).
+                let by_copy = if commit { t.late_commit } else { t.late_abort };
+                check(commit == (t.end == End::Committed), by_copy, "(e) marker", &|| {
+                    format!("(e) {id}: the marker in {p:?} decides otherwise: {marker:?}")
+                });
                 assert_eq!(
                     marker.producer_epoch, epoch,
                     "(e) {id} ({:?}): its marker in {p:?} at {} carries another epoch",
@@ -12886,28 +12931,37 @@ mod transactions_simulation {
         }
         // (c)
         for (group, c) in &offsets {
+            // The inputs of transactions a late copy of an earlier `EndTxn` may have decided in part
+            // ([`Txn::late_commit`], [`Txn::late_abort`]): their output and their offsets need not be decided alike,
+            // so such an input may be below the committed offset without output, or in it twice.
+            let late: BTreeSet<(i32, i64)> = b
+                .outputs
+                .iter()
+                .filter(|(v, (g, ..))| g == group && b.txns[&b.owner[*v]].late())
+                .map(|(_, (_, p, o, _))| (*p, *o))
+                .collect();
             let mut out: BTreeMap<(i32, i64), Vec<&String>> = BTreeMap::new();
             for v in visible.keys() {
                 if let Some((g, p, o, input)) = b.outputs.get(v)
                     && g == group
                 {
                     assert_eq!(inputs[p].get(o), Some(input), "(c) {group}: {v} transformed {input} from {p} {o}");
-                    assert!(
-                        *o < c.get(p).copied().unwrap_or(0),
-                        "(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}"
-                    );
+                    check(*o < c.get(p).copied().unwrap_or(0), late.contains(&(*p, *o)), "(c) above", &|| {
+                        format!("(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}")
+                    });
                     out.entry((*p, *o)).or_default().push(v);
                 }
             }
             for ((p, o), vs) in &out {
-                assert_eq!(vs.len(), 1, "(c) {group}: {p} {o} is in the output {} times: {vs:?}", vs.len());
+                check(vs.len() == 1, late.contains(&(*p, *o)), "(c) twice", &|| {
+                    format!("(c) {group}: {p} {o} is in the output {} times: {vs:?}", vs.len())
+                });
             }
             for (p, records) in &inputs {
                 for o in records.keys().filter(|o| **o < c.get(p).copied().unwrap_or(0)) {
-                    assert!(
-                        out.contains_key(&(*p, *o)),
-                        "(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output"
-                    );
+                    check(out.contains_key(&(*p, *o)), late.contains(&(*p, *o)), "(c) missing", &|| {
+                        format!("(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output")
+                    });
                 }
             }
             let mut before: BTreeMap<i32, i64> = BTreeMap::new();
@@ -12917,10 +12971,13 @@ mod transactions_simulation {
                     assert!(*o >= last, "(c) {g}: the committed offset of {p} falls from {last} to {o}");
                     for i in inputs[p].keys().filter(|i| *i < o) {
                         let from = out.get(&(*p, *i)).and_then(|vs| vs.first()).map(|v| &b.txns[&b.owner[*v]]);
-                        assert!(
-                            from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at) || t.late_end),
-                            "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed before"
-                        );
+                        let holds = from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at));
+                        check(holds, late.contains(&(*p, *i)), "(c) read early", &|| {
+                            format!(
+                                "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed \
+                                 before"
+                            )
+                        });
                     }
                 }
             }
@@ -12931,7 +12988,7 @@ mod transactions_simulation {
             eprintln!(
                 "kafka transactions sim seed {seed}: commits {}, aborts {}, fencings {}, timeouts {}, markers again \
                  {markers_again}, coordinator failovers {failovers}; crashes {} (coordinator {}), handovers {}, cuts \
-                 {cuts}, slowdowns {slowdowns}, {s:?}",
+                 {cuts}, slowdowns {slowdowns}, excused by a late EndTxn {excused:?}, {s:?}",
                 s.commits, s.aborts, s.fencings, s.timeouts, w.crashes, w.coordinator_crashes, w.handovers
             );
         }

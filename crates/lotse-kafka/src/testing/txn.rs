@@ -17,14 +17,14 @@
 //! sees a fenced producer as Kafka's producer does. A call that fails says whether an earlier attempt may have acted
 //! (`maybe_written`): its answer was lost, or was `NOT_COORDINATOR` or `COORDINATOR_NOT_AVAILABLE`, which a
 //! coordinator also answers when its write was cut short or its term ended after it. Whether a call, failed or
-//! answered, sent a request whose answer never came, which may still reach the coordinator later, is
+//! answered, sent a request whose answer never came, which may still reach the coordinator later, and when, is
 //! [`TxnProducer::sent_unanswered`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_rt::Runtime;
+use lotse_rt::{Instant, Runtime};
 
 use super::{Batch, Client, KafkaError};
 use crate::messages::add_partitions_to_txn_request::AddPartitionsToTxnTopic;
@@ -68,8 +68,8 @@ pub struct TxnProducer<R: Runtime> {
     added: BTreeSet<(String, i32)>,
     /// The next sequence per partition, for this producer id and epoch.
     sequences: BTreeMap<(String, i32), i32>,
-    /// Whether the last call to the coordinator sent a request whose answer did not come.
-    unanswered: bool,
+    /// When the last call to the coordinator last sent a request whose answer did not come.
+    unanswered: Option<Instant>,
 }
 
 impl<R: Runtime> std::fmt::Debug for TxnProducer<R> {
@@ -101,7 +101,7 @@ impl<R: Runtime> TxnProducer<R> {
             coordinator: None,
             added: BTreeSet::new(),
             sequences: BTreeMap::new(),
-            unanswered: false,
+            unanswered: None,
         };
         let req = InitProducerIdRequest {
             transactional_id: Some(transactional_id.to_string()),
@@ -121,9 +121,10 @@ impl<R: Runtime> TxnProducer<R> {
         self.producer
     }
 
-    /// Whether its last call to the coordinator (`commit`, `abort`, ...), whatever it returned, sent a request whose
-    /// answer did not come: that request may still reach the coordinator, later than any of the call's answers.
-    pub fn sent_unanswered(&self) -> bool {
+    /// When its last call to the coordinator (`commit`, `abort`, ...), whatever it returned, last sent a request
+    /// whose answer did not come, if it did: that request may still reach the coordinator, later than any of the
+    /// call's answers, and the network it was sent over says how much later.
+    pub fn sent_unanswered(&self) -> Option<Instant> {
         self.unanswered
     }
 
@@ -268,7 +269,7 @@ impl<R: Runtime> TxnProducer<R> {
     ) -> Result<A, KafkaError> {
         let deadline = self.client.rt.now() + self.client.config.retry_for;
         let (mut last, mut maybe_written) = (None, false);
-        self.unanswered = false;
+        self.unanswered = None;
         while self.client.rt.now() < deadline {
             let Some(addr) = self.find().await else {
                 self.client.rt.sleep(BACKOFF).await;
@@ -277,12 +278,15 @@ impl<R: Runtime> TxnProducer<R> {
             // Flexible from version 2 (`InitProducerId`) or 3 (`AddPartitionsToTxn`, `AddOffsetsToTxn`, `EndTxn`,
             // `TxnOffsetCommit`).
             let flexible = version >= if api_key == InitProducerIdRequest::API_KEY { 2 } else { 3 };
+            let sent = self.client.rt.now();
             let answer = self.client.call::<_, A>(&addr, api_key, version, flexible, body).await;
             let a = match answer {
                 Ok(a) => a,
                 Err(miss) => {
                     maybe_written |= matches!(miss, super::Miss::Lost);
-                    self.unanswered |= matches!(miss, super::Miss::Lost);
+                    if matches!(miss, super::Miss::Lost) {
+                        self.unanswered = Some(sent);
+                    }
                     self.coordinator = None;
                     self.client.rt.sleep(BACKOFF).await;
                     continue;
