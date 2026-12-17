@@ -50,6 +50,8 @@ Real Kafka clients against real Lotse nodes, to prove that a Kafka listener (ADR
 
 The delegation token requests have no call in either Python client, so only Lotse's own test client (`crates/lotse-server/tests/kafka.rs`) speaks them.
 
+After a produce refused with `TOPIC_AUTHORIZATION_FAILED` librdkafka logs `PARTCNT ... partition count changed from 1 to 0` at notice level. That is the client, not the broker: its `rd_kafka_handle_Produce_error` marks the topic as failed for good (`rd_kafka_topic_set_error`), which sets its partition count to 0 whatever `Metadata` said, and it does the same against Kafka 4.4.0, whose `KafkaApis.handleProduceRequest` answers a missing `Write` with 29 as well. With `LOTSE_KAFKA_DEBUG=topic,metadata,protocol,msg` the line follows the `ProduceResponse` (`TOPICERROR`), and every `Metadata` answer before it named the topic with its partition.
+
 librdkafka 2.16 speaks Kafka's transaction version 1: it sends `EndTxn` v1, `AddPartitionsToTxn` v0, `AddOffsetsToTxn` v0, `TxnOffsetCommit` v3 and `Produce` v10, as `LOTSE_KAFKA_DEBUG=protocol,eos` shows.
 
 A Lotse partition's first offset need not be 0, as its log is its Raft log, so the tests compare commits with each partition's high watermark rather than with a count of messages.
