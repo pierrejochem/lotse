@@ -203,9 +203,9 @@ implementation("dev.lotse:lotse-client:0.5.0") {
     capabilities { requireCapability("dev.lotse:lotse-client-compression") }
 }
 // or name them yourself, also in Maven
-implementation("com.github.luben:zstd-jni:1.5.7-16")
-implementation("at.yawk.lz4:lz4-java:1.11.0")
-implementation("org.xerial.snappy:snappy-java:1.1.10.7")
+implementation("com.github.luben:zstd-jni:1.6.0-1")
+implementation("at.yawk.lz4:lz4-java:1.14.1")
+implementation("org.xerial.snappy:snappy-java:1.1.10.12")
 ```
 
 - Without them everything else works, and a compressed batch fails with `RecordFormatException` of kind `UNSUPPORTED_COMPRESSION`, naming the library to add. `Fetched.committedMessages()` and a queue consumer pass that exception on as it is.

@@ -27,7 +27,7 @@ val zstdJni = "com.github.luben:zstd-jni:1.6.0-1"
 // The maintained fork of lz4-java, with the fixes for CVE-2025-12183 and CVE-2025-66566.
 val lz4Java = "at.yawk.lz4:lz4-java:1.14.1"
 // Snappy as Kafka's Java client uses it; raw blocks and the xerial framing are read by Codecs itself.
-val snappyJava = "org.xerial.snappy:snappy-java:1.1.10.7"
+val snappyJava = "org.xerial.snappy:snappy-java:1.1.10.12"
 
 dependencies {
     // Nothing else: the client uses the JDK only.
