@@ -835,8 +835,14 @@ impl Clients {
             offsets.insert((req.group_id.clone(), r, p), c);
         }
         let partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
+        // A transaction that records its groups holds this one's offsets from now on, as Kafka's holds the group's
+        // offsets partition once `AddOffsetsToTxn` or a `TxnOffsetCommit` from version 5 added it (ADR 0155).
+        let mut offset_groups = super::coord::offset_groups_after(&m, kafka, version);
+        if let Some(added) = &mut offset_groups {
+            added.insert(req.group_id.clone());
+        }
         // A new transaction, if it was not ongoing: the last decision's flag stays with that one (ADR 0155).
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, offset_groups, ..m };
         // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
         // commit outside one is (`offsets_record`).
         let record = match super::coord::txn_record(replica, &req.txn_id, &meta, version) {

@@ -11097,8 +11097,8 @@ async fn end_txn_v1_settled(
 }
 
 /// Final ruling on ADR 0155's ruling 6: below version 5 a `TxnOffsetCommit` is taken only while the transaction is
-/// ongoing, as Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the offsets partition; from
-/// version 5 (transaction version 2) it adds them itself.
+/// ongoing and holds the group, as Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the
+/// group's offsets partition; from version 5 (transaction version 2) it adds them itself.
 #[test]
 fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
     lotse_sim::check_few_seeds(2, |seed| {
@@ -11120,7 +11120,9 @@ fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
                     orders(6),
                 )
                 .await;
-                assert_eq!(txn_commit_codes(&r), [INVALID_TXN_STATE], "v{version}: {r:?}");
+                // Kafka's codes by version (`AddPartitionsToTxnManager`): `TRANSACTION_ABORTABLE` from version 4.
+                let want = if version >= 4 { TRANSACTION_ABORTABLE } else { INVALID_TXN_STATE };
+                assert_eq!(txn_commit_codes(&r), [want], "v{version}: {r:?}");
             }
             let r = end_txn(&conn, 310, 1, "tx", producer, true).await;
             assert_eq!(r.error_code, INVALID_TXN_STATE, "no transaction was opened: {r:?}");
@@ -11159,6 +11161,80 @@ fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
             let r = end_txn(&conn, 910, 1, "tx", producer, false).await;
             assert_eq!(r.error_code, INVALID_TXN_STATE, "no transaction holds the late copy: {r:?}");
             assert_eq!(offset_of(&rt, "readers", 0).await, 9, "the group's offset stays");
+            stop(node).await;
+        })
+    });
+}
+
+/// A late copy of a version-1 `TxnOffsetCommit` (ADR 0155): the request of an earlier transaction whose answer was
+/// lost reaches the coordinator while a later transaction of the same producer is open, at the same producer id and
+/// epoch. (i) The later transaction added the group with `AddOffsetsToTxn`: Kafka's version-1 verification finds the
+/// group's offsets partition in the transaction and takes the copy, and so does Lotse. (ii) It added only a data
+/// partition, or (iii) another group: Kafka's verification finds the group's offsets partition missing and refuses
+/// the copy, `INVALID_TXN_STATE` up to version 3 and `TRANSACTION_ABORTABLE` at version 4
+/// (`AddPartitionsToTxnManager`), and so does Lotse, which records the groups `AddOffsetsToTxn` added.
+#[test]
+fn a_late_v1_txn_offset_commit_is_taken_only_for_a_group_the_transaction_added() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let orders = |offset| vec![txn_topic("orders", [0; 16], &[(0, offset)])];
+            // A transaction that commits `offset` for the group through `AddOffsetsToTxn` and `TxnOffsetCommit`.
+            let commit = |ids: i32, offset: i64| {
+                let (rt, conn) = (rt.clone(), &conn);
+                async move {
+                    let r = add_offsets(conn, ids, 3, "tx", producer, "readers").await;
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    let r =
+                        txn_offset_commit(conn, ids + 1, 3, "tx", producer, "readers", ("", -1), orders(offset)).await;
+                    assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
+                    let r = end_txn_v1_settled(&rt, conn, ids + 2, producer, true).await;
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    assert_eq!(offset_settles(&rt, "readers", 0, offset).await, offset, "seed {seed}");
+                }
+            };
+            // T0 commits 6: a copy of its `TxnOffsetCommit` is the late one below.
+            commit(100, 6).await;
+            commit(200, 9).await;
+            // (i) T2 adds the group, then T0's copy arrives: taken, as Kafka takes it, and committed with T2.
+            let r = add_offsets(&conn, 300, 3, "tx", producer, "readers").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let copy = txn_offset_commit(&conn, 310, 3, "tx", producer, "readers", ("", -1), orders(6)).await;
+            assert_eq!(txn_commit_codes(&copy), [0], "(i) the group was added: {copy:?}");
+            let r = end_txn_v1_settled(&rt, &conn, 320, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 6).await, 6, "(i) Kafka's weakness, kept");
+            commit(400, 12).await;
+            // (ii) T4 adds only a data partition, then T0's copy arrives: refused at every version below 5.
+            let r = add_partitions(&conn, 500, 3, "tx", producer, &[("orders", &[0])]).await;
+            assert!(add_codes(&r).iter().all(|&(_, _, code)| code == 0), "{r:?}");
+            for (version, want) in [(0, INVALID_TXN_STATE), (3, INVALID_TXN_STATE), (4, TRANSACTION_ABORTABLE)] {
+                let copy = txn_offset_commit(
+                    &conn,
+                    510 + i32::from(version),
+                    version,
+                    "tx",
+                    producer,
+                    "readers",
+                    ("", -1),
+                    orders(6),
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&copy), [want], "(ii) v{version}: {copy:?}");
+            }
+            // (iii) T4 adds another group: the copy for this one is still refused.
+            let r = add_offsets(&conn, 520, 3, "tx", producer, "others").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let copy = txn_offset_commit(&conn, 530, 3, "tx", producer, "readers", ("", -1), orders(6)).await;
+            assert_eq!(txn_commit_codes(&copy), [INVALID_TXN_STATE], "(iii) another group: {copy:?}");
+            let r = txn_offset_commit(&conn, 535, 3, "tx", producer, "others", ("", -1), orders(3)).await;
+            assert_eq!(txn_commit_codes(&r), [0], "(iii) the group added while the transaction was ongoing: {r:?}");
+            let r = end_txn_v1_settled(&rt, &conn, 540, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "others", 0, 3).await, 3);
+            assert_eq!(offset_of(&rt, "readers", 0).await, 12, "the group's offset stays");
             stop(node).await;
         })
     });
@@ -11681,7 +11757,12 @@ mod transactions_simulation {
     //!   reached while it was open (`Txn::late_commit`, `Txn::late_abort`) may be decided in part by that copy: a
     //!   commit's copy may make any part visible unless its own commit was answered 0, and its records seen before
     //!   its client asked to commit (d); an abort's copy may leave any part of a commit unseen; either may leave its
-    //!   inputs without output, or with it twice, in (c), and its markers deciding as the copy did in (e);
+    //!   inputs without output, or with it twice, in (c), and its markers deciding as the copy did in (e). Likewise a
+    //!   late copy of an earlier transaction's `TxnOffsetCommit` (or `AddOffsetsToTxn`) of the same version-1
+    //!   instance may join a transaction that `AddOffsetsToTxn` gave the same group, as Kafka's version-1
+    //!   verification takes it (`Txn::late_offsets`; a transaction that did not add the group refuses it, ADR 0155):
+    //!   if that transaction commits, the group's offset may fall back to the copy's, and the inputs from there up
+    //!   to where it stood may be transformed twice or lie above it in (c);
     //! - (b) no record a fenced instance sent after the instance that fenced it was initialised is visible, and
     //!   nothing a fenced instance asks for afterwards (a produce, a commit) is answered 0;
     //! - (c) each input record below the group's committed offset is in the transformed output exactly once among
@@ -11695,7 +11776,8 @@ mod transactions_simulation {
     //!   with, so the epoch stays fixed between fencings, and every version-2 `EndTxn` answered 0 names the next
     //!   epoch, one higher, at which the transaction's markers are written.
     //!
-    //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`: commits, aborts, fencings, timeouts,
+    //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`, with every check a late copy excused by
+    //! name and how many lost copies there were: commits, aborts, fencings, timeouts,
     //! same-epoch (version-1) markers that reached a partition again (`NodeHandle::markers_again`), and coordinator
     //! failovers (new terms of the coordinator group's leader). `LOTSE_SIM_TRACE` prints what the clients do.
 
@@ -11800,6 +11882,9 @@ mod transactions_simulation {
         acked: Option<bool>,
     }
 
+    /// The offsets a `send_offsets` carries: group, input partition, the position its transaction read from, offset.
+    type Offsets = (&'static str, i32, i64, i64);
+
     #[derive(Debug, Clone)]
     struct Txn {
         instance: usize,
@@ -11831,6 +11916,17 @@ mod transactions_simulation {
         /// leaves only those added after it visible, and an unknown outcome any part; nothing becomes visible that
         /// its client did not ask to commit.
         late_abort: bool,
+        /// The offsets of an earlier transaction's `send_offsets` of the same version-1 instance, `(group, input
+        /// partition, the position it read from, offset)`, a late copy of which may have joined this one while it was open, until [`settled`] says
+        /// that none can any more: Kafka's version-1 verification takes a `TxnOffsetCommit` once the transaction holds
+        /// the group's offsets partition, and the producer id and epoch are the same, so the copy's offsets commit or
+        /// abort with this transaction. Lotse takes it only in a transaction that `AddOffsetsToTxn` gave the group, as
+        /// Kafka does (ADR 0155); the oracle does not narrow it down to those. Version 2 raises the epoch with every
+        /// `EndTxn`, so a late copy is fenced, and its transactions are never marked.
+        late_offsets: Vec<Offsets>,
+        /// The order in which it began, and how many transactions had begun when its client ended it.
+        seq: u64,
+        ended_seq: Option<u64>,
     }
 
     impl Txn {
@@ -11852,6 +11948,8 @@ mod transactions_simulation {
         /// each with when it was sent and whether it asked to commit ([`Txn::late_commit`], [`Txn::late_abort`]);
         /// emptied when a transaction begins once [`settled`] says none can any more.
         late_copies: Vec<(Instant, bool)>,
+        /// The same for its `send_offsets` calls: when, and the offsets the copy carries ([`Txn::late_offsets`]).
+        late_offsets: Vec<(Instant, Offsets)>,
     }
 
     #[derive(Debug, Default)]
@@ -11870,6 +11968,10 @@ mod transactions_simulation {
         late_aborts: u64,
         /// `EndTxn` calls of version-1 instances that sent a request whose answer never came.
         lost_ends: u64,
+        /// Version-1 transactions a late copy of an earlier `send_offsets` may have joined ([`Txn::late_offsets`]), and
+        /// the `send_offsets` calls of version-1 instances that sent a request whose answer never came.
+        late_offset_txns: u64,
+        lost_offsets: u64,
         /// The longest a lost `EndTxn` of a version-1 instance had been sent when a transaction of the instance began
         /// while it could still arrive ([`settled`]): how long the copies the oracle had to allow for stayed live.
         longest_live_copy: Duration,
@@ -11916,7 +12018,14 @@ mod transactions_simulation {
                     assert!(producer.1 > b.producer.1, "(e) {slot}: {producer:?} after {:?}", b.producer);
                 }
             }
-            self.instances.push(Instance { slot, version, producer, fenced_at: None, late_copies: Vec::new() });
+            self.instances.push(Instance {
+                slot,
+                version,
+                producer,
+                fenced_at: None,
+                late_copies: Vec::new(),
+                late_offsets: Vec::new(),
+            });
             let i = self.instances.len() - 1;
             self.latest.insert(slot, i);
             i
@@ -11929,6 +12038,7 @@ mod transactions_simulation {
             let id = format!("{slot}.{:06}", self.next_txn);
             if settled {
                 self.instances[instance].late_copies.clear();
+                self.instances[instance].late_offsets.clear();
             }
             let i = &self.instances[instance];
             let v1 = i.version == TxnVersion::V1;
@@ -11939,6 +12049,12 @@ mod transactions_simulation {
             }
             self.stats.late_commits += u64::from(late_commit);
             self.stats.late_aborts += u64::from(late_abort);
+            let late_offsets: Vec<Offsets> =
+                if v1 { i.late_offsets.iter().map(|(_, o)| *o).collect() } else { Vec::new() };
+            if let Some((sent, _)) = i.late_offsets.first().filter(|_| v1) {
+                self.stats.longest_live_copy = self.stats.longest_live_copy.max(now - *sent);
+            }
+            self.stats.late_offset_txns += u64::from(!late_offsets.is_empty());
             let t = Txn {
                 instance,
                 producer,
@@ -11949,6 +12065,9 @@ mod transactions_simulation {
                 ctp: None,
                 late_commit,
                 late_abort,
+                late_offsets,
+                seq: self.next_txn,
+                ended_seq: None,
             };
             self.txns.insert(id.clone(), t);
             id
@@ -11997,6 +12116,7 @@ mod transactions_simulation {
             abandoned: bool,
         ) -> End {
             let t = self.txns.get_mut(id).expect("begun");
+            t.ended_seq = Some(self.next_txn);
             if let Some(sent) = unanswered {
                 self.instances[t.instance].late_copies.push((sent, commit));
                 self.stats.lost_ends += u64::from(self.instances[t.instance].version == TxnVersion::V1);
@@ -12062,9 +12182,23 @@ mod transactions_simulation {
             t.end
         }
 
+        /// The transaction's `send_offsets` of `offsets` returned; when it last sent a request whose answer never came
+        /// (`TxnProducer::sent_unanswered`), a copy of which may join a later transaction ([`Txn::late_offsets`]).
+        fn offsets_sent(&mut self, id: &str, offsets: Offsets, unanswered: Option<Instant>) {
+            let t = &self.txns[id];
+            let instance = &mut self.instances[t.instance];
+            if let Some(sent) = unanswered
+                && instance.version == TxnVersion::V1
+            {
+                instance.late_offsets.push((sent, offsets));
+                self.stats.lost_offsets += 1;
+            }
+        }
+
         /// A transaction given up before a commit was asked for.
         fn dropped(&mut self, id: &str) {
             let t = self.txns.get_mut(id).expect("begun");
+            t.ended_seq.get_or_insert(self.next_txn);
             if t.end == End::Running {
                 t.end = End::NotCommitted;
                 self.stats.not_committed += 1;
@@ -12424,6 +12558,7 @@ mod transactions_simulation {
             }
             let r = p_txn.send_offsets(group, Some((&member.member_id, member.generation)), &[(INPUT, p, next)]).await;
             trace(&rt, format!("{id} offsets {p} {next} g{}: {r:?}", member.generation));
+            book.lock().unwrap().offsets_sent(&id, (group, p, at, next), p_txn.sent_unanswered());
             let commit = match &r {
                 Ok(()) => !rt.chance(1, 6),
                 Err(KafkaError::Refused { code, .. }) => {
@@ -12890,12 +13025,13 @@ mod transactions_simulation {
 
         // The oracle.
         let b = std::mem::take(&mut *book.lock().unwrap());
-        // A rule that a late copy of an earlier version-1 `EndTxn` may break (`late`, [`Txn::late_commit`],
-        // [`Txn::late_abort`]): asserted when no such copy can explain it, and counted by name when one does.
+        // A rule that a late copy of an earlier version-1 `EndTxn` ([`Txn::late_commit`], [`Txn::late_abort`]) or
+        // `send_offsets` ([`Txn::late_offsets`]) may break: asserted when no such copy can explain it, and counted by
+        // the name of the first copy that does.
         let mut excused: BTreeMap<&'static str, u64> = BTreeMap::new();
-        let mut check = |holds: bool, late: bool, rule: &'static str, why: &dyn Fn() -> String| {
+        let mut check = |holds: bool, by: &[(bool, &'static str)], why: &dyn Fn() -> String| {
             if !holds {
-                assert!(late, "{}", why());
+                let Some((_, rule)) = by.iter().find(|(late, _)| *late) else { panic!("{}", why()) };
                 *excused.entry(rule).or_default() += 1;
             }
         };
@@ -12907,7 +13043,7 @@ mod transactions_simulation {
             let t = &b.txns[id];
             let batch = t.batches.iter().find(|s| s.values.contains(v)).expect("its batch");
             assert_eq!(&batch.partition, p, "(a) {v} is visible in {p:?}, sent to {:?}", batch.partition);
-            check(matches!(t.end, End::Committed | End::Unknown), t.late_commit, "(a) visible", &|| {
+            check(matches!(t.end, End::Committed | End::Unknown), &[(t.late_commit, "(a) visible")], &|| {
                 format!("(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}", t.end)
             });
             // (b)
@@ -12927,13 +13063,13 @@ mod transactions_simulation {
             // A late commit's copy may have made the part it held visible, and a late abort's copy may have aborted
             // it, the rest decided by the client's own `EndTxn`.
             match t.end {
-                End::Committed => check(seen == sent.len(), t.late_abort, "(a) committed in part", &|| {
+                End::Committed => check(seen == sent.len(), &[(t.late_abort, "(a) committed in part")], &|| {
                     format!("(a) {id} was committed and is not whole: {t:?}")
                 }),
-                End::Unknown => check(seen == 0 || seen == sent.len(), t.late(), "(a) unknown in part", &|| {
+                End::Unknown => check(seen == 0 || seen == sent.len(), &[(t.late(), "(a) unknown in part")], &|| {
                     format!("(a) {id} is visible in part: {t:?}")
                 }),
-                _ => check(seen == 0, t.late_commit, "(a) not committed", &|| {
+                _ => check(seen == 0, &[(t.late_commit, "(a) not committed")], &|| {
                     format!("(a) {id} ended {:?} and is visible: {t:?}", t.end)
                 }),
             }
@@ -12942,7 +13078,7 @@ mod transactions_simulation {
         for (p, o, v, at) in &b.reads {
             let id = b.owner.get(v).unwrap_or_else(|| panic!("(d) {p:?}: {v} at {o} was read and never sent"));
             let t = &b.txns[id];
-            check(t.commit_at.is_some_and(|c| c < *at), t.late_commit, "(d) read early", &|| {
+            check(t.commit_at.is_some_and(|c| c < *at), &[(t.late_commit, "(d) read early")], &|| {
                 format!("(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}")
             });
             assert_eq!(visible.get(v), Some(&(p.clone(), *o)), "(d) {p:?}: {v} was read at {o} and is not there after");
@@ -13001,7 +13137,7 @@ mod transactions_simulation {
                 // A late copy of an earlier `EndTxn` may have decided the partitions held when it came
                 // ([`Txn::late_commit`], [`Txn::late_abort`]).
                 let by_copy = if commit { t.late_commit } else { t.late_abort };
-                check(commit == (t.end == End::Committed), by_copy, "(e) marker", &|| {
+                check(commit == (t.end == End::Committed), &[(by_copy, "(e) marker")], &|| {
                     format!("(e) {id}: the marker in {p:?} decides otherwise: {marker:?}")
                 });
                 assert_eq!(
@@ -13022,44 +13158,89 @@ mod transactions_simulation {
                 .filter(|(v, (g, ..))| g == group && b.txns[&b.owner[*v]].late())
                 .map(|(_, (_, p, o, _))| (*p, *o))
                 .collect();
+            // What a late copy of an earlier `send_offsets` may have done ([`Txn::late_offsets`]): a transaction that
+            // may have committed with the copy in it set the group's offset of that partition to the copy's (`stale`),
+            // so the inputs from the position the copy's transaction read from up to where the offset stood then, at
+            // most the highest offset asked for by a transaction of the group that began before that one ended, may
+            // be transformed twice, lie above the offset, or lie below it without output.
+            let mut stale: BTreeSet<(i32, i64)> = BTreeSet::new();
+            let mut by_offsets: BTreeSet<(i32, i64)> = BTreeSet::new();
+            for t in b.txns.values().filter(|t| matches!(t.end, End::Committed | End::Unknown) || t.late_commit) {
+                for &(g, p, from, next) in t.late_offsets.iter().filter(|(g, ..)| g == group) {
+                    stale.insert((p, next));
+                    let ended = t.ended_seq.unwrap_or(u64::MAX);
+                    let stood = b
+                        .txns
+                        .values()
+                        .filter(|u| u.seq <= ended)
+                        .filter_map(|u| u.ctp)
+                        .filter(|(ug, up, _)| *ug == g && *up == p)
+                        .map(|(_, _, n)| n)
+                        .max()
+                        .unwrap_or(0);
+                    let upto = stood.max(next);
+                    by_offsets.extend(
+                        inputs
+                            .get(&p)
+                            .into_iter()
+                            .flat_map(|r| r.keys())
+                            .filter(|i| (from..upto).contains(*i))
+                            .map(|i| (p, *i)),
+                    );
+                }
+            }
+            let excuses = |p: i32, o: i64, rule: &'static str, offsets_rule: &'static str| {
+                [(late.contains(&(p, o)), rule), (by_offsets.contains(&(p, o)), offsets_rule)]
+            };
+
             let mut out: BTreeMap<(i32, i64), Vec<&String>> = BTreeMap::new();
             for v in visible.keys() {
                 if let Some((g, p, o, input)) = b.outputs.get(v)
                     && g == group
                 {
                     assert_eq!(inputs[p].get(o), Some(input), "(c) {group}: {v} transformed {input} from {p} {o}");
-                    check(*o < c.get(p).copied().unwrap_or(0), late.contains(&(*p, *o)), "(c) above", &|| {
-                        format!("(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}")
-                    });
+                    check(
+                        *o < c.get(p).copied().unwrap_or(0),
+                        &excuses(*p, *o, "(c) above", "(c) above, by a late TxnOffsetCommit"),
+                        &|| format!("(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}"),
+                    );
                     out.entry((*p, *o)).or_default().push(v);
                 }
             }
             for ((p, o), vs) in &out {
-                check(vs.len() == 1, late.contains(&(*p, *o)), "(c) twice", &|| {
+                check(vs.len() == 1, &excuses(*p, *o, "(c) twice", "(c) twice, by a late TxnOffsetCommit"), &|| {
                     format!("(c) {group}: {p} {o} is in the output {} times: {vs:?}", vs.len())
                 });
             }
             for (p, records) in &inputs {
                 for o in records.keys().filter(|o| **o < c.get(p).copied().unwrap_or(0)) {
-                    check(out.contains_key(&(*p, *o)), late.contains(&(*p, *o)), "(c) missing", &|| {
-                        format!("(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output")
-                    });
+                    check(
+                        out.contains_key(&(*p, *o)),
+                        &excuses(*p, *o, "(c) missing", "(c) missing, by a late TxnOffsetCommit"),
+                        &|| format!("(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output"),
+                    );
                 }
             }
             let mut before: BTreeMap<i32, i64> = BTreeMap::new();
             for (g, at, seen) in b.observed.iter().filter(|(g, _, _)| g == group) {
                 for (p, o) in seen {
                     let last = before.insert(*p, *o).unwrap_or(0);
-                    assert!(*o >= last, "(c) {g}: the committed offset of {p} falls from {last} to {o}");
+                    check(*o >= last, &[(stale.contains(&(*p, *o)), "(c) falls, by a late TxnOffsetCommit")], &|| {
+                        format!("(c) {g}: the committed offset of {p} falls from {last} to {o}")
+                    });
                     for i in inputs[p].keys().filter(|i| *i < o) {
                         let from = out.get(&(*p, *i)).and_then(|vs| vs.first()).map(|v| &b.txns[&b.owner[*v]]);
                         let holds = from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at));
-                        check(holds, late.contains(&(*p, *i)), "(c) read early", &|| {
-                            format!(
-                                "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed \
+                        check(
+                            holds,
+                            &excuses(*p, *i, "(c) read early", "(c) read early, by a late TxnOffsetCommit"),
+                            &|| {
+                                format!(
+                                    "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed \
                                  before"
-                            )
-                        });
+                                )
+                            },
+                        );
                     }
                 }
             }
@@ -13070,7 +13251,7 @@ mod transactions_simulation {
             eprintln!(
                 "kafka transactions sim seed {seed}: commits {}, aborts {}, fencings {}, timeouts {}, markers again \
                  {markers_again}, coordinator failovers {failovers}; crashes {} (coordinator {}), handovers {}, cuts \
-                 {cuts}, slowdowns {slowdowns}, excused by a late EndTxn {excused:?}, {s:?}",
+                 {cuts}, slowdowns {slowdowns}, excused by a late copy {excused:?}, {s:?}",
                 s.commits, s.aborts, s.fencings, s.timeouts, w.crashes, w.coordinator_crashes, w.handovers
             );
         }

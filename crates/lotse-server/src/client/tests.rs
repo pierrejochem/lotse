@@ -2013,6 +2013,7 @@ fn the_coordinator_confirms_only_an_open_transaction_with_the_partition() {
         decisions: 0,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     };
     let ask = |producer_id, producer_epoch, partition| lotse_proto::VerifyTxnRequest {
         tenant: lotse_proto::DEFAULT_TENANT.into(),
@@ -5100,6 +5101,7 @@ fn txn_meta(phase: crate::coordinator::Phase) -> crate::coordinator::TxnMeta {
         decisions: 3,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     }
 }
 
@@ -5233,6 +5235,82 @@ fn native_end(producer_id: u64, producer_epoch: u16, commit: bool) -> Request {
     })
 }
 
+/// A transaction holds a group's offsets for a Kafka `TxnOffsetCommit` below version 5 only while it is ongoing and
+/// `AddOffsetsToTxn` added the group; one that records no groups (a record of version 2 or 3, ADR 0155) holds any
+/// group while it is ongoing, as before.
+#[test]
+fn a_transaction_holds_only_the_groups_add_offsets_to_txn_added() {
+    use super::kafka::txn::holds_offsets_of;
+    use crate::coordinator::Phase;
+    let added = |groups: &[&str]| Some(groups.iter().map(|g| g.to_string()).collect::<BTreeSet<_>>());
+    let ongoing = |offset_groups| crate::coordinator::TxnMeta { offset_groups, ..txn_meta(Phase::Ongoing) };
+    assert!(holds_offsets_of(Some(&ongoing(added(&["readers"]))), "readers"));
+    assert!(!holds_offsets_of(Some(&ongoing(added(&["others"]))), "readers"), "another group");
+    assert!(!holds_offsets_of(Some(&ongoing(added(&[]))), "readers"), "only data partitions");
+    assert!(holds_offsets_of(Some(&ongoing(None)), "readers"), "no groups recorded: any group, as before");
+    assert!(!holds_offsets_of(None, "readers"));
+    for phase in [Phase::Empty, Phase::PrepareCommit, Phase::PrepareAbort, Phase::CompleteCommit, Phase::CompleteAbort]
+    {
+        for offset_groups in [None, added(&["readers"])] {
+            let m = crate::coordinator::TxnMeta { offset_groups, ..txn_meta(phase) };
+            assert!(!holds_offsets_of(Some(&m), "readers"), "{phase:?} holds nothing");
+        }
+    }
+}
+
+/// Which transactions start recording their groups: one a Kafka request opens while the record may take the form of
+/// 0.5, never a native one, and never one whose form would depend on a version this node cannot tell (ADR 0164); an
+/// ongoing transaction keeps what it records.
+#[test]
+fn only_a_kafka_transaction_under_0_5_records_its_groups() {
+    use crate::client::Version;
+    use crate::coordinator::Phase;
+    let native = crate::coordinator::TxnMeta { same_epoch: false, decisions: 0, ..txn_meta(Phase::CompleteCommit) };
+    assert!(!native.has_kafka_fields());
+    let written = txn_meta(Phase::CompleteCommit);
+    assert!(written.has_kafka_fields());
+    for (m, kafka, version, want) in [
+        (&native, true, Version::InForce, Some(BTreeSet::new())),
+        (&native, true, Version::Unknown, None),
+        (&native, true, Version::NotYet, None),
+        (&written, true, Version::Unknown, Some(BTreeSet::new())),
+        (&native, false, Version::InForce, None),
+        (&written, false, Version::InForce, None),
+    ] {
+        assert_eq!(coord::offset_groups_after(m, kafka, version), want, "kafka {kafka}, {version:?}, {m:?}");
+    }
+    let recorded = Some(BTreeSet::from(["readers".to_string()]));
+    let ongoing = crate::coordinator::TxnMeta { offset_groups: recorded.clone(), ..txn_meta(Phase::Ongoing) };
+    for kafka in [false, true] {
+        assert_eq!(coord::offset_groups_after(&ongoing, kafka, Version::Unknown), recorded);
+    }
+    let untracked = txn_meta(Phase::Ongoing);
+    assert_eq!(coord::offset_groups_after(&untracked, true, Version::InForce), None, "an ongoing one stays untracked");
+}
+
+/// A native transaction records no groups, so its records keep the native form while 0.4 is in force and after it.
+#[test]
+fn a_native_transaction_records_no_groups() {
+    for version in [crate::version::AUDIT_SINCE, crate::version::KAFKA_SINCE] {
+        Sim::new(33).run(move |rt| async move {
+            let mut groups = coordinator_at(&rt, version).await;
+            let mut d = CoordDriver::new(&rt);
+            let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
+            assert_eq!(p.error, ErrorCode::NONE);
+            let Some(Response::AddPartitionsToTxn(a)) =
+                d.ask(&mut groups, Some(native_add(p.producer_id, p.producer_epoch))).await
+            else {
+                panic!()
+            };
+            assert!(a.resources.iter().flat_map(|r| &r.partitions).all(|p| p.error == ErrorCode::NONE), "{a:?}");
+            let m = groups[&G].coordinator().get("t").cloned().unwrap();
+            assert_eq!(m.phase, crate::coordinator::Phase::Ongoing);
+            assert_eq!(m.offset_groups, None, "version {version}");
+            assert!(!m.has_kafka_fields(), "version {version}: a native record");
+        });
+    }
+}
+
 /// While 0.4 is in force no meta can keep the epoch (`coordinator::record`
 /// refuses one, ADR 0155), and the marker job reads the decision from the
 /// meta alone: native transactions write version-0 markers.
@@ -5347,6 +5425,7 @@ fn meta_at(producer_id: u64, epoch: u16, phase: crate::coordinator::Phase) -> cr
         decisions: 0,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     }
 }
 

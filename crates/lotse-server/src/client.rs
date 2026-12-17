@@ -1118,7 +1118,7 @@ impl Clients {
                 Some(txn_id) => self.init_transactional(outbox, id, req, txn_id, view, groups, None),
                 None => self.init_producer(outbox, id, view, groups),
             },
-            Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
+            Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups, false),
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
             Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, None),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),

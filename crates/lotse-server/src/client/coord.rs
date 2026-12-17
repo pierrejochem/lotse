@@ -287,6 +287,7 @@ pub(crate) fn init_step(current: Option<&TxnMeta>, busy: bool, timeout_ms: u32, 
         decisions,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     };
     let Some(m) = current else {
         return InitStep::Write { meta: fresh(0, 0), producer_id: None, epoch: 0 };
@@ -588,6 +589,8 @@ impl Clients {
         }
     }
 
+    /// `AddPartitionsToTxn`, natively or as a Kafka client's (`kafka`), which also starts recording the groups
+    /// `AddOffsetsToTxn` adds in a transaction it opens ([`offset_groups_after`]).
     pub(super) fn add_partitions<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -595,6 +598,7 @@ impl Clients {
         req: AddPartitionsToTxnRequest,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
+        kafka: bool,
     ) {
         let mut resp = AddPartitionsToTxnResponse {
             resources: req
@@ -652,8 +656,9 @@ impl Clients {
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         }
         let offsets = if m.phase == Phase::Ongoing { m.offsets.clone() } else { Default::default() };
+        let offset_groups = offset_groups_after(&m, kafka, version);
         // A new transaction: the last decision's flag stays with it.
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, offset_groups, ..m };
         // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
         let record = match txn_record(replica, &req.txn_id, &meta, version) {
             Ok(record) => record,
@@ -709,7 +714,8 @@ impl Clients {
         let mut partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
         partitions.insert(partition);
         let offsets = if ongoing { m.offsets.clone() } else { Default::default() };
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
+        let offset_groups = offset_groups_after(&m, true, version);
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, offset_groups, ..m };
         let record = match txn_record(replica, &req.txn_id, &meta, version) {
             Ok(record) => record,
             Err(why) => return outbox.push(id, &refuse(unwritten(why))),
@@ -1033,8 +1039,23 @@ impl Clients {
             Phase::PrepareAbort => Phase::CompleteAbort,
             _ => return,
         };
-        let meta = TxnMeta { phase, partitions: BTreeSet::new(), offsets: Default::default(), ..m };
+        // As Kafka's completion empties the transaction's partitions, the groups' offsets partitions among them.
+        let offset_groups = m.offset_groups.as_ref().map(|_| BTreeSet::new());
+        let meta = TxnMeta { phase, partitions: BTreeSet::new(), offsets: Default::default(), offset_groups, ..m };
         self.write(replica, (now, version), txn_id, &meta, None, Then::Nothing);
+    }
+}
+
+/// The groups a transaction records as added by `AddOffsetsToTxn` ([`TxnMeta::offset_groups`]) once a request makes
+/// `m` ongoing: an ongoing transaction's own; for one the request opens, none yet if `kafka`, a Kafka client's
+/// request, and the record may take the form of cluster version 0.5 (`version` in force, or the id already written in
+/// it, [`txn_record`]), else `None`, which records nothing and takes any group, as before (ADR 0155). So a native
+/// transaction keeps its native record, and no record's form depends on a version this node cannot tell (ADR 0164).
+pub(super) fn offset_groups_after(m: &TxnMeta, kafka: bool, version: Version) -> Option<BTreeSet<String>> {
+    if m.phase == Phase::Ongoing {
+        m.offset_groups.clone()
+    } else {
+        (kafka && (version.in_force() || m.has_kafka_fields())).then(BTreeSet::new)
     }
 }
 
