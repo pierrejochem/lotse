@@ -5,7 +5,8 @@
 //! Every request checks the transactional id itself, as `KafkaApis` does, since `FindCoordinator` asks only for
 //! `DESCRIBE` on it (ADR 0154): `WRITE`, which the producer role grants with the binding's prefix (ADR 0062), a
 //! refusal audited as denied in the listener's tenant. While cluster version 0.4 is in force every one is refused
-//! with `UNSUPPORTED_VERSION` and nothing is written, as group requests are. On any node but the coordinator group's
+//! with `UNSUPPORTED_VERSION` and nothing is written, as group requests are, and while this node's metadata view may be
+//! behind with `COORDINATOR_LOAD_IN_PROGRESS`, which clients retry (ADR 0164). On any node but the coordinator group's
 //! leader a request is `NOT_COORDINATOR`, on the leader before it applied an entry of its term
 //! `COORDINATOR_LOAD_IN_PROGRESS`.
 //!
@@ -338,8 +339,8 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
     if !(1..=MAX_TIMEOUT_MS).contains(&r.transaction_timeout_ms) {
         return refuse(code::INVALID_TRANSACTION_TIMEOUT, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, Vec::new());
     }
     let txn = KafkaTxn { api_key: at.header.api_key, version: at.header.api_version };
     let call = KafkaTxnCall {
@@ -462,8 +463,8 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
     if txn_id.is_empty() || txn_id.contains('\0') {
         return refuse_all(code::INVALID_REQUEST, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse_all(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse_all(code, Vec::new());
     }
     let (producer_id, epoch) = match producer_of(r.v3_and_below_producer_id, r.v3_and_below_producer_epoch) {
         Ok(p) => p,
@@ -521,8 +522,8 @@ pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r:
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
         return refuse(code::INVALID_REQUEST, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, Vec::new());
     }
     let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,
@@ -593,8 +594,8 @@ pub(super) fn add_offsets_to_txn<R: Runtime, S: StateMachine>(
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
         return refuse(code::INVALID_REQUEST, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, Vec::new());
     }
     let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,
@@ -703,8 +704,8 @@ pub(super) fn txn_offset_commit<R: Runtime, S: StateMachine>(
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
         return refuse(code::INVALID_REQUEST, denied);
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, denied);
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, denied);
     }
     let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,

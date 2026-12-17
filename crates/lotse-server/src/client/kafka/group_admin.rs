@@ -178,11 +178,11 @@ impl DeleteGroupsCtx {
 
 /// `DeleteGroups`, versions 0 to 3: each group refused on its own without the consumer role on it in the listener's
 /// tenant (audited, as Kafka authorizes each group before its coordinator looks at it), for an id no group can have,
-/// and while the cluster version in force is below 0.5, which writes no deletion; the rest go to the coordinator as
-/// one native `DeleteGroups`.
+/// and while the cluster version in force is below 0.5, which writes no deletion (`COORDINATOR_LOAD_IN_PROGRESS` while
+/// this node cannot tell, ADR 0164); the rest go to the coordinator as one native `DeleteGroups`.
 pub(super) fn delete_groups<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: DeleteGroupsRequest) -> Plan {
     let tenant = at.listener.tenant.clone();
-    let writes_kafka = crate::client::groups::writes_kafka(at.view, at.groups);
+    let too_early = at.coordinator_too_early();
     let mut denied = Vec::new();
     let mut carried = Vec::new();
     let groups: Vec<(String, Option<i16>)> = r
@@ -195,8 +195,8 @@ pub(super) fn delete_groups<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
                 Some(code::GROUP_AUTHORIZATION_FAILED)
             } else if !id_ok(&id) {
                 Some(code::INVALID_GROUP_ID)
-            } else if !writes_kafka {
-                Some(code::UNSUPPORTED_VERSION)
+            } else if too_early.is_some() {
+                too_early
             } else {
                 carried.push(id.clone());
                 None
@@ -275,7 +275,7 @@ impl OffsetDeleteCtx {
 }
 
 /// `OffsetDelete`, version 0: the group checked as the other group requests (the consumer role, audited; the id;
-/// `UNSUPPORTED_VERSION` below cluster version 0.5), each topic by name (unknown, or not readable, audited) and each
+/// `UNSUPPORTED_VERSION` below cluster version 0.5, `COORDINATOR_LOAD_IN_PROGRESS` while this node cannot tell), each topic by name (unknown, or not readable, audited) and each
 /// partition (unknown) refused on its own, as Kafka's broker refuses them; the rest go to the coordinator as one native
 /// `DeleteOffsets`, which answers the group's errors.
 pub(super) fn offset_delete<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: OffsetDeleteRequest) -> Plan {
@@ -290,8 +290,8 @@ pub(super) fn offset_delete<R: Runtime, S: StateMachine>(at: Translating<'_, R, 
     if let Some(error) = group_refusal(&at, &r.group_id, || native(Vec::new()), &mut denied) {
         return Plan { side: Vec::new(), then: answer(OffsetDeleteCtx::refused(error)), denied };
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return Plan { side: Vec::new(), then: answer(OffsetDeleteCtx::refused(code::UNSUPPORTED_VERSION)), denied };
+    if let Some(code) = at.coordinator_too_early() {
+        return Plan { side: Vec::new(), then: answer(OffsetDeleteCtx::refused(code)), denied };
     }
     let named: Vec<Named> = r.topics.iter().map(|t| Named { name: t.name.clone(), id: [0; 16] }).collect();
     let known = known_of(&at, &named, false);

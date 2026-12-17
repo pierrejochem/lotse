@@ -8,8 +8,9 @@
 //! `TOPIC_AUTHORIZATION_FAILED`, audited. Then each partition: one the topic
 //! does not have 3, a negative offset other than −1 `OFFSET_OUT_OF_RANGE`, a
 //! topic whose `cleanup.policy` lacks `delete` `POLICY_VIOLATION`, and
-//! `UNSUPPORTED_VERSION` while cluster version 0.4 is in force, nothing sent
-//! for any of them. The leader decides the rest.
+//! `UNSUPPORTED_VERSION` while cluster version 0.4 is in force
+//! (`NOT_LEADER_OR_FOLLOWER` while this node cannot tell, ADR 0164), nothing
+//! sent for any of them. The leader decides the rest.
 
 use lotse_kafka::frame::{KafkaResponse, RequestHeader};
 use lotse_kafka::messages::delete_records_response::{DeleteRecordsPartitionResult, DeleteRecordsTopicResult};
@@ -42,7 +43,9 @@ pub(super) fn delete_records<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> Plan {
     let view = at.view;
     let tenant = at.listener.tenant.clone();
-    let writes = crate::client::cluster_version(view, at.groups).is_some_and(|v| v >= crate::version::KAFKA_SINCE);
+    // A partition's leader may answer `NOT_LEADER_OR_FOLLOWER`, which Kafka's clients retry; so does this node while
+    // it cannot tell whether 0.5 is in force (ADR 0164).
+    let too_early = at.kafka_version().refusal(code::UNSUPPORTED_VERSION, code::NOT_LEADER_OR_FOLLOWER);
     let asked: Vec<String> = r.topics.iter().map(|t| t.name.clone()).filter(|n| kafka_name_ok(n)).collect();
     let known = crate::client::metadata(
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked } },
@@ -91,8 +94,8 @@ pub(super) fn delete_records<R: lotse_rt::Runtime, S: StateMachine>(
                         Outcome::Decided(code::OFFSET_OUT_OF_RANGE)
                     } else if compact_only {
                         Outcome::Decided(code::POLICY_VIOLATION)
-                    } else if !writes {
-                        Outcome::Decided(code::UNSUPPORTED_VERSION)
+                    } else if let Some(c) = too_early {
+                        Outcome::Decided(c)
                     } else {
                         native.push(DeleteRecordsPartition { partition: i, offset: p.offset });
                         Outcome::Native { resource: ri, partition: native.len() - 1 }

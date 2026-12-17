@@ -73,8 +73,11 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) {
-        // The log-start batch is a format of cluster version 0.5.
-        let writes = super::cluster_version(view, groups).is_some_and(|v| v >= crate::version::KAFKA_SINCE);
+        // The log-start batch is a format of cluster version 0.5; a leader that cannot tell whether it is in force
+        // answers `NOT_LEADER`, which the client retries (ADR 0164).
+        let too_early = view
+            .version(groups, crate::version::KAFKA_SINCE)
+            .refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::NOT_LEADER);
         let meta = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
         let compact_only: Vec<bool> = req
             .resources
@@ -103,8 +106,8 @@ impl Clients {
                         if raft.role() != Role::Leader || raft.log().term_at(replica.applied()) != Some(raft.term()) {
                             out.error = ErrorCode::NOT_LEADER;
                             out.leader_hint = hint(raft);
-                        } else if !writes {
-                            out.error = ErrorCode::UNSUPPORTED_VERSION;
+                        } else if let Some(code) = too_early {
+                            out.error = code;
                         } else if compact_only[ri] {
                             // Its records go by key, not by offset.
                             out.error = ErrorCode::INVALID_REQUEST;

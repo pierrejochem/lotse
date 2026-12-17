@@ -167,5 +167,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0161 | [DeleteRecords writes a log start into the log](0161-delete-records-writes-a-log-start-into-the-log.md) | Proposed |
 | 0162 | [gzip and snappy in the SDKs](0162-gzip-and-snappy-in-the-sdks.md) | Proposed |
 | 0163 | [SCRAM's made-up salts are keyed under a cluster secret](0163-scram-made-up-salts-are-keyed-under-a-cluster-secret.md) | Proposed |
+| 0164 | [A node behind does not call a cluster version unsupported](0164-a-node-behind-does-not-call-a-cluster-version-unsupported.md) | Proposed |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

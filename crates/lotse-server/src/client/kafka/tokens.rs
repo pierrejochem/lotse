@@ -41,7 +41,6 @@ use lotse_rt::Runtime;
 use super::topics::Writes;
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, refusal};
 use crate::auth::Principal;
-use crate::client::groups::writes_kafka;
 use crate::metadata::{KAFKA_TOKEN_IDS, StoredToken};
 use crate::replica::StateMachine;
 
@@ -150,9 +149,10 @@ pub(super) fn create<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: 
         Err(_) => return refused(code::INVALID_REQUEST, Vec::new()),
     };
     let Some(lifetime) = lifetime(r.max_lifetime_ms) else { return refused(code::INVALID_REQUEST, Vec::new()) };
-    if !writes_kafka(at.view, at.groups) {
-        // A new format (ADR 0127): nothing is drawn or sent while 0.4 is in force.
-        return refused(code::UNSUPPORTED_VERSION, Vec::new());
+    // A new format (ADR 0127): nothing is drawn or sent while 0.4 is in force, nor while this node cannot tell (ADR
+    // 0164), which is `LEADER_NOT_AVAILABLE`.
+    if let Some((error_code, _)) = at.admin_too_early(String::new) {
+        return refused(error_code, Vec::new());
     }
     // The node's budget of derivations, taken only once everything else passed: two PBKDF2 derivations of 4,096
     // iterations run in the main loop.
@@ -389,9 +389,9 @@ pub(super) fn expire<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: 
     if r.expiry_time_period_ms >= 0 {
         return answer(code::NONE, i64::try_from(stored.expires_at_ms).unwrap_or(i64::MAX), Vec::new());
     }
-    if !writes_kafka(at.view, at.groups) {
-        // Below 0.5 a node does not forward (ADR 0152): nothing is sent.
-        return answer(code::UNSUPPORTED_VERSION, -1, Vec::new());
+    // Below 0.5 a node does not forward (ADR 0152): nothing is sent, nor while this node cannot tell (ADR 0164).
+    if let Some((error_code, _)) = at.admin_too_early(String::new) {
+        return answer(error_code, -1, Vec::new());
     }
     let now = i64::try_from(at.view.unix_ms).unwrap_or(i64::MAX);
     let reply = move |responses: &[Response]| {

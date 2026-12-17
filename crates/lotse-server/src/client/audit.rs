@@ -193,9 +193,10 @@ pub(super) async fn describe_audit<R: Runtime, S: StateMachine>(
     let refuse = |code: ErrorCode, h: Option<LeaderHint>| {
         Response::DescribeAudit(DescribeAuditResponse { error: code, leader_hint: h, records: Vec::new(), next: 0 })
     };
-    let version = view.admin.metadata.and_then(|g| groups.get(&g)).is_some_and(|m| m.metadata().writes(AUDIT_SINCE));
-    if !version {
-        outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION, None));
+    // A node that cannot tell whether the audit log's version is in force sends the reader on (ADR 0164).
+    if let Some(code) = view.version(groups, AUDIT_SINCE).refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::NOT_LEADER)
+    {
+        outbox.push(id, &refuse(code, None));
         return Ok(());
     }
     // Who sees what: everything, or the events of the tenants they

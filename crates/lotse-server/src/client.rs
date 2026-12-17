@@ -478,6 +478,76 @@ pub(crate) struct ClusterView<'a> {
     pub(crate) metadata_behind: bool,
 }
 
+/// What this node can say about a cluster version (ADR 0164): whether what
+/// it introduced may be written and asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Version {
+    /// In force by this node's metadata state: the version never falls, so
+    /// this holds however far behind the state may be.
+    InForce,
+    /// Not in force by a metadata state that is current: refused for good,
+    /// with `UNSUPPORTED_VERSION` or the version's own refusal.
+    NotYet,
+    /// Not in force by a metadata state that may be behind (ADR 0145): the
+    /// version may well be in force, so this node writes nothing that
+    /// depends on it and answers with a code the client retries.
+    Unknown,
+}
+
+impl Version {
+    /// The version of `since` as `state` has it, `behind` if that state may
+    /// be behind its leader's. No state, on a node without a metadata
+    /// group, is a version never raised.
+    pub(crate) fn of(state: Option<&crate::metadata::MetadataState>, behind: bool, since: u32) -> Version {
+        Version::at(state.and_then(|s| s.cluster_version), behind, since)
+    }
+
+    /// The version of `since` in a cluster at `cluster_version`, as a
+    /// metadata state has it that may be behind if `behind`.
+    pub(crate) fn at(cluster_version: Option<u32>, behind: bool, since: u32) -> Version {
+        if cluster_version.is_some_and(|v| v >= since) {
+            Version::InForce
+        } else if behind {
+            Version::Unknown
+        } else {
+            Version::NotYet
+        }
+    }
+
+    /// Whether the version is in force.
+    pub(crate) fn in_force(self) -> bool {
+        self == Version::InForce
+    }
+
+    /// `None` while the version is in force; otherwise `not_yet` when it is
+    /// not, and `unknown`, a code the client retries, when this node cannot
+    /// tell.
+    pub(crate) fn refusal<T>(self, not_yet: T, unknown: T) -> Option<T> {
+        match self {
+            Version::InForce => None,
+            Version::NotYet => Some(not_yet),
+            Version::Unknown => Some(unknown),
+        }
+    }
+}
+
+/// The message of a refusal for [`Version::Unknown`].
+pub(crate) const VERSION_UNKNOWN: &str =
+    "this node's view of the cluster version may be behind; ask again or ask another node";
+
+impl ClusterView<'_> {
+    /// The cluster version `since` as this node's metadata replica has it
+    /// ([`Version`], ADR 0164).
+    pub(crate) fn version<R: Runtime, S: StateMachine>(
+        &self,
+        groups: &BTreeMap<GroupId, Replica<R, S>>,
+        since: u32,
+    ) -> Version {
+        let state = self.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+        Version::of(state, self.metadata_behind, since)
+    }
+}
+
 impl ClusterView<'_> {
     /// Why a group with `membership` takes no new data now, if it does
     /// not: one of its voters is low on disk (ADR 0122). Leaders ask only
@@ -1238,8 +1308,11 @@ impl Clients {
         let cluster_version = cluster_version(view, groups);
         // A Kafka client of transaction version 2 adds no partitions itself: the leader asks the coordinator to add
         // them, a question nodes of the previous release do not know, so only while 0.5 is in force (ADR 0155).
-        let adds =
-            txn_version.is_some_and(|v| v >= 12) && cluster_version.is_some_and(|v| v >= crate::version::KAFKA_SINCE);
+        // While this node cannot tell whether 0.5 is in force (ADR 0164), such a batch that opens a transaction here
+        // waits for a round in which it can: the client is told `NOT_LEADER` and sends it again.
+        let tv2 = txn_version.is_some_and(|v| v >= 12);
+        let version = view.version(groups, crate::version::KAFKA_SINCE);
+        let adds = tv2 && version.in_force();
         // The batches this leader takes, per tenant, for the byte rates
         // (ADR 0148).
         let mut charges: Vec<(String, u64)> = Vec::new();
@@ -1247,7 +1320,7 @@ impl Clients {
         let mut held = Vec::new();
         for (ri, res) in req.resources.into_iter().enumerate() {
             let mut partitions = Vec::new();
-            let max_len = batch_limit(view, groups, res.resource_id);
+            let max_len = batch_limits(view, groups, res.resource_id);
             // Only `acks=all` asks for min.insync.replicas (ADR 0150).
             let min_insync = if acks_all { min_insync(view, groups, res.resource_id) } else { 1 };
             for (pi, p) in res.partitions.into_iter().enumerate() {
@@ -1269,6 +1342,10 @@ impl Clients {
                     Some((g, replica)) => {
                         let batch = stamped_for_queue(&p.batch, g, view);
                         match (req.txn_id.as_ref(), replica.opens_txn(&batch)) {
+                            (Some(_), Some(_)) if tv2 && version == Version::Unknown => {
+                                out.error = ErrorCode::NOT_LEADER;
+                                out.error_msg = Some(VERSION_UNKNOWN.into());
+                            }
                             // The producer's first batch of a transaction
                             // here: only if the coordinator knows of it
                             // (ADR 0057).
@@ -1540,6 +1617,23 @@ pub(crate) fn batch_limit<R: Runtime, S: StateMachine>(
     crate::kafka_configs::batch_limit(state, view.admin.max_batch_bytes, resource_id)
 }
 
+/// [`batch_limit`] now, and as it is once cluster version 0.5 is in force:
+/// the two differ only before, and a leader whose metadata view may be
+/// behind refuses a batch between them retriably (ADR 0164).
+fn batch_limits<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+    resource_id: u64,
+) -> (usize, usize) {
+    let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    let configured = view.admin.max_batch_bytes;
+    let at_0_5 = Some(crate::version::KAFKA_SINCE);
+    (
+        crate::kafka_configs::batch_limit(state, configured, resource_id),
+        crate::kafka_configs::batch_limit_at(state, configured, resource_id, at_0_5),
+    )
+}
+
 /// The voters a leader needs in sync for new data to `resource_id`, as
 /// this node's metadata state has it (ADR 0150):
 /// [`crate::kafka_configs::min_insync`].
@@ -1688,9 +1782,16 @@ struct Admission<'a> {
     /// The cluster version in force, as this node applied it: a codec newer
     /// than it is not written (ADR 0127).
     cluster_version: Option<u32>,
+    /// Whether this node's metadata state may be behind (ADR 0145): then a
+    /// version it does not have in force may well be, and what that version
+    /// would take is refused with `NOT_LEADER`, which the client retries
+    /// (ADR 0164).
+    behind: bool,
     /// The longest batch the resource takes, header included (ADR 0150):
-    /// [`batch_limit`].
+    /// [`batch_limit`]; and the longest once cluster version 0.5 is in
+    /// force ([`batch_limits`]).
     max_len: usize,
+    max_len_at_0_5: usize,
     /// The voters in sync now ([`Replica::in_sync`]) and how many the
     /// resource asks for ([`min_insync`], ADR 0150); `None` at the default
     /// of 1, which the leader alone meets, so nothing is counted.
@@ -1703,34 +1804,52 @@ struct Admission<'a> {
 impl<'a> Admission<'a> {
     /// What a new batch to `replica`, group `g`, must pass, with `gate` for
     /// a queue's length limit, in a cluster at `cluster_version`, at most
-    /// `max_len` bytes long ([`batch_limit`]), while `min_insync` voters are
+    /// `max_len` bytes long ([`batch_limits`]), while `min_insync` voters are
     /// in sync ([`min_insync`]).
     fn of<R: Runtime, S: StateMachine>(
         view: &ClusterView<'_>,
         g: GroupId,
         replica: &Replica<R, S>,
         gate: Option<&'a length::Gate>,
-        (cluster_version, max_len, min_insync): (Option<u32>, usize, usize),
+        (cluster_version, (max_len, max_len_at_0_5), min_insync): (Option<u32>, (usize, usize), usize),
     ) -> Self {
         let quota = view.quota_full(g);
         let full = view.storage_full(replica.raft_ref().membership());
         let in_sync = (min_insync > 1).then(|| (replica.in_sync(view.current_voters.get(&g)), min_insync));
-        Admission { full, quota, gate, cluster_version, max_len, in_sync, copies: min_insync }
+        let behind = view.metadata_behind;
+        Admission { full, quota, gate, cluster_version, behind, max_len, max_len_at_0_5, in_sync, copies: min_insync }
+    }
+
+    /// Cluster version `since` as this leader's metadata view has it ([`Version`]).
+    fn version(&self, since: u32) -> Version {
+        Version::at(self.cluster_version, self.behind, since)
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
+        // A refusal for a cluster version this leader cannot tell is in force:
+        // asked again, never refused for good (ADR 0164).
+        let unknown = || ProposeError::NotLeader(lotse_raft::NotLeader { leader: None });
         // A stream's `max.message.bytes` and the cluster's limit (ADR 0150);
         // the replica refuses past the cluster's limit on its own too.
         if b.len() > self.max_len {
+            if b.len() <= self.max_len_at_0_5 && self.version(crate::version::KAFKA_SINCE) == Version::Unknown {
+                return Err(unknown());
+            }
             return Err(ProposeError::TooLarge { len: b.len(), limit: self.max_len });
         }
         // gzip and snappy from cluster version 0.5 (ADR 0150): a node of the
         // release before could not read them.
         let need = b.attributes().compression.needs_cluster_version();
-        if need > 0 && !self.cluster_version.is_some_and(|v| v >= need) {
-            return Err(ProposeError::Invalid(lotse_record::Error::Malformed(
-                "gzip and snappy batches are taken from cluster version 0.5 on",
-            )));
+        if need > 0 {
+            match self.version(need) {
+                Version::InForce => {}
+                Version::Unknown => return Err(unknown()),
+                Version::NotYet => {
+                    return Err(ProposeError::Invalid(lotse_record::Error::Malformed(
+                        "gzip and snappy batches are taken from cluster version 0.5 on",
+                    )));
+                }
+            }
         }
         // `min.insync.replicas` (ADR 0150): asked only here, of a batch new
         // to the leader, so a retry of one it took is never refused.

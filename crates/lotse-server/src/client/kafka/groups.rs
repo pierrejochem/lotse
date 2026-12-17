@@ -187,7 +187,8 @@ fn answer(header: &RequestHeader, found: Vec<(String, Found)>) -> FindCoordinato
 /// `GROUP_AUTHORIZATION_FAILED` without the consumer role on the group in the listener's tenant (audited, checked
 /// first, as Kafka's broker authorizes before its coordinator looks at the id), with `INVALID_GROUP_ID` for an id
 /// no group can have, and with `UNSUPPORTED_VERSION` while the cluster version in force is below 0.5, which writes
-/// no classic group; otherwise handed to the coordinator.
+/// no classic group (`COORDINATOR_LOAD_IN_PROGRESS` while this node cannot tell, ADR 0164); otherwise handed to the
+/// coordinator.
 pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     group_id: String,
@@ -212,8 +213,8 @@ pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
     }
     let then = if !id_ok(&group_id) {
         refuse(code::INVALID_GROUP_ID)
-    } else if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        refuse(code::UNSUPPORTED_VERSION)
+    } else if let Some(code) = at.coordinator_too_early() {
+        refuse(code)
     } else {
         let key = crate::client::ids::key(tenant, at.view.access.incarnation(tenant), &group_id);
         Then::Classic(Box::new(ClassicRequest { header: at.header.clone(), key, call }))
@@ -318,7 +319,8 @@ fn heartbeat_invalid(r: &ConsumerGroupHeartbeatRequest, version: i16) -> Option<
 }
 
 /// `ConsumerGroupHeartbeat`, versions 0 and 1 (KIP-848): the group checked as the other group requests (the consumer
-/// role, audited; the id; `UNSUPPORTED_VERSION` below cluster version 0.5, which writes no Kafka group), the fields as
+/// role, audited; the id; `UNSUPPORTED_VERSION` below cluster version 0.5, which writes no Kafka group, and
+/// `COORDINATOR_LOAD_IN_PROGRESS` while this node cannot tell, ADR 0164), the fields as
 /// Kafka checks them (`INVALID_REQUEST`, and `UNSUPPORTED_ASSIGNOR` for an assignor other than `uniform` and
 /// `range`), topics named by name refused with `TOPIC_AUTHORIZATION_FAILED` where the principal may not read one, as
 /// Kafka refuses them; then the native `GroupHeartbeat` with the topics that exist as resource ids, for its access
@@ -354,8 +356,8 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
     if let Some(error) = group_refusal(&at, &r.group_id, || native(None, None), &mut denied) {
         return refuse(error, None, denied);
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, None, denied);
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, None, denied);
     }
     if let Some(why) = heartbeat_invalid(&r, version) {
         return refuse(code::INVALID_REQUEST, Some(why.into()), denied);

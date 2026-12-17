@@ -86,7 +86,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
     let view = at.view;
     let tenant = at.listener.tenant.clone();
     let by_id = at.header.api_version >= 13;
-    let cluster_version = crate::client::cluster_version(view, at.groups);
+    let cluster_version = (crate::client::cluster_version(view, at.groups), view.metadata_behind);
 
     // The name of each topic: as asked, or that of the stream of this
     // tenant whose id was asked for.
@@ -241,7 +241,7 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
 /// Kafka's code. Its length is not checked here: the leader compares it with
 /// the topic's `max.message.bytes` only once it knows the batch is new
 /// (ADR 0150), and its `MESSAGE_TOO_LARGE` becomes Kafka's.
-fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Bytes, (i16, String)> {
+fn translate(records: Option<Bytes>, (cluster_version, behind): (Option<u32>, bool)) -> Result<Bytes, (i16, String)> {
     let invalid = |why: &str| (code::INVALID_RECORD, why.to_string());
     let Some(b) = records.filter(|r| !r.is_empty()) else {
         return Err(invalid("a produce carries exactly one record batch for each partition, and this has none"));
@@ -291,6 +291,10 @@ fn translate(records: Option<Bytes>, cluster_version: Option<u32>) -> Result<Byt
         parsed.records().map_err(|e| (code::CORRUPT_MESSAGE, e.to_string()))?;
     }
     let need = compression.needs_cluster_version();
+    // A node that cannot tell whether that version is in force asks the client to send it again (ADR 0164).
+    if need > 0 && crate::client::Version::at(cluster_version, behind, need) == crate::client::Version::Unknown {
+        return Err((code::NOT_LEADER_OR_FOLLOWER, crate::client::VERSION_UNKNOWN.into()));
+    }
     if need > 0 && !cluster_version.is_some_and(|v| v >= need) {
         let running = cluster_version.map_or("none yet".to_string(), crate::version::display);
         return Err((

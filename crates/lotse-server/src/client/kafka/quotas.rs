@@ -19,7 +19,8 @@
 //! Each alter entry is validated as Kafka's `ClientQuotaControlManager` validates it, then judged as the metadata
 //! leader judges an `AlterRate` ([`alter_rate_change`]) against this node's applied state: a rate a cluster admin
 //! set only a cluster admin changes, and while cluster version 0.2 is in force every entry is `UNSUPPORTED_VERSION`
-//! and nothing is sent. `validate_only` stops there. Otherwise each user is one native `AlterRate` forwarded to the
+//! and nothing is sent; while this node's metadata view may be behind and does not have 0.5 in force, every entry is
+//! `LEADER_NOT_AVAILABLE`, which clients retry, and nothing is sent (ADR 0164). `validate_only` stops there. Otherwise each user is one native `AlterRate` forwarded to the
 //! metadata leader (ADR 0152), which judges it again. From cluster version 0.5 it names the directions it changes
 //! (tag 0), and the leader writes them so that the other is kept as it is when the change applies; before 0.5 a
 //! node does not send the tag, and a direction the entry leaves alone is taken from this node's applied state, so
@@ -386,6 +387,14 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r: A
         let response = AlterClientQuotasResponse { entries, ..Default::default() };
         return answered(&header, KafkaResponse::AlterClientQuotas(response), Vec::new());
     };
+    // Which form each entry takes, and whether rates may be set at all, follow the cluster version: while this
+    // node cannot tell whether 0.5 is in force (ADR 0164), every entry is asked again and nothing is sent.
+    if at.kafka_version() == crate::client::Version::Unknown {
+        let why = crate::client::VERSION_UNKNOWN.to_string();
+        let entries = r.entries.iter().map(|e| result(e, (code::LEADER_NOT_AVAILABLE, Some(why.clone())))).collect();
+        let response = AlterClientQuotasResponse { entries, ..Default::default() };
+        return answered(&header, KafkaResponse::AlterClientQuotas(response), Vec::new());
+    }
 
     // A user named in more than one entry is refused in each: which one would win is not said.
     let mut named: BTreeMap<String, usize> = BTreeMap::new();

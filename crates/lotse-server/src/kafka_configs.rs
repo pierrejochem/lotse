@@ -201,7 +201,19 @@ pub(crate) const LONGER_HEADER: usize = lotse_record::HEADER_LEN - lotse_kafka::
 /// when the stream sets `max.message.bytes`, its value plus
 /// [`LONGER_HEADER`]. One value, the stored one, is enforced and reported.
 pub(crate) fn batch_limit(state: Option<&MetadataState>, configured: usize, resource_id: u64) -> usize {
-    let cluster = crate::version::batch_limit(configured, state.and_then(|s| s.cluster_version));
+    batch_limit_at(state, configured, resource_id, state.and_then(|s| s.cluster_version))
+}
+
+/// [`batch_limit`] as it would be at `cluster_version`: what a leader whose
+/// metadata view may be behind compares a batch with before it refuses it
+/// for good (ADR 0164).
+pub(crate) fn batch_limit_at(
+    state: Option<&MetadataState>,
+    configured: usize,
+    resource_id: u64,
+    cluster_version: Option<u32>,
+) -> usize {
+    let cluster = crate::version::batch_limit(configured, cluster_version);
     let own = state.and_then(|s| s.kafka_configs.get(&resource_id)?.get(MAX_MESSAGE_BYTES)?.parse::<usize>().ok());
     own.map_or(cluster, |m| cluster.min(m.saturating_add(LONGER_HEADER)))
 }

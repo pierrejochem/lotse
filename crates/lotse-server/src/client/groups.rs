@@ -40,7 +40,7 @@ use lotse_raft::Role;
 use lotse_rt::{Instant, Runtime};
 
 use super::coord::{Busy, Then};
-use super::{Clients, ClusterView, Outbox};
+use super::{Clients, ClusterView, Outbox, Version};
 use crate::access::acl_host;
 use crate::auth::Principal;
 use crate::coordinator::{Phase, TxnMeta};
@@ -140,6 +140,22 @@ fn unwritten(why: Unwritten) -> ErrorCode {
     }
 }
 
+/// The record of a group change ([`group_change_record`]) in the form of cluster version `v`, or the refusal of the
+/// heartbeat that asked for it. Every group record's form depends on the version, so while this node cannot tell
+/// whether 0.5 is in force ([`Version::Unknown`], ADR 0164) none is written and the member is told
+/// `COORDINATOR_NOT_AVAILABLE`, which it retries.
+fn group_record(
+    id: &str,
+    before: Option<&GroupMeta>,
+    after: &GroupMeta,
+    v: Version,
+) -> Result<bytes::Bytes, ErrorCode> {
+    if v == Version::Unknown {
+        return Err(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+    }
+    group_change_record(id, before, after, v.in_force()).map_err(unwritten)
+}
+
 fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
     let mut by: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for (r, p) in tps {
@@ -152,10 +168,11 @@ fn as_tps(resources: &[TxnResource]) -> BTreeSet<Tp> {
     resources.iter().flat_map(|r| r.partitions.iter().map(|p| (r.resource_id, *p))).collect()
 }
 
-/// Whether group records may take the form of cluster version 0.5 (ADR
-/// 0154), by the metadata state this node has applied.
-pub(super) fn writes_kafka<R: Runtime, S: StateMachine>(view: &ClusterView<'_>, groups: &Groups<R, S>) -> bool {
-    view.admin.metadata.and_then(|g| groups.get(&g)).is_some_and(|r| r.metadata().writes(KAFKA_SINCE))
+/// Whether cluster version 0.5 is in force (ADR 0154), so group and
+/// coordinator records may take its form, by the metadata state this node has
+/// applied: [`Version::Unknown`] while that state may be behind (ADR 0164).
+pub(super) fn kafka_version<R: Runtime, S: StateMachine>(view: &ClusterView<'_>, groups: &Groups<R, S>) -> Version {
+    view.version(groups, KAFKA_SINCE)
 }
 
 fn partitions_of(view: &ClusterView<'_>) -> impl Fn(u64) -> u32 {
@@ -394,7 +411,7 @@ impl Clients {
                 assignment: None,
             })
         };
-        let writes_kafka = writes_kafka(view, groups);
+        let version = kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => return outbox.push(id, &refuse(code)),
@@ -597,9 +614,9 @@ impl Clients {
                 g.retarget_by_assignor(partitions_of(view));
                 self.group_timers.forget(&req.group_id, &req.member_id);
                 let resp = GroupHeartbeatResponse { member_epoch: -1, ..refuse_resp(&req, interval) };
-                let record = match group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) {
+                let record = match group_record(&req.group_id, before.as_ref(), &g, version) {
                     Ok(record) => record,
-                    Err(why) => return outbox.push(id, &refuse(unwritten(why))),
+                    Err(code) => return outbox.push(id, &refuse(code)),
                 };
                 return self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
             }
@@ -658,9 +675,9 @@ impl Clients {
         if !changed {
             return outbox.push(id, &Response::GroupHeartbeat(resp));
         }
-        let record = match group_change_record(&req.group_id, before.as_ref(), &g, writes_kafka) {
+        let record = match group_record(&req.group_id, before.as_ref(), &g, version) {
             Ok(record) => record,
-            Err(why) => return outbox.push(id, &refuse(unwritten(why))),
+            Err(code) => return outbox.push(id, &refuse(code)),
         };
         self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
     }
@@ -795,7 +812,7 @@ impl Clients {
                 Response::CommitOffsets(resp.clone())
             }
         };
-        let writes_kafka = writes_kafka(view, groups);
+        let version = kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => return outbox.push(id, &fail(&mut resp, code)),
@@ -822,7 +839,7 @@ impl Clients {
         let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
         // Added up over the transaction, its offsets may outgrow a batch: refused, the transaction unchanged, as a
         // commit outside one is (`offsets_record`).
-        let record = match super::coord::txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+        let record = match super::coord::txn_record(replica, &req.txn_id, &meta, version) {
             Ok(record) => record,
             Err(why) => return outbox.push(id, &fail(&mut resp, super::coord::unwritten(why))),
         };
@@ -838,7 +855,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let writes_kafka = writes_kafka(view, groups);
+        let version = kafka_version(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else {
             self.group_timers.seen.clear();
             self.group_timers.revoking.clear();
@@ -882,10 +899,12 @@ impl Clients {
             }
             g.epoch += 1;
             g.retarget_by_assignor(partitions_of(view));
-            let record = match group_change_record(&gid, Some(before), &g, writes_kafka) {
+            let record = match group_record(&gid, Some(before), &g, version) {
                 Ok(record) => record,
-                Err(why) => {
-                    tracing::warn!(group = %gid, ?why, "expired group members cannot be removed: their record is not made");
+                // This node cannot tell the record's form yet (ADR 0164): the members go in a later round.
+                Err(ErrorCode::COORDINATOR_NOT_AVAILABLE) => continue,
+                Err(code) => {
+                    tracing::warn!(group = %gid, %code, "expired group members cannot be removed: their record is not made");
                     continue;
                 }
             };
@@ -989,7 +1008,7 @@ impl Clients {
             resp.results.iter_mut().for_each(|g| g.error = error);
             outbox.push(id, &Response::DeleteGroups(resp));
         };
-        let writes_kafka = writes_kafka(view, groups);
+        let version = kafka_version(view, groups);
         if let Err((code, _)) = Self::coordinator(view, groups) {
             return refuse_all(resp, code);
         }
@@ -997,8 +1016,8 @@ impl Clients {
         if self.classic_ready(view, groups).is_err() {
             return refuse_all(resp, ErrorCode::COORDINATOR_NOT_AVAILABLE);
         }
-        if !writes_kafka {
-            return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION);
+        if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
+            return refuse_all(resp, code);
         }
         let (_, replica) = Self::coordinator(view, groups).expect("checked above");
         let mut doomed: Vec<(usize, String)> = Vec::new();
@@ -1024,7 +1043,7 @@ impl Clients {
         // refuses the request as a whole.
         let mut records = Vec::with_capacity(doomed.len());
         for (_, key) in doomed {
-            match group_delete_record(&key, writes_kafka) {
+            match group_delete_record(&key, version.in_force()) {
                 Some(record) => records.push((key, record)),
                 None => return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION),
             }
@@ -1089,15 +1108,15 @@ impl Clients {
             resp.error = error;
             outbox.push(id, &Response::DeleteOffsets(resp));
         };
-        let writes_kafka = writes_kafka(view, groups);
+        let version = kafka_version(view, groups);
         if let Err((code, _)) = Self::coordinator(view, groups) {
             return refuse(resp, code);
         }
         if self.classic_ready(view, groups).is_err() {
             return refuse(resp, ErrorCode::COORDINATOR_NOT_AVAILABLE);
         }
-        if !writes_kafka {
-            return refuse(resp, ErrorCode::UNSUPPORTED_VERSION);
+        if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
+            return refuse(resp, code);
         }
         let key = req.group_id.clone();
         if self.group_busy(&key) {
@@ -1126,7 +1145,7 @@ impl Clients {
         if tps.is_empty() {
             return outbox.push(id, &Response::DeleteOffsets(resp));
         }
-        let record = match offsets_delete_record(&key, &tps, writes_kafka) {
+        let record = match offsets_delete_record(&key, &tps, version.in_force()) {
             Ok(record) => record,
             Err(why) => return refuse(resp, unwritten(why)),
         };

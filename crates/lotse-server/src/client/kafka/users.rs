@@ -42,7 +42,6 @@ use lotse_rt::Runtime;
 
 use super::topics::Writes;
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, refusal};
-use crate::client::groups::writes_kafka;
 use crate::metadata::{scram_code, scram_hash};
 use crate::replica::StateMachine;
 
@@ -338,14 +337,16 @@ pub(super) fn alter<R: Runtime, S: StateMachine>(
         }
     }
 
-    if !writes_kafka(at.view, at.groups) {
-        // A new format (ADR 0127): nothing is sent while 0.4 is in force.
-        let why = format!(
+    // A new format (ADR 0127): nothing is sent while 0.4 is in force, nor while this node cannot tell (ADR 0164).
+    let why = || {
+        format!(
             "SCRAM credentials are altered from cluster version {}; raise it with `lotse upgrade finalize`",
             crate::version::display(crate::version::KAFKA_SINCE)
-        );
+        )
+    };
+    if let Some(too_early) = at.admin_too_early(why) {
         for user in valid.into_keys() {
-            refused.insert(user, (code::UNSUPPORTED_VERSION, Some(why.clone())));
+            refused.insert(user, too_early.clone());
         }
         let results = refused.into_iter().map(|(u, o)| result(u, o)).collect();
         let response = AlterUserScramCredentialsResponse { results, ..Default::default() };

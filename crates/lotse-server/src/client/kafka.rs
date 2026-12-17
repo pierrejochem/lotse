@@ -478,6 +478,29 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
 }
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
+    /// Cluster version 0.5, which Kafka's formats need, as this node's metadata view has it (ADR 0164).
+    fn kafka_version(&self) -> super::Version {
+        self.view.version(self.groups, crate::version::KAFKA_SINCE)
+    }
+
+    /// Kafka's refusal of a group or transaction request while cluster version 0.5 is not in force:
+    /// `UNSUPPORTED_VERSION`, or `COORDINATOR_LOAD_IN_PROGRESS`, which Kafka's clients retry against the same
+    /// coordinator, while this node cannot tell (ADR 0164).
+    fn coordinator_too_early(&self) -> Option<i16> {
+        self.kafka_version().refusal(code::UNSUPPORTED_VERSION, code::COORDINATOR_LOAD_IN_PROGRESS)
+    }
+
+    /// Kafka's refusal of an admin request while cluster version 0.5 is not in force: `UNSUPPORTED_VERSION` with
+    /// `why`, or `LEADER_NOT_AVAILABLE`, which every admin translation answers for a write refused before anything
+    /// was written, while this node cannot tell (ADR 0164).
+    fn admin_too_early(&self, why: impl FnOnce() -> String) -> Option<(i16, Option<String>)> {
+        match self.kafka_version() {
+            super::Version::InForce => None,
+            super::Version::NotYet => Some((code::UNSUPPORTED_VERSION, Some(wire::fit(why())))),
+            super::Version::Unknown => Some((code::LEADER_NOT_AVAILABLE, Some(super::VERSION_UNKNOWN.to_string()))),
+        }
+    }
+
     /// The metadata group's leader as this node knows it: Kafka's controller.
     fn controller(&self) -> Option<NodeId> {
         self.view.admin.metadata.and_then(|g| self.groups.get(&g)).and_then(|r| r.raft_ref().leader())

@@ -7,7 +7,8 @@
 //! request is refused with `CLUSTER_AUTHORIZATION_FAILED`, every creation or filter of it, audited in the listener's
 //! tenant. Then, as Kafka answers each creation and filter on its own: one that no ACL can hold, or no filter can be,
 //! is answered `INVALID_REQUEST` with why; while cluster version 0.4 is in force, which has no format for ACLs, the
-//! rest are answered `UNSUPPORTED_VERSION` and nothing is sent; else they go to the metadata leader as one native
+//! rest are answered `UNSUPPORTED_VERSION` (`LEADER_NOT_AVAILABLE`, which clients retry, while this node's metadata
+//! view may be behind, ADR 0164) and nothing is sent; else they go to the metadata leader as one native
 //! write, from any node (ADR 0152), and each is answered with its outcome.
 //!
 //! A describe needs no new format: this node's replica of the metadata group serves it, as each of Kafka's brokers
@@ -32,7 +33,6 @@ use lotse_rt::Runtime;
 use super::topics::Writes;
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, refusal};
 use crate::client::acls::{entry, filter};
-use crate::client::groups::writes_kafka;
 use crate::replica::StateMachine;
 
 /// A creation's or a filter's answer when it is not sent: Kafka's code and why.
@@ -152,13 +152,13 @@ pub(super) fn create_acls<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>
         let response = CreateAclsResponse { results, ..Default::default() };
         return answered(&header, KafkaResponse::CreateAcls(response), vec![refused]);
     }
-    let writes = writes_kafka(at.view, at.groups);
+    let too_early = at.admin_too_early(too_early);
     let mut sent = Vec::new();
     let decided: Vec<Decided> = bindings
         .into_iter()
         .map(|b| match entry(&b) {
             Err(why) => Some((code::INVALID_REQUEST, Some(wire::fit(why)))),
-            Ok(_) if !writes => Some((code::UNSUPPORTED_VERSION, Some(too_early()))),
+            Ok(_) if too_early.is_some() => too_early.clone(),
             Ok(_) => {
                 sent.push(b);
                 None
@@ -269,13 +269,13 @@ pub(super) fn delete_acls<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>
         let response = DeleteAclsResponse { filter_results, ..Default::default() };
         return answered(&header, KafkaResponse::DeleteAcls(response), vec![denied]);
     }
-    let writes = writes_kafka(at.view, at.groups);
+    let too_early = at.admin_too_early(too_early);
     let mut sent = Vec::new();
     let decided: Vec<Decided> = filters
         .into_iter()
         .map(|f| match filter(&f) {
             Err(why) => Some((code::INVALID_REQUEST, Some(wire::fit(why)))),
-            Ok(_) if !writes => Some((code::UNSUPPORTED_VERSION, Some(too_early()))),
+            Ok(_) if too_early.is_some() => too_early.clone(),
             Ok(_) => {
                 sent.push(f);
                 None
