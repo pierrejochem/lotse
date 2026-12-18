@@ -604,6 +604,16 @@ fn control_batches_are_classified() {
 }
 
 #[test]
+fn share_state_batch_round_trips_as_type_13() {
+    let raw = internal_control_batch(InternalControl::ShareState, b"s").unwrap();
+    let (b, _) = Batch::parse(&raw).unwrap();
+    assert_eq!(control(&b).unwrap(), Some(Control::Internal(InternalControl::ShareState, Bytes::from_static(b"s"))));
+    let key = b.records().unwrap().into_iter().next().unwrap().key.unwrap();
+    assert_eq!(u16::from_le_bytes([key[2], key[3]]), 13, "the key's type field");
+    assert_eq!(raft_control(&b).unwrap(), None, "a normal Raft entry");
+}
+
+#[test]
 fn a_log_start_batch_carries_its_offset() {
     let raw = log_start_batch(1 << 40).unwrap();
     let (b, _) = Batch::parse(&raw).unwrap();
