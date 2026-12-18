@@ -47,11 +47,16 @@ impl Record {
     /// with the delivery count kept, archived, or archiving with a
     /// dead-letter topic, once it reached the limit).
     ///
-    /// Kafka itself writes nothing on acquiring, so after its failover the
-    /// count is the one before the lost delivery, and a record that keeps
-    /// failing over is delivered without bound. Counting the delivery that
-    /// was made keeps the limit a limit across failovers; a record is then
-    /// delivered at most the limit's number of times, as the design asks.
+    /// This only matters when something writes the settled state between
+    /// the acquisition and the failover. Kafka writes nothing on acquiring,
+    /// and neither does Lotse: a failover before any write loses the
+    /// delivery, and the record goes out again with the count of the last
+    /// write (or as new, if no write named it), as in Kafka. Repeated
+    /// failovers with no write between them may therefore deliver a record
+    /// more often than the limit. What a write does carry, it carries with
+    /// the delivery made counted, where Kafka's own writes after an
+    /// acquisition would keep its count only if an acknowledgement or a
+    /// release changed it.
     fn settled_state(&self, config: &ShareConfig) -> (BatchState, u16) {
         match self.state {
             BatchState::Acquired if self.delivery_count >= config.delivery_limit => {
@@ -224,13 +229,19 @@ impl SharePartition {
         max_records: u32,
         mode: AcquireMode,
     ) -> Vec<Acquired> {
+        // The log's batches are in order and each first <= last. Should a
+        // caller pass anything else, the bad ranges are skipped rather than
+        // trusted: an inverted range would make the offset ranges below
+        // panic.
+        let fetched = well_formed(fetched);
+        let fetched = fetched.as_slice();
         let (Some(first_batch), Some(last_batch)) = (fetched.first(), fetched.last()) else {
             return Vec::new();
         };
         if max_records == 0 || last_batch.last < self.start {
             return Vec::new();
         }
-        let deadline = now_ms + u64::from(self.config.lock_duration_ms);
+        let deadline = now_ms.saturating_add(u64::from(self.config.lock_duration_ms));
         let record_limit = mode == AcquireMode::RecordLimit;
         // The log returns the batch that holds the fetch offset whole, so the
         // first batch starts at or below it; that is all the in-flight cut
@@ -249,7 +260,11 @@ impl SharePartition {
             Some((&key, floor)) if floor.last >= base => base = key,
             Some(_) => {}
         }
-        let keys: Vec<i64> = self.batches.range(fetch_first.min(base)..=last_to_acquire).map(|(&k, _)| k).collect();
+        let low = fetch_first.min(base);
+        if low > last_to_acquire {
+            return Vec::new();
+        }
+        let keys: Vec<i64> = self.batches.range(low..=last_to_acquire).map(|(&k, _)| k).collect();
         if keys.is_empty() {
             return self.acquire_new(member, fetched, record_limit, base, last_to_acquire, max, deadline).0;
         }
@@ -338,7 +353,9 @@ impl SharePartition {
     /// What is written down: the start offset, the state epoch and every
     /// offset in flight at or above the start, each acquisition as if its
     /// lock had run out (see `Record::settled_state`). Runs of offsets
-    /// within a batch that share a state are one batch.
+    /// within a batch that share a state are one batch. Only what a write
+    /// of this persists survives a failover; acquisitions made since the
+    /// last write are lost with their delivery counts.
     pub(crate) fn settled(&self) -> Settled {
         let mut out: Vec<StateBatch> = Vec::new();
         let push = |out: &mut Vec<StateBatch>, first: i64, last: i64, (state, delivery_count): (BatchState, u16)| {
@@ -415,6 +432,7 @@ impl SharePartition {
         let limit = throttle_limit(self.config.delivery_limit);
         match &self.batches[&key].states {
             States::Whole(r) => r.is_available() && r.delivery_count >= limit,
+            States::PerOffset(_) if first > last => false,
             States::PerOffset(offsets) => {
                 offsets
                     .range(first..=last)
@@ -579,6 +597,18 @@ impl SharePartition {
     }
 }
 
+/// The fetched ranges that are well formed: each first <= last and after the
+/// last one kept.
+fn well_formed(fetched: &[Range]) -> Vec<Range> {
+    let mut kept: Vec<Range> = Vec::with_capacity(fetched.len());
+    for &range in fetched {
+        if range.first <= range.last && kept.last().is_none_or(|k| range.first > k.last) {
+            kept.push(range);
+        }
+    }
+    kept
+}
+
 /// Kafka's `throttleRecordsDeliveryLimit`: half the delivery limit, rounded
 /// up, at least 2.
 fn throttle_limit(delivery_limit: u16) -> u16 {
@@ -613,6 +643,9 @@ fn acquire_subset(
     let States::PerOffset(offsets) = &mut batch.states else {
         unreachable!("split before");
     };
+    if first > last {
+        return 0;
+    }
     let limit = config.delivery_limit;
     let throttle = throttle_limit(limit);
     let size = offsets.len();

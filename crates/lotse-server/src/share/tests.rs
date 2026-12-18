@@ -184,3 +184,15 @@ fn a_gap_in_settled_state_is_acquired_and_acknowledged_records_are_not() {
     assert_eq!(acquired, vec![got(0, 4, 1), got(10, 14, 1)]);
     assert_eq!(p.next_fetch_offset(), 15);
 }
+
+#[test]
+fn malformed_fetched_ranges_are_skipped_not_trusted() {
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    // Only inverted or unordered ranges: nothing, and no panic.
+    assert_eq!(p.acquire(NOW, "m1", &[r(9, 0)], 500, AcquireMode::BatchOptimized), vec![]);
+    assert_eq!(p.acquire(u64::MAX, "m1", &[r(5, 9), r(0, 4)], 500, AcquireMode::RecordLimit), vec![got(5, 9, 1)]);
+    // The bad ranges among good ones are dropped; the good ones are acquired.
+    let fetched = [r(14, 10), r(10, 14), r(12, 13), r(15, 19)];
+    assert_eq!(p.acquire(NOW, "m1", &fetched, 500, AcquireMode::BatchOptimized), vec![got(10, 19, 1)]);
+    assert_eq!(p.next_fetch_offset(), 20);
+}
