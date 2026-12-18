@@ -37,6 +37,9 @@ pub(crate) struct ShareConfig {
     pub(crate) isolation: Isolation,
     /// The dead-letter topic, if the group has one.
     pub(crate) dlq: Option<DlqConfig>,
+    /// `share.renew.acknowledge.enable`: whether a member may extend its
+    /// locks with the acknowledge type renew.
+    pub(crate) renew_enabled: bool,
 }
 
 impl Default for ShareConfig {
@@ -48,6 +51,7 @@ impl Default for ShareConfig {
             max_record_locks: 2_000,
             isolation: Isolation::ReadUncommitted,
             dlq: None,
+            renew_enabled: true,
         }
     }
 }
@@ -148,6 +152,103 @@ pub(crate) enum AcquireMode {
     BatchOptimized,
     /// Never more records than asked for (1).
     RecordLimit,
+}
+
+/// An acknowledge type, Kafka's `AcknowledgeType` with 0 for a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AckType {
+    /// 0: no record at the offset (a control batch, a compacted or aborted
+    /// record): archived.
+    Gap,
+    /// 1: processed: acknowledged.
+    Accept,
+    /// 2: not processed: available again, its delivery count kept.
+    Release,
+    /// 3: not processable: archived, or archiving with a dead-letter topic.
+    Reject,
+    /// 4: still being processed: the lock starts again, nothing else changes.
+    Renew,
+}
+
+/// Acknowledgements of offsets `first..=last`, Kafka's
+/// `AcknowledgementBatch`: one type for the whole range, or one per offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AckBatch {
+    /// The first offset.
+    pub(crate) first: i64,
+    /// The last offset, inclusive.
+    pub(crate) last: i64,
+    /// One type for every offset, or one per offset in order.
+    pub(crate) types: Vec<AckType>,
+}
+
+/// What became of one [`AckBatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AckOutcome {
+    /// The batch's first offset.
+    pub(crate) first: i64,
+    /// The batch's last offset.
+    pub(crate) last: i64,
+    /// Why it was refused, if it was.
+    pub(crate) error: Option<ShareError>,
+}
+
+/// Why an acknowledgement was refused, as Kafka answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareError {
+    /// An offset not acquired, or held by another member, or a renew the
+    /// group does not allow: `INVALID_RECORD_STATE` (121).
+    InvalidRecordState,
+    /// A batch malformed or reaching past what is in flight:
+    /// `INVALID_REQUEST` (42).
+    InvalidRequest,
+}
+
+impl ShareError {
+    /// Kafka's error code.
+    pub(crate) fn code(self) -> i16 {
+        match self {
+            ShareError::InvalidRecordState => 121,
+            ShareError::InvalidRequest => 42,
+        }
+    }
+}
+
+/// Offsets whose lock ran out, and what they became.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Expired {
+    /// The first offset.
+    pub(crate) first: i64,
+    /// The last offset, inclusive.
+    pub(crate) last: i64,
+    /// The member that held them.
+    pub(crate) member: String,
+    /// Available, or archived or archiving at the delivery limit.
+    pub(crate) state: BatchState,
+}
+
+/// Offsets that went into the archiving state and are to be written to
+/// the group's dead-letter topic, Kafka's `DlqBatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Archive {
+    /// The first offset.
+    pub(crate) first: i64,
+    /// The last offset, inclusive.
+    pub(crate) last: i64,
+    /// Their delivery count.
+    pub(crate) delivery_count: u16,
+    /// Why they are archived.
+    pub(crate) cause: ArchiveCause,
+}
+
+/// Why records go to the dead-letter topic, Kafka's DLQ causes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveCause {
+    /// A member rejected them (`CLIENT_REJECT`).
+    Rejected,
+    /// They came back after the last delivery the limit allows
+    /// (`DELIVERY_COUNT_EXCEEDED`).
+    DeliveryLimit,
 }
 
 #[cfg(test)]

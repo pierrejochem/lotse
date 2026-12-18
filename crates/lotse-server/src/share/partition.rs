@@ -1,8 +1,11 @@
-//! The share partition: Kafka 4.4.0's `SharePartition`, acquiring side.
+//! The share partition: Kafka 4.4.0's `SharePartition`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{AcquireMode, Acquired, BatchState, Range, Settled, ShareConfig, StateBatch};
+use super::{
+    AckBatch, AckOutcome, AckType, AcquireMode, Acquired, Archive, ArchiveCause, BatchState, Expired, Range, Settled,
+    ShareConfig, ShareError, StateBatch,
+};
 
 /// The state of an offset, or of a whole batch whose offsets share one,
 /// Kafka's `InFlightState`.
@@ -128,6 +131,17 @@ pub(crate) struct SharePartition {
     /// Batches in flight by first offset, not overlapping.
     batches: BTreeMap<i64, Batch>,
     gap: Option<GapWindow>,
+    /// Lock deadlines as `(deadline, first, last)`, Kafka's acquisition
+    /// lock timer tasks. An entry whose offsets no longer hold that
+    /// deadline (acknowledged, released, renewed) is stale and ignored when
+    /// it comes due; the record keeps its own deadline, which decides.
+    timers: BTreeSet<(u64, i64, i64)>,
+    /// Records that went into archiving and are not yet taken by
+    /// [`take_archiving`](Self::take_archiving).
+    archiving: Vec<Archive>,
+    /// Whether the settled state changed since the last
+    /// [`mark_persisted`](Self::mark_persisted).
+    dirty: bool,
 }
 
 /// Kafka's `MINIMUM_THROTTLE_RECORDS_DELIVERY_LIMIT`.
@@ -141,6 +155,7 @@ impl SharePartition {
     pub(crate) fn new(config: ShareConfig, settled: Settled, leader_epoch: i32) -> SharePartition {
         let start = settled.start_offset;
         let mut batches = BTreeMap::new();
+        let mut archiving = Vec::new();
         let mut gap_start = None;
         let mut previous_last = start - 1;
         for b in settled.batches {
@@ -156,6 +171,17 @@ impl SharePartition {
             previous_last = b.last;
             // An acquired state is never written; read one as available.
             let state = if b.state == BatchState::Acquired { BatchState::Available } else { b.state };
+            if state == BatchState::Archiving {
+                // The write to the dead-letter topic may not have happened:
+                // it is done again, the cause inferred from the count as
+                // Kafka's `maybeResumeDlqArchiving` does (it is not written).
+                let cause = if b.delivery_count >= config.delivery_limit {
+                    ArchiveCause::DeliveryLimit
+                } else {
+                    ArchiveCause::Rejected
+                };
+                archiving.push(Archive { first: b.first, last: b.last, delivery_count: b.delivery_count, cause });
+            }
             batches.insert(
                 b.first,
                 Batch { first: b.first, last: b.last, states: States::Whole(Record::settled(state, b.delivery_count)) },
@@ -169,6 +195,9 @@ impl SharePartition {
             end: start,
             batches,
             gap: None,
+            timers: BTreeSet::new(),
+            archiving,
+            dirty: false,
         };
         if let Some((_, last)) = partition.batches.last_key_value() {
             partition.end = last.last;
@@ -221,7 +250,25 @@ impl SharePartition {
     /// order): available records in flight and new ones past the end, at
     /// most `max_records` of them (by whole log batches in batch-optimized
     /// mode) and never past `max_record_locks` in flight. Kafka's `acquire`.
+    /// Each acquisition's lock runs out `lock_duration_ms` after `now_ms`
+    /// (see [`tick`](Self::tick)). Acquiring does not make the state dirty:
+    /// Kafka writes nothing for it either.
     pub(crate) fn acquire(
+        &mut self,
+        now_ms: u64,
+        member: &str,
+        fetched: &[Range],
+        max_records: u32,
+        mode: AcquireMode,
+    ) -> Vec<Acquired> {
+        let acquired = self.acquire_locked(now_ms, member, fetched, max_records, mode);
+        let deadline = now_ms.saturating_add(u64::from(self.config.lock_duration_ms));
+        self.timers.extend(acquired.iter().map(|a| (deadline, a.first, a.last)));
+        acquired
+    }
+
+    /// [`acquire`](Self::acquire) without registering the timers.
+    fn acquire_locked(
         &mut self,
         now_ms: u64,
         member: &str,
@@ -389,6 +436,199 @@ impl SharePartition {
             }
         }
         Settled { start_offset: self.start, state_epoch: self.state_epoch, batches: out }
+    }
+
+    /// Acknowledges for `member` what it holds: Kafka's `acknowledge`. Each
+    /// batch names offsets acquired by `member`, with one type for all or
+    /// one per offset; a batch wholly below the start offset is taken and
+    /// does nothing, as in Kafka.
+    ///
+    /// The call is all or nothing, as Kafka rolls back a partition's
+    /// acknowledgements at the first refusal and answers the partition with
+    /// that one code: when any batch is refused, nothing of the call is
+    /// applied (renewals included) and every outcome carries that refusal.
+    /// Refusals: `InvalidRequest` for a malformed batch or one reaching past
+    /// the batches in flight, `InvalidRecordState` for an offset not
+    /// acquired, acquired by another member, or a renewal the group does not
+    /// allow.
+    ///
+    /// What is applied changes the state in memory at once and makes it
+    /// dirty; the caller writes [`settled`](Self::settled) and answers only
+    /// once that write succeeded. A renewal alone changes nothing written.
+    pub(crate) fn acknowledge(&mut self, now_ms: u64, member: &str, acks: &[AckBatch]) -> Vec<AckOutcome> {
+        let error = self.try_acknowledge(now_ms, member, acks).err();
+        acks.iter().map(|a| AckOutcome { first: a.first, last: a.last, error }).collect()
+    }
+
+    fn try_acknowledge(&mut self, now_ms: u64, member: &str, acks: &[AckBatch]) -> Result<(), ShareError> {
+        // Kafka checks these in `KafkaApis.validateAcknowledgementBatches`;
+        // they are checked here too because the code below relies on them.
+        for a in acks {
+            let len = i128::from(a.last) - i128::from(a.first) + 1;
+            if len < 1 || a.types.is_empty() || (a.types.len() > 1 && a.types.len() as i128 != len) {
+                return Err(ShareError::InvalidRequest);
+            }
+        }
+        let deadline = now_ms.saturating_add(u64::from(self.config.lock_duration_ms));
+        // Changes go to copies of the batches they touch and replace the
+        // originals only once every batch was taken.
+        let mut work: BTreeMap<i64, Batch> = BTreeMap::new();
+        let mut step = Step::default();
+        for a in acks {
+            if a.last < self.start {
+                continue;
+            }
+            for key in self.ack_keys(a)? {
+                let batch = work.entry(key).or_insert_with(|| self.batches[&key].clone());
+                ack_batch(&self.config, self.start, member, a, batch, deadline, &mut step)?;
+            }
+        }
+        self.batches.extend(work);
+        self.timers.extend(step.timers);
+        self.archiving.extend(step.archives);
+        if step.changed {
+            self.dirty = true;
+            self.advance_start();
+        }
+        Ok(())
+    }
+
+    /// The keys of the batches in flight an acknowledgement covers, Kafka's
+    /// `fetchSubMapForAcknowledgementBatch`.
+    fn ack_keys(&self, a: &AckBatch) -> Result<Vec<i64>, ShareError> {
+        let floor = match self.batches.range(..=a.first).next_back() {
+            Some((&key, _)) => key,
+            // The start offset moved into the acknowledged range: from the
+            // batch holding it.
+            None if a.first < self.start && a.last >= self.start => {
+                *self.batches.range(..=self.start).next_back().ok_or(ShareError::InvalidRecordState)?.0
+            }
+            None => return Err(ShareError::InvalidRecordState),
+        };
+        let keys: Vec<i64> = self.batches.range(floor..=a.last).map(|(&k, _)| k).collect();
+        let last = self.batches[keys.last().expect("the floor key is in range")].last;
+        if last < a.first || a.last > last {
+            return Err(ShareError::InvalidRequest);
+        }
+        Ok(keys)
+    }
+
+    /// Gives back what `member` holds: available again with the delivery
+    /// count kept, or archived at the delivery limit. Kafka's
+    /// `releaseAcquiredRecords`, for a member that left or whose session
+    /// ended.
+    pub(crate) fn release_member(&mut self, member: &str) {
+        let start = self.start;
+        let mut step = Step::default();
+        for batch in self.batches.values_mut() {
+            let held = |r: &Record| r.state == BatchState::Acquired && r.member.as_deref() == Some(member);
+            if matches!(&batch.states, States::Whole(r) if held(r)) && batch.first < start && batch.last >= start {
+                batch.split();
+            }
+            let (first, last) = (batch.first, batch.last);
+            match &mut batch.states {
+                States::Whole(r) if held(r) => {
+                    give_back(&self.config, r, first, last, last < start, &mut step);
+                }
+                States::Whole(_) => {}
+                States::PerOffset(offsets) => {
+                    for (&o, r) in offsets.iter_mut().filter(|(_, r)| held(r)) {
+                        give_back(&self.config, r, o, o, o < start, &mut step);
+                    }
+                }
+            }
+        }
+        self.archiving.extend(step.archives);
+        if step.changed {
+            self.dirty = true;
+            self.advance_start();
+        }
+    }
+
+    /// Ends the locks that ran out by `now_ms`: each record available again
+    /// with its delivery count kept, or archived (archiving with a
+    /// dead-letter topic) once delivered `delivery_limit` times, as Kafka's
+    /// `releaseAcquisitionLockOnTimeout`. A lock ends at the first `tick` at
+    /// or after its deadline, never before it; until that tick its member
+    /// may still acknowledge the record. Returns what changed, a run per
+    /// whole batch or per run of offsets within one.
+    pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Expired> {
+        let later = self.timers.split_off(&(now_ms.saturating_add(1), i64::MIN, i64::MIN));
+        let due = std::mem::replace(&mut self.timers, later);
+        let start = self.start;
+        let mut step = Step::default();
+        let mut expired: Vec<Expired> = Vec::new();
+        for (deadline, first, last) in due {
+            let floor = self.batches.range(..=first).next_back().map_or(first, |(&k, _)| k);
+            if floor > last {
+                continue;
+            }
+            for batch in self.batches.range_mut(floor..=last).map(|(_, b)| b) {
+                let runs_out = |r: &Record| r.state == BatchState::Acquired && r.lock_deadline_ms == Some(deadline);
+                if matches!(&batch.states, States::Whole(r) if runs_out(r))
+                    && batch.first < start
+                    && batch.last >= start
+                {
+                    batch.split();
+                }
+                let (b_first, b_last) = (batch.first, batch.last);
+                match &mut batch.states {
+                    States::Whole(r) if runs_out(r) => {
+                        let member = r.member.clone().unwrap_or_default();
+                        let state = give_back(&self.config, r, b_first, b_last, b_last < start, &mut step);
+                        expired.push(Expired { first: b_first, last: b_last, member, state });
+                    }
+                    States::Whole(_) => {}
+                    States::PerOffset(offsets) => {
+                        let (lo, hi) = (first.max(b_first), last.min(b_last));
+                        if lo > hi {
+                            continue;
+                        }
+                        let mut runs: Vec<Expired> = Vec::new();
+                        for (&o, r) in offsets.range_mut(lo..=hi).filter(|(_, r)| runs_out(r)) {
+                            let member = r.member.clone().unwrap_or_default();
+                            let state = give_back(&self.config, r, o, o, o < start, &mut step);
+                            match runs.last_mut() {
+                                Some(run) if run.last + 1 == o && run.member == member && run.state == state => {
+                                    run.last = o
+                                }
+                                _ => runs.push(Expired { first: o, last: o, member, state }),
+                            }
+                        }
+                        expired.extend(runs);
+                    }
+                }
+            }
+        }
+        self.archiving.extend(step.archives);
+        if step.changed {
+            self.dirty = true;
+            self.advance_start();
+        }
+        expired
+    }
+
+    /// Whether the settled state changed since the last
+    /// [`mark_persisted`](Self::mark_persisted) by an acknowledgement, a
+    /// release or a lock that ran out. Acquiring and renewing do not count,
+    /// as Kafka writes nothing for them, although [`settled`](Self::settled)
+    /// does show acquisitions (see `Record::settled_state`).
+    pub(crate) fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Notes that [`settled`](Self::settled) as it is now was written.
+    pub(crate) fn mark_persisted(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Takes the records that went into archiving since the last call, and
+    /// those read back archiving when the partition was built: they are to
+    /// be written to the dead-letter topic. Each is handed out once per
+    /// partition built; they stay archiving, and keep the start offset
+    /// before them, until a later change archives them.
+    pub(crate) fn take_archiving(&mut self) -> Vec<Archive> {
+        std::mem::take(&mut self.archiving)
     }
 
     /// Whether the settled state's gaps are still to be fetched.
@@ -595,6 +835,140 @@ impl SharePartition {
         }
         last_done
     }
+}
+
+/// What one step of acknowledging, releasing or timing out produced
+/// besides the records it changed.
+#[derive(Debug, Default)]
+struct Step {
+    /// Locks started again by renewals.
+    timers: Vec<(u64, i64, i64)>,
+    /// Records that went into archiving.
+    archives: Vec<Archive>,
+    /// Whether anything written down changed.
+    changed: bool,
+}
+
+/// Ends a record's acquisition in `target`, Kafka's `tryUpdateState` with
+/// the delivery count unchanged: a record that would be available again but
+/// was delivered `delivery_limit` times is archived instead (archiving with
+/// a dead-letter topic). Returns the state it ends in.
+fn settle(config: &ShareConfig, record: &mut Record, target: BatchState) -> BatchState {
+    let state = if target == BatchState::Available && record.delivery_count >= config.delivery_limit {
+        if config.dlq.is_some() { BatchState::Archiving } else { BatchState::Archived }
+    } else {
+        target
+    };
+    *record = Record::settled(state, record.delivery_count);
+    state
+}
+
+/// Gives an acquired record back after a release or a timeout: available,
+/// or archived when below the start offset or at the delivery limit.
+fn give_back(
+    config: &ShareConfig,
+    record: &mut Record,
+    first: i64,
+    last: i64,
+    below_start: bool,
+    step: &mut Step,
+) -> BatchState {
+    let target = if below_start { BatchState::Archived } else { BatchState::Available };
+    let state = settle(config, record, target);
+    if state == BatchState::Archiving {
+        let delivery_count = record.delivery_count;
+        step.archives.push(Archive { first, last, delivery_count, cause: ArchiveCause::DeliveryLimit });
+    }
+    step.changed = true;
+    state
+}
+
+/// Applies an acknowledgement to an acquired record, offsets
+/// `first..=last` of it. Kafka's state for each type, a rejection going to
+/// the dead-letter topic when the group has one.
+fn ack_record(
+    config: &ShareConfig,
+    record: &mut Record,
+    ty: AckType,
+    first: i64,
+    last: i64,
+    deadline: u64,
+    step: &mut Step,
+) -> Result<(), ShareError> {
+    let target = match ty {
+        AckType::Renew => {
+            if !config.renew_enabled {
+                return Err(ShareError::InvalidRecordState);
+            }
+            record.lock_deadline_ms = Some(deadline);
+            step.timers.push((deadline, first, last));
+            return Ok(());
+        }
+        AckType::Gap => BatchState::Archived,
+        AckType::Accept => BatchState::Acknowledged,
+        AckType::Release => BatchState::Available,
+        AckType::Reject if config.dlq.is_some() => BatchState::Archiving,
+        AckType::Reject => BatchState::Archived,
+    };
+    let state = settle(config, record, target);
+    if state == BatchState::Archiving {
+        let cause = if target == BatchState::Archiving { ArchiveCause::Rejected } else { ArchiveCause::DeliveryLimit };
+        step.archives.push(Archive { first, last, delivery_count: record.delivery_count, cause });
+    }
+    step.changed = true;
+    Ok(())
+}
+
+/// Applies acknowledgement `a` to one batch in flight that it covers, as
+/// Kafka's `acknowledgeBatchRecords`: the whole batch when `a` covers it
+/// with one type, else offset by offset after splitting it. Every offset
+/// changed must be acquired by `member`.
+fn ack_batch(
+    config: &ShareConfig,
+    start: i64,
+    member: &str,
+    a: &AckBatch,
+    batch: &mut Batch,
+    deadline: u64,
+    step: &mut Step,
+) -> Result<(), ShareError> {
+    // Kafka also checks the owner of a batch that ends before the
+    // acknowledged range (the floor of its first offset); such a batch is
+    // not touched, so it is skipped here.
+    if batch.last < start || batch.last < a.first {
+        return Ok(());
+    }
+    let held = |r: &Record| r.state == BatchState::Acquired && r.member.as_deref() == Some(member);
+    if let States::Whole(r) = &batch.states
+        && !held(r)
+    {
+        return Err(ShareError::InvalidRecordState);
+    }
+    let full = batch.first >= a.first && batch.last <= a.last;
+    let start_within = batch.first < start && batch.last >= start;
+    if full
+        && a.types.len() == 1
+        && !start_within
+        && let States::Whole(r) = &mut batch.states
+    {
+        return ack_record(config, r, a.types[0], batch.first, batch.last, deadline, step);
+    }
+    batch.split();
+    let States::PerOffset(offsets) = &mut batch.states else {
+        unreachable!("split above");
+    };
+    let (lo, hi) = (a.first.max(start).max(batch.first), a.last.min(batch.last));
+    if lo > hi {
+        return Ok(());
+    }
+    for (&o, r) in offsets.range_mut(lo..=hi) {
+        if !held(r) {
+            return Err(ShareError::InvalidRecordState);
+        }
+        let ty = if a.types.len() == 1 { a.types[0] } else { a.types[(o - a.first) as usize] };
+        ack_record(config, r, ty, o, o, deadline, step)?;
+    }
+    Ok(())
 }
 
 /// The fetched ranges that are well formed: each first <= last and after the
