@@ -26,6 +26,10 @@ A share group is a third kind, `share`, beside `classic` and `consumer` (ADR 015
 
 5a includes Kafka 4.4's dead-letter topic of a share group, in full: `errors.deadletterqueue.topic.name` (blank = none) and `errors.deadletterqueue.copy.record.enable`, a record that is rejected or reaches the delivery limit going through the intermediate state `ARCHIVING` into the topic, and the flow resumed after a failover. This was chosen against the recommendation to leave it for later; it makes 5a the largest of the three plans and its own task group, which can be cut from 5a if it holds up the release.
 
+## Isolation (decided for 5a)
+
+`share.isolation.level` takes both `read_uncommitted` (default) and `read_committed`. A share group reading committed data reads only below the last stable offset and leaves out aborted transactions and control batches, with the means part 3 built (the replica's last stable offset and aborted ranges).
+
 Left to the 5a design: the record formats and snapshot section; ACLs (`READ` on the group and topics); `ShareFetch` sessions; the simulation and its oracle (no record acknowledged twice, none lost, delivery counts bounded) under faults; MCP tools; the console.
 
 ## Gaps to weigh before 5c
