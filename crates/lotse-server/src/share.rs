@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 mod partition;
+pub(crate) mod record;
 
 #[allow(unused_imports)] // until the partition leader uses it
 pub(crate) use partition::SharePartition;
@@ -249,6 +250,28 @@ pub(crate) enum ArchiveCause {
     /// They came back after the last delivery the limit allows
     /// (`DELIVERY_COUNT_EXCEEDED`).
     DeliveryLimit,
+}
+
+/// `settled` with each run of adjacent offsets (the next batch's first
+/// offset is the previous one's last plus one) that has the same state and
+/// the same delivery count joined into one batch. The offsets and states
+/// covered stay exactly as they were, only fewer batches name them, so the
+/// record that holds them is shorter. `batches` must be in order.
+pub(crate) fn merge_adjacent(settled: &Settled) -> Settled {
+    let mut batches: Vec<StateBatch> = Vec::with_capacity(settled.batches.len());
+    for x in &settled.batches {
+        match batches.last_mut() {
+            Some(prev)
+                if prev.state == x.state
+                    && prev.delivery_count == x.delivery_count
+                    && prev.last.checked_add(1) == Some(x.first) =>
+            {
+                prev.last = x.last;
+            }
+            _ => batches.push(*x),
+        }
+    }
+    Settled { start_offset: settled.start_offset, state_epoch: settled.state_epoch, batches }
 }
 
 #[cfg(test)]

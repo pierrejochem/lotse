@@ -561,3 +561,150 @@ fn at_the_in_flight_limit_a_fetch_between_batches_takes_only_released_records() 
     let acquired = p.acquire(NOW, "m4", &[r(5, 9), r(10, 14), r(15, 19)], 500, AcquireMode::BatchOptimized);
     assert_eq!(acquired, vec![got(5, 9, 2)], "nothing past the end offset while at the limit");
 }
+
+mod record_tests {
+    use super::super::record::{RecordError, ShareRecord, parse_share, share_batch, supersedes};
+    use super::super::{BatchState, Settled, StateBatch, merge_adjacent};
+    use lotse_record::{Control, InternalControl};
+
+    fn b(first: i64, last: i64, dc: u16, state: BatchState) -> StateBatch {
+        StateBatch { first, last, delivery_count: dc, state }
+    }
+
+    fn write(group: &str, batches: Vec<StateBatch>) -> ShareRecord {
+        ShareRecord::Write {
+            group: group.into(),
+            resource: 7,
+            partition: 2,
+            leader_epoch: 3,
+            settled: Settled { start_offset: 10, state_epoch: 4, batches },
+        }
+    }
+
+    /// The payload of a record's batch.
+    fn payload(raw: &bytes::Bytes) -> Vec<u8> {
+        let (batch, _) = lotse_record::Batch::parse(raw).unwrap();
+        match lotse_record::control(&batch).unwrap() {
+            Some(Control::Internal(InternalControl::ShareState, p)) => p.to_vec(),
+            other => panic!("not a share-state batch: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_share_record_round_trips() {
+        let w = write(
+            "g",
+            vec![
+                b(10, 12, 1, BatchState::Acknowledged),
+                b(13, 13, 2, BatchState::Available),
+                b(20, 25, 5, BatchState::Archived),
+                b(30, 30, 5, BatchState::Archiving),
+            ],
+        );
+        for r in [
+            w,
+            write("", vec![]),
+            ShareRecord::Delete { group: "g".into(), resource: Some(9) },
+            ShareRecord::Delete { group: "g".into(), resource: None },
+        ] {
+            assert_eq!(parse_share(&payload(&share_batch(&r).unwrap())).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn a_write_with_an_older_state_epoch_is_ignored_by_the_state() {
+        let s = |e| Settled { start_offset: 0, state_epoch: e, batches: vec![] };
+        assert!(!supersedes(&s(5), &s(4)));
+        assert!(supersedes(&s(5), &s(5)));
+        assert!(supersedes(&s(5), &s(6)));
+    }
+
+    #[test]
+    fn a_record_with_overlapping_batches_does_not_parse() {
+        let good = write("g", vec![b(1, 3, 1, BatchState::Available), b(4, 5, 1, BatchState::Available)]);
+        let ok = payload(&share_batch(&good).unwrap());
+        // First batch's last offset at byte index of the record: patch it to overlap.
+        let first_batch = ok.len() - 2 * 19;
+        let patch = |at: usize, v: i64| {
+            let mut p = ok.clone();
+            p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            p
+        };
+        assert!(parse_share(&patch(first_batch + 8, 4)).is_err(), "overlap");
+        assert!(parse_share(&patch(first_batch + 8, 0)).is_err(), "inverted");
+        assert!(parse_share(&patch(first_batch + 19, 2)).is_err(), "unordered");
+        // A batch state outside the four settled ones.
+        let mut acquired = ok.clone();
+        acquired[first_batch + 18] = 1;
+        assert!(parse_share(&acquired).is_err());
+        acquired[first_batch + 18] = 9;
+        assert!(parse_share(&acquired).is_err());
+        // The writer refuses the same.
+        let bad = write("g", vec![b(1, 3, 1, BatchState::Available), b(3, 5, 1, BatchState::Available)]);
+        assert_eq!(share_batch(&bad), Err(RecordError::BadBatches));
+        let acq = write("g", vec![b(1, 3, 1, BatchState::Acquired)]);
+        assert_eq!(share_batch(&acq), Err(RecordError::NotSettled));
+        // Cut short, extended and of another version.
+        assert!(parse_share(&ok[..ok.len() - 1]).is_err());
+        assert!(parse_share(&[&ok[..], &[0]].concat()).is_err());
+        assert!(parse_share(&[&[2u8][..], &ok[1..]].concat()).is_err());
+        assert!(parse_share(&[]).is_err());
+    }
+
+    #[test]
+    fn strings_longer_than_u16_are_refused() {
+        let long = "x".repeat(65_536);
+        assert_eq!(share_batch(&write(&long, vec![])), Err(RecordError::StringTooLong(65_536)));
+        assert_eq!(
+            share_batch(&ShareRecord::Delete { group: long, resource: None }),
+            Err(RecordError::StringTooLong(65_536))
+        );
+        let longest = "x".repeat(65_535);
+        let r = write(&longest, vec![]);
+        assert_eq!(parse_share(&payload(&share_batch(&r).unwrap())).unwrap(), r);
+    }
+
+    #[test]
+    fn settled_batches_that_do_not_fit_one_batch_are_refused() {
+        // Alternating states cannot merge; far more than a batch holds.
+        let n = 80_000;
+        let batches: Vec<_> = (0..n)
+            .map(|i| b(2 * i, 2 * i, 1, if i % 2 == 0 { BatchState::Available } else { BatchState::Archived }))
+            .collect();
+        assert_eq!(share_batch(&write("g", batches)), Err(RecordError::TooLarge));
+    }
+
+    #[test]
+    fn a_count_larger_than_the_bytes_left_does_not_reserve() {
+        let ok = payload(&share_batch(&write("g", vec![])).unwrap());
+        let mut p = ok.clone();
+        let at = p.len() - 4;
+        p[at..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_share(&p).is_err());
+    }
+
+    #[test]
+    fn merge_adjacent_joins_equal_neighbours_only() {
+        use BatchState::*;
+        let s = Settled {
+            start_offset: 1,
+            state_epoch: 9,
+            batches: vec![
+                b(1, 2, 1, Available),
+                b(3, 4, 1, Available),  // contiguous, equal: joins
+                b(5, 5, 2, Available),  // another count: stays
+                b(6, 6, 2, Archived),   // another state: stays
+                b(8, 9, 2, Archived),   // gap before it: stays
+                b(10, 10, 2, Archived), // contiguous with the one before
+            ],
+        };
+        let m = merge_adjacent(&s);
+        assert_eq!((m.start_offset, m.state_epoch), (1, 9));
+        assert_eq!(
+            m.batches,
+            vec![b(1, 4, 1, Available), b(5, 5, 2, Available), b(6, 6, 2, Archived), b(8, 10, 2, Archived)]
+        );
+        assert_eq!(merge_adjacent(&m), m, "idempotent");
+        assert!(merge_adjacent(&Settled { start_offset: 0, state_epoch: 0, batches: vec![] }).batches.is_empty());
+    }
+}
