@@ -35,7 +35,9 @@ use lotse_proto::{ErrorCode, MetadataRequest, Request, kind};
 use lotse_raft::Role;
 use lotse_rt::Runtime;
 
-use super::{Plan, Reply, Then, Translating, code, describe, elsewhere, in_sync, kafka_name_ok, preferred, topic_id};
+use super::{
+    Plan, Reply, Then, Translating, code, describe, elsewhere, in_sync, kafka_name_ok, preferred, topic_id, unseen_code,
+};
 use crate::access::acl_host;
 use crate::auth::Principal;
 use crate::client::{Clients, ClusterView, Outbox, StreamConfig, ids};
@@ -180,7 +182,14 @@ pub(super) fn describe_producers<R: Runtime, S: StateMachine>(
                 }
                 // This node's state may be behind (ADR 0145): the client asks for metadata and tries again.
                 Some(x) if x.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
-                _ => Err(code::UNKNOWN_TOPIC_OR_PARTITION),
+                _ => Err(unseen_code(
+                    view.access,
+                    at.principal,
+                    at.host,
+                    tenant,
+                    &name,
+                    code::UNKNOWN_TOPIC_OR_PARTITION,
+                )),
             };
             let partitions = partition_indexes
                 .into_iter()

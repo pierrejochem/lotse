@@ -167,6 +167,27 @@ pub(crate) fn kafka_name_ok(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Kafka's code for a topic asked for by `name` that the principal's view of
+/// the cluster lacks, because it is not there or the principal may not see it.
+/// Kafka authorizes by name before it looks for the topic, so a principal that
+/// may not describe the name gets `TOPIC_AUTHORIZATION_FAILED` whether or not
+/// a topic of that name exists, and one that may gets `unknown`. The answer
+/// depends on the principal and the name alone and tells nothing about which
+/// topics exist, so ADR 0039's rule that what a principal may not see is
+/// unknown to it still holds for every listing (ADR 0165). A name Kafka cannot
+/// spell stays unknown.
+pub(super) fn unseen_code(
+    access: &crate::access::Access,
+    principal: &Principal,
+    host: &str,
+    tenant: &str,
+    name: &str,
+    unknown: i16,
+) -> i16 {
+    let may = || access.may(principal, host, lotse_auth::roles::Operation::Describe, tenant, name);
+    if kafka_name_ok(name) && !may() { code::TOPIC_AUTHORIZATION_FAILED } else { unknown }
+}
+
 /// The name of the stream of `tenant` whose topic id is `id`, if Kafka can
 /// spell it: a topic asked for by id.
 pub(super) fn stream_by_id(view: &ClusterView<'_>, tenant: &str, id: [u8; 16]) -> Option<String> {
@@ -859,7 +880,17 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
             t.into_iter()
                 .map(|t| match t.name {
                     Some(name) if !name.is_empty() || t.topic_id == [0; 16] => {
-                        let decided = (!kafka_name_ok(&name)).then_some(code::UNKNOWN_TOPIC_OR_PARTITION);
+                        // A name it may not describe is refused whether or not it is there (ADR 0165).
+                        let error = unseen_code(
+                            view.access,
+                            at.principal,
+                            at.host,
+                            tenant,
+                            &name,
+                            code::UNKNOWN_TOPIC_OR_PARTITION,
+                        );
+                        let decided =
+                            (!kafka_name_ok(&name) || error == code::TOPIC_AUTHORIZATION_FAILED).then_some(error);
                         Asked { name: Some(name), by_id: None, decided }
                     }
                     // By id: a stream of this tenant whose id it is.

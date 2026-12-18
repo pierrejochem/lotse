@@ -168,5 +168,6 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0162 | [gzip and snappy in the SDKs](0162-gzip-and-snappy-in-the-sdks.md) | Proposed |
 | 0163 | [SCRAM's made-up salts are keyed under a cluster secret](0163-scram-made-up-salts-are-keyed-under-a-cluster-secret.md) | Proposed |
 | 0164 | [A node behind does not call a cluster version unsupported](0164-a-node-behind-does-not-call-a-cluster-version-unsupported.md) | Proposed |
+| 0165 | [A Kafka listener answers 29 for a name the principal may not describe](0165-a-kafka-listener-answers-29-for-a-name-the-principal-may-not-describe.md) | Proposed |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

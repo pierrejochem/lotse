@@ -43,7 +43,7 @@ use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::groups::{MAX_METADATA_BYTES, Named, group_refusal, known_of, resolve};
-use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error};
+use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, unseen_code};
 use crate::client::coord::{Busy, EndStep, KafkaInit, KafkaTxn, TxnRefusal, end_step_v1, end_step_v2, txn_refusal};
 use crate::client::groups::KafkaCommitter;
 use crate::client::{Clients, ClusterView, Outbox};
@@ -438,7 +438,17 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
                     }
                 }
             }
-            None => (0, Some(code::UNKNOWN_TOPIC_OR_PARTITION)),
+            None => (
+                0,
+                Some(unseen_code(
+                    at.view.access,
+                    at.principal,
+                    at.host,
+                    &tenant,
+                    name,
+                    code::UNKNOWN_TOPIC_OR_PARTITION,
+                )),
+            ),
         };
         let count = res.map_or(0, |x| x.partitions.len());
         let codes: Vec<(i32, Option<i16>)> = partitions

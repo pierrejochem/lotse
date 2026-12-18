@@ -19,7 +19,7 @@ use lotse_proto::{
     DeleteRecordsPartition, DeleteRecordsResource, ErrorCode, MetadataRequest, Request, Response, delete_records, kind,
 };
 
-use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, refusal};
+use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, refusal, unseen_code};
 use crate::metadata::Cleanup;
 use crate::replica::StateMachine;
 
@@ -77,7 +77,9 @@ pub(super) fn delete_records<R: lotse_rt::Runtime, S: StateMachine>(
             // This node's state may be behind (ADR 0145): the client asks
             // for metadata and tries again.
             Some(x) if x.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
-            _ => Err(code::UNKNOWN_TOPIC_OR_PARTITION),
+            _ => {
+                Err(unseen_code(view.access, at.principal, at.host, &tenant, &t.name, code::UNKNOWN_TOPIC_OR_PARTITION))
+            }
         };
         let compact_only = topic.is_ok_and(|x| {
             meta.and_then(|m| m.streams.get(&x.resource_id))

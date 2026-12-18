@@ -284,6 +284,13 @@ class AdminTest(unittest.TestCase):
         self.assertIn(readonly, listed)
         self.assertNotIn(hidden, listed)
 
+        # A name it may not describe is 29 when asked for by name, as Kafka answers it (ADR 0165), whether a topic of
+        # that name is there or not.
+        for name in (hidden, unique("hidden")):
+            [err] = produce(Producer(settings), name, [b"denied"])
+            self.assertIsNotNone(err, f"a write to {name} was taken")
+            self.assertEqual(err.code(), KafkaError.TOPIC_AUTHORIZATION_FAILED, err)
+
         # Nothing an admin may: creating a topic outside its bindings is refused with 29, as Kafka refuses a create
         # without Create on the cluster or the topic.
         refused = admin.create_topics([NewTopic(unique("other"), num_partitions=1, replication_factor=3)],

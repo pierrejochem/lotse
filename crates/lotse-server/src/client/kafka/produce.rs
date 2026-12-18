@@ -28,7 +28,7 @@ use lotse_record::Batch;
 
 use super::{
     KafkaCtx, Plan, Reply, Then, Translating, advertised, code, kafka_error, kafka_name_ok, node_id, refusal,
-    stream_by_id,
+    stream_by_id, unseen_code,
 };
 use crate::kafka::KafkaListener;
 use crate::kafka_configs::LONGER_HEADER;
@@ -157,6 +157,10 @@ pub(super) fn produce<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_,
             Some(r) if r.error == ErrorCode::NOT_LEADER => {
                 Err((code::NOT_LEADER_OR_FOLLOWER, "this node may not know the topic yet; ask again".into()))
             }
+            _ if !by_id => Err((
+                unseen_code(view.access, at.principal, at.host, &tenant, &t.name, unknown),
+                "no such topic".into(),
+            )),
             _ => Err((unknown, "no such topic".into())),
         };
         let mut out = TopicOut {

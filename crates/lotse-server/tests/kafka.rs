@@ -2383,9 +2383,20 @@ fn a_produce_without_the_producer_role_is_refused_with_29() {
             assert_eq!(codes, vec![("orders".to_string(), TOPIC_AUTHORIZATION_FAILED), ("open".to_string(), 0)]);
             assert!(native_records(&root, "orders", 0).await.is_empty());
             assert_eq!(native_records(&root, "open", 0).await.len(), 1);
-            // Carol has no role at all: the topic is unknown to her.
+            // Carol has no role at all and may not describe the name: 29, as Kafka answers it (ADR 0165),
+            // whether a topic of that name is there or not, so the answer tells her nothing about topics.
             let carol = kafka_as(&rt, "c2", KAFKA_ADDR, "carol", "carol-pw").await;
             let r = produce(&carol, 4, 9, &produce_to("orders", 0, Some(one(b"no")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, TOPIC_AUTHORIZATION_FAILED);
+            let r = produce(&carol, 4, 9, &produce_to("nope", 0, Some(one(b"no")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, TOPIC_AUTHORIZATION_FAILED, "a name that is not there is no different");
+            let r = metadata(&carol, 5, 12, Some(&["orders", "nope"]), false).await;
+            let codes: Vec<i16> = r.topics.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TOPIC_AUTHORIZATION_FAILED, TOPIC_AUTHORIZATION_FAILED], "{r:?}");
+            let r = metadata(&carol, 6, 12, None, false).await;
+            assert!(r.topics.is_empty(), "a listing of every topic still leaves out what she may not see: {r:?}");
+            // Bob may describe every name of the tenant: one that is not there is unknown to him.
+            let r = produce(&bob, 7, 9, &produce_to("nope", 0, Some(one(b"no")), -1, 5000)).await;
             assert_eq!(only(&r).error_code, UNKNOWN_TOPIC_OR_PARTITION);
             // The refusal is in the audit log, with who asked and from where.
             let denied = |log: &[lotse_proto::AuditRecord]| {
@@ -17351,7 +17362,10 @@ fn without_delete_rights_the_answer_is_29() {
             assert_eq!((d.error_code, d.low_watermark), (TOPIC_AUTHORIZATION_FAILED, -1), "{d:?}");
             let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
             let d = delete_records(&carol, 11, 2, "orders", 0, at[5]).await;
-            assert_eq!(d.error_code, UNKNOWN_TOPIC_OR_PARTITION, "a topic carol may not see is unknown to her");
+            assert_eq!(
+                d.error_code, TOPIC_AUTHORIZATION_FAILED,
+                "a topic carol may not describe is 29 to her (ADR 0165)"
+            );
             let alice = kafka_as(&rt, "a1", KAFKA_ADDR, "alice", "alice-pw").await;
             assert_eq!(earliest(&alice, 12, "orders").await, 0, "nothing was deleted");
             let denied = |log: &[lotse_proto::AuditRecord]| {
@@ -17777,7 +17791,10 @@ fn a_topic_the_principal_may_not_read_is_29_in_describe_producers() {
             assert_eq!((d.error_code, d.active_producers.len()), (TOPIC_AUTHORIZATION_FAILED, 0), "{d:?}");
             let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
             let d = describe_producers(&carol, 11, "orders", 0).await;
-            assert_eq!(d.error_code, UNKNOWN_TOPIC_OR_PARTITION, "a topic carol may not see is unknown to her");
+            assert_eq!(
+                d.error_code, TOPIC_AUTHORIZATION_FAILED,
+                "a topic carol may not describe is 29 to her (ADR 0165)"
+            );
             assert!(denied_in_audit(&rt, &root, "user:bob", "Fetch", "orders").await, "bob's refusal is audited");
             stop(node).await;
         })

@@ -42,7 +42,7 @@ use lotse_rt::Runtime;
 use super::classic::{ClassicCall, ClassicRequest, refusal};
 use super::{
     KafkaCtx, KafkaListener, Plan, Reply, Then, Translating, advertised_at, code, kafka_error, kafka_name_ok, node_id,
-    stream_by_id, stream_id_by_topic_id, topic_id,
+    stream_by_id, stream_id_by_topic_id, topic_id, unseen_code,
 };
 use crate::client::coord::{Busy, Then as Written};
 use crate::client::groups::{KafkaCommitter, KafkaMember, kafka_fetch_check};
@@ -524,6 +524,7 @@ pub(super) fn resolve<'k, R: Runtime, S: StateMachine>(
                 }
                 // This node's state may be behind (ADR 0145): the client asks again.
                 Some(r) if r.error == ErrorCode::NOT_LEADER => Err(code::COORDINATOR_LOAD_IN_PROGRESS),
+                _ if !by_id => Err(unseen_code(at.view.access, at.principal, at.host, tenant, &name, unknown)),
                 _ => Err(unknown),
             }
         })

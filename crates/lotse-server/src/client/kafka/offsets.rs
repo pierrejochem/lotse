@@ -34,7 +34,9 @@ use lotse_proto::{
 };
 use lotse_raft::Role;
 
-use super::{KafkaCtx, Plan, Reply, Then, Translating, code, epoch_check, kafka_error, kafka_name_ok, refusal};
+use super::{
+    KafkaCtx, Plan, Reply, Then, Translating, code, epoch_check, kafka_error, kafka_name_ok, refusal, unseen_code,
+};
 use crate::replica::{Error, Replica, StateMachine};
 
 /// Kafka's special timestamps beyond Lotse's own −1 and −2.
@@ -82,7 +84,14 @@ fn topics<'v, R: lotse_rt::Runtime, S: StateMachine>(
                 }
                 // This node's state may be behind (ADR 0145): ask again.
                 Some(r) if r.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
-                _ => Err(code::UNKNOWN_TOPIC_OR_PARTITION),
+                _ => Err(unseen_code(
+                    at.view.access,
+                    at.principal,
+                    at.host,
+                    tenant,
+                    name,
+                    code::UNKNOWN_TOPIC_OR_PARTITION,
+                )),
             }
         })
         .collect()

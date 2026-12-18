@@ -35,7 +35,7 @@ use lotse_record::Batch;
 use super::sessions::{FetchChanges, Owner, Sent, SessionView, Topic};
 use super::{
     KafkaCtx, Plan, Reply, SharedSessions, Then, Translating, advertised, code, epoch_check, kafka_error,
-    kafka_name_ok, node_id, refusal, stream_by_id,
+    kafka_name_ok, node_id, refusal, stream_by_id, unseen_code,
 };
 use crate::kafka::KafkaListener;
 use crate::replica::StateMachine;
@@ -192,6 +192,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
             // This node's state may be behind (ADR 0145): the client asks
             // for metadata and tries again.
             Some(r) if r.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
+            _ if !by_id => Err(unseen_code(view.access, at.principal, at.host, &tenant, &t.topic, unknown)),
             _ => Err(unknown),
         };
         let mut out = TopicOut {
