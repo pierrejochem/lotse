@@ -12,7 +12,7 @@ Part 5 is three plans, in this order, each with its own pull request and testabl
 
 ## Share-group state (decided for 5a)
 
-The state of a share group on a partition (which offsets are acquired, acknowledged, released or rejected, with their delivery counts and acquisition locks) is held in memory by the partition's leader and written as records to the coordinator group, which keeps it in its snapshots. No data is copied, a failover keeps every acquisition (as the queue checkouts of ADR 0109 do), and the format is written only from cluster version 0.5.
+Only the settled state of a share group on a partition is written, as Kafka's persister writes it: the start offset and batches of offsets that are acknowledged, archived or available again, each with its delivery count. It is records in the coordinator group, kept in its snapshots, written only from cluster version 0.5. Acquisitions (which member holds which offsets, and their lock timers) live in the memory of the partition's leader. After a failover or restart every acquired record is available again and is delivered once more, so delivery is at least once, as in Kafka. No data is copied. (This corrects an earlier note that a failover keeps every acquisition: Kafka does not, and the guarantee asked for is Kafka's.)
 
 ## Share-group limits (decided for 5a)
 
