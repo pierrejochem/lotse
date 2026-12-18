@@ -18,7 +18,11 @@ The state of a share group on a partition (which offsets are acquired, acknowled
 
 A share group has Kafka's group configs: `share.record.lock.duration.ms` (default 30,000), `share.delivery.count.limit` (default 5), `share.partition.max.record.locks` (default 2,000) and `share.auto.offset.reset`, set per group through Kafka's config requests for groups, so Kafka's tools work unchanged. A record delivered the limit's number of times is archived and not delivered again. Lotse's queue settings (`ack.timeout`, `max.deliveries`) are not used: a share group sits on a stream, not on a queue.
 
-Left to the 5a design: how a share group relates to the consumer-group kinds of ADR 0154; the record formats and snapshot section; ACLs (`READ` on the group and topics); `ShareFetch` sessions; the simulation and its oracle (no record acknowledged twice, none lost, delivery counts bounded) under faults; MCP tools; the console.
+## Share groups and the group kinds (decided for 5a)
+
+A share group is a third kind, `share`, beside `classic` and `consumer` (ADR 0154), with the same rules: the kind changes only while the group has no members, and a request for the other kind on a group with members is refused as Kafka refuses it (`INCONSISTENT_GROUP_PROTOCOL`). A group id has one kind, as in Kafka.
+
+Left to the 5a design: the record formats and snapshot section; ACLs (`READ` on the group and topics); `ShareFetch` sessions; the simulation and its oracle (no record acknowledged twice, none lost, delivery counts bounded) under faults; MCP tools; the console.
 
 ## Gaps to weigh before 5c
 
