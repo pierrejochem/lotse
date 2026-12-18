@@ -22,6 +22,10 @@ A share group has Kafka's group configs: `share.record.lock.duration.ms` (defaul
 
 A share group is a third kind, `share`, beside `classic` and `consumer` (ADR 0154), with the same rules: the kind changes only while the group has no members, and a request for the other kind on a group with members is refused as Kafka refuses it (`INCONSISTENT_GROUP_PROTOCOL`). A group id has one kind, as in Kafka.
 
+## Dead-letter topics (decided for 5a)
+
+5a includes Kafka 4.4's dead-letter topic of a share group, in full: `errors.deadletterqueue.topic.name` (blank = none) and `errors.deadletterqueue.copy.record.enable`, a record that is rejected or reaches the delivery limit going through the intermediate state `ARCHIVING` into the topic, and the flow resumed after a failover. This was chosen against the recommendation to leave it for later; it makes 5a the largest of the three plans and its own task group, which can be cut from 5a if it holds up the release.
+
 Left to the 5a design: the record formats and snapshot section; ACLs (`READ` on the group and topics); `ShareFetch` sessions; the simulation and its oracle (no record acknowledged twice, none lost, delivery counts bounded) under faults; MCP tools; the console.
 
 ## Gaps to weigh before 5c
