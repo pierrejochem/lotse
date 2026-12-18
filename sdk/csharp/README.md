@@ -19,7 +19,7 @@ Two packages, two projects:
 | Project | What | Dependencies |
 | --- | --- | --- |
 | `src/Lotse.Client` (`Lotse.Client`) | Everything above | none beyond the base class library |
-| `src/Lotse.Client.Codecs` (`Lotse.Client.Codecs`) | zstd and LZ4 for compressed batches, optional ([ADR 0084](../../docs/adr/0084-codecs-in-the-csharp-sdk.md)) | ZstdSharp.Port 0.8.6, K4os.Compression.LZ4.Streams 1.3.8 |
+| `src/Lotse.Client.Codecs` (`Lotse.Client.Codecs`) | zstd, LZ4 and snappy for compressed batches, optional ([ADR 0084](../../docs/adr/0084-codecs-in-the-csharp-sdk.md), [ADR 0162](../../docs/adr/0162-gzip-and-snappy-in-the-sdks.md)) | ZstdSharp.Port 0.9.1, K4os.Compression.LZ4.Streams 1.3.8, Snappier 1.3.3 |
 
 | `examples/Lotse.Client.Examples` | Four programs to run against a cluster, see [Examples](#examples) | the client |
 
@@ -285,7 +285,7 @@ Response.WhoAmI who = await connection.CallAsync<Response.WhoAmI>(new Request.Wh
 
 ## Compressed batches
 
-Add the package `Lotse.Client.Codecs` to read and write zstd and LZ4 batches ([ADR 0084](../../docs/adr/0084-codecs-in-the-csharp-sdk.md), [ADR 0058](../../docs/adr/0058-zstd-and-lz4-compression.md)). It is found by name, once, the first time a compressed batch is read or built, so nothing needs to be called. A program that is trimmed or published ahead of time calls `LotseCodecs.Register()` once, or registers its own `IBlockCodec` per codec with `CompressionCodecs.Register`.
+Add the package `Lotse.Client.Codecs` to read and write zstd, LZ4 and snappy batches ([ADR 0084](../../docs/adr/0084-codecs-in-the-csharp-sdk.md), [ADR 0058](../../docs/adr/0058-zstd-and-lz4-compression.md), [ADR 0162](../../docs/adr/0162-gzip-and-snappy-in-the-sdks.md)). gzip needs no package: `Lotse.Client` has it from `System.IO.Compression`. It is found by name, once, the first time a compressed batch is read or built, so nothing needs to be called. A program that is trimmed or published ahead of time calls `LotseCodecs.Register()` once, or registers its own `IBlockCodec` per codec with `CompressionCodecs.Register`.
 
 ```csharp
 var builder = new BatchBuilder(new BatchOptions(new Attributes(Compression.Zstd, false, false, BatchKind.Data), 0, 0, -1));
@@ -295,7 +295,7 @@ await client.ProduceBatchAsync("orders", 0, builder.Finish());      // the node 
 
 Without the package a compressed batch still parses: its header and checksum are checked. Reading its records, or building a compressed batch, throws `RecordFormatException` of kind `UnsupportedCompression` that names the package to add; it is never reported as damage, and `Fetched.CommittedMessages()` passes it on as it is. A library that is found but cannot be loaded is named the same way. Plain batches need no package. Nothing compresses by default; the client sends a batch as it was built.
 
-Limits as in the broker: a record block is one zstd frame or one LZ4 frame; decompression stops one byte past 16 MiB and the batch is refused (`TooLarge`); a block that does not decode is `Malformed`; the builder writes zstd at level 3 and LZ4 as independent 64 KiB blocks, and refuses records over 16 MiB.
+Limits as in the broker: a record block is one zstd frame, one LZ4 frame, one gzip stream or snappy (one raw block, or the xerial framing of Kafka's Java client when read); decompression stops one byte past 16 MiB and the batch is refused (`TooLarge`), and a snappy block that states more is refused before it is decoded, by the SDK itself, whichever snappy codec is registered; a block that does not decode is `Malformed`, as is a gzip block whose last four bytes are not its decoded length (a stream cut short, a second member, or bytes after the member, which the broker refuses too); the builder writes zstd at level 3, LZ4 as independent 64 KiB blocks, gzip as one stream and snappy as one raw block, and refuses records over 16 MiB. A cluster takes gzip and snappy batches from cluster version 0.5 on.
 
 ## Examples
 

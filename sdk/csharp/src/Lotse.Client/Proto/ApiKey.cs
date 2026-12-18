@@ -219,6 +219,24 @@ public readonly record struct ApiKey(ushort Id)
     /// <summary>Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149).</summary>
     public static readonly ApiKey DescribeAudit = new(74);
 
+    /// <summary>Deletes consumer groups without members, each with its committed offsets, on the coordinator (ADR 0154).</summary>
+    public static readonly ApiKey DeleteGroups = new(77);
+
+    /// <summary>Deletes a group's committed offsets of partitions of streams no member reads (ADR 0154).</summary>
+    public static readonly ApiKey DeleteOffsets = new(78);
+
+    /// <summary>Adds Kafka ACLs to a tenant (ADR 0156).</summary>
+    public static readonly ApiKey CreateAcls = new(79);
+
+    /// <summary>A tenant's Kafka ACLs that a filter matches (ADR 0156).</summary>
+    public static readonly ApiKey DescribeAcls = new(80);
+
+    /// <summary>Removes a tenant's Kafka ACLs that any of the filters matches (ADR 0156).</summary>
+    public static readonly ApiKey DeleteAcls = new(81);
+
+    /// <summary>Moves stream partitions' log starts forward, on each partition's leader (ADR 0161).</summary>
+    public static readonly ApiKey DeleteRecords = new(82);
+
     /// <summary>Node to node, not for clients: the coordinator asks a partition leader to write a transaction marker.</summary>
     public static readonly ApiKey WriteTxnMarkers = new(1000);
 
@@ -244,7 +262,8 @@ public readonly record struct ApiKey(ushort Id)
         Range(RequestCertificate), Range(DescribeCertificateRequests), Range(RecordCertificate), Range(ReassignPartition), Range(DescribeSessions), Range(RenewCertificate),
         Range(AlterUpgrade), Range(DescribeUpgrade), Range(CreateToken), Range(DescribeTokens), Range(RevokeToken),
         Range(AlterQuota), Range(DescribeQuotas), Range(AlterRate), Range(AlterConnectionLimit),
-        Range(DescribeLimits), Range(DescribeAudit), Range(Publish),
+        Range(DescribeLimits), Range(DescribeAudit), Range(DeleteGroups), Range(DeleteOffsets), Range(CreateAcls),
+        Range(DescribeAcls), Range(DeleteAcls), Range(DeleteRecords), Range(Publish),
     };
 
     private static ApiVersionRange Range(ApiKey key) => new(key, 0, 0);

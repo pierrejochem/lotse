@@ -18,18 +18,52 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use lotse_auth::scram::ScramClient;
+use lotse_auth::scram::{ScramClient, ScramHash};
 use lotse_rt::{Clock, Conn, Link, Net, Runtime};
 
+use crate::messages::alter_client_quotas_request::EntryData as QuotaEntry;
+use crate::messages::alter_partition_reassignments_request::{ReassignablePartition, ReassignableTopic};
+use crate::messages::alter_user_scram_credentials_request::{ScramCredentialDeletion, ScramCredentialUpsertion};
+use crate::messages::create_acls_request::AclCreation;
+use crate::messages::create_delegation_token_request::CreatableRenewers;
+use crate::messages::delete_acls_request::DeleteAclsFilter;
+use crate::messages::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
+use crate::messages::delete_records_response::DeleteRecordsPartitionResult;
+use crate::messages::describe_client_quotas_request::ComponentData;
+use crate::messages::describe_delegation_token_request::DescribeDelegationTokenOwner;
+use crate::messages::describe_log_dirs_response::DescribeLogDirsResult;
+use crate::messages::describe_producers_request::TopicRequest as DescribeProducersTopic;
+use crate::messages::describe_producers_response::PartitionResponse as DescribedProducers;
+use crate::messages::describe_transactions_response::TransactionState as DescribedTransaction;
+use crate::messages::describe_user_scram_credentials_request::UserName;
+use crate::messages::elect_leaders_request::TopicPartitions as ElectTopicPartitions;
 use crate::messages::fetch_request::{FetchPartition, FetchTopic};
+use crate::messages::list_partition_reassignments_request::ListPartitionReassignmentsTopics;
+use crate::messages::list_transactions_response::TransactionState as ListedTransaction;
 use crate::messages::metadata_request::MetadataRequestTopic;
 use crate::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use crate::messages::{
-    FetchRequest, FetchResponse, InitProducerIdRequest, InitProducerIdResponse, MetadataRequest, MetadataResponse,
-    ProduceRequest, ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
-    SaslHandshakeResponse,
+    AlterClientQuotasRequest, AlterClientQuotasResponse, AlterUserScramCredentialsRequest,
+    AlterUserScramCredentialsResponse, CreateAclsRequest, CreateAclsResponse, CreateDelegationTokenRequest,
+    CreateDelegationTokenResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest, DescribeAclsResponse,
+    DescribeClientQuotasRequest, DescribeClientQuotasResponse, DescribeDelegationTokenRequest,
+    DescribeDelegationTokenResponse, DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse,
+    ExpireDelegationTokenRequest, ExpireDelegationTokenResponse, FetchRequest, FetchResponse, InitProducerIdRequest,
+    InitProducerIdResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
+    RenewDelegationTokenRequest, RenewDelegationTokenResponse, SaslAuthenticateRequest, SaslAuthenticateResponse,
+    SaslHandshakeRequest, SaslHandshakeResponse,
+};
+use crate::messages::{
+    AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse, DeleteRecordsRequest,
+    DeleteRecordsResponse, DescribeLogDirsRequest, DescribeLogDirsResponse, DescribeProducersRequest,
+    DescribeProducersResponse, DescribeTransactionsRequest, DescribeTransactionsResponse, ElectLeadersRequest,
+    ElectLeadersResponse, ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse,
+    ListTransactionsRequest, ListTransactionsResponse,
 };
 use crate::wire::{Decode, Encode, WireError};
+
+/// A partition of a reassignment: its index and the brokers to place it on, `None` to cancel.
+pub type Reassignment = (i32, Option<Vec<i32>>);
 
 mod classic;
 mod consumer;
@@ -48,6 +82,12 @@ pub mod code {
     pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
     /// The partition has no leader at the moment.
     pub const LEADER_NOT_AVAILABLE: i16 = 5;
+    /// The coordinator is still loading its state: ask again.
+    pub const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
+    /// The coordinator has no leader at the moment.
+    pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+    /// This broker is not the coordinator.
+    pub const NOT_COORDINATOR: i16 = 16;
     /// This broker does not lead the partition.
     pub const NOT_LEADER_OR_FOLLOWER: i16 = 6;
     /// The produce was not answered within its timeout: it may have been written.
@@ -158,6 +198,9 @@ pub struct Config {
     pub backoff: Duration,
     /// A produce's `timeout_ms`: how long the leader waits for enough copies.
     pub produce_timeout: Duration,
+    /// Sign in with a delegation token: `user` is the token's id, `password` its HMAC in base64, and the first
+    /// SCRAM message carries `tokenauth=true`.
+    pub token_auth: bool,
 }
 
 impl Config {
@@ -171,6 +214,7 @@ impl Config {
             retry_for: Duration::from_millis(2_000),
             backoff: Duration::from_millis(20),
             produce_timeout: Duration::from_millis(600),
+            token_auth: false,
         }
     }
 }
@@ -498,10 +542,468 @@ impl<R: Runtime> Client<R> {
         committed_records_of(&f.records, f.aborted_transactions.as_deref().unwrap_or_default())
     }
 
+    /// Kafka's `DeleteRecords` at `version` (0 to 2) of `partition` of `topic` below `offset` (−1 for the high
+    /// watermark), as Kafka's admin client sends it: to the partition's leader, again after a lost answer or one
+    /// that names another leader (a delete sent twice deletes once), until `retry_for` runs out. The partition's
+    /// answer as it came, whatever its code.
+    pub async fn delete_records(
+        &mut self,
+        version: i16,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<DeleteRecordsPartitionResult, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        self.know(topic);
+        let key = (topic.to_string(), partition);
+        let req = DeleteRecordsRequest {
+            topics: vec![DeleteRecordsTopic {
+                name: topic.into(),
+                partitions: vec![DeleteRecordsPartition { partition_index: partition, offset, ..Default::default() }],
+                ..Default::default()
+            }],
+            timeout_ms: 30_000,
+            ..Default::default()
+        };
+        let flexible = version >= DeleteRecordsRequest::FLEXIBLE_FROM;
+        let mut last = None;
+        while self.rt.now() < deadline {
+            let Some(addr) = self.leader(topic, partition).await else {
+                self.rt.sleep(self.config.backoff).await;
+                continue;
+            };
+            let resp: DeleteRecordsResponse =
+                match self.call(&addr, DeleteRecordsRequest::API_KEY, version, flexible, &req).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        self.leaders.remove(&key);
+                        self.rt.sleep(self.config.backoff).await;
+                        continue;
+                    }
+                };
+            let Some(p) = resp.topics.first().and_then(|t| t.partitions.first()) else {
+                return Err(KafkaError::Wire("a DeleteRecords answer without its partition".into()));
+            };
+            last = Some(p.error_code);
+            match p.error_code {
+                code::NOT_LEADER_OR_FOLLOWER | code::LEADER_NOT_AVAILABLE | code::REQUEST_TIMED_OUT => {
+                    self.leaders.remove(&key);
+                }
+                _ => return Ok(p.clone()),
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: last.is_some() })
+    }
+
     fn know(&mut self, topic: &str) {
         if !self.topics.iter().any(|t| t == topic) {
             self.topics.push(topic.to_string());
         }
+    }
+
+    /// Kafka's `CreateAcls` of `creations` at `version` (1 to 3), as an admin client sends it: to any broker, again
+    /// to the next one after a lost answer until one answers or `retry_for` runs out. The answer as it came, a code
+    /// per creation. Sending a create again is safe: an ACL created twice is one ACL.
+    pub async fn create_acls(
+        &mut self,
+        version: i16,
+        creations: Vec<AclCreation>,
+    ) -> Result<CreateAclsResponse, KafkaError> {
+        let req = CreateAclsRequest { creations, ..Default::default() };
+        self.admin(CreateAclsRequest::API_KEY, version, version >= CreateAclsRequest::FLEXIBLE_FROM, &req).await
+    }
+
+    /// Kafka's `DescribeAcls` of `filter` at `version` (1 to 3), sent as [`Client::create_acls`] is.
+    pub async fn describe_acls(
+        &mut self,
+        version: i16,
+        filter: DescribeAclsRequest,
+    ) -> Result<DescribeAclsResponse, KafkaError> {
+        self.admin(DescribeAclsRequest::API_KEY, version, version >= DescribeAclsRequest::FLEXIBLE_FROM, &filter).await
+    }
+
+    /// Kafka's `DeleteAcls` of `filters` at `version` (1 to 3), sent as [`Client::create_acls`] is; an answer to a
+    /// delete sent again after a lost one names only what that second delete removed.
+    pub async fn delete_acls(
+        &mut self,
+        version: i16,
+        filters: Vec<DeleteAclsFilter>,
+    ) -> Result<DeleteAclsResponse, KafkaError> {
+        let req = DeleteAclsRequest { filters, ..Default::default() };
+        self.admin(DeleteAclsRequest::API_KEY, version, version >= DeleteAclsRequest::FLEXIBLE_FROM, &req).await
+    }
+
+    /// Kafka's `DescribeUserScramCredentials` (version 0) of `users`, every user for `None`, sent as
+    /// [`Client::create_acls`] is.
+    pub async fn describe_user_scram_credentials(
+        &mut self,
+        users: Option<Vec<String>>,
+    ) -> Result<DescribeUserScramCredentialsResponse, KafkaError> {
+        let users = users.map(|u| u.into_iter().map(|name| UserName { name, ..Default::default() }).collect());
+        let req = DescribeUserScramCredentialsRequest { users, ..Default::default() };
+        self.admin(DescribeUserScramCredentialsRequest::API_KEY, 0, true, &req).await
+    }
+
+    /// Kafka's `AlterUserScramCredentials` (version 0) of `deletions` and `upsertions`, sent as
+    /// [`Client::create_acls`] is; [`scram_upsertion`] makes an upsertion as Kafka's admin client does.
+    pub async fn alter_user_scram_credentials(
+        &mut self,
+        deletions: Vec<ScramCredentialDeletion>,
+        upsertions: Vec<ScramCredentialUpsertion>,
+    ) -> Result<AlterUserScramCredentialsResponse, KafkaError> {
+        let req = AlterUserScramCredentialsRequest { deletions, upsertions, ..Default::default() };
+        self.admin(AlterUserScramCredentialsRequest::API_KEY, 0, true, &req).await
+    }
+
+    /// Kafka's `CreateDelegationToken` at `version` (1 to 3) for `owner` (Kafka's principal type and name; from
+    /// version 3, `None` for the client itself), with `renewers` and `max_lifetime_ms`, sent as
+    /// [`Client::create_acls`] is.
+    pub async fn create_delegation_token(
+        &mut self,
+        version: i16,
+        owner: Option<(&str, &str)>,
+        renewers: Vec<(&str, &str)>,
+        max_lifetime_ms: i64,
+    ) -> Result<CreateDelegationTokenResponse, KafkaError> {
+        // Before version 3 the owner fields are not sent and keep their defaults.
+        let blank = CreateDelegationTokenRequest::default();
+        let (owner_principal_type, owner_principal_name) = match owner {
+            Some((t, n)) => (Some(t.to_string()), Some(n.to_string())),
+            None if version >= 3 => (None, None),
+            None => (blank.owner_principal_type, blank.owner_principal_name),
+        };
+        let req = CreateDelegationTokenRequest {
+            owner_principal_type,
+            owner_principal_name,
+            renewers: renewers
+                .into_iter()
+                .map(|(t, n)| CreatableRenewers {
+                    principal_type: t.into(),
+                    principal_name: n.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            max_lifetime_ms,
+            ..Default::default()
+        };
+        let flexible = version >= CreateDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(CreateDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `RenewDelegationToken` at `version` (1 or 2) of the token whose HMAC is `hmac`.
+    pub async fn renew_delegation_token(
+        &mut self,
+        version: i16,
+        hmac: &[u8],
+        renew_period_ms: i64,
+    ) -> Result<RenewDelegationTokenResponse, KafkaError> {
+        let req =
+            RenewDelegationTokenRequest { hmac: Bytes::copy_from_slice(hmac), renew_period_ms, ..Default::default() };
+        let flexible = version >= RenewDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(RenewDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `ExpireDelegationToken` at `version` (1 or 2) of the token whose HMAC is `hmac`.
+    pub async fn expire_delegation_token(
+        &mut self,
+        version: i16,
+        hmac: &[u8],
+        expiry_time_period_ms: i64,
+    ) -> Result<ExpireDelegationTokenResponse, KafkaError> {
+        let req = ExpireDelegationTokenRequest {
+            hmac: Bytes::copy_from_slice(hmac),
+            expiry_time_period_ms,
+            ..Default::default()
+        };
+        let flexible = version >= ExpireDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(ExpireDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `DescribeDelegationToken` at `version` (1 to 3) of `owners` (Kafka's principal type and name),
+    /// every owner for `None`.
+    pub async fn describe_delegation_token(
+        &mut self,
+        version: i16,
+        owners: Option<Vec<(&str, &str)>>,
+    ) -> Result<DescribeDelegationTokenResponse, KafkaError> {
+        let owners = owners.map(|o| {
+            o.into_iter()
+                .map(|(t, n)| DescribeDelegationTokenOwner {
+                    principal_type: t.into(),
+                    principal_name: n.into(),
+                    ..Default::default()
+                })
+                .collect()
+        });
+        let req = DescribeDelegationTokenRequest { owners, ..Default::default() };
+        let flexible = version >= DescribeDelegationTokenRequest::FLEXIBLE_FROM;
+        self.admin(DescribeDelegationTokenRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `DescribeClientQuotas` of `components` at `version` (0 or 1), sent as [`Client::create_acls`] is.
+    pub async fn describe_client_quotas(
+        &mut self,
+        version: i16,
+        components: Vec<ComponentData>,
+        strict: bool,
+    ) -> Result<DescribeClientQuotasResponse, KafkaError> {
+        let req = DescribeClientQuotasRequest { components, strict, ..Default::default() };
+        let flexible = version >= DescribeClientQuotasRequest::FLEXIBLE_FROM;
+        self.admin(DescribeClientQuotasRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `AlterClientQuotas` of `entries` at `version` (0 or 1), sent as [`Client::create_acls`] is;
+    /// [`quota_entry`] makes an entry.
+    pub async fn alter_client_quotas(
+        &mut self,
+        version: i16,
+        entries: Vec<QuotaEntry>,
+        validate_only: bool,
+    ) -> Result<AlterClientQuotasResponse, KafkaError> {
+        let req = AlterClientQuotasRequest { entries, validate_only, ..Default::default() };
+        let flexible = version >= AlterClientQuotasRequest::FLEXIBLE_FROM;
+        self.admin(AlterClientQuotasRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `ElectLeaders` at `version` (0 to 2) of `election_type` (0 preferred, 1 unclean; version 0 sends
+    /// none) for `topics` and their partitions, `None` for every partition, sent as [`Client::create_acls`] is.
+    pub async fn elect_leaders(
+        &mut self,
+        version: i16,
+        election_type: i8,
+        topics: Option<Vec<(&str, Vec<i32>)>>,
+    ) -> Result<ElectLeadersResponse, KafkaError> {
+        let topic_partitions = topics.map(|t| {
+            t.into_iter()
+                .map(|(topic, partitions)| ElectTopicPartitions {
+                    topic: topic.to_string(),
+                    partitions,
+                    ..Default::default()
+                })
+                .collect()
+        });
+        let req = ElectLeadersRequest { election_type, topic_partitions, timeout_ms: 60_000, ..Default::default() };
+        let flexible = version >= ElectLeadersRequest::FLEXIBLE_FROM;
+        self.admin(ElectLeadersRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `AlterPartitionReassignments` at `version` (0 or 1): each topic's partitions with the brokers to place
+    /// them on, `None` to cancel, sent as [`Client::create_acls`] is. `allow_factor_change` is sent from version 1.
+    pub async fn alter_partition_reassignments(
+        &mut self,
+        version: i16,
+        allow_factor_change: bool,
+        topics: Vec<(&str, Vec<Reassignment>)>,
+    ) -> Result<AlterPartitionReassignmentsResponse, KafkaError> {
+        let topics = topics
+            .into_iter()
+            .map(|(name, partitions)| ReassignableTopic {
+                name: name.to_string(),
+                partitions: partitions
+                    .into_iter()
+                    .map(|(partition_index, replicas)| ReassignablePartition {
+                        partition_index,
+                        replicas,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let req = AlterPartitionReassignmentsRequest {
+            timeout_ms: 60_000,
+            allow_replication_factor_change: allow_factor_change,
+            topics,
+            ..Default::default()
+        };
+        let flexible = version >= AlterPartitionReassignmentsRequest::FLEXIBLE_FROM;
+        self.admin(AlterPartitionReassignmentsRequest::API_KEY, version, flexible, &req).await
+    }
+
+    /// Kafka's `ListPartitionReassignments` (version 0) of `topics` and their partitions, `None` for all, sent as
+    /// [`Client::create_acls`] is.
+    pub async fn list_partition_reassignments(
+        &mut self,
+        topics: Option<Vec<(&str, Vec<i32>)>>,
+    ) -> Result<ListPartitionReassignmentsResponse, KafkaError> {
+        let topics = topics.map(|t| {
+            t.into_iter()
+                .map(|(name, partition_indexes)| ListPartitionReassignmentsTopics {
+                    name: name.to_string(),
+                    partition_indexes,
+                    ..Default::default()
+                })
+                .collect()
+        });
+        let req = ListPartitionReassignmentsRequest { timeout_ms: 60_000, topics, ..Default::default() };
+        // Flexible from its only version, 0.
+        self.admin(ListPartitionReassignmentsRequest::API_KEY, 0, true, &req).await
+    }
+
+    /// Kafka's `DescribeProducers` (version 0) of `partition` of `topic`, as Kafka's admin client sends it: to the
+    /// partition's leader, again after a lost answer or one that names another leader, until `retry_for` runs out.
+    /// The partition's answer as it came, whatever its code.
+    pub async fn describe_producers(&mut self, topic: &str, partition: i32) -> Result<DescribedProducers, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        self.know(topic);
+        let key = (topic.to_string(), partition);
+        let req = DescribeProducersRequest {
+            topics: vec![DescribeProducersTopic {
+                name: topic.into(),
+                partition_indexes: vec![partition],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut last = None;
+        while self.rt.now() < deadline {
+            let Some(addr) = self.leader(topic, partition).await else {
+                self.rt.sleep(self.config.backoff).await;
+                continue;
+            };
+            let Ok(resp) = self
+                .call::<_, DescribeProducersResponse>(&addr, DescribeProducersRequest::API_KEY, 0, true, &req)
+                .await
+            else {
+                self.leaders.remove(&key);
+                self.rt.sleep(self.config.backoff).await;
+                continue;
+            };
+            let Some(p) = resp.topics.first().and_then(|t| t.partitions.first()) else {
+                return Err(KafkaError::Wire("a DescribeProducers answer without its partition".into()));
+            };
+            last = Some(p.error_code);
+            match p.error_code {
+                code::NOT_LEADER_OR_FOLLOWER | code::LEADER_NOT_AVAILABLE => {
+                    self.leaders.remove(&key);
+                }
+                _ => return Ok(p.clone()),
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: false })
+    }
+
+    /// Kafka's `DescribeTransactions` (version 0) of one transactional id, as Kafka's admin client sends it: to the
+    /// brokers in turn until the coordinator answers (any code but `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE` and
+    /// `COORDINATOR_LOAD_IN_PROGRESS`), or `retry_for` runs out. The id's answer as it came.
+    pub async fn describe_transaction(&mut self, transactional_id: &str) -> Result<DescribedTransaction, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        let req =
+            DescribeTransactionsRequest { transactional_ids: vec![transactional_id.into()], ..Default::default() };
+        let mut last = None;
+        // Every broker, not only those it was given to start with.
+        self.refresh().await;
+        while self.rt.now() < deadline {
+            let addr = self.next_broker();
+            if let Ok(resp) = self
+                .call::<_, DescribeTransactionsResponse>(&addr, DescribeTransactionsRequest::API_KEY, 0, true, &req)
+                .await
+            {
+                let Some(t) = resp.transaction_states.into_iter().next() else {
+                    return Err(KafkaError::Wire("a DescribeTransactions answer without its id".into()));
+                };
+                last = Some(t.error_code);
+                if !matches!(
+                    t.error_code,
+                    code::NOT_COORDINATOR | code::COORDINATOR_NOT_AVAILABLE | code::COORDINATOR_LOAD_IN_PROGRESS
+                ) {
+                    return Ok(t);
+                }
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last, maybe_written: false })
+    }
+
+    /// Kafka's `ListTransactions` at `version` (0 to 2) with the filters of `req`, as Kafka's admin client sends it:
+    /// to every broker it knows, each until it answers without `COORDINATOR_LOAD_IN_PROGRESS` or `retry_for` runs
+    /// out, every listing put together; the first error any broker answered with fails the call.
+    pub async fn list_transactions(
+        &mut self,
+        version: i16,
+        req: ListTransactionsRequest,
+    ) -> Result<Vec<ListedTransaction>, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        self.refresh().await;
+        let brokers: Vec<String> = self.brokers.values().cloned().collect();
+        let mut listed = Vec::new();
+        for addr in brokers {
+            let mut last = None;
+            loop {
+                if self.rt.now() >= deadline {
+                    return Err(KafkaError::GaveUp { last, maybe_written: false });
+                }
+                match self
+                    .call::<_, ListTransactionsResponse>(&addr, ListTransactionsRequest::API_KEY, version, true, &req)
+                    .await
+                {
+                    Ok(r) if r.error_code == code::NONE => {
+                        listed.extend(r.transaction_states);
+                        break;
+                    }
+                    Ok(r) if r.error_code == code::COORDINATOR_LOAD_IN_PROGRESS => last = Some(r.error_code),
+                    Ok(r) => return Err(KafkaError::GaveUp { last: Some(r.error_code), maybe_written: false }),
+                    Err(_) => {}
+                }
+                self.rt.sleep(self.config.backoff).await;
+            }
+        }
+        listed.sort_by(|a, b| a.transactional_id.cmp(&b.transactional_id));
+        Ok(listed)
+    }
+
+    /// Kafka's `DescribeLogDirs` at `version` (1 to 5) of every partition, sent to each broker the client knows, as
+    /// Kafka's admin client sends it; each broker's answer by node id.
+    pub async fn describe_log_dirs(
+        &mut self,
+        version: i16,
+    ) -> Result<BTreeMap<i32, (i16, Vec<DescribeLogDirsResult>)>, KafkaError> {
+        self.refresh().await;
+        let brokers: Vec<(i32, String)> = self.brokers.iter().map(|(id, a)| (*id, a.clone())).collect();
+        let req = DescribeLogDirsRequest { topics: None, ..Default::default() };
+        let flexible = version >= DescribeLogDirsRequest::FLEXIBLE_FROM;
+        let mut out = BTreeMap::new();
+        for (node, addr) in brokers {
+            let deadline = self.rt.now() + self.config.retry_for;
+            loop {
+                if self.rt.now() >= deadline {
+                    return Err(KafkaError::GaveUp { last: None, maybe_written: false });
+                }
+                if let Ok(r) = self
+                    .call::<_, DescribeLogDirsResponse>(&addr, DescribeLogDirsRequest::API_KEY, version, flexible, &req)
+                    .await
+                {
+                    out.insert(node, (r.error_code, r.results));
+                    break;
+                }
+                self.rt.sleep(self.config.backoff).await;
+            }
+        }
+        Ok(out)
+    }
+
+    /// One admin request to the brokers in turn until one answers or `retry_for` runs out.
+    async fn admin<Q: Encode, A: Decode>(
+        &mut self,
+        api_key: i16,
+        version: i16,
+        flexible: bool,
+        body: &Q,
+    ) -> Result<A, KafkaError> {
+        let deadline = self.rt.now() + self.config.retry_for;
+        let mut maybe_written = false;
+        while self.rt.now() < deadline {
+            let addr = self.next_broker();
+            match self.call::<_, A>(&addr, api_key, version, flexible, body).await {
+                Ok(answer) => return Ok(answer),
+                Err(Miss::Lost) => maybe_written = true,
+                Err(Miss::NotSent) => {}
+            }
+            self.rt.sleep(self.config.backoff).await;
+        }
+        Err(KafkaError::GaveUp { last: None, maybe_written })
     }
 
     /// The producer id, asked for when the client holds none.
@@ -638,7 +1140,9 @@ impl<R: Runtime> Client<R> {
         let conn = within(&rt, self.config.request_timeout, rt.connect(addr, Link::Client)).await?.ok()?;
         let nonce = format!("{:016x}{:016x}", rt.next_u64(), rt.next_u64());
         let (user, password) = (self.config.user.clone(), self.config.password.clone());
-        let signed = within(&rt, self.config.request_timeout, sign_in(&conn, &user, &password, &nonce)).await?;
+        let token = self.config.token_auth;
+        let signing = sign_in_as(&conn, ScramHash::Sha512, &user, &password, &nonce, token);
+        let signed = within(&rt, self.config.request_timeout, signing).await?;
         matches!(signed, Ok(r) if r.error_code == code::NONE).then_some(conn)
     }
 }
@@ -709,6 +1213,30 @@ pub async fn sign_in<C: Conn>(
     password: &str,
     nonce: &str,
 ) -> Result<SaslAuthenticateResponse, KafkaError> {
+    sign_in_with(conn, ScramHash::Sha512, user, password, nonce).await
+}
+
+/// Signs in as [`sign_in`] does, with the SCRAM mechanism built on `hash`.
+pub async fn sign_in_with<C: Conn>(
+    conn: &C,
+    hash: ScramHash,
+    user: &str,
+    password: &str,
+    nonce: &str,
+) -> Result<SaslAuthenticateResponse, KafkaError> {
+    sign_in_as(conn, hash, user, password, nonce, false).await
+}
+
+/// Signs in on `conn` as [`sign_in_with`] does; with `token`, as a Kafka client signs in with a delegation token:
+/// `user` the token's id, `password` its HMAC in base64, and `tokenauth=true` in the first message.
+pub async fn sign_in_as<C: Conn>(
+    conn: &C,
+    hash: ScramHash,
+    user: &str,
+    password: &str,
+    nonce: &str,
+    token: bool,
+) -> Result<SaslAuthenticateResponse, KafkaError> {
     async fn ask<C: Conn, A: Decode>(
         conn: &C,
         frame: Bytes,
@@ -720,12 +1248,15 @@ pub async fn sign_in<C: Conn>(
         let answer = conn.recv().await.map_err(|e| KafkaError::Wire(e.to_string()))?;
         decode_answer(answer.ok_or_else(|| KafkaError::Wire("closed".into()))?, id, version, tagged)
     }
-    let hs = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+    let hs = SaslHandshakeRequest { mechanism: hash.mechanism().into(), ..Default::default() };
     let hs: SaslHandshakeResponse = ask(conn, encode_request(17, 1, 1, false, &hs), 1, 1, false).await?;
     if hs.error_code != code::NONE {
         return Err(KafkaError::Refused { code: hs.error_code, maybe_written: false });
     }
-    let mut client = ScramClient::new(user, password, nonce);
+    let mut client = ScramClient::new(hash, user, password, nonce);
+    if token {
+        client = client.with_token_auth();
+    }
     let first = SaslAuthenticateRequest { auth_bytes: client.first().into(), ..Default::default() };
     let server_first: SaslAuthenticateResponse = ask(conn, encode_request(36, 2, 2, true, &first), 2, 2, true).await?;
     if server_first.error_code != code::NONE {
@@ -944,4 +1475,72 @@ fn batches_of(mut b: &[u8]) -> Result<Vec<ReadBatch>, KafkaError> {
         });
     }
     Ok(out)
+}
+
+/// Kafka's SCRAM mechanism numbers (`ScramMechanism.type`): `SCRAM-SHA-256` is 1, `SCRAM-SHA-512` 2.
+pub fn scram_mechanism(hash: ScramHash) -> i8 {
+    match hash {
+        ScramHash::Sha256 => 1,
+        ScramHash::Sha512 => 2,
+    }
+}
+
+/// An `AlterClientQuotas` entry for `entity`, pairs of type and name (`None` the default), with `ops`: a key and
+/// `Some(value)` to set it or `None` to remove it.
+pub fn quota_entry(entity: &[(&str, Option<&str>)], ops: &[(&str, Option<f64>)]) -> QuotaEntry {
+    use crate::messages::alter_client_quotas_request::{EntityData, OpData};
+    QuotaEntry {
+        entity: entity
+            .iter()
+            .map(|(t, n)| EntityData {
+                entity_type: (*t).to_string(),
+                entity_name: n.map(str::to_string),
+                ..Default::default()
+            })
+            .collect(),
+        ops: ops
+            .iter()
+            .map(|(key, value)| OpData {
+                key: (*key).to_string(),
+                value: value.unwrap_or(0.0),
+                remove: value.is_none(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// A `DescribeClientQuotas` filter component: `match_type` 0 exact (with `name`), 1 the default, 2 any name.
+pub fn quota_component(entity_type: &str, match_type: i8, name: Option<&str>) -> ComponentData {
+    ComponentData {
+        entity_type: entity_type.to_string(),
+        match_type,
+        r#match: name.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+/// An upsertion of `user`'s credential of `hash` as Kafka's admin client makes it: the password salted on the
+/// client with `salt` and `iterations`, never the password itself.
+pub fn scram_upsertion(
+    user: &str,
+    hash: ScramHash,
+    password: &str,
+    salt: &[u8],
+    iterations: i32,
+) -> ScramCredentialUpsertion {
+    ScramCredentialUpsertion {
+        name: user.to_string(),
+        mechanism: scram_mechanism(hash),
+        iterations,
+        salt: Bytes::copy_from_slice(salt),
+        salted_password: Bytes::from(hash.salted_password(password, salt, iterations.max(1) as u32)),
+        ..Default::default()
+    }
+}
+
+/// A deletion of `user`'s credential of Kafka's mechanism number `mechanism`.
+pub fn scram_deletion(user: &str, mechanism: i8) -> ScramCredentialDeletion {
+    ScramCredentialDeletion { name: user.to_string(), mechanism, ..Default::default() }
 }

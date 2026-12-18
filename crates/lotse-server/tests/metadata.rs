@@ -137,6 +137,15 @@ struct World {
 
 impl World {
     async fn new(rt: SimRuntime, n: u64) -> World {
+        World::with_versions(rt, n, |_| Default::default()).await
+    }
+
+    /// Like [`World::new`], each node with the release and cluster versions `versions` gives it.
+    async fn with_versions(
+        rt: SimRuntime,
+        n: u64,
+        versions: impl Fn(NodeId) -> lotse_server::version::Versions,
+    ) -> World {
         let ids: Vec<NodeId> = (1..=n).collect();
         let peers: BTreeMap<NodeId, String> = ids.iter().map(|id| (*id, format!("n{id}:7000"))).collect();
         let client_addrs: BTreeMap<NodeId, String> = ids.iter().map(|id| (*id, format!("n{id}:9000"))).collect();
@@ -183,7 +192,7 @@ impl World {
                         max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
                         kafka: None,
                         audit: lotse_server::AuditConfig::default(),
-                        versions: Default::default(),
+                        versions: versions(id),
                         retention: lotse_server::RetentionConfig::keep(),
                         join: false,
                         auth: lotse_server::AuthConfig::none(),
@@ -1619,5 +1628,69 @@ fn nodes_say_whether_they_are_ready_and_may_stop() {
                 }
             }
         });
+    });
+}
+
+/// Kafka ACLs are a format of cluster version 0.5 (ADR 0156): while a node of 0.4 keeps the cluster at 0.4, a create
+/// is refused with `UNSUPPORTED_VERSION` and nothing is written; once every node runs 0.5, the same create holds.
+#[test]
+fn acls_are_not_written_while_0_4_is_in_force() {
+    use lotse_auth::acl::{Acl, AclFilter, AclOperation, PatternType, Permission, ResourceType};
+    use lotse_proto::cluster_version::of;
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let mut w =
+                World::with_versions(rt.clone(), 3, |id| if id == 3 { old.clone() } else { Default::default() }).await;
+            let admin =
+                Client::new(rt.node("admin"), ClientConfig { retry_for: Duration::from_secs(10), ..client_config(3) });
+            while admin.describe_upgrade().await.ok().and_then(|d| d.cluster_version) != Some(of(0, 4)) {
+                rt.sleep(TICK * 10).await;
+            }
+            let acl = Acl {
+                resource_type: ResourceType::Topic,
+                resource_name: "orders".into(),
+                pattern: PatternType::Literal,
+                principal: "User:alice".into(),
+                host: "*".into(),
+                operation: AclOperation::Read,
+                permission: Permission::Allow,
+            };
+            let refused = admin.create_acls(lotse_proto::DEFAULT_TENANT, vec![acl.clone()]).await;
+            assert!(
+                matches!(refused, Err(ClientError::Broker { code: ErrorCode::UNSUPPORTED_VERSION, .. })),
+                "{refused:?}"
+            );
+            let deleted = admin.delete_acls(lotse_proto::DEFAULT_TENANT, vec![AclFilter::default()]).await;
+            assert!(
+                matches!(deleted, Err(ClientError::Broker { code: ErrorCode::UNSUPPORTED_VERSION, .. })),
+                "{deleted:?}"
+            );
+            // A read needs no new format: it answers, with nothing.
+            let seen = admin.describe_acls(lotse_proto::DEFAULT_TENANT, AclFilter::default()).await.unwrap();
+            assert!(seen.is_empty(), "nothing was written: {seen:?}");
+
+            // Node 3 upgraded: the cluster version goes to 0.5 and the create holds.
+            let (node, handle) = w.running.insert(3, None).flatten().unwrap();
+            handle.stop();
+            node.join().await.unwrap();
+            w.cfgs.get_mut(&3).unwrap().versions = Default::default();
+            w.start(3).await;
+            rt.sleep(Duration::from_secs(1)).await;
+            let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
+            while admin.describe_upgrade().await.ok().and_then(|d| d.cluster_version) != Some(of(0, 5)) {
+                let _ = admin.alter_upgrade(raise).await;
+                rt.sleep(TICK * 10).await;
+            }
+            admin.create_acls(lotse_proto::DEFAULT_TENANT, vec![acl.clone()]).await.unwrap();
+            let seen = admin.describe_acls(lotse_proto::DEFAULT_TENANT, AclFilter::default()).await.unwrap();
+            assert_eq!(seen, vec![acl]);
+            for (_, n) in std::mem::take(&mut w.running) {
+                if let Some((node, handle)) = n {
+                    handle.stop();
+                    node.join().await.unwrap();
+                }
+            }
+        })
     });
 }

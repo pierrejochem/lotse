@@ -1,6 +1,6 @@
 [package]
 name = "lotse-auth"
-description = "Authentication and authorization free of I/O: SCRAM-SHA-512, OAUTHBEARER tokens, roles"
+description = "Authentication and authorization free of I/O: SCRAM-SHA-512 and SCRAM-SHA-256, OAUTHBEARER tokens, roles"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

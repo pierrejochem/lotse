@@ -193,7 +193,7 @@ fn xerial_framed_snappy_decodes() {
     assert_eq!(&framed[..8], b"\x82SNAPPY\0");
     let payload = xerial_payload();
     let (batch, _) = Batch::parse(&with_block(Compression::Snappy, 1, framed)).unwrap();
-    assert_eq!(Compression::Snappy.decompress(framed).unwrap(), payload);
+    assert_eq!(Compression::Snappy.decompress(framed, false).unwrap(), payload);
     drop(batch);
 
     // Hand-built: two chunks, each a big-endian length and a raw snappy block.
@@ -203,16 +203,66 @@ fn xerial_framed_snappy_decodes() {
         hand.extend_from_slice(&(raw.len() as u32).to_be_bytes());
         hand.extend_from_slice(&raw);
     }
-    assert_eq!(Compression::Snappy.decompress(&hand).unwrap(), payload);
+    assert_eq!(Compression::Snappy.decompress(&hand, false).unwrap(), payload);
 
     // librdkafka's form: one raw block.
     let raw = snap::raw::Encoder::new().compress_vec(&payload).unwrap();
-    assert_eq!(Compression::Snappy.decompress(&raw).unwrap(), payload);
+    assert_eq!(Compression::Snappy.decompress(&raw, false).unwrap(), payload);
 
     // A frame cut short, or a chunk longer than the frame, is refused, not read past.
     for cut in [hand.len() - 1, 20, 17, 14] {
-        assert!(matches!(Compression::Snappy.decompress(&hand[..cut]), Err(Error::Codec(Compression::Snappy, _))));
+        assert!(matches!(
+            Compression::Snappy.decompress(&hand[..cut], false),
+            Err(Error::Codec(Compression::Snappy, _))
+        ));
     }
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut enc, data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Three records of `x` as `with_block` claims them, their block gzipped
+/// and then followed by `after`.
+fn gzip_batch_with(after: &[u8]) -> Bytes {
+    let mut b = BatchBuilder::new(BatchOptions::default());
+    for _ in 0..3 {
+        b.push(0, None, Some(b"x"), &[]);
+    }
+    let plain = b.finish().unwrap();
+    let mut block = gzip(&plain[HEADER_LEN..]);
+    block.extend_from_slice(after);
+    with_block(Compression::Gzip, 3, &block)
+}
+
+#[test]
+fn a_produced_gzip_block_is_one_member_with_nothing_after_it() {
+    // One member: taken and read.
+    let (one, _) = Batch::parse(&gzip_batch_with(b"")).unwrap();
+    one.validate_records().unwrap();
+    assert_eq!(one.records().unwrap().len(), 3);
+    // A second member, or bytes that are no member at all, after the first:
+    // refused when produced (ADR 0162), as the SDKs would read the second
+    // member or refuse the rest. Reading stays lenient, so a batch stored
+    // before the check still reads, as its first member.
+    for after in [gzip(b"another member"), b"\0garbage".to_vec(), vec![0]] {
+        let (batch, _) = Batch::parse(&gzip_batch_with(&after)).unwrap();
+        assert_eq!(batch.validate_records(), Err(Error::Malformed("bytes after the gzip member")), "{after:?}");
+        assert_eq!(batch.records().unwrap().len(), 3, "{after:?}");
+    }
+    // A compacted batch emptied of its records has no block to check.
+    let mut opts = BatchOptions::default();
+    opts.attributes.compression = Compression::Gzip;
+    let mut b = BatchBuilder::new(opts);
+    b.push(0, Some(b"k"), Some(b"v"), &[]);
+    let (batch, _) = Batch::parse(&b.finish().unwrap()).unwrap();
+    batch.validate_records().unwrap();
+    let emptied = compact(&batch, |_| false).unwrap().expect("compacted");
+    let (emptied, _) = Batch::parse(&emptied).unwrap();
+    assert_eq!(emptied.record_count(), 0);
+    emptied.validate_records().unwrap();
 }
 
 #[test]
@@ -551,6 +601,21 @@ fn control_batches_are_classified() {
     b.push(0, None, Some(b"v"), &[]);
     let data = b.finish().unwrap();
     assert_eq!(control(&Batch::parse(&data).unwrap().0).unwrap(), None);
+}
+
+#[test]
+fn a_log_start_batch_carries_its_offset() {
+    let raw = log_start_batch(1 << 40).unwrap();
+    let (b, _) = Batch::parse(&raw).unwrap();
+    assert!(b.attributes().control && !b.attributes().transactional, "a control batch outside transactions");
+    assert_eq!(b.producer_id(), 0);
+    assert_eq!(log_start(&b).unwrap(), Some(1 << 40));
+    assert!(matches!(control(&b).unwrap(), Some(Control::Internal(InternalControl::LogStart, _))));
+    assert_eq!(raft_control(&b).unwrap(), None, "a normal Raft entry");
+    let other = internal_control_batch(InternalControl::Metadata, b"x").unwrap();
+    assert_eq!(log_start(&Batch::parse(&other).unwrap().0).unwrap(), None);
+    let short = internal_control_batch(InternalControl::LogStart, &[1, 2, 3]).unwrap();
+    assert!(log_start(&Batch::parse(&short).unwrap().0).is_err());
 }
 
 #[test]

@@ -55,12 +55,13 @@ use lotse_record::Batch;
 use lotse_route::Exchange;
 use lotse_rt::{Conn, Instant, Runtime};
 
-use crate::access::Access;
+use crate::access::{Access, acl_host};
 use crate::auth::{Auth, Principal};
 use crate::replica::{Error, MarkerOutcome, ProposeError, Proposed, Replica, StateMachine};
 use crate::signal::{Signal, race};
 use crate::wire::GroupId;
 
+mod acls;
 mod actions;
 mod admin;
 mod audit;
@@ -85,6 +86,7 @@ mod publish;
 pub(crate) use nodes::{managed_groups, moving};
 mod queues;
 mod quotas;
+mod records;
 mod retire;
 pub(crate) mod session;
 mod sessions;
@@ -476,6 +478,76 @@ pub(crate) struct ClusterView<'a> {
     pub(crate) metadata_behind: bool,
 }
 
+/// What this node can say about a cluster version (ADR 0164): whether what
+/// it introduced may be written and asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Version {
+    /// In force by this node's metadata state: the version never falls, so
+    /// this holds however far behind the state may be.
+    InForce,
+    /// Not in force by a metadata state that is current: refused for good,
+    /// with `UNSUPPORTED_VERSION` or the version's own refusal.
+    NotYet,
+    /// Not in force by a metadata state that may be behind (ADR 0145): the
+    /// version may well be in force, so this node writes nothing that
+    /// depends on it and answers with a code the client retries.
+    Unknown,
+}
+
+impl Version {
+    /// The version of `since` as `state` has it, `behind` if that state may
+    /// be behind its leader's. No state, on a node without a metadata
+    /// group, is a version never raised.
+    pub(crate) fn of(state: Option<&crate::metadata::MetadataState>, behind: bool, since: u32) -> Version {
+        Version::at(state.and_then(|s| s.cluster_version), behind, since)
+    }
+
+    /// The version of `since` in a cluster at `cluster_version`, as a
+    /// metadata state has it that may be behind if `behind`.
+    pub(crate) fn at(cluster_version: Option<u32>, behind: bool, since: u32) -> Version {
+        if cluster_version.is_some_and(|v| v >= since) {
+            Version::InForce
+        } else if behind {
+            Version::Unknown
+        } else {
+            Version::NotYet
+        }
+    }
+
+    /// Whether the version is in force.
+    pub(crate) fn in_force(self) -> bool {
+        self == Version::InForce
+    }
+
+    /// `None` while the version is in force; otherwise `not_yet` when it is
+    /// not, and `unknown`, a code the client retries, when this node cannot
+    /// tell.
+    pub(crate) fn refusal<T>(self, not_yet: T, unknown: T) -> Option<T> {
+        match self {
+            Version::InForce => None,
+            Version::NotYet => Some(not_yet),
+            Version::Unknown => Some(unknown),
+        }
+    }
+}
+
+/// The message of a refusal for [`Version::Unknown`].
+pub(crate) const VERSION_UNKNOWN: &str =
+    "this node's view of the cluster version may be behind; ask again or ask another node";
+
+impl ClusterView<'_> {
+    /// The cluster version `since` as this node's metadata replica has it
+    /// ([`Version`], ADR 0164).
+    pub(crate) fn version<R: Runtime, S: StateMachine>(
+        &self,
+        groups: &BTreeMap<GroupId, Replica<R, S>>,
+        since: u32,
+    ) -> Version {
+        let state = self.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+        Version::of(state, self.metadata_behind, since)
+    }
+}
+
 impl ClusterView<'_> {
     /// Why a group with `membership` takes no new data now, if it does
     /// not: one of its voters is low on disk (ADR 0122). Leaders ask only
@@ -596,6 +668,7 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
         | Request::DescribeUpgrade(_)
         | Request::DescribeTenants(_)
         | Request::DescribeLimits(_)
+        | Request::DescribeAcls(_)
         | Request::DescribeRoleBindings(_) => view.admin.metadata,
         _ => None,
     }
@@ -647,6 +720,7 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::CreatePartitions(r) => by_id(r.resource_id),
         Request::Produce(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         Request::Fetch(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
+        Request::DeleteRecords(r) => r.resources.first().map(|x| by_id(x.resource_id)).unwrap_or_default(),
         // Only a Kafka client's is ever denied; the listener names the tenant.
         Request::FindCoordinator(r) => (r.key.clone(), String::new()),
         Request::InitProducer(r) => (r.txn_id.clone().unwrap_or_default(), r.tenant.clone()),
@@ -679,6 +753,9 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
             Some(x) => by_id(x.resource_id),
             None => (r.group_id.clone(), r.tenant.clone()),
         },
+        Request::CreateAcls(r) => (String::new(), r.tenant.clone()),
+        Request::DescribeAcls(r) => (String::new(), r.tenant.clone()),
+        Request::DeleteAcls(r) => (String::new(), r.tenant.clone()),
         _ => (String::new(), String::new()),
     }
 }
@@ -735,7 +812,10 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::DescribeQuotas(_)
         | Request::AlterRate(_)
         | Request::AlterConnectionLimit(_)
-        | Request::DescribeLimits(_) => [metadata, None],
+        | Request::DescribeLimits(_)
+        | Request::CreateAcls(_)
+        | Request::DescribeAcls(_)
+        | Request::DeleteAcls(_) => [metadata, None],
         Request::AppendAudit(_) | Request::DescribeAudit(_) => [None, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
@@ -770,7 +850,8 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::SaslAuthenticate(_)
         | Request::CheckEmpty(_)
         | Request::PurgeQueue(_)
-        | Request::Requeue(_) => [None, None],
+        | Request::Requeue(_)
+        | Request::DeleteRecords(_) => [None, None],
         // The answer it carries names what was applied where it ran.
         Request::Forward(_) => [None, None],
     };
@@ -822,6 +903,9 @@ pub(crate) fn preferred_replica(
     voters.iter().copied().filter(|v| *v != leader && in_zone(v) && current(*v)).min()
 }
 
+/// Fills a buffer with bytes nobody can predict ([`lotse_rt::Rng::fill_secret`]).
+pub(crate) type SecretSource = dyn Fn(&mut [u8]) + Send + Sync;
+
 /// Requests in flight.
 #[derive(Default)]
 pub(crate) struct Clients {
@@ -832,6 +916,8 @@ pub(crate) struct Clients {
     inits: Vec<PendingInit>,
     fetches: Vec<PendingFetch>,
     markers: Vec<PendingMarkers>,
+    /// `DeleteRecords` waiting for their log-start batches (ADR 0161).
+    deletes: Vec<records::PendingDelete>,
     /// Coordinator records in flight, and the transactional ids they change.
     writes: Vec<coord::PendingWrite>,
     busy: std::collections::BTreeSet<coord::Busy>,
@@ -888,6 +974,13 @@ pub(crate) struct Clients {
     /// The runtime's random source, for consumer ids (ADR 0109); set by
     /// the node.
     pub(crate) random: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
+    /// The runtime's source of secrets ([`lotse_rt::Rng::fill_secret`]),
+    /// for the secret and id of a Kafka delegation token (ADR 0159); set by
+    /// the node.
+    pub(crate) secret: Option<Box<SecretSource>>,
+    /// The node's budget of the SCRAM derivations a Kafka delegation token
+    /// takes (ADR 0159), as PLAIN's bounds its sign-ins (ADR 0157).
+    pub(crate) token_derivations: std::sync::Mutex<crate::auth::PlainBudget>,
     /// Each group's leader as the leaders report it (ADR 0151), for the
     /// groups Kafka's `Metadata` names and this node does not host; fed by
     /// the node.
@@ -962,6 +1055,8 @@ impl Clients {
         let ClientRequest { outbox, header, mut request, principal, mechanism, read_at_least, dialect } = req;
         // A Kafka produce with acks 0 or 1 leaves min.insync.replicas alone (ADR 0150); a KIP-848 member's
         // heartbeat carries what the native request has no room for (ADR 0154).
+        // What only a node may ask for, it asks for in a translated request.
+        let translated = matches!(dialect, Dialect::Translated { .. });
         let (acks_all, kafka_member, txn_version) = match dialect {
             Dialect::Translated { acks_all, member, txn_version } => (acks_all, member.map(|m| *m), txn_version),
             _ => (true, None, None),
@@ -989,7 +1084,7 @@ impl Clients {
             }
             _ => false,
         };
-        if !behind && let Err(why) = view.access.check(&principal, &request) {
+        if !behind && let Err(why) = view.access.check(&principal, acl_host(&outbox.peer), &request) {
             outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
             self.record_denied(&principal, mechanism, view, &outbox.peer, &request, None);
             return Ok(());
@@ -1012,7 +1107,9 @@ impl Clients {
                     features: vec!["streams".into(), "queues".into(), "groups".into()],
                 }),
             ),
-            Request::Metadata(m) => outbox.push(id, &Response::Metadata(metadata(&m, view, groups, &principal))),
+            Request::Metadata(m) => {
+                outbox.push(id, &Response::Metadata(metadata(&m, view, groups, (&principal, acl_host(&outbox.peer)))))
+            }
             Request::Produce(p) => self.produce(outbox, id, p, (&principal, acks_all, txn_version), view, groups),
             Request::FindCoordinator(f) => {
                 outbox.push(id, &Response::FindCoordinator(find_coordinator(&f, view, groups)))
@@ -1021,7 +1118,7 @@ impl Clients {
                 Some(txn_id) => self.init_transactional(outbox, id, req, txn_id, view, groups, None),
                 None => self.init_producer(outbox, id, view, groups),
             },
-            Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
+            Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups, false),
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
             Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, None),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
@@ -1050,7 +1147,7 @@ impl Clients {
             Request::DescribeConfigs(req) => self.describe_configs(outbox, id, req, at_least, view, groups),
             Request::DescribeMetrics(_) => self.describe_metrics(&outbox, id, view, groups, &principal),
             Request::AlterUser(req) => self.alter_user(outbox, id, req, view, groups),
-            Request::DescribeUsers(_) => self.describe_users(outbox, id, at_least, view, groups),
+            Request::DescribeUsers(req) => self.describe_users(outbox, id, req, at_least, view, groups),
             Request::CreateTenant(req) => self.create_tenant(outbox, id, req, view, groups),
             Request::DeleteTenant(req) => self.delete_tenant(outbox, id, req, view, groups),
             Request::DescribeTenants(_) => self.describe_tenants(&outbox, id, at_least, view, groups, &principal),
@@ -1058,8 +1155,8 @@ impl Clients {
             Request::DescribeRoleBindings(_) => self.describe_role_bindings(&outbox, id, at_least, view, groups),
             Request::WhoAmI(_) => self.who_am_i(&outbox, id, view, &principal),
             Request::AddNode(req) => self.add_node(outbox, id, req, view, groups),
-            Request::MoveLeader(req) => self.move_leader(outbox, id, req, view, groups),
-            Request::ReassignPartition(req) => self.reassign_partition(outbox, id, req, view, groups),
+            Request::MoveLeader(req) => self.move_leader(outbox, id, (req, translated), view, groups),
+            Request::ReassignPartition(req) => self.reassign_partition(outbox, id, (req, translated), view, groups),
             Request::RevokeSessions(req) => self.revoke_sessions(outbox, id, req, view, groups),
             Request::RevokeCertificate(req) => self.revoke_certificate(outbox, id, req, view, groups),
             Request::DescribeCertificates(_) => self.describe_certificates(outbox, id, at_least, view, groups),
@@ -1080,7 +1177,9 @@ impl Clients {
             Request::ReportVersion(req) => self.report_version(outbox, id, req, &principal, view, groups),
             Request::AlterUpgrade(req) => self.alter_upgrade(outbox, id, req, view, groups),
             Request::DescribeUpgrade(_) => self.describe_upgrade(&outbox, id, at_least, view, groups),
-            Request::CreateToken(req) => self.create_token(outbox, id, req, (&principal, mechanism), view, groups),
+            Request::CreateToken(req) => {
+                self.create_token(outbox, id, req, (&principal, mechanism, translated), view, groups)
+            }
             Request::DescribeTokens(req) => self.describe_tokens(&outbox, id, req, &principal, at_least, view, groups),
             Request::RevokeToken(req) => self.revoke_token(outbox, id, req, &principal, view, groups),
             Request::AlterQuota(req) => self.alter_quota(outbox, id, req, &principal, view, groups),
@@ -1090,6 +1189,9 @@ impl Clients {
                 self.alter_connection_limit(outbox, id, req, &principal, view, groups)
             }
             Request::DescribeLimits(req) => self.describe_limits(&outbox, id, req, at_least, &principal, view, groups),
+            Request::CreateAcls(req) => self.create_acls(outbox, id, req, view, groups),
+            Request::DescribeAcls(req) => self.describe_acls(&outbox, id, req, at_least, view, groups),
+            Request::DeleteAcls(req) => self.delete_acls(outbox, id, req, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
             Request::Forward(req) => self.serve_forward(outbox, id, req, (&principal, mechanism), view, groups).await?,
@@ -1097,6 +1199,7 @@ impl Clients {
             Request::SaslHandshake(_) | Request::SaslAuthenticate(_) => {}
             Request::ListOffsets(req) => self.list_offsets(outbox, id, req, view, groups).await?,
             Request::CheckEmpty(req) => self.check_empty(&outbox, id, req, view, groups).await?,
+            Request::DeleteRecords(req) => self.delete_records(outbox, id, req, view, groups),
             Request::PurgeQueue(req) => self.queue_action(outbox, id, req, actions::Kind::Purge, view, groups).await?,
             Request::Requeue(req) => self.queue_action(outbox, id, req, actions::Kind::Requeue, view, groups).await?,
             Request::Fetch(f) => {
@@ -1128,12 +1231,17 @@ impl Clients {
             view.unix_ms,
             peer,
         );
+        let host = acl_host(peer);
         e.action = request_name(request);
         (e.resource, e.tenant) = request_resource(request, view.access);
-        // A native `DeleteGroups` is refused as a whole: it names the first group the roles refuse.
+        // A refusal by a Kafka ACL names the ACL (ADR 0156).
+        if let Some(acl) = view.access.refusing_acl(principal, host, request) {
+            e.before = crate::audit::changes::acl_json(&acl);
+        }
+        // A native `DeleteGroups` is refused as a whole: it names the first group refused.
         if let Request::DeleteGroups(r) = request
             && let Some(refused) =
-                r.group_ids.iter().find(|g| view.access.check_group_id(principal, &r.tenant, g).is_err())
+                r.group_ids.iter().find(|g| view.access.delete_group_id(principal, host, &r.tenant, g).is_err())
         {
             e.resource = refused.clone();
         }
@@ -1142,10 +1250,13 @@ impl Clients {
             let probe = |resources| {
                 Request::AddPartitionsToTxn(lotse_proto::AddPartitionsToTxnRequest { resources, ..r.clone() })
             };
-            if view.access.check(principal, &probe(Vec::new())).is_err() {
+            if view.access.check(principal, host, &probe(Vec::new())).is_err() {
                 (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
-            } else if let Some(one) =
-                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            } else if let Some(one) = r
+                .resources
+                .iter()
+                .map(|x| probe(vec![x.clone()]))
+                .find(|p| view.access.check(principal, host, p).is_err())
             {
                 (e.resource, e.tenant) = request_resource(&one, view.access);
             }
@@ -1161,12 +1272,15 @@ impl Clients {
             });
             let probe =
                 |resources| Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest { resources, ..r.clone() });
-            if view.access.check(principal, &txn).is_err() {
+            if view.access.check(principal, host, &txn).is_err() {
                 (e.resource, e.tenant) = (r.txn_id.clone(), r.tenant.clone());
-            } else if view.access.check_group_id(principal, &r.tenant, &r.group_id).is_err() {
+            } else if view.access.check_group_id(principal, host, &r.tenant, &r.group_id).is_err() {
                 (e.resource, e.tenant) = (r.group_id.clone(), r.tenant.clone());
-            } else if let Some(one) =
-                r.resources.iter().map(|x| probe(vec![x.clone()])).find(|p| view.access.check(principal, p).is_err())
+            } else if let Some(one) = r
+                .resources
+                .iter()
+                .map(|x| probe(vec![x.clone()]))
+                .find(|p| view.access.check(principal, host, p).is_err())
             {
                 (e.resource, e.tenant) = request_resource(&one, view.access);
             }
@@ -1194,8 +1308,11 @@ impl Clients {
         let cluster_version = cluster_version(view, groups);
         // A Kafka client of transaction version 2 adds no partitions itself: the leader asks the coordinator to add
         // them, a question nodes of the previous release do not know, so only while 0.5 is in force (ADR 0155).
-        let adds =
-            txn_version.is_some_and(|v| v >= 12) && cluster_version.is_some_and(|v| v >= crate::version::KAFKA_SINCE);
+        // While this node cannot tell whether 0.5 is in force (ADR 0164), such a batch that opens a transaction here
+        // waits for a round in which it can: the client is told `NOT_LEADER` and sends it again.
+        let tv2 = txn_version.is_some_and(|v| v >= 12);
+        let version = view.version(groups, crate::version::KAFKA_SINCE);
+        let adds = tv2 && version.in_force();
         // The batches this leader takes, per tenant, for the byte rates
         // (ADR 0148).
         let mut charges: Vec<(String, u64)> = Vec::new();
@@ -1203,7 +1320,7 @@ impl Clients {
         let mut held = Vec::new();
         for (ri, res) in req.resources.into_iter().enumerate() {
             let mut partitions = Vec::new();
-            let max_len = batch_limit(view, groups, res.resource_id);
+            let max_len = batch_limits(view, groups, res.resource_id);
             // Only `acks=all` asks for min.insync.replicas (ADR 0150).
             let min_insync = if acks_all { min_insync(view, groups, res.resource_id) } else { 1 };
             for (pi, p) in res.partitions.into_iter().enumerate() {
@@ -1225,6 +1342,10 @@ impl Clients {
                     Some((g, replica)) => {
                         let batch = stamped_for_queue(&p.batch, g, view);
                         match (req.txn_id.as_ref(), replica.opens_txn(&batch)) {
+                            (Some(_), Some(_)) if tv2 && version == Version::Unknown => {
+                                out.error = ErrorCode::NOT_LEADER;
+                                out.error_msg = Some(VERSION_UNKNOWN.into());
+                            }
                             // The producer's first batch of a transaction
                             // here: only if the coordinator knows of it
                             // (ADR 0057).
@@ -1379,6 +1500,7 @@ impl Clients {
         self.inits = inits.into_iter().filter_map(|p| settle_init(p, view.now, groups)).collect();
         let markers = std::mem::take(&mut self.markers);
         self.markers = markers.into_iter().filter_map(|p| settle_markers(p, view.now, groups)).collect();
+        self.settle_deletes(view, groups);
         let jobs = self.coordinate(view, groups);
         self.expire_members(view, groups);
         self.classic_round(view, groups);
@@ -1493,6 +1615,23 @@ pub(crate) fn batch_limit<R: Runtime, S: StateMachine>(
 ) -> usize {
     let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
     crate::kafka_configs::batch_limit(state, view.admin.max_batch_bytes, resource_id)
+}
+
+/// [`batch_limit`] now, and as it is once cluster version 0.5 is in force:
+/// the two differ only before, and a leader whose metadata view may be
+/// behind refuses a batch between them retriably (ADR 0164).
+fn batch_limits<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &BTreeMap<GroupId, Replica<R, S>>,
+    resource_id: u64,
+) -> (usize, usize) {
+    let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    let configured = view.admin.max_batch_bytes;
+    let at_0_5 = Some(crate::version::KAFKA_SINCE);
+    (
+        crate::kafka_configs::batch_limit(state, configured, resource_id),
+        crate::kafka_configs::batch_limit_at(state, configured, resource_id, at_0_5),
+    )
 }
 
 /// The voters a leader needs in sync for new data to `resource_id`, as
@@ -1643,9 +1782,16 @@ struct Admission<'a> {
     /// The cluster version in force, as this node applied it: a codec newer
     /// than it is not written (ADR 0127).
     cluster_version: Option<u32>,
+    /// Whether this node's metadata state may be behind (ADR 0145): then a
+    /// version it does not have in force may well be, and what that version
+    /// would take is refused with `NOT_LEADER`, which the client retries
+    /// (ADR 0164).
+    behind: bool,
     /// The longest batch the resource takes, header included (ADR 0150):
-    /// [`batch_limit`].
+    /// [`batch_limit`]; and the longest once cluster version 0.5 is in
+    /// force ([`batch_limits`]).
     max_len: usize,
+    max_len_at_0_5: usize,
     /// The voters in sync now ([`Replica::in_sync`]) and how many the
     /// resource asks for ([`min_insync`], ADR 0150); `None` at the default
     /// of 1, which the leader alone meets, so nothing is counted.
@@ -1658,34 +1804,71 @@ struct Admission<'a> {
 impl<'a> Admission<'a> {
     /// What a new batch to `replica`, group `g`, must pass, with `gate` for
     /// a queue's length limit, in a cluster at `cluster_version`, at most
-    /// `max_len` bytes long ([`batch_limit`]), while `min_insync` voters are
+    /// `max_len` bytes long ([`batch_limits`]), while `min_insync` voters are
     /// in sync ([`min_insync`]).
     fn of<R: Runtime, S: StateMachine>(
         view: &ClusterView<'_>,
         g: GroupId,
         replica: &Replica<R, S>,
         gate: Option<&'a length::Gate>,
-        (cluster_version, max_len, min_insync): (Option<u32>, usize, usize),
+        (cluster_version, (max_len, max_len_at_0_5), min_insync): (Option<u32>, (usize, usize), usize),
     ) -> Self {
         let quota = view.quota_full(g);
         let full = view.storage_full(replica.raft_ref().membership());
         let in_sync = (min_insync > 1).then(|| (replica.in_sync(view.current_voters.get(&g)), min_insync));
-        Admission { full, quota, gate, cluster_version, max_len, in_sync, copies: min_insync }
+        let behind = view.metadata_behind;
+        Admission { full, quota, gate, cluster_version, behind, max_len, max_len_at_0_5, in_sync, copies: min_insync }
+    }
+
+    /// Cluster version `since` as this leader's metadata view has it ([`Version`]).
+    fn version(&self, since: u32) -> Version {
+        Version::at(self.cluster_version, self.behind, since)
+    }
+
+    /// The refusal of a batch `len` bytes long, longer than `limit`: for
+    /// good, unless cluster version 0.5 would take it and this leader cannot
+    /// tell whether 0.5 is in force, which is asked again (ADR 0164).
+    fn too_long(&self, len: usize, limit: usize) -> ProposeError {
+        if len <= self.max_len_at_0_5 && self.version(crate::version::KAFKA_SINCE) == Version::Unknown {
+            return ProposeError::NotLeader(lotse_raft::NotLeader { leader: None });
+        }
+        ProposeError::TooLarge { len, limit }
+    }
+
+    /// A refusal of the replica's own: its batch limit comes from the same
+    /// view as [`Admission::max_len`] and is 1 MiB until that view has 0.5
+    /// in force, so its refusal of a longer batch is answered as the
+    /// admission's (ADR 0164).
+    fn replica_refusal(&self, e: ProposeError) -> ProposeError {
+        match e {
+            ProposeError::TooLarge { len, limit } => self.too_long(len, limit),
+            e => e,
+        }
     }
 
     fn check(&self, b: &Batch) -> Result<(), ProposeError> {
+        // A refusal for a cluster version this leader cannot tell is in force:
+        // asked again, never refused for good (ADR 0164).
+        let unknown = || ProposeError::NotLeader(lotse_raft::NotLeader { leader: None });
         // A stream's `max.message.bytes` and the cluster's limit (ADR 0150);
-        // the replica refuses past the cluster's limit on its own too.
+        // the replica refuses past the cluster's limit on its own too, before
+        // this is asked ([`Admission::replica_refusal`]).
         if b.len() > self.max_len {
-            return Err(ProposeError::TooLarge { len: b.len(), limit: self.max_len });
+            return Err(self.too_long(b.len(), self.max_len));
         }
         // gzip and snappy from cluster version 0.5 (ADR 0150): a node of the
         // release before could not read them.
         let need = b.attributes().compression.needs_cluster_version();
-        if need > 0 && !self.cluster_version.is_some_and(|v| v >= need) {
-            return Err(ProposeError::Invalid(lotse_record::Error::Malformed(
-                "gzip and snappy batches are taken from cluster version 0.5 on",
-            )));
+        if need > 0 {
+            match self.version(need) {
+                Version::InForce => {}
+                Version::Unknown => return Err(unknown()),
+                Version::NotYet => {
+                    return Err(ProposeError::Invalid(lotse_record::Error::Malformed(
+                        "gzip and snappy batches are taken from cluster version 0.5 on",
+                    )));
+                }
+            }
         }
         // `min.insync.replicas` (ADR 0150): asked only here, of a batch new
         // to the leader, so a retry of one it took is never refused.
@@ -1719,7 +1902,7 @@ fn propose_one<R: Runtime, S: StateMachine>(
     let parsed = Batch::parse(&batch).ok().map(|(b, _)| b);
     let records = parsed.as_ref().map_or(0, |b| b.record_count() as u64);
     let copies = admission.copies;
-    match replica.propose_admitted(batch, |b| admission.check(b)) {
+    match replica.propose_admitted(batch, |b| admission.check(b)).map_err(|e| admission.replica_refusal(e)) {
         Ok(Proposed { first, last, term, duplicate }) => {
             out.base_offset = first - 1;
             // A duplicate of an applied batch is written; anything else (new,
@@ -1857,7 +2040,8 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                     let raft = replica.raft_ref();
                     // Offsets below the commit index are committed (index = offset + 1).
                     let hw = raft.commit();
-                    let start = replica.log().start_offset();
+                    // Below the logical start too (ADR 0161).
+                    let start = replica.log_start();
                     // A follower asked for what it has serves the committed
                     // data it has applied (ADR 0104); it may lag the leader,
                     // but not for longer than `follower_max_lag`, and only
@@ -1882,7 +2066,7 @@ async fn try_fetch<R: Runtime, S: StateMachine>(
                         out.error = ErrorCode::OFFSET_OUT_OF_RANGE;
                     } else {
                         // Below the last stable offset every transaction is decided.
-                        let lso = replica.txns().last_stable_offset(replica.applied()).min(hw);
+                        let lso = replica.last_stable_offset();
                         let limit = if req.isolation == isolation::COMMITTED { lso } else { hw };
                         if fp.fetch_offset < limit && budget > 0 {
                             let max = (fp.max_bytes as usize).min(budget);
@@ -2075,7 +2259,7 @@ fn metadata<R: Runtime, S: StateMachine>(
     req: &MetadataRequest,
     view: &ClusterView<'_>,
     groups: &BTreeMap<GroupId, Replica<R, S>>,
-    who: &Principal,
+    (who, host): (&Principal, &str),
 ) -> MetadataResponse {
     let brokers = view
         .client_addrs
@@ -2153,7 +2337,8 @@ fn metadata<R: Runtime, S: StateMachine>(
         }),
     };
     let hidden = |r: &ResourceMetadata| {
-        r.error == ErrorCode::NONE && !view.access.may(who, lotse_auth::roles::Operation::Describe, &r.tenant, &r.name)
+        r.error == ErrorCode::NONE
+            && !view.access.may(who, host, lotse_auth::roles::Operation::Describe, &r.tenant, &r.name)
     };
     let resources: Vec<ResourceMetadata> = if req.names.is_empty() {
         view.streams

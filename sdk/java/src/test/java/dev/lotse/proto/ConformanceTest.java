@@ -401,4 +401,46 @@ class ConformanceTest {
         assertTrue(produce && describe);
         assertFalse(Frames.isPush(Vectors.hex(Vectors.lines("responses.hex").get(0)[2])));
     }
+
+    /**
+     * The group admin, ACL and record deletion requests (keys 77 to 82, ADR 0154, 0156, 0161) read as the broker's
+     * samples wrote them, field by field; the tests above write them again byte for byte.
+     */
+    @Test
+    void the_vector_round_trips() {
+        List<Request> requests = Vectors.lines("requests.hex").stream()
+                .map(v -> Frames.decodeRequest(Vectors.hex(v[1])).request())
+                .toList();
+        List<Request.DeleteGroups> groups = requests.stream()
+                .filter(Request.DeleteGroups.class::isInstance).map(Request.DeleteGroups.class::cast).toList();
+        assertEquals(List.of(new Request.DeleteGroups(List.of("pipe"), "default"),
+                new Request.DeleteGroups(List.of("pipe", "old"), "shop")), groups);
+        assertTrue(requests.contains(new Request.DeleteOffsets(
+                "pipe", List.of(new Messages.TxnResource(7, List.of(0L, 2L))), "shop")));
+        Messages.AclBinding deny = new Messages.AclBinding(2, "pay", 4, "Group:ops", "10.0.0.7", 4, 2);
+        assertTrue(requests.stream().anyMatch(r -> r instanceof Request.CreateAcls c
+                && c.tenant().equals("shop") && c.acls().get(1).equals(deny)));
+        assertTrue(requests.contains(new Request.DescribeAcls("shop", new Messages.AclFilter(
+                2, "orders", Messages.AclCode.MATCH, null, null, Messages.AclCode.ANY, 3))));
+        assertTrue(requests.contains(new Request.DeleteAcls("shop", List.of(
+                new Messages.AclFilter(Messages.AclCode.ANY, null, Messages.AclCode.ANY, "User:alice", null,
+                        Messages.AclCode.ANY, Messages.AclCode.ANY),
+                Messages.AclFilter.ANY))));
+        assertTrue(requests.contains(new Request.DeleteRecords(List.of(new Messages.DeleteRecordsResource(7, List.of(
+                new Messages.DeleteRecordsPartition(0, 120), new Messages.DeleteRecordsPartition(2, -1)))), 30_000)));
+
+        List<Response> responses = Vectors.lines("responses.hex").stream()
+                .filter(v -> !tagged(v))
+                .map(v -> Frames.decodeResponse(Vectors.hex(v[2]), new ApiKey(Integer.parseInt(v[1]))).response())
+                .toList();
+        assertTrue(responses.contains(new Response.DeleteGroups(List.of(
+                new Messages.DeleteGroupResult("pipe", ErrorCode.NONE),
+                new Messages.DeleteGroupResult("busy", ErrorCode.GROUP_NOT_EMPTY),
+                new Messages.DeleteGroupResult("none", ErrorCode.GROUP_NOT_FOUND)))));
+        assertTrue(responses.contains(new Response.DeleteRecords(List.of(new Messages.DeleteRecordsResult(7, List.of(
+                new Messages.DeleteRecordsPartitionResult(0, ErrorCode.NONE, 120, null),
+                new Messages.DeleteRecordsPartitionResult(2, ErrorCode.NOT_LEADER, 0, new LeaderHint(3, 4))))))));
+        assertTrue(responses.contains(new Response.DeleteAcls(
+                ErrorCode.UNSUPPORTED_VERSION, "ACLs need cluster version 0.5", null, List.of())));
+    }
 }

@@ -12,6 +12,10 @@
 //!
 //! A transactional id, the empty one too, is a transactional producer's, which the transaction coordinator serves
 //! itself ([`super::txn`]).
+//!
+//! Authorized as Kafka authorizes it: `IdempotentWrite` on the Cluster resource, or `Write` on some topic of the
+//! listener's tenant by a role or an ACL ([`crate::access::Access::may_idempotent`], ADR 0156); else
+//! `CLUSTER_AUTHORIZATION_FAILED`, audited.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,6 +49,17 @@ pub(super) fn init_producer_id<R: lotse_rt::Runtime, S: crate::replica::StateMac
 ) -> Plan {
     if req.transactional_id.is_some() {
         return super::txn::init_producer_id_txn(at, req);
+    }
+    let tenant = &at.listener.tenant;
+    if !at.view.access.may_idempotent(at.principal, at.host, tenant) {
+        let why = format!("{} may write to no topic of tenant {tenant}", at.principal);
+        let reply = Reply::Frame(answer(&at.header, Err((code::CLUSTER_AUTHORIZATION_FAILED, why))));
+        let denied = lotse_proto::Request::InitProducer(lotse_proto::InitProducerRequest {
+            txn_id: None,
+            tenant: tenant.clone(),
+            txn_timeout_ms: 0,
+        });
+        return Plan { side: Vec::new(), then: Then::Answer(reply), denied: vec![denied] };
     }
     Plan { side: Vec::new(), then: Then::ProducerId(at.header), denied: Vec::new() }
 }

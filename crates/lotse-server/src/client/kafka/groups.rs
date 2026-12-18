@@ -42,7 +42,7 @@ use lotse_rt::Runtime;
 use super::classic::{ClassicCall, ClassicRequest, refusal};
 use super::{
     KafkaCtx, KafkaListener, Plan, Reply, Then, Translating, advertised_at, code, kafka_error, kafka_name_ok, node_id,
-    stream_by_id, stream_id_by_topic_id, topic_id,
+    stream_by_id, stream_id_by_topic_id, topic_id, unseen_code,
 };
 use crate::client::coord::{Busy, Then as Written};
 use crate::client::groups::{KafkaCommitter, KafkaMember, kafka_fetch_check};
@@ -113,10 +113,10 @@ pub(super) fn find_coordinator<R: lotse_rt::Runtime, S: StateMachine>(
                 // group or transactional id (the viewer role), a refusal audited as denied.
                 GROUP | TRANSACTION => {
                     let (allowed, error, invalid, what) = if r.key_type == GROUP {
-                        let allowed = at.view.access.describe_group_id(at.principal, tenant, &key);
+                        let allowed = at.view.access.describe_group_id(at.principal, at.host, tenant, &key);
                         (allowed, code::GROUP_AUTHORIZATION_FAILED, code::INVALID_GROUP_ID, "a group id")
                     } else {
-                        let allowed = at.view.access.describe_transactional_id(at.principal, tenant, &key);
+                        let allowed = at.view.access.describe_transactional_id(at.principal, at.host, tenant, &key);
                         (
                             allowed,
                             code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
@@ -187,7 +187,8 @@ fn answer(header: &RequestHeader, found: Vec<(String, Found)>) -> FindCoordinato
 /// `GROUP_AUTHORIZATION_FAILED` without the consumer role on the group in the listener's tenant (audited, checked
 /// first, as Kafka's broker authorizes before its coordinator looks at the id), with `INVALID_GROUP_ID` for an id
 /// no group can have, and with `UNSUPPORTED_VERSION` while the cluster version in force is below 0.5, which writes
-/// no classic group; otherwise handed to the coordinator.
+/// no classic group (`COORDINATOR_LOAD_IN_PROGRESS` while this node cannot tell, ADR 0164); otherwise handed to the
+/// coordinator.
 pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     group_id: String,
@@ -196,7 +197,7 @@ pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
     let tenant = at.listener.tenant.as_str();
     let refuse =
         |code| Then::Answer(Reply::Frame(lotse_kafka::frame::encode_response(&at.header, &refusal(&at.header, code))));
-    if at.view.access.check_group_id(at.principal, tenant, &group_id).is_err() {
+    if at.view.access.check_group_id(at.principal, at.host, tenant, &group_id).is_err() {
         let denied = Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
             group_id,
             tenant: tenant.to_string(),
@@ -212,8 +213,8 @@ pub(super) fn classic<R: lotse_rt::Runtime, S: StateMachine>(
     }
     let then = if !id_ok(&group_id) {
         refuse(code::INVALID_GROUP_ID)
-    } else if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        refuse(code::UNSUPPORTED_VERSION)
+    } else if let Some(code) = at.coordinator_too_early() {
+        refuse(code)
     } else {
         let key = crate::client::ids::key(tenant, at.view.access.incarnation(tenant), &group_id);
         Then::Classic(Box::new(ClassicRequest { header: at.header.clone(), key, call }))
@@ -318,7 +319,8 @@ fn heartbeat_invalid(r: &ConsumerGroupHeartbeatRequest, version: i16) -> Option<
 }
 
 /// `ConsumerGroupHeartbeat`, versions 0 and 1 (KIP-848): the group checked as the other group requests (the consumer
-/// role, audited; the id; `UNSUPPORTED_VERSION` below cluster version 0.5, which writes no Kafka group), the fields as
+/// role, audited; the id; `UNSUPPORTED_VERSION` below cluster version 0.5, which writes no Kafka group, and
+/// `COORDINATOR_LOAD_IN_PROGRESS` while this node cannot tell, ADR 0164), the fields as
 /// Kafka checks them (`INVALID_REQUEST`, and `UNSUPPORTED_ASSIGNOR` for an assignor other than `uniform` and
 /// `range`), topics named by name refused with `TOPIC_AUTHORIZATION_FAILED` where the principal may not read one, as
 /// Kafka refuses them; then the native `GroupHeartbeat` with the topics that exist as resource ids, for its access
@@ -354,8 +356,8 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
     if let Some(error) = group_refusal(&at, &r.group_id, || native(None, None), &mut denied) {
         return refuse(error, None, denied);
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, None, denied);
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, None, denied);
     }
     if let Some(why) = heartbeat_invalid(&r, version) {
         return refuse(code::INVALID_REQUEST, Some(why.into()), denied);
@@ -512,7 +514,7 @@ pub(super) fn resolve<'k, R: Runtime, S: StateMachine>(
             match known.resources.iter().find(|r| r.name == name) {
                 Some(r) if r.error == ErrorCode::NONE && r.kind == kind::STREAM && r.tenant == tenant => {
                     let probe = probe(r.resource_id);
-                    match at.view.access.check(at.principal, &probe) {
+                    match at.view.access.check(at.principal, at.host, &probe) {
                         Ok(()) => Ok(r),
                         Err(_) => {
                             denied.push(probe);
@@ -522,6 +524,7 @@ pub(super) fn resolve<'k, R: Runtime, S: StateMachine>(
                 }
                 // This node's state may be behind (ADR 0145): the client asks again.
                 Some(r) if r.error == ErrorCode::NOT_LEADER => Err(code::COORDINATOR_LOAD_IN_PROGRESS),
+                _ if !by_id => Err(unseen_code(at.view.access, at.principal, at.host, tenant, &name, unknown)),
                 _ => Err(unknown),
             }
         })
@@ -544,7 +547,7 @@ pub(super) fn known_of<R: Runtime, S: StateMachine>(
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked.into_iter().collect() } },
         at.view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     )
 }
 
@@ -556,7 +559,7 @@ pub(super) fn group_refusal<R: Runtime, S: StateMachine>(
     denial: impl FnOnce() -> Request,
     denied: &mut Vec<Request>,
 ) -> Option<i16> {
-    if at.view.access.check_group_id(at.principal, &at.listener.tenant, group_id).is_err() {
+    if at.view.access.check_group_id(at.principal, at.host, &at.listener.tenant, group_id).is_err() {
         denied.push(denial());
         return Some(code::GROUP_AUTHORIZATION_FAILED);
     }
@@ -819,7 +822,7 @@ fn fetch_group<R: Runtime, S: StateMachine>(
                 else {
                     continue;
                 };
-                if at.view.access.check(at.principal, &probe(rid)).is_err() {
+                if at.view.access.check(at.principal, at.host, &probe(rid)).is_err() {
                     continue;
                 }
                 let partitions: Vec<i32> = state

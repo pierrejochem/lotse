@@ -3,6 +3,7 @@ package dev.lotse.client;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -241,6 +242,16 @@ class AdminTest {
         ScramCredential expected = ScramCredential.of("s3cret", c.salt().toByteArray(), (int) c.iterations());
         assertArrayEquals(expected.storedKey(), c.storedKey().toByteArray());
         assertArrayEquals(expected.serverKey(), c.serverKey().toByteArray());
+        // SCRAM-SHA-256's beside it, for Kafka clients (ADR 0157), with a salt of its own, as lotse-client sends both.
+        Messages.ScramCredentialData c256 = u.credential256();
+        assertNotNull(c256, "the SCRAM-SHA-256 credential is sent");
+        assertEquals(16, c256.salt().size());
+        assertTrue(!c256.salt().equals(c.salt()), "a salt of its own");
+        ScramCredential expected256 =
+                ScramCredential.ofSha256("s3cret", c256.salt().toByteArray(), (int) c256.iterations());
+        assertEquals(32, c256.storedKey().size());
+        assertArrayEquals(expected256.storedKey(), c256.storedKey().toByteArray());
+        assertArrayEquals(expected256.serverKey(), c256.serverKey().toByteArray());
         client.setUserPassword("alice", "s3cret");
         Messages.ScramCredentialData again = b.requests(Request.AlterUser.class).get(1).credential();
         assertTrue(!again.salt().equals(c.salt()), "a new salt each time");

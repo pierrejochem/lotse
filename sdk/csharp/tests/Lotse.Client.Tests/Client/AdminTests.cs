@@ -327,6 +327,15 @@ public sealed class AdminTests : IDisposable
         Assert.Equal(expected.ServerKey, c.ServerKey.ToByteArray());
         Assert.Equal(64, c.StoredKey.Size);
         Assert.Equal(64, c.ServerKey.Size);
+        // SCRAM-SHA-256's beside it, for Kafka clients (ADR 0157), with a salt of its own, as lotse-client sends both.
+        Messages.ScramCredentialData c256 = u.Credential256!;
+        Assert.NotNull(c256);
+        Assert.Equal(16, c256.Salt.Size);
+        Assert.NotEqual(c.Salt.ToByteArray(), c256.Salt.ToByteArray()); // a salt of its own
+        ScramCredential expected256 = ScramCredential.OfSha256("s3cret-p4ss", c256.Salt.ToByteArray(), (int)c256.Iterations);
+        Assert.Equal(expected256.StoredKey, c256.StoredKey.ToByteArray());
+        Assert.Equal(expected256.ServerKey, c256.ServerKey.ToByteArray());
+        Assert.Equal(32, c256.StoredKey.Size);
 
         // The password itself is nowhere on the wire.
         byte[] wire = Frames.EncodeRequest(1, u);

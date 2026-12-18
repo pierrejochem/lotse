@@ -34,7 +34,9 @@ use lotse_proto::{
 };
 use lotse_raft::Role;
 
-use super::{KafkaCtx, Plan, Reply, Then, Translating, code, epoch_check, kafka_error, kafka_name_ok, refusal};
+use super::{
+    KafkaCtx, Plan, Reply, Then, Translating, code, epoch_check, kafka_error, kafka_name_ok, refusal, unseen_code,
+};
 use crate::replica::{Error, Replica, StateMachine};
 
 /// Kafka's special timestamps beyond Lotse's own −1 and −2.
@@ -72,7 +74,7 @@ fn topics<'v, R: lotse_rt::Runtime, S: StateMachine>(
                         resources: vec![ListOffsetsResource { resource_id: r.resource_id, partitions: Vec::new() }],
                         allow_follower: false,
                     });
-                    match at.view.access.check(at.principal, &probe) {
+                    match at.view.access.check(at.principal, at.host, &probe) {
                         Ok(()) => Ok(r),
                         Err(_) => {
                             denied.push(probe);
@@ -82,7 +84,14 @@ fn topics<'v, R: lotse_rt::Runtime, S: StateMachine>(
                 }
                 // This node's state may be behind (ADR 0145): ask again.
                 Some(r) if r.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
-                _ => Err(code::UNKNOWN_TOPIC_OR_PARTITION),
+                _ => Err(unseen_code(
+                    at.view.access,
+                    at.principal,
+                    at.host,
+                    tenant,
+                    name,
+                    code::UNKNOWN_TOPIC_OR_PARTITION,
+                )),
             }
         })
         .collect()
@@ -98,7 +107,7 @@ fn known<R: lotse_rt::Runtime, S: StateMachine>(
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked.into_iter().collect() } },
         at.view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     )
 }
 
@@ -236,7 +245,7 @@ async fn largest_timestamp<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> Result<Found, Error> {
     // The same bounds as the native `Fetch` and `ListOffsets`.
     let end = replica.readable_end(committed);
-    Ok(match crate::client::offsets::by_max_time(replica.log(), end).await? {
+    Ok(match crate::client::offsets::by_max_time(replica.log(), replica.log_start(), end).await? {
         Some((offset, timestamp, term)) => {
             (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
         }
@@ -255,7 +264,7 @@ async fn record_at<R: lotse_rt::Runtime, S: StateMachine>(
     committed: bool,
 ) -> Result<Found, Error> {
     let end = replica.readable_end(committed);
-    Ok(match crate::client::offsets::record_by_time(replica.log(), at, end).await? {
+    Ok(match crate::client::offsets::record_by_time(replica.log(), replica.log_start(), at, end).await? {
         Some((offset, timestamp, term)) => {
             (code::NONE, i64::try_from(offset).unwrap_or(i64::MAX), timestamp, i32::try_from(term).unwrap_or(i32::MAX))
         }

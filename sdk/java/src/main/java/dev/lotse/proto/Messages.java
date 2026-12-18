@@ -431,6 +431,173 @@ public final class Messages {
         return r.array(10, TxnResourceResult::read);
     }
 
+    // ---- Kafka ACLs (ADR 0156) ----
+
+    /** The codes an {@link AclFilter} takes besides a value. */
+    public static final class AclCode {
+        /** Any value of the field. */
+        public static final int ANY = 1;
+        /** In a filter's pattern type: every literal, {@code *} or prefixed entry that covers its resource name. */
+        public static final int MATCH = 2;
+
+        private AclCode() {}
+    }
+
+    /**
+     * One Kafka ACL entry, each field as Kafka numbers it (ADR 0156).
+     *
+     * @param resourceType Topic 2, Group 3, Cluster 4, TransactionalId 5, DelegationToken 6
+     * @param resourceName the resource's name, a prefix, or {@code *}
+     * @param pattern Literal 3 or Prefixed 4
+     * @param principal {@code User:<name>}, {@code User:*} or {@code Group:<name>}
+     * @param host an address, or {@code *}
+     * @param operation All 2, Read 3, Write 4, Create 5, Delete 6, Alter 7, Describe 8, ClusterAction 9,
+     *     DescribeConfigs 10, AlterConfigs 11, IdempotentWrite 12, CreateTokens 13, DescribeTokens 14
+     * @param permission Deny 2 or Allow 3
+     */
+    public record AclBinding(
+            int resourceType,
+            String resourceName,
+            int pattern,
+            String principal,
+            String host,
+            int operation,
+            int permission) {
+        /** Creates the structure. */
+        public AclBinding {
+            Objects.requireNonNull(resourceName);
+            Objects.requireNonNull(principal);
+            Objects.requireNonNull(host);
+        }
+
+        /** type, name, pattern, principal, host, operation, permission, no tags. */
+        static final int MIN = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+        static void write(Writer w, AclBinding a) {
+            w.u8(a.resourceType).string(a.resourceName).u8(a.pattern).string(a.principal).string(a.host);
+            w.u8(a.operation).u8(a.permission).noTags();
+        }
+
+        static AclBinding read(Reader r) {
+            AclBinding a = new AclBinding(r.u8(), r.string(), r.u8(), r.string(), r.string(), r.u8(), r.u8());
+            r.tags();
+            return a;
+        }
+    }
+
+    static void putAcls(Writer w, List<AclBinding> acls) {
+        w.array(acls, AclBinding::write);
+    }
+
+    static List<AclBinding> getAcls(Reader r) {
+        return r.array(AclBinding.MIN, AclBinding::read);
+    }
+
+    /**
+     * Which ACLs a describe or delete asks for (ADR 0156): {@link AclCode#ANY} or a {@code null} string matches
+     * every value of a field.
+     *
+     * @param resourceType a resource type, or {@link AclCode#ANY}
+     * @param resourceName the name exactly (with {@link AclCode#MATCH}, the name an entry must cover), or {@code null}
+     * @param pattern a pattern type, {@link AclCode#ANY} or {@link AclCode#MATCH}
+     * @param principal the principal exactly, or {@code null}
+     * @param host the host exactly, or {@code null}
+     * @param operation an operation, or {@link AclCode#ANY}
+     * @param permission a permission, or {@link AclCode#ANY}
+     */
+    public record AclFilter(
+            int resourceType,
+            String resourceName,
+            int pattern,
+            String principal,
+            String host,
+            int operation,
+            int permission) {
+        /** A filter that matches every entry. */
+        public static final AclFilter ANY =
+                new AclFilter(AclCode.ANY, null, AclCode.ANY, null, null, AclCode.ANY, AclCode.ANY);
+
+        /** type, name?, pattern, principal?, host?, operation, permission, no tags. */
+        static final int MIN = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+        static void write(Writer w, AclFilter f) {
+            w.u8(f.resourceType).optString(f.resourceName).u8(f.pattern).optString(f.principal).optString(f.host);
+            w.u8(f.operation).u8(f.permission).noTags();
+        }
+
+        static AclFilter read(Reader r) {
+            AclFilter f = new AclFilter(r.u8(), r.optString(), r.u8(), r.optString(), r.optString(), r.u8(), r.u8());
+            r.tags();
+            return f;
+        }
+    }
+
+    // ---- group admin (ADR 0154) and DeleteRecords (ADR 0161) ----
+
+    /**
+     * One group's outcome of a {@code DeleteGroups}.
+     *
+     * @param groupId the group, as the request named it
+     * @param error {@link ErrorCode#NONE} once deleted; {@link ErrorCode#GROUP_NOT_EMPTY} while it has members,
+     *     {@link ErrorCode#GROUP_NOT_FOUND} with neither members nor committed offsets
+     */
+    public record DeleteGroupResult(String groupId, ErrorCode error) {
+        /** Creates the structure. */
+        public DeleteGroupResult {
+            Objects.requireNonNull(groupId);
+            Objects.requireNonNull(error);
+        }
+    }
+
+    /**
+     * One partition of a {@code DeleteRecords} and where its log is to start.
+     *
+     * @param partition partition number, a {@code u32}
+     * @param offset the offset the log is to start at, at most the high watermark, or -1 for the high watermark
+     */
+    public record DeleteRecordsPartition(long partition, long offset) {}
+
+    /**
+     * The partitions of one stream whose records to delete.
+     *
+     * @param resourceId the stream, a {@code u64}
+     * @param partitions its partitions
+     */
+    public record DeleteRecordsResource(long resourceId, List<DeleteRecordsPartition> partitions) {
+        /** Creates the structure. */
+        public DeleteRecordsResource {
+            partitions = List.copyOf(partitions);
+        }
+    }
+
+    /**
+     * One partition's outcome of a {@code DeleteRecords}.
+     *
+     * @param partition partition number, a {@code u32}
+     * @param error the outcome: {@link ErrorCode#OFFSET_OUT_OF_RANGE} for an offset above the high watermark
+     * @param lowWatermark the partition's log start once the batch applied, a {@code u64}; 0 with an error
+     * @param leaderHint the leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     */
+    public record DeleteRecordsPartitionResult(long partition, ErrorCode error, long lowWatermark, LeaderHint leaderHint) {
+        /** Creates the structure. */
+        public DeleteRecordsPartitionResult {
+            Objects.requireNonNull(error);
+        }
+    }
+
+    /**
+     * The outcomes for one stream of a {@code DeleteRecords}.
+     *
+     * @param resourceId the stream, a {@code u64}
+     * @param partitions its partitions, in the order asked
+     */
+    public record DeleteRecordsResult(long resourceId, List<DeleteRecordsPartitionResult> partitions) {
+        /** Creates the structure. */
+        public DeleteRecordsResult {
+            partitions = List.copyOf(partitions);
+        }
+    }
+
     // ---- metadata ----
 
     /**

@@ -72,6 +72,7 @@ mod code {
     pub(super) const TOPIC_ALREADY_EXISTS: i16 = 36;
     pub(super) const INVALID_PARTITIONS: i16 = 37;
     pub(super) const INVALID_REPLICATION_FACTOR: i16 = 38;
+    pub(super) const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
     pub(super) const INVALID_CONFIG: i16 = 40;
     pub(super) const INVALID_REQUEST: i16 = 42;
     pub(super) const POLICY_VIOLATION: i16 = 44;
@@ -87,12 +88,17 @@ mod code {
     pub(super) const KAFKA_STORAGE_ERROR: i16 = 56;
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
     pub(super) const UNKNOWN_PRODUCER_ID: i16 = 59;
+    pub(super) const REASSIGNMENT_IN_PROGRESS: i16 = 60;
     pub(super) const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
     pub(super) const INVALID_FETCH_SESSION_EPOCH: i16 = 71;
     pub(super) const FENCED_LEADER_EPOCH: i16 = 74;
     pub(super) const UNKNOWN_LEADER_EPOCH: i16 = 75;
     pub(super) const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
+    pub(super) const PREFERRED_LEADER_NOT_AVAILABLE: i16 = 80;
     pub(super) const FENCED_INSTANCE_ID: i16 = 82;
+    pub(super) const ELIGIBLE_LEADERS_NOT_AVAILABLE: i16 = 83;
+    pub(super) const ELECTION_NOT_NEEDED: i16 = 84;
+    pub(super) const NO_REASSIGNMENT_IN_PROGRESS: i16 = 85;
     pub(super) const INVALID_RECORD: i16 = 87;
     pub(super) const UNSTABLE_OFFSET_COMMIT: i16 = 88;
     pub(super) const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
@@ -102,7 +108,10 @@ mod code {
     pub(super) const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106;
     pub(super) const FENCED_MEMBER_EPOCH: i16 = 110;
     pub(super) const UNSUPPORTED_ASSIGNOR: i16 = 112;
-    pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+    pub(super) const RESOURCE_NOT_FOUND: i16 = 91;
+    pub(super) const DUPLICATE_RESOURCE: i16 = 92;
+    pub(super) const UNACCEPTABLE_CREDENTIAL: i16 = 93;
+    pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 115;
     pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
 }
 
@@ -156,6 +165,27 @@ pub(crate) fn kafka_name_ok(name: &str) -> bool {
         && name != "."
         && name != ".."
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Kafka's code for a topic asked for by `name` that the principal's view of
+/// the cluster lacks, because it is not there or the principal may not see it.
+/// Kafka authorizes by name before it looks for the topic, so a principal that
+/// may not describe the name gets `TOPIC_AUTHORIZATION_FAILED` whether or not
+/// a topic of that name exists, and one that may gets `unknown`. The answer
+/// depends on the principal and the name alone and tells nothing about which
+/// topics exist, so ADR 0039's rule that what a principal may not see is
+/// unknown to it still holds for every listing (ADR 0165). A name Kafka cannot
+/// spell stays unknown.
+pub(super) fn unseen_code(
+    access: &crate::access::Access,
+    principal: &Principal,
+    host: &str,
+    tenant: &str,
+    name: &str,
+    unknown: i16,
+) -> i16 {
+    let may = || access.may(principal, host, lotse_auth::roles::Operation::Describe, tenant, name);
+    if kafka_name_ok(name) && !may() { code::TOPIC_AUTHORIZATION_FAILED } else { unknown }
 }
 
 /// The name of the stream of `tenant` whose topic id is `id`, if Kafka can
@@ -356,6 +386,16 @@ pub(crate) enum KafkaCtx {
     OffsetDelete(group_admin::OffsetDeleteCtx),
     /// A transaction request ([`txn`]).
     Txn(txn::TxnCtx),
+    /// `DescribeAcls`.
+    DescribeAcls(acls::DescribeAclsCtx),
+    /// `DescribeUserScramCredentials`.
+    DescribeUserScram(users::DescribeUsersCtx),
+    /// `DescribeClientQuotas`.
+    DescribeClientQuotas(quotas::DescribeQuotasCtx),
+    /// `DescribeDelegationToken`.
+    DescribeTokens(tokens::DescribeTokensCtx),
+    /// `DeleteRecords`.
+    DeleteRecords(records::DeleteRecordsCtx),
 }
 
 impl KafkaCtx {
@@ -368,11 +408,22 @@ impl KafkaCtx {
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
             KafkaCtx::Txn(c) => return c.answer(response),
+            KafkaCtx::DeleteRecords(c) => return c.answer(response),
             KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
             KafkaCtx::OffsetDelete(c) => (c.header().clone(), KafkaResponse::OffsetDelete(c.answer(response))),
             KafkaCtx::Metadata(c) => (c.header.clone(), KafkaResponse::Metadata(c.answer(response))),
             KafkaCtx::DescribeCluster(c) => (c.header.clone(), KafkaResponse::DescribeCluster(c.answer(response))),
             KafkaCtx::DescribeConfigs(c) => (c.header().clone(), KafkaResponse::DescribeConfigs(c.answer(response))),
+            KafkaCtx::DescribeAcls(c) => (c.header().clone(), KafkaResponse::DescribeAcls(c.answer(response))),
+            KafkaCtx::DescribeUserScram(c) => {
+                (c.header().clone(), KafkaResponse::DescribeUserScramCredentials(c.answer(response)))
+            }
+            KafkaCtx::DescribeClientQuotas(c) => {
+                (c.header().clone(), KafkaResponse::DescribeClientQuotas(c.answer(response)))
+            }
+            KafkaCtx::DescribeTokens(c) => {
+                (c.header().clone(), KafkaResponse::DescribeDelegationToken(c.answer(response)))
+            }
         };
         Reply::Frame(frame::encode_response(&header, &kafka))
     }
@@ -417,6 +468,9 @@ enum Then {
     GroupAdmin(Box<group_admin::GroupAdmin>),
     /// A transaction request for the coordinator's leader ([`txn`]).
     Txn(Box<txn::KafkaTxnCall>),
+    /// A describe request the node finishes: from the coordinator's state, or refused on Kafka's Cluster resource
+    /// ([`describe`]).
+    Describe(Box<describe::DescribeCall>),
 }
 
 /// What a translation reads.
@@ -424,6 +478,10 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     header: RequestHeader,
     listener: Arc<KafkaListener>,
     principal: &'a Principal,
+    /// How its session signed in, [`lotse_proto::session_mechanism`].
+    mechanism: u8,
+    /// The client's address as Kafka ACLs name it (ADR 0156).
+    host: &'a str,
     view: &'a ClusterView<'a>,
     groups: &'a BTreeMap<GroupId, Replica<R, S>>,
     /// The names this node is creating in the listener's tenant.
@@ -434,9 +492,36 @@ struct Translating<'a, R: lotse_rt::Runtime, S: StateMachine> {
     fetch_sessions: &'a SharedSessions,
     /// The runtime's random source, for session ids; none in unit tests.
     random: Option<&'a (dyn Fn() -> u64 + Send + Sync)>,
+    /// The runtime's source of secrets, for a delegation token's (ADR 0159); none in unit tests.
+    secret: Option<&'a super::SecretSource>,
+    /// The node's budget of a delegation token's SCRAM derivations (ADR 0159).
+    token_derivations: &'a Mutex<crate::auth::PlainBudget>,
 }
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
+    /// Cluster version 0.5, which Kafka's formats need, as this node's metadata view has it (ADR 0164).
+    fn kafka_version(&self) -> super::Version {
+        self.view.version(self.groups, crate::version::KAFKA_SINCE)
+    }
+
+    /// Kafka's refusal of a group or transaction request while cluster version 0.5 is not in force:
+    /// `UNSUPPORTED_VERSION`, or `COORDINATOR_LOAD_IN_PROGRESS`, which Kafka's clients retry against the same
+    /// coordinator, while this node cannot tell (ADR 0164).
+    fn coordinator_too_early(&self) -> Option<i16> {
+        self.kafka_version().refusal(code::UNSUPPORTED_VERSION, code::COORDINATOR_LOAD_IN_PROGRESS)
+    }
+
+    /// Kafka's refusal of an admin request while cluster version 0.5 is not in force: `UNSUPPORTED_VERSION` with
+    /// `why`, or `LEADER_NOT_AVAILABLE`, which every admin translation answers for a write refused before anything
+    /// was written, while this node cannot tell (ADR 0164).
+    fn admin_too_early(&self, why: impl FnOnce() -> String) -> Option<(i16, Option<String>)> {
+        match self.kafka_version() {
+            super::Version::InForce => None,
+            super::Version::NotYet => Some((code::UNSUPPORTED_VERSION, Some(wire::fit(why())))),
+            super::Version::Unknown => Some((code::LEADER_NOT_AVAILABLE, Some(super::VERSION_UNKNOWN.to_string()))),
+        }
+    }
+
     /// The metadata group's leader as this node knows it: Kafka's controller.
     fn controller(&self) -> Option<NodeId> {
         self.view.admin.metadata.and_then(|g| self.groups.get(&g)).and_then(|r| r.raft_ref().leader())
@@ -467,12 +552,16 @@ impl Clients {
             header,
             listener,
             principal: &principal,
+            mechanism,
+            host: crate::access::acl_host(&outbox.peer),
             view,
             groups: &*groups,
             creating,
             leaders: &self.leaders,
             fetch_sessions: &self.fetch_sessions,
             random: self.random.as_deref(),
+            secret: self.secret.as_deref(),
+            token_derivations: &self.token_derivations,
         };
         let plan = match request {
             KafkaRequest::Produce(p) => produce::produce(at, p),
@@ -505,6 +594,29 @@ impl Clients {
             KafkaRequest::DescribeConfigs(r) => topics::describe_configs(at, r),
             KafkaRequest::AlterConfigs(r) => topics::alter_configs(at, r),
             KafkaRequest::IncrementalAlterConfigs(r) => topics::incremental_alter_configs(at, r),
+            KafkaRequest::CreateAcls(r) => acls::create_acls(at, r),
+            KafkaRequest::DescribeAcls(r) => acls::describe_acls(at, r),
+            KafkaRequest::DeleteAcls(r) => acls::delete_acls(at, r),
+            KafkaRequest::DescribeUserScramCredentials(r) => users::describe(at, r),
+            KafkaRequest::AlterUserScramCredentials(r) => users::alter(at, r),
+            KafkaRequest::DescribeClientQuotas(r) => quotas::describe(at, r),
+            KafkaRequest::AlterClientQuotas(r) => quotas::alter(at, r),
+            KafkaRequest::CreateDelegationToken(r) => tokens::create(at, r),
+            KafkaRequest::RenewDelegationToken(r) => tokens::renew(at, r),
+            KafkaRequest::ExpireDelegationToken(r) => tokens::expire(at, r),
+            KafkaRequest::DescribeDelegationToken(r) => tokens::describe(at, r),
+            KafkaRequest::ElectLeaders(r) => partitions::elect_leaders(at, r),
+            KafkaRequest::AlterPartitionReassignments(r) => partitions::alter_partition_reassignments(at, r),
+            KafkaRequest::ListPartitionReassignments(r) => partitions::list_partition_reassignments(at, r),
+            KafkaRequest::DeleteRecords(r) => records::delete_records(at, r),
+            KafkaRequest::DescribeProducers(r) => describe::describe_producers(at, r),
+            KafkaRequest::DescribeTransactions(r) => describe::describe_transactions(at, r),
+            KafkaRequest::ListTransactions(r) => describe::list_transactions(at, r),
+            KafkaRequest::DescribeLogDirs(r) => describe::describe_log_dirs(at, r),
+            KafkaRequest::DescribeTopicPartitions(r) => describe::describe_topic_partitions(at, r),
+            KafkaRequest::GetTelemetrySubscriptions(r) => describe::get_telemetry_subscriptions(at, r),
+            KafkaRequest::PushTelemetry(r) => describe::push_telemetry(at, r),
+            KafkaRequest::ListConfigResources(r) => describe::list_config_resources(at, r),
             // The connection task answers these itself and never hands them on.
             KafkaRequest::ApiVersions(_) | KafkaRequest::SaslHandshake(_) | KafkaRequest::SaslAuthenticate(_) => {
                 tracing::warn!(api_key = at.header.api_key, tenant = %at.listener.tenant, "a Kafka request reached the main loop that its connection answers");
@@ -585,6 +697,10 @@ impl Clients {
             }
             Then::Txn(call) => {
                 self.kafka_txn(outbox, *call, view, groups);
+                Ok(())
+            }
+            Then::Describe(call) => {
+                self.kafka_describe(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
             }
             Then::GroupAdmin(call) => {
@@ -744,6 +860,9 @@ pub(crate) struct MetadataCtx {
     /// The in-sync voters of each partition this node leads (ADR 0150):
     /// [`crate::replica::Replica::in_sync_voters`].
     in_sync: BTreeMap<(u64, u32), BTreeSet<NodeId>>,
+    /// The preferred leader (ADR 0113) of each partition of the listener tenant's streams asked for, which Kafka's
+    /// clients read as the first replica and a preferred election pins (ADR 0160).
+    preferred: BTreeMap<(u64, u32), NodeId>,
 }
 
 /// `Metadata`: the listener tenant's streams the principal may see, the
@@ -761,7 +880,17 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
             t.into_iter()
                 .map(|t| match t.name {
                     Some(name) if !name.is_empty() || t.topic_id == [0; 16] => {
-                        let decided = (!kafka_name_ok(&name)).then_some(code::UNKNOWN_TOPIC_OR_PARTITION);
+                        // A name it may not describe is refused whether or not it is there (ADR 0165).
+                        let error = unseen_code(
+                            view.access,
+                            at.principal,
+                            at.host,
+                            tenant,
+                            &name,
+                            code::UNKNOWN_TOPIC_OR_PARTITION,
+                        );
+                        let decided =
+                            (!kafka_name_ok(&name) || error == code::TOPIC_AUTHORIZATION_FAILED).then_some(error);
                         Asked { name: Some(name), by_id: None, decided }
                     }
                     // By id: a stream of this tenant whose id it is.
@@ -794,6 +923,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
     }
     let elsewhere = elsewhere(&at, asked.as_ref().map(|_| names.as_slice()));
     let in_sync = in_sync(&at, asked.as_ref().map(|_| names.as_slice()));
+    let preferred = preferred(&at, asked.as_ref().map(|_| names.as_slice()));
     let native = match &asked {
         None => Request::Metadata(lotse_proto::MetadataRequest { names: Vec::new() }),
         Some(_) if names.is_empty() => brokers_only(),
@@ -804,6 +934,7 @@ fn metadata<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R, S>, m:
         cluster_id: at.cluster_id(),
         elsewhere,
         in_sync,
+        preferred,
         header: at.header,
         listener: at.listener,
         asked,
@@ -861,6 +992,33 @@ fn in_sync<R: lotse_rt::Runtime, S: StateMachine>(
     out
 }
 
+/// The preferred leader of each partition of the listener tenant's streams (ADR 0113), as this node's metadata state
+/// gives it: Kafka's preferred replica, listed first (ADR 0160). Only the streams `names` lists, when the client asked
+/// for some.
+fn preferred<R: lotse_rt::Runtime, S: StateMachine>(
+    at: &Translating<'_, R, S>,
+    names: Option<&[String]>,
+) -> BTreeMap<(u64, u32), NodeId> {
+    let tenant = at.listener.tenant.as_str();
+    let mine = |id: &u64| at.view.access.resources.get(id).is_some_and(|(_, t)| t == tenant);
+    let asked = |name: &String| names.is_none_or(|n| n.contains(name));
+    let streams: Vec<&super::StreamConfig> =
+        at.view.streams.iter().filter(|s| asked(&s.name) && mine(&s.resource_id)).collect();
+    if streams.is_empty() {
+        return BTreeMap::new();
+    }
+    let every = at.preferred();
+    let mut out = BTreeMap::new();
+    for s in streams {
+        for (i, g) in s.partitions.iter().enumerate() {
+            if let (Ok(i), Some(p)) = (u32::try_from(i), every.get(g)) {
+                out.insert((s.resource_id, i), *p);
+            }
+        }
+    }
+    out
+}
+
 /// Creates the topics among `names` the principal does not know, as
 /// Kafka's `auto.create.topics.enable` does: each becomes a native
 /// `CreateStream` in the listener's tenant with the tenant's defaults,
@@ -878,7 +1036,7 @@ fn auto_create<R: lotse_rt::Runtime, S: StateMachine>(
 ) -> BTreeMap<String, i16> {
     let view = at.view;
     let probe = lotse_proto::MetadataRequest { names: names.to_vec() };
-    let known = super::metadata(&probe, view, at.groups, at.principal);
+    let known = super::metadata(&probe, view, at.groups, (at.principal, at.host));
     let taken = |n: &str| {
         n == crate::audit::NAME
             || view.streams.iter().any(|s| s.name == n)
@@ -903,7 +1061,7 @@ fn auto_create<R: lotse_rt::Runtime, S: StateMachine>(
             replication,
             configs: Vec::new(),
         });
-        let code = match view.access.check(at.principal, &create) {
+        let code = match view.access.check(at.principal, at.host, &create) {
             Ok(()) => code::LEADER_NOT_AVAILABLE,
             Err(_) => code::TOPIC_AUTHORIZATION_FAILED,
         };
@@ -978,7 +1136,7 @@ impl MetadataCtx {
                 .resources
                 .iter()
                 .filter(|res| topic(res))
-                .map(|res| describe(res, &self.elsewhere, &self.in_sync))
+                .map(|res| describe(res, &self.elsewhere, &self.in_sync, &self.preferred))
                 .collect(),
             Some(asked) => asked
                 .iter()
@@ -988,7 +1146,7 @@ impl MetadataCtx {
                     }
                     let found = r.resources.iter().find(|res| Some(&res.name) == a.name.as_ref());
                     match found {
-                        Some(res) if topic(res) => describe(res, &self.elsewhere, &self.in_sync),
+                        Some(res) if topic(res) => describe(res, &self.elsewhere, &self.in_sync, &self.preferred),
                         // This node's state may be behind (ADR 0145): ask again.
                         Some(res) if res.error == ErrorCode::NOT_LEADER => failed(a, code::LEADER_NOT_AVAILABLE),
                         _ if a.by_id.is_some() => failed(a, code::UNKNOWN_TOPIC_ID),
@@ -1002,7 +1160,8 @@ impl MetadataCtx {
 }
 
 /// A stream as Kafka's topic: each partition's leader and its term as the
-/// leader epoch, its voters as replicas, and as the in-sync replicas the
+/// leader epoch, its voters as replicas with its preferred leader first
+/// (ADR 0160), and as the in-sync replicas the
 /// voters `in_sync` names for a partition this node leads (ADR 0150), else
 /// every voter: a node that does not lead has no view of who is in sync,
 /// and the leader's own answer is the one a client acts on. A partition
@@ -1012,12 +1171,18 @@ fn describe(
     res: &lotse_proto::ResourceMetadata,
     elsewhere: &BTreeMap<(u64, u32), (NodeId, u64)>,
     in_sync: &BTreeMap<(u64, u32), BTreeSet<NodeId>>,
+    preferred: &BTreeMap<(u64, u32), NodeId>,
 ) -> MetadataResponseTopic {
     let partitions = res
         .partitions
         .iter()
         .map(|p| {
-            let voters: Vec<i32> = p.voters.iter().map(|v| node_id(*v)).collect();
+            // The preferred leader first: the replica Kafka's clients take as preferred (ADR 0160).
+            let ordered = partitions::preferred_first(
+                &p.voters.iter().map(|v| u64::from(*v)).collect::<Vec<NodeId>>(),
+                preferred.get(&(res.resource_id, p.partition)).copied(),
+            );
+            let voters: Vec<i32> = ordered.iter().map(|v| node_id(*v)).collect();
             let (leader, term) = match elsewhere.get(&(res.resource_id, p.partition)) {
                 Some(&(node, term)) if p.leader == 0 => (node, term),
                 _ => (u64::from(p.leader), p.leader_term),
@@ -1032,9 +1197,7 @@ fn describe(
                 leader_id,
                 leader_epoch,
                 isr_nodes: match in_sync.get(&(res.resource_id, p.partition)) {
-                    Some(heard) => {
-                        p.voters.iter().filter(|v| heard.contains(&u64::from(**v))).map(|v| node_id(*v)).collect()
-                    }
+                    Some(heard) => ordered.iter().filter(|v| heard.contains(v)).map(|v| node_id(*v)).collect(),
                     None => voters.clone(),
                 },
                 replica_nodes: voters,
@@ -1117,16 +1280,23 @@ impl DescribeClusterCtx {
     }
 }
 
+mod acls;
 pub(super) mod classic;
+mod describe;
 mod fetch;
 mod group_admin;
 mod groups;
 mod offsets;
+mod partitions;
 mod produce;
 mod producer_id;
+mod quotas;
+mod records;
 pub(crate) mod sessions;
+pub(crate) mod tokens;
 pub(super) mod topics;
 pub(super) mod txn;
+mod users;
 
 /// A node's fetch sessions, shared by the main loop, which takes a fetch's
 /// session fields, and the answers, which judge what has news.

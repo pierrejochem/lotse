@@ -1489,6 +1489,61 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Deletes the records of a stream partition below `offset`, or every
+    /// committed record with `None` (ADR 0161): the partition's log start
+    /// moves there, and readers no longer see what lies before it; its
+    /// segments go with retention later. Returns the new log start. An
+    /// offset at or below the start changes nothing and returns the start;
+    /// one past the high watermark fails with
+    /// [`ErrorCode::OFFSET_OUT_OF_RANGE`]. Needs the tenant admin role (or a
+    /// Kafka ACL `Delete` on the stream) and cluster version 0.5. Sent again
+    /// after a lost answer, a delete deletes once.
+    pub async fn delete_records(&self, stream: &str, partition: u32, offset: Option<u64>) -> Result<u64, ClientError> {
+        self.retrying(|| self.delete_records_once(stream, partition, offset)).await
+    }
+
+    async fn delete_records_once(&self, stream: &str, partition: u32, offset: Option<u64>) -> Result<u64, Attempt> {
+        let (route, addr) = self.route(stream, partition).await?;
+        let offset = match offset {
+            None => lotse_proto::delete_records::HIGH_WATERMARK,
+            Some(o) => i64::try_from(o).unwrap_or(i64::MAX),
+        };
+        let req = Request::DeleteRecords(lotse_proto::DeleteRecordsRequest {
+            resources: vec![lotse_proto::DeleteRecordsResource {
+                resource_id: route.resource_id,
+                partitions: vec![lotse_proto::DeleteRecordsPartition { partition, offset }],
+            }],
+            timeout_ms: u32::try_from(self.cfg.request_timeout.as_millis()).unwrap_or(u32::MAX),
+        });
+        let resp = match self.call(&addr, &req).await {
+            Ok(Response::DeleteRecords(r)) => r,
+            Ok(other) => return Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            Err(e) => {
+                self.forget(stream, partition);
+                return Err(e.into());
+            }
+        };
+        let p = resp
+            .resources
+            .into_iter()
+            .next()
+            .and_then(|r| r.partitions.into_iter().next())
+            .ok_or_else(|| Attempt::Retry("empty delete-records response".into()))?;
+        match p.error {
+            ErrorCode::NONE => Ok(p.low_watermark),
+            code if code.retriable() => {
+                self.redirect(stream, partition, p.leader_hint);
+                Err(Attempt::Retry(code.to_string()))
+            }
+            code => {
+                if code == ErrorCode::UNKNOWN_RESOURCE {
+                    self.forget(stream, partition);
+                }
+                Err(Attempt::Fail(ClientError::Broker { code, message: None }))
+            }
+        }
+    }
+
     /// Sends one request to `addr` and waits for its response.
     async fn call(&self, addr: &str, req: &Request) -> Result<Response, CallError> {
         self.call_with(addr, req, &[]).await

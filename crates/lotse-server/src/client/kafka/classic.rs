@@ -42,7 +42,7 @@ use super::{Reply, code};
 use crate::classic::group::{ClassicGroup, ClassicState, Completion, JoinArgs};
 use crate::classic::{ClassicStable, classic_record};
 use crate::client::coord::Busy;
-use crate::client::{Clients, ClusterView, Outbox, ids};
+use crate::client::{Clients, ClusterView, Outbox, Version, ids};
 use crate::groups::Unwritten;
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
 use crate::throttle::millis;
@@ -529,7 +529,14 @@ impl Clients {
             return;
         }
         let generation = record.generation;
-        let bytes = match classic_record(key, &record, super::super::groups::writes_kafka(view, groups)) {
+        let version = super::super::groups::kafka_version(view, groups);
+        // This node cannot tell whether 0.5 is in force (ADR 0164): the record waits for a round in which it can,
+        // as one a leader handing over refuses does, and the group's members wait for their answers.
+        if version == Version::Unknown {
+            self.classic.queued.insert(key.to_string(), (record, seq));
+            return;
+        }
+        let bytes = match classic_record(key, &record, version.in_force()) {
             Ok(bytes) => bytes,
             // Classic groups are refused before 0.5; a group loaded since cannot see the version fall.
             Err(Unwritten::BeforeKafka) => {

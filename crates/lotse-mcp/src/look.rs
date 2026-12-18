@@ -1,6 +1,7 @@
 //! Tools that look: the cluster, its resources, consumer groups, nodes,
-//! sessions and the upgrade. Each sees what the principal may see: the
-//! cluster filters `Metadata` and `DescribeMetrics` by role.
+//! sessions, the upgrade, limits, the audit log and Kafka ACLs. Each sees
+//! what the principal may see: the cluster filters `Metadata` and
+//! `DescribeMetrics` by role.
 
 use std::collections::BTreeMap;
 
@@ -144,6 +145,17 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "until_ms": {"type": "integer", "minimum": 0, "description": "Only events before this time, ms since the Unix epoch."},
             }),
             &[],
+            true,
+            false,
+        ),
+        spec(
+            "describe_acls",
+            "Kafka ACLs of a tenant (ADR 0156): each entry's resource type and name, pattern, principal, host, \
+             operation and permission, those that match the arguments given. ACLs allow or deny besides role \
+             bindings, for every protocol: a deny refuses even what a role allows. Needs an admin role of the whole \
+             tenant or a cluster admin's.",
+            crate::acls::props(json!({"tenant": {"type": "string", "description": "The tenant."}}), true),
+            &["tenant"],
             true,
             false,
         ),
@@ -677,6 +689,8 @@ fn mechanism(m: u8) -> &'static str {
         NONE => "none",
         CERTIFICATE => "certificate",
         SCRAM_SHA_512 => "scram-sha-512",
+        SCRAM_SHA_256 => "scram-sha-256",
+        PLAIN => "plain",
         OAUTHBEARER => "oauthbearer",
         TOKEN => "token",
         _ => "unknown",
@@ -855,4 +869,16 @@ pub(crate) async fn describe_upgrade<R: Net + Clock + Spawn + Rng>(c: &Client<R>
         if u.held { "; turns are paused" } else { "" }
     );
     done(json!({"cluster_version": cluster_version, "turn": turn, "paused": u.held, "nodes": nodes}), text)
+}
+
+pub(crate) async fn describe_acls<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let tenant = a.str("tenant")?;
+    let filter = crate::acls::filter(a)?;
+    let acls = c.describe_acls(tenant, filter).await?;
+    let text = match acls.len() {
+        0 => format!("No ACL in tenant {tenant} matches."),
+        1 => format!("1 ACL in tenant {tenant}: {}.", crate::acls::describe(&acls[0])),
+        n => format!("{n} ACLs in tenant {tenant}."),
+    };
+    done(json!({"tenant": tenant, "acls": acls.iter().map(crate::acls::json).collect::<Vec<_>>()}), text)
 }

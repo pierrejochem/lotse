@@ -405,6 +405,8 @@ fn session_row(node: u32, e: &lotse_proto::SessionEntry) -> SessionRow {
     let mechanism = match e.mechanism {
         session_mechanism::CERTIFICATE => "certificate",
         session_mechanism::SCRAM_SHA_512 => "SCRAM-SHA-512",
+        session_mechanism::SCRAM_SHA_256 => "SCRAM-SHA-256",
+        session_mechanism::PLAIN => "PLAIN",
         session_mechanism::OAUTHBEARER => "OAUTHBEARER",
         session_mechanism::TOKEN => "LOTSE-TOKEN",
         _ => "none",
@@ -1361,13 +1363,23 @@ impl Cluster for NativeCluster {
         let decode = |what: &str, v: &str| {
             BASE64.decode(v).map_err(|_| ApiError::BadRequest(format!("The {what} is not valid base64.")))
         };
+        let credential_256 = match &credential.scram_sha_256 {
+            Some(c) => Some(lotse_proto::ScramCredentialData {
+                iterations: c.iterations,
+                salt: bytes::Bytes::from(decode("SCRAM-SHA-256 salt", &c.salt)?),
+                stored_key: bytes::Bytes::from(decode("SCRAM-SHA-256 stored key", &c.stored_key)?),
+                server_key: bytes::Bytes::from(decode("SCRAM-SHA-256 server key", &c.server_key)?),
+            }),
+            None => None,
+        };
         let credential = lotse_proto::ScramCredentialData {
             iterations: credential.iterations,
             salt: bytes::Bytes::from(decode("salt", &credential.salt)?),
             stored_key: bytes::Bytes::from(decode("stored key", &credential.stored_key)?),
             server_key: bytes::Bytes::from(decode("server key", &credential.server_key)?),
         };
-        self.seat(who).client.set_user_credential(name, credential).await.map_err(|e| refused("the password", e))
+        let client = &self.seat(who).client;
+        client.set_user_credentials(name, credential, credential_256).await.map_err(|e| refused("the password", e))
     }
 
     async fn delete_user(&self, who: &Identity, name: &str) -> ApiResult<()> {
@@ -1396,6 +1408,47 @@ impl Cluster for NativeCluster {
         let data = binding_data(binding)?;
         let (add_list, remove_list) = if add { (vec![data], vec![]) } else { (vec![], vec![data]) };
         self.seat(who).client.alter_role_bindings(add_list, remove_list).await.map_err(|e| refused("the binding", e))
+    }
+
+    async fn acls(&self, who: &Identity, tenant: &str) -> ApiResult<AclsView> {
+        let all = self
+            .seat(who)
+            .client
+            .describe_acls(tenant, lotse_auth::acl::AclFilter::default())
+            .await
+            .map_err(|e| refused("the list", e))?;
+        Ok(AclsView { tenant: tenant.into(), acls: all.iter().map(crate::acls::row).collect() })
+    }
+
+    async fn create_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()> {
+        let acl = crate::acls::entry(&change.acl)?;
+        self.seat(who).client.create_acls(&change.tenant, vec![acl]).await.map_err(|e| refused("the ACL", e))
+    }
+
+    async fn delete_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()> {
+        let acl = crate::acls::entry(&change.acl)?;
+        let filter = crate::acls::exactly(&acl);
+        let gone = self
+            .seat(who)
+            .client
+            .delete_acls(&change.tenant, vec![filter])
+            .await
+            .map_err(|e| refused("the delete", e))?;
+        match gone.first().map(Vec::as_slice) {
+            Some([one]) if *one == acl => Ok(()),
+            // Nothing named: the entry is not there now. Someone deleted it
+            // first, or an attempt whose answer was lost did (the client
+            // retries); either way it is gone, which is what was asked.
+            Some([]) | None => Err(ApiError::NotFound(format!(
+                "{} has no ACL {} now. It may have been deleted already; reload the list.",
+                change.tenant,
+                crate::acls::text(&change.acl)
+            ))),
+            Some(other) => Err(ApiError::Unavailable(format!(
+                "The cluster deleted {} entries for one exact filter; reload the list and check what is left.",
+                other.len()
+            ))),
+        }
     }
 
     async fn certificates(&self, who: &Identity) -> ApiResult<CertificatesView> {

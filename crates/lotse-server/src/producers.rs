@@ -129,6 +129,23 @@ pub(crate) struct ProducerState {
     committed: BTreeMap<u64, Producer>,
     tail: BTreeMap<u64, TailEntry>,
     max_producers: usize,
+    /// The newest timestamp of each committed producer's last batch or
+    /// marker applied here, for Kafka's `DescribeProducers`. Kept in memory
+    /// only: a producer restored from a snapshot has none until it writes.
+    last_timestamps: BTreeMap<u64, i64>,
+}
+
+/// One committed producer as Kafka's `DescribeProducers` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Described {
+    pub(crate) producer_id: u64,
+    pub(crate) epoch: u16,
+    /// The last sequence of its last batch; `None` before its first in this
+    /// epoch.
+    pub(crate) last_sequence: Option<i32>,
+    /// The newest timestamp of its last batch or marker applied here, if
+    /// this replica saw one since it started or installed a snapshot.
+    pub(crate) last_timestamp: Option<i64>,
 }
 
 /// `(base_seq, last_seq)` of a batch.
@@ -159,7 +176,22 @@ fn producer_of(batch: &Batch) -> Option<(u64, u16, Option<Seqs>)> {
 
 impl ProducerState {
     pub(crate) fn new(max_producers: usize) -> Self {
-        ProducerState { committed: BTreeMap::new(), tail: BTreeMap::new(), max_producers: max_producers.max(1) }
+        ProducerState {
+            committed: BTreeMap::new(),
+            tail: BTreeMap::new(),
+            max_producers: max_producers.max(1),
+            last_timestamps: BTreeMap::new(),
+        }
+    }
+
+    /// The committed producers, by id.
+    pub(crate) fn described(&self) -> impl Iterator<Item = Described> + '_ {
+        self.committed.iter().map(|(&producer_id, p)| Described {
+            producer_id,
+            epoch: p.epoch,
+            last_sequence: p.recent.back().map(|w| w.last_seq),
+            last_timestamp: self.last_timestamps.get(&producer_id).copied(),
+        })
     }
 
     /// The producer as the whole log knows it: committed state, then the
@@ -218,6 +250,7 @@ impl ProducerState {
             for (id, last_write) in decode_expired(&payload).unwrap_or_default() {
                 if self.committed.get(&id).is_some_and(|p| p.last_write == last_write) {
                     self.committed.remove(&id);
+                    self.last_timestamps.remove(&id);
                 }
             }
             return;
@@ -225,6 +258,7 @@ impl ProducerState {
         let Some((id, epoch, seqs)) = producer_of(batch) else { return };
         let written = seqs.map(|(base_seq, last_seq)| Written { base_seq, last_seq, first, last });
         self.committed.entry(id).or_insert_with(|| Producer::new(epoch)).record(epoch, written, first);
+        self.last_timestamps.insert(id, batch.max_timestamp());
     }
 
     /// Producers the whole log knows: committed, or only in the tail.
@@ -313,6 +347,7 @@ impl ProducerState {
         }
         self.committed = committed;
         self.tail.clear();
+        self.last_timestamps.clear();
         Ok(())
     }
 

@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_auth::testing::TestIssuer;
 use lotse_client::{Client, ClientConfig, Credentials};
 use lotse_console::auth::{
@@ -244,7 +244,7 @@ async fn the_console_acts_as_whoever_signed_in() {
     let peer = format!("127.0.0.1:{}", free_port());
     let client_addr = format!("127.0.0.1:{}", free_port());
     let mut users = BTreeMap::new();
-    users.insert("admin".to_string(), ScramCredential::new("admin-pw", b"salt-for-admin", 4096));
+    users.insert("admin".to_string(), ScramCredential::new(ScramHash::Sha512, "admin-pw", b"salt-for-admin", 4096));
     let auth = NodeAuth {
         required: true,
         mtls: true,
@@ -577,7 +577,7 @@ async fn the_console_acts_as_whoever_signed_in() {
     // The browser derives the credential; the console passes it on.
     let b64 = base64::engine::general_purpose::STANDARD;
     let derived = |password: &str| {
-        let c = ScramCredential::new(password, b"sixteen byte salt", 4096);
+        let c = ScramCredential::new(ScramHash::Sha512, password, b"sixteen byte salt", 4096);
         json!({
             "salt": b64.encode(&c.salt),
             "iterations": c.iterations,

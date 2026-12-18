@@ -12,7 +12,7 @@ The Java client is in `sdk/java` (Java 17, Gradle). It follows `lotse-client` ru
 | `dev.lotse.auth` | `Credentials`: SCRAM-SHA-512, OAUTHBEARER and access tokens; `AccessToken` (a token's text and hash) and `TokenLifetime`. |
 | `dev.lotse.client` | `LotseClient`, `QueueConsumer`, `GroupConsumer`, `Transaction` and the admin calls. |
 
-The client has no runtime dependencies. Reading and writing zstd and lz4 batches needs zstd-jni and lz4-java, which are optional; their absence is named in the error ([ADR 0061](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0061-optional-codecs-in-the-java-sdk.md)).
+The client has no runtime dependencies. gzip batches use the JDK's `java.util.zip`. Reading and writing zstd, lz4 and snappy batches needs zstd-jni, lz4-java and snappy-java, which are optional; their absence is named in the error ([ADR 0061](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0061-optional-codecs-in-the-java-sdk.md), [ADR 0162](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0162-gzip-and-snappy-in-the-sdks.md)).
 
 ## Connecting
 

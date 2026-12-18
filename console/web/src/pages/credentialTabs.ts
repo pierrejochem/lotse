@@ -2,6 +2,7 @@
 export const CREDENTIAL_TABS = [
   { id: 'users', label: 'Users', icon: 'users' },
   { id: 'bindings', label: 'Role bindings', icon: 'bindings' },
+  { id: 'acls', label: 'ACLs', icon: 'acls' },
   { id: 'tokens', label: 'Tokens', icon: 'tokens' },
   { id: 'certificates', label: 'Certificates', icon: 'certificates' },
   { id: 'sessions', label: 'Sessions', icon: 'sessions' },

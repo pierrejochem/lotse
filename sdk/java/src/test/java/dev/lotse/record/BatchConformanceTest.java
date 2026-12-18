@@ -239,6 +239,7 @@ class BatchConformanceTest {
         assertEquals(ControlKind.RAFT_NOOP, ControlBatches.kind(Batch.parse(ByteString.copyOf(batches().get("raft-noop"))).batch()));
         assertEquals(ControlKind.RAFT_CONFIG, ControlBatches.kind(Batch.parse(ByteString.copyOf(batches().get("raft-config"))).batch()));
         assertEquals(ControlKind.METADATA, ControlBatches.kind(Batch.parse(ByteString.copyOf(batches().get("internal-metadata"))).batch()));
+        assertEquals(ControlKind.LOG_START, ControlBatches.kind(Batch.parse(ByteString.copyOf(batches().get("log-start"))).batch()));
         Batch data = Batch.parse(ByteString.copyOf(batches().get("data-stamped"))).batch();
         assertEquals(null, ControlBatches.kind(data));
         assertFalse(data.attributes().control());

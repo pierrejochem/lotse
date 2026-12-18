@@ -58,6 +58,26 @@ pub(crate) fn alter_rate_change(
     req: &AlterRateRequest,
 ) -> Result<Change, (ErrorCode, String)> {
     needs_0_3(state)?;
+    // Tag 0 (ADR 0158): only the directions named change, the other is kept
+    // when the change applies. A new format, written from cluster version
+    // 0.5; a node sends it only then.
+    if let Some(d) = req.directions {
+        if !(1..=3).contains(&d) {
+            let why = format!("directions are 1 (in), 2 (out) or 3 (both), not {d}");
+            return Err((ErrorCode::INVALID_REQUEST, why));
+        }
+        if (d & 1 == 0 && req.in_bps.is_some()) || (d & 2 == 0 && req.out_bps.is_some()) {
+            let why = "a rate only for each direction named".to_string();
+            return Err((ErrorCode::INVALID_REQUEST, why));
+        }
+        if !state.writes(crate::version::KAFKA_SINCE) {
+            let why = format!(
+                "changing one direction of a rate needs cluster version {}; raise it with `lotse upgrade finalize`",
+                crate::version::display(crate::version::KAFKA_SINCE)
+            );
+            return Err((ErrorCode::UNSUPPORTED_VERSION, why));
+        }
+    }
     if !access.tenants.contains_key(&req.tenant) || !access.knows_tenant(who, &req.tenant) {
         return Err((ErrorCode::UNKNOWN_RESOURCE, format!("there is no tenant {:?}", req.tenant)));
     }
@@ -71,7 +91,7 @@ pub(crate) fn alter_rate_change(
     }
     // A rate covers the principal's traffic in the whole tenant: only an
     // admin of the whole tenant sets one.
-    if !admin && !access.may(who, Operation::Admin, &req.tenant, "") {
+    if !admin && !access.role_allows(who, Operation::Admin, &req.tenant, "") {
         let why = format!("{who} may not set rates in tenant {:?}; an admin of the whole tenant does", req.tenant);
         return Err((ErrorCode::UNAUTHORIZED, why));
     }
@@ -81,7 +101,11 @@ pub(crate) fn alter_rate_change(
         let why = "a cluster admin set this rate; only a cluster admin changes it".to_string();
         return Err((ErrorCode::UNAUTHORIZED, why));
     }
-    let sets = req.in_bps.is_some() || req.out_bps.is_some();
+    let (in_bps, out_bps) = match req.directions {
+        Some(d) => crate::metadata::merged_rate(existing, d, req.in_bps, req.out_bps),
+        None => (req.in_bps, req.out_bps),
+    };
+    let sets = in_bps.is_some() || out_bps.is_some();
     if sets && existing.is_none() && key.1.is_some() {
         let held = state.rates.keys().filter(|(t, s)| *t == req.tenant && s.is_some()).count();
         if held >= MAX_SUBJECT_RATES {
@@ -89,13 +113,41 @@ pub(crate) fn alter_rate_change(
             return Err((ErrorCode::INVALID_REQUEST, why));
         }
     }
-    Ok(Change::SetRate {
-        tenant: key.0,
-        subject: key.1,
-        in_bps: req.in_bps,
-        out_bps: req.out_bps,
-        by_cluster_admin: admin,
+    Ok(match req.directions {
+        Some(directions) => Change::AlterRate {
+            tenant: key.0,
+            subject: key.1,
+            directions,
+            in_bps: req.in_bps,
+            out_bps: req.out_bps,
+            by_cluster_admin: admin,
+        },
+        None => Change::SetRate {
+            tenant: key.0,
+            subject: key.1,
+            in_bps: req.in_bps,
+            out_bps: req.out_bps,
+            by_cluster_admin: admin,
+        },
     })
+}
+
+/// Whether the rate a change of the `directions` named (ADR 0158) asked for
+/// holds once it applied: the named directions are as asked. A change that
+/// came between the leader's check and this one can leave it without effect
+/// (the tenant deleted, a cluster admin's rate, the tenant's cap), and it is
+/// then refused, not answered success.
+pub(crate) fn rate_held(
+    state: &MetadataState,
+    tenant: &str,
+    subject: &Option<Subject>,
+    directions: u8,
+    in_bps: Option<u64>,
+    out_bps: Option<u64>,
+) -> bool {
+    let held = state.rates.get(&(tenant.to_string(), subject.clone()));
+    let (now_in, now_out) = (held.and_then(|r| r.in_bps), held.and_then(|r| r.out_bps));
+    (directions & 1 == 0 || now_in == in_bps) && (directions & 2 == 0 || now_out == out_bps)
 }
 
 /// The record an `AlterConnectionLimit` from `who` calls for, or why it is
@@ -125,6 +177,13 @@ pub(crate) fn alter_connection_limit_change(
     Ok(Change::SetConnectionLimit { subject: key, max: req.max })
 }
 
+/// Whether `who` may see every rate of `tenant`, those naming other users and groups too: a cluster admin or
+/// viewer, or an admin of the whole tenant, by role (ADR 0148). Kafka's `DescribeClientQuotas` asks the same
+/// (ADR 0158).
+pub(crate) fn lists_rates(access: &Access, who: &Principal, tenant: &str) -> bool {
+    access.sees_cluster(who) || access.role_allows(who, Operation::Admin, tenant, "")
+}
+
 /// The answer to a `DescribeLimits` from `who`: the rates of the tenants it
 /// may see, and the connection limits, all of them for a cluster admin or
 /// viewer, else the default and those of its own name and groups. A rate
@@ -150,7 +209,7 @@ pub(crate) fn describe_limits_answer(
         (Some(Subject::Group(g)), Principal::User { groups, .. }) => groups.contains(g),
         _ => false,
     };
-    let lists = |t: &str| whole || access.may(who, Operation::Admin, t, "");
+    let lists = |t: &str| lists_rates(access, who, t);
     let rates = state
         .rates
         .iter()
@@ -189,7 +248,19 @@ impl Clients {
             Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
         };
         match alter_rate_change(view.access, replica.metadata(), who, &req) {
-            Ok(change) => self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed),
+            Ok(change) => {
+                let then = match &change {
+                    Change::AlterRate { tenant, subject, directions, in_bps, out_bps, .. } => AdminThen::RateAltered {
+                        tenant: tenant.clone(),
+                        subject: subject.clone(),
+                        directions: *directions,
+                        in_bps: *in_bps,
+                        out_bps: *out_bps,
+                    },
+                    _ => AdminThen::Changed,
+                };
+                self.propose_admin(replica, view.now, &change, (outbox, id), then)
+            }
             Err((code, why)) => outbox.push(id, &admin_response(code, Some(&why), None)),
         }
     }

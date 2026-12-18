@@ -172,6 +172,21 @@ pub(crate) fn uneven(hi: usize, lo: usize) -> bool {
     hi.saturating_sub(lo) > 1.max(hi / 10)
 }
 
+/// The releases the metadata leader writes for the pins Kafka's preferred
+/// elections set (ADR 0160): one for each releasing pin whose node `leads`
+/// says leads its group now. A pin whose node never takes over stays, as
+/// any pin does, until an operator or another release removes it.
+pub(crate) fn pins_to_release(state: &MetadataState, leads: impl Fn(GroupId) -> Option<NodeId>) -> Vec<Change> {
+    state
+        .releasing_pins
+        .iter()
+        .filter_map(|g| {
+            let node = *state.pins.get(g)?;
+            (leads(*g) == Some(node)).then_some(Change::ReleasePin { group: *g, node })
+        })
+        .collect()
+}
+
 /// Each group's preferred leader (ADR 0050): one of its voters, chosen so
 /// that every node is preferred for as few groups as can be, the lowest id
 /// among equals. Every node computes the same from the same metadata state,
@@ -180,23 +195,32 @@ pub(crate) fn uneven(hi: usize, lo: usize) -> bool {
 /// A group an operator pinned to one of its voters prefers that voter
 /// (ADR 0065); pinned groups count first, so the others spread around them.
 /// A pin to a node that is not a voter of the group counts for nothing.
+///
+/// A pin of `releasing`, a Kafka preferred election's (ADR 0160), counts in
+/// its group's place, not first: it is on the voter the spreading chose
+/// for the group, so it leaves every other group's choice as it was, and
+/// one partition's release while others are still pinned does not move its
+/// preferred leader.
 pub(crate) fn preferred_leaders(
     managed: &[(GroupId, Vec<NodeId>)],
     pins: &BTreeMap<GroupId, NodeId>,
+    releasing: &BTreeSet<GroupId>,
 ) -> BTreeMap<GroupId, NodeId> {
     let mut sorted: Vec<&(GroupId, Vec<NodeId>)> = managed.iter().collect();
     sorted.sort_by_key(|(g, _)| *g);
     let mut count: BTreeMap<NodeId, usize> = BTreeMap::new();
     let mut out = BTreeMap::new();
+    let pin_of = |g: &GroupId, voters: &[NodeId]| pins.get(g).copied().filter(|n| voters.contains(n));
     for (g, voters) in &sorted {
-        if let Some(&n) = pins.get(g).filter(|n| voters.contains(n)) {
+        if let Some(n) = pin_of(g, voters).filter(|_| !releasing.contains(g)) {
             *count.entry(n).or_default() += 1;
             out.insert(*g, n);
         }
     }
     let pinned: BTreeSet<GroupId> = out.keys().copied().collect();
     for (g, voters) in sorted.into_iter().filter(|(g, _)| !pinned.contains(g)) {
-        let Some(&n) = voters.iter().min_by_key(|n| (count.get(n).copied().unwrap_or(0), **n)) else { continue };
+        let spread = || voters.iter().copied().min_by_key(|n| (count.get(n).copied().unwrap_or(0), *n));
+        let Some(n) = pin_of(g, voters).or_else(spread) else { continue };
         *count.entry(n).or_default() += 1;
         out.insert(*g, n);
     }

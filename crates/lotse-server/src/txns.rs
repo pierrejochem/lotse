@@ -123,6 +123,14 @@ pub(crate) struct TxnState {
     /// In the order their markers were applied.
     aborted: Vec<Aborted>,
     tail: BTreeMap<u64, (u64, Item)>,
+    /// The partition's logical log start (ADR 0161): the highest offset a
+    /// log-start batch applied here named, 0 before any. It rides in this
+    /// state's part of a snapshot, as the last stable offset and the
+    /// aborted ranges, the other bounds of what a reader sees, do.
+    log_start: u64,
+    /// Log-start batches in the log but not applied yet, by the Raft index
+    /// that ends them: the offsets they name.
+    starts_tail: BTreeMap<u64, u64>,
 }
 
 /// The transaction-relevant content of a batch: producer and item.
@@ -222,6 +230,19 @@ impl TxnState {
         }
     }
 
+    /// The first offset of `producer_id`'s transaction open in the applied
+    /// state, for Kafka's `DescribeProducers`: `None` when none is open, or
+    /// the open one holds no data yet.
+    pub(crate) fn applied_open_start(&self, producer_id: u64) -> Option<u64> {
+        self.open.get(&producer_id).filter(|o| o.first != 0).map(|o| o.first - 1)
+    }
+
+    /// The highest coordinator epoch of `producer_id`'s markers applied
+    /// here, if any.
+    pub(crate) fn applied_coordinator_epoch(&self, producer_id: u64) -> Option<u32> {
+        self.coordinator_epochs.get(&producer_id).copied()
+    }
+
     /// Transactions open in the whole log (ADR 0122).
     pub(crate) fn open_count(&self) -> usize {
         self.open.len()
@@ -251,16 +272,21 @@ impl TxnState {
         if let Some(entry) = item_of(batch) {
             self.tail.insert(first, entry);
         }
+        if let Ok(Some(offset)) = lotse_record::log_start(batch) {
+            self.starts_tail.insert(first, offset);
+        }
     }
 
     /// Raft removed every index from `from` on.
     pub(crate) fn truncated(&mut self, from: u64) {
         self.tail.split_off(&from);
+        self.starts_tail.split_off(&from);
     }
 
     /// Applies a committed batch at `first..=last`.
     pub(crate) fn applied(&mut self, first: u64, last: u64, batch: &Batch) {
         self.tail = self.tail.split_off(&(last + 1));
+        self.starts_tail = self.starts_tail.split_off(&(last + 1));
         let Some((producer_id, item)) = item_of(batch) else { return };
         match item {
             Item::Data { epoch, data } => {
@@ -308,6 +334,29 @@ impl TxnState {
     /// an aborted transaction.
     pub(crate) fn aborted_at(&self, producer_id: u64, offset: u64) -> bool {
         self.aborted.iter().any(|a| a.producer_id == producer_id && a.first - 1 <= offset && offset < a.last - 1)
+    }
+
+    /// The logical log start (ADR 0161) as applied; the log's physical
+    /// start may be higher, see `Replica::log_start`.
+    pub(crate) fn log_start(&self) -> u64 {
+        self.log_start
+    }
+
+    /// The highest start a log-start batch in the log but not applied yet
+    /// names, 0 for none. A leader learns that the entries of earlier terms
+    /// in its log are committed only once one of its own term commits, and
+    /// applies them only then; a delete acknowledged by an earlier leader is
+    /// in its log all the same (Raft's leader completeness), so readers
+    /// honour it at once. Retention never cuts by it: the batch may yet be
+    /// truncated.
+    pub(crate) fn unapplied_log_start(&self) -> u64 {
+        self.starts_tail.values().copied().max().unwrap_or(0)
+    }
+
+    /// Applies a log-start batch: the start only ever moves forward, so a
+    /// batch naming an offset below it changes nothing.
+    pub(crate) fn raise_log_start(&mut self, offset: u64) {
+        self.log_start = self.log_start.max(offset);
     }
 
     /// Forgets the aborted transactions whose marker lies below `start`,
@@ -362,13 +411,18 @@ impl TxnState {
         }
         // Only same-epoch decisions fill it, which only marker record
         // version 1 carries, written from cluster version 0.5: before, the
-        // state is written as an earlier release reads it.
-        if !self.decisions.is_empty() {
+        // state is written as an earlier release reads it. The logical log
+        // start follows it, likewise only once a log-start batch, written
+        // from 0.5 too, raised it (ADR 0161).
+        if !self.decisions.is_empty() || self.log_start != 0 {
             b.put_u32_le(self.decisions.len() as u32);
             for (p, d) in &self.decisions {
                 b.put_u64_le(*p);
                 b.put_u64_le(*d);
             }
+        }
+        if self.log_start != 0 {
+            b.put_u64_le(self.log_start);
         }
         b.freeze()
     }
@@ -403,6 +457,13 @@ impl TxnState {
             for _ in 0..count(&mut b, 16)? {
                 s.decisions.insert(b.get_u64_le(), b.get_u64_le());
             }
+        }
+        // Absent in a snapshot taken before any log-start batch applied.
+        if b.has_remaining() {
+            if b.remaining() < 8 {
+                return Err("transaction state is truncated".into());
+            }
+            s.log_start = b.get_u64_le();
         }
         if b.has_remaining() {
             return Err("transaction state has trailing bytes".into());

@@ -248,6 +248,50 @@ export interface DescribeAuditResponse {
   /** The offset to go on from: past what was read, matching or not. */
   readonly next: bigint;
 }
+/** `DeleteGroups` (key 77): one outcome per group, in the request's order (ADR 0154). */
+export interface DeleteGroupsResponse {
+  readonly type: "DeleteGroups";
+  /** `NONE` once deleted; `GROUP_NOT_EMPTY` while it has members; `GROUP_NOT_FOUND` with neither members nor offsets. */
+  readonly results: readonly { readonly groupId: string; readonly error: ErrorCodeValue }[];
+}
+/** `DeleteOffsets` (key 78): the group's outcome and one per partition, in the request's order (ADR 0154). */
+export interface DeleteOffsetsResponse {
+  readonly type: "DeleteOffsets";
+  readonly error: ErrorCodeValue;
+  /** `NONE` once deleted; `GROUP_SUBSCRIBED_TO_TOPIC` for a partition of a stream a member reads. */
+  readonly resources: readonly m.TxnResourceResult[];
+}
+/** `DescribeAcls` (key 80): a tenant's Kafka ACLs, from the metadata group (ADR 0156). */
+export interface DescribeAclsResponse {
+  readonly type: "DescribeAcls";
+  readonly error: ErrorCodeValue;
+  readonly errorMsg: string | null;
+  readonly leaderHint: m.LeaderHint | null;
+  readonly acls: readonly m.AclBinding[];
+}
+/** `DeleteAcls` (key 81): per filter, in the request's order, the entries it matched, which are gone (ADR 0156). */
+export interface DeleteAclsResponse {
+  readonly type: "DeleteAcls";
+  readonly error: ErrorCodeValue;
+  readonly errorMsg: string | null;
+  readonly leaderHint: m.LeaderHint | null;
+  readonly results: readonly (readonly m.AclBinding[])[];
+}
+/** One partition's outcome of a `DeleteRecords`: its log start once applied, 0 with an error (ADR 0161). */
+export interface DeleteRecordsPartitionResponse {
+  readonly partition: number;
+  readonly error: ErrorCodeValue;
+  readonly lowWatermark: bigint;
+  readonly leaderHint: m.LeaderHint | null;
+}
+/** `DeleteRecords` (key 82): per stream and partition, in the order asked (ADR 0161). */
+export interface DeleteRecordsResponse {
+  readonly type: "DeleteRecords";
+  readonly resources: readonly {
+    readonly resourceId: bigint;
+    readonly partitions: readonly DeleteRecordsPartitionResponse[];
+  }[];
+}
 /** `DescribeQuotas` (key 70): storage limits and usage, from the metadata leader (ADR 0147). */
 export interface DescribeQuotasResponse {
   readonly type: "DescribeQuotas";
@@ -356,6 +400,11 @@ export type Response =
   | DescribeQuotasResponse
   | DescribeLimitsResponse
   | DescribeAuditResponse
+  | DeleteGroupsResponse
+  | DeleteOffsetsResponse
+  | DescribeAclsResponse
+  | DeleteAclsResponse
+  | DeleteRecordsResponse
   | RenewCertificateResponse
   | DescribeCertificateRequestsResponse
   | DescribeTenantsResponse
@@ -687,6 +736,36 @@ export function writeResponse(w: Writer, res: Response): void {
       w.u64(res.next);
       m.putHint(w, res.leaderHint);
       return;
+    case "DeleteGroups":
+      w.array(res.results, (w1, g) => w1.string(g.groupId).u16(g.error).noTags());
+      w.noTags();
+      return;
+    case "DeleteOffsets":
+      w.u16(res.error);
+      m.putTxnResults(w, res.resources);
+      w.noTags();
+      return;
+    case "DescribeAcls":
+      w.u16(res.error).optString(res.errorMsg);
+      m.putAcls(w, res.acls);
+      m.putHint(w, res.leaderHint);
+      return;
+    case "DeleteAcls":
+      w.u16(res.error).optString(res.errorMsg);
+      w.array(res.results, m.putAcls);
+      m.putHint(w, res.leaderHint);
+      return;
+    case "DeleteRecords":
+      w.array(res.resources, (w1, x) => {
+        w1.u64(x.resourceId);
+        w1.array(x.partitions, (w2, p) => {
+          w2.u32(p.partition).u16(p.error).u64(p.lowWatermark);
+          m.putHint(w2, p.leaderHint);
+        });
+        w1.noTags();
+      });
+      w.noTags();
+      return;
     case "DescribeTokens":
       w.u16(res.error);
       w.array(res.tokens, (w1, t) => {
@@ -986,6 +1065,7 @@ export function readResponse(apiKey: number, r: Reader): Response {
     case ApiKey.ALTER_QUOTA:
     case ApiKey.ALTER_RATE:
     case ApiKey.ALTER_CONNECTION_LIMIT:
+    case ApiKey.CREATE_ACLS:
       return { type: "Admin", error: r.u16(), errorMsg: r.optString(), leaderHint: m.getHint(r) };
     case ApiKey.DESCRIBE_NODES: {
       const error = r.u16();
@@ -1111,6 +1191,48 @@ export function readResponse(apiKey: number, r: Reader): Response {
         return e;
       });
       return { type: "DescribeLimits", error, leaderHint: m.getHint(r), rates, connectionLimits };
+    }
+    case ApiKey.DELETE_GROUPS: {
+      const results = r.array(5, (r1) => {
+        const g = { groupId: r1.string(), error: r1.u16() };
+        r1.tags();
+        return g;
+      });
+      r.tags();
+      return { type: "DeleteGroups", results };
+    }
+    case ApiKey.DELETE_OFFSETS: {
+      const error = r.u16();
+      const resources = m.getTxnResults(r);
+      r.tags();
+      return { type: "DeleteOffsets", error, resources };
+    }
+    case ApiKey.DESCRIBE_ACLS: {
+      const error = r.u16();
+      const errorMsg = r.optString();
+      const acls = m.getAcls(r);
+      return { type: "DescribeAcls", error, errorMsg, leaderHint: m.getHint(r), acls };
+    }
+    case ApiKey.DELETE_ACLS: {
+      const error = r.u16();
+      const errorMsg = r.optString();
+      const results = r.array(1, m.getAcls);
+      return { type: "DeleteAcls", error, errorMsg, leaderHint: m.getHint(r), results };
+    }
+    case ApiKey.DELETE_RECORDS: {
+      const resources = r.array(10, (r1) => {
+        const resourceId = r1.u64();
+        const partitions = r1.array(15, (r2) => ({
+          partition: r2.u32(),
+          error: r2.u16(),
+          lowWatermark: r2.u64(),
+          leaderHint: m.getHint(r2),
+        }));
+        r1.tags();
+        return { resourceId, partitions };
+      });
+      r.tags();
+      return { type: "DeleteRecords", resources };
     }
     case ApiKey.DESCRIBE_AUDIT: {
       const error = r.u16();

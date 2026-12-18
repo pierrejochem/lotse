@@ -7,10 +7,10 @@ Lotse speaks one binary protocol, the native protocol, over TLS 1.3. Every clien
 | Client | Where | Notes |
 | --- | --- | --- |
 | Rust | `crates/lotse-client` | The reference. Written against the `lotse-rt` traits, so it runs on Tokio and in the deterministic simulation. |
-| Java | `sdk/java` | Java 17, Gradle. No runtime dependencies; zstd and lz4 batches need two optional ones. |
+| Java | `sdk/java` | Java 17, Gradle. No runtime dependencies; gzip comes from the JDK, zstd, lz4 and snappy batches need three optional ones. |
 | Kotlin | `sdk/kotlin` | A thin layer on the Java client: `suspend` functions on `Dispatchers.IO`, flows and `transaction { }`. |
-| C# | `sdk/csharp` | .NET 10. No dependencies; zstd and LZ4 batches need the optional `Lotse.Client.Codecs` package. |
-| Node.js | `sdk/node` | TypeScript, Node.js 20 and later. No runtime dependencies; zstd needs Node.js 22.15 or later. |
+| C# | `sdk/csharp` | .NET 10. No dependencies; gzip is built in, zstd, LZ4 and snappy batches need the optional `Lotse.Client.Codecs` package. |
+| Node.js | `sdk/node` | TypeScript, Node.js 20 and later. No runtime dependencies; every codec is built in, zstd needs Node.js 22.15 or later. |
 
 The Rust code is the authority. `lotse-proto` and `lotse-record` define every byte on the wire; `lotse-client` defines how a client behaves: routing to leaders, retries, idempotent sequences, transactions, groups. The Java, C# and Node.js clients follow it rule for rule. The reasons are in [ADR 0056](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0056-client-sdks-for-the-jvm.md); the Kotlin layer is in [ADR 0080](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0080-kotlin-layer-on-dispatchers-io.md); the C# and Node.js clients are in [ADR 0083](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0083-client-sdks-for-csharp-and-nodejs.md), their codecs in [ADR 0084](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0084-codecs-in-the-csharp-sdk.md) and [ADR 0085](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0085-codecs-in-the-nodejs-sdk.md).
 

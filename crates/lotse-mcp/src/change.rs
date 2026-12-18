@@ -1,5 +1,6 @@
 //! Tools that create and change: streams, queues, exchanges, bindings,
-//! settings and partition counts. New resources go to the client's tenant.
+//! settings, partition counts, limits and Kafka ACLs (ADR 0156). New
+//! resources go to the client's tenant.
 
 use lotse_client::Client;
 use lotse_route::ExchangeKind;
@@ -162,6 +163,17 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "connections": {"type": "integer", "minimum": 1, "description": "Open connections on one node; leave out to remove the limit."},
             }),
             &[],
+            false,
+            false,
+        ),
+        spec(
+            "create_acl",
+            "Adds a Kafka ACL to a tenant (ADR 0156): allow or deny one principal one operation on a resource, from \
+             a host or any. An allow lets the principal do what no role binding of theirs allows; a deny refuses it \
+             even where a role allows it, cluster admins included. An entry already there stays as it is. Needs an \
+             admin role of the whole tenant or a cluster admin's, never an ACL.",
+            crate::acls::props(json!({"tenant": {"type": "string", "description": "The tenant."}}), false),
+            &["tenant", "resource_type", "resource_name", "principal", "operation", "permission"],
             false,
             false,
         ),
@@ -340,4 +352,12 @@ pub(crate) async fn create_partitions<R: Net + Clock + Spawn + Rng>(c: &Client<R
     let count = a.opt_ranged("count", 1, u64::from(u32::MAX))?.unwrap_or(1) as u32;
     c.create_partitions(name, count).await?;
     done(json!({"name": name, "partitions": count}), format!("{name} now has {count} partitions."))
+}
+
+pub(crate) async fn create_acl<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let tenant = a.str("tenant")?;
+    let acl = crate::acls::entry(a)?;
+    c.create_acls(tenant, vec![acl.clone()]).await?;
+    let text = format!("Tenant {tenant} has the ACL: {}.", crate::acls::describe(&acl));
+    done(json!({"tenant": tenant, "acl": crate::acls::json(&acl)}), text)
 }

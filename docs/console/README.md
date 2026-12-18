@@ -43,6 +43,8 @@ cargo run -p lotse-console -- --config console/lotse-console.example.toml   # or
 
 Users sign in with OpenID Connect at the issuer the brokers trust (`[auth] mode = "oidc"`), or, on a machine only you can reach, in `dev` mode as one configured user with an optional SCRAM password. The console passes the user's access token (or password) to the cluster, one client per principal, so every screen shows what that user's roles allow (ADR 0040). Sessions are sealed into the cookie with a key the console makes once in its data directory, so a restart keeps users signed in (ADR 0042); the metrics sampler signs in with client credentials; charts sum only the streams and queues the user may see (ADR 0041). What a real cluster does not report yet (quotas, an operator) shows as `—` or is left out.
 
+*People and credentials* has an *ACLs* tab beside *Role bindings*: a tenant's Kafka ACLs (ADR 0156), for an admin of the whole tenant or a cluster admin, who add an entry in a dialog that checks it as the cluster does, and delete one entry at a time after a confirmation that names it. The delete sends every field of the row as an exact filter, so it never removes more than that row; a role, never an ACL, decides who may manage them. The screenshots above predate the tab.
+
 For frontend work, run `npm run dev` in `console/web` next to a running `lotse-console`; Vite proxies `/api` and the WebSocket to port 8080. After changing an API type in Rust, run `npm run api` to regenerate `openapi.json` and the TypeScript client; CI fails if they drift.
 
 Frontend stack: React 19, TypeScript, Radix primitives, React Router, TanStack Query with `openapi-fetch`. Styles use the Lotse tokens, light and dark.

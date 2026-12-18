@@ -298,6 +298,7 @@ public class BatchConformanceTests
         Assert.Equal(ControlKind.RaftNoop, ControlBatches.Kind(ParseOne(batches["raft-noop"])));
         Assert.Equal(ControlKind.RaftConfig, ControlBatches.Kind(ParseOne(batches["raft-config"])));
         Assert.Equal(ControlKind.Metadata, ControlBatches.Kind(ParseOne(batches["internal-metadata"])));
+        Assert.Equal(ControlKind.LogStart, ControlBatches.Kind(ParseOne(batches["log-start"])));
         Batch data = ParseOne(batches["data-stamped"]);
         Assert.Null(ControlBatches.Kind(data));
         Assert.False(data.Attributes.Control);

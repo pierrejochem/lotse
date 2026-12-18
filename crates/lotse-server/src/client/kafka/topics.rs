@@ -48,8 +48,8 @@ use lotse_kafka::messages::{
 use lotse_kafka::wire;
 use lotse_proto::{ConfigEntry, ErrorCode, GroupIndex, Request, Response, config_source};
 
-use super::super::ClusterView;
 use super::super::admin::{SEGMENT_MS, parse_segment_ms, set_stream};
+use super::super::{ClusterView, VERSION_UNKNOWN, Version};
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, topic_defaults, topic_id};
 use crate::auth::Principal;
 use crate::kafka_configs::{self, ConfigMapping, Kind, TOPIC_CONFIGS};
@@ -292,7 +292,7 @@ pub(crate) fn resolve(
     mut request: Request,
     view: &ClusterView<'_>,
     state: Option<&MetadataState>,
-    principal: &Principal,
+    (principal, host): (&Principal, &str),
 ) -> Resolved {
     // Before the leader applied an entry of its term, its state may lack a
     // topic that exists (ADR 0145): nothing is written, ask again.
@@ -319,13 +319,13 @@ pub(crate) fn resolve(
         _ => {}
     }
     // Unknown to whoever may not see it; the attempt is a refusal on record.
-    if !view.access.may(principal, Operation::Describe, &topic.tenant, &name) {
+    if !view.access.may(principal, host, Operation::Describe, &topic.tenant, &name) {
         return Resolved::Answer(unknown, Some(request));
     }
     // Authorization first, then the comparison, as Kafka orders them: an
     // alter that would change nothing still needs the right to alter.
     if topic.alter.is_some()
-        && let Err(why) = view.access.check(principal, &request)
+        && let Err(why) = view.access.check(principal, host, &request)
     {
         return Resolved::Answer(Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why }, Some(request));
     }
@@ -371,7 +371,7 @@ impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
 
     fn found(&self, id: u64, name: &str) -> Found {
         let tenant = self.listener.tenant.as_str();
-        if self.view.access.may(self.principal, Operation::Describe, tenant, name) {
+        if self.view.access.may(self.principal, self.host, Operation::Describe, tenant, name) {
             Found::Seen(id, name.to_string())
         } else {
             Found::Hidden(id)
@@ -404,7 +404,7 @@ impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
     /// Refuses `request` as the native access check would: `Some` with
     /// Kafka's answer, the request recorded as denied.
     fn refused(&self, request: Request, denied: &mut Vec<Request>) -> Option<Decided> {
-        let why = self.view.access.check(self.principal, &request).err()?;
+        let why = self.view.access.check(self.principal, self.host, &request).err()?;
         denied.push(request);
         Some(Decided::fail(code::TOPIC_AUTHORIZATION_FAILED, why))
     }
@@ -530,7 +530,7 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
     let tenant = at.listener.tenant.clone();
     let (default_partitions, default_replication) = topic_defaults(at.view);
     let nodes = at.view.admin.nodes.len();
-    let writes_kafka = at.state().is_some_and(|s| s.writes(KAFKA_SINCE));
+    let version = at.kafka_version();
     let twice = repeated(r.topics.iter().map(|t| t.name.as_str()));
     let mut requests = Vec::new();
     let mut denied = Vec::new();
@@ -594,10 +594,15 @@ pub(super) fn create_topics<R: lotse_rt::Runtime, S: StateMachine>(
                 Ok(c) => c,
                 Err((e, why)) => return Decided::fail(e, why),
             };
-            if !writes_kafka && configs.keys().any(|k| kafka_configs::stored(k)) {
+            // What 0.5 brought, while this node cannot tell whether it is in force (ADR 0164): asked again.
+            let new = configs.keys().any(|k| kafka_configs::stored(k)) || configs.contains_key(SEGMENT_MS);
+            if new && version == Version::Unknown {
+                return Decided::fail(code::LEADER_NOT_AVAILABLE, VERSION_UNKNOWN);
+            }
+            if version == Version::NotYet && configs.keys().any(|k| kafka_configs::stored(k)) {
                 return Decided::fail(code::UNSUPPORTED_VERSION, need_0_5());
             }
-            if !writes_kafka && configs.contains_key(SEGMENT_MS) {
+            if version == Version::NotYet && configs.contains_key(SEGMENT_MS) {
                 let why = format!(
                     "{SEGMENT_MS} at creation needs cluster version {}; set it with IncrementalAlterConfigs once the \
                      topic exists",
@@ -1101,7 +1106,7 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
     replace: bool,
 ) -> (Vec<Altered>, Vec<Forwarded>, Vec<Request>) {
     let state = at.state();
-    let writes_kafka = state.is_some_and(|s| s.writes(KAFKA_SINCE));
+    let version = at.kafka_version();
     let retention = at.view.admin.retention;
     let twice = repeated(resources.iter().filter(|r| r.0 == TOPIC).map(|r| r.1.as_str()));
     let tenant = at.listener.tenant.clone();
@@ -1126,8 +1131,13 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
             if let Err((e, why)) = precheck(&ops, retention, at.view.admin.max_batch_bytes) {
                 return Decided::fail(e, why);
             }
-            if !writes_kafka && ops.iter().any(|o| kafka_configs::stored(&o.0)) {
-                return Decided::fail(code::UNSUPPORTED_VERSION, need_0_5());
+            if ops.iter().any(|o| kafka_configs::stored(&o.0))
+                && let Some((e, why)) = version.refusal(
+                    (code::UNSUPPORTED_VERSION, need_0_5()),
+                    (code::LEADER_NOT_AVAILABLE, VERSION_UNKNOWN.to_string()),
+                )
+            {
+                return Decided::fail(e, why);
             }
             if !validate_only {
                 // The leader resolves the topic and applies the operations

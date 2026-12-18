@@ -18,6 +18,8 @@ crc32c.workspace = true
 lotse-auth.workspace = true
 # Exchange routing in the conformance vectors comes from the client's and the broker's routing.
 lotse-route.workspace = true
+# Snappy's xerial framing in the conformance vectors, which the broker reads but never writes.
+snap.workspace = true
 
 [features]
 # Sample messages for the conformance vectors (sdk/conformance); tests have them anyway.

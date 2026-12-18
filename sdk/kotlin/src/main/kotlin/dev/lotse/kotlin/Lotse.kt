@@ -11,10 +11,12 @@ import dev.lotse.client.LotseClient
 import dev.lotse.client.NodeMetrics
 import dev.lotse.client.NodeSessions
 import dev.lotse.client.OffsetAt
+import dev.lotse.client.OffsetDeletion
 import dev.lotse.client.OutMessage
 import dev.lotse.client.ProduceResult
 import dev.lotse.client.Published
 import dev.lotse.client.QueueOptions
+import dev.lotse.client.StreamPartition
 import dev.lotse.client.SubscribeOptions
 import dev.lotse.proto.Messages
 import dev.lotse.proto.Response
@@ -152,6 +154,20 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
     public suspend fun joinGroupMatching(group: String, pattern: String, config: GroupConfig = GroupConfig.defaults()): LotseGroup =
         LotseGroup(io { java.joinGroupMatching(group, pattern, config) })
 
+    /**
+     * Deletes consumer groups that have no members, each with its committed offsets (ADR 0154); each group's outcome,
+     * in the order given. See [LotseClient.deleteGroups].
+     */
+    public suspend fun deleteGroups(groups: List<String>): List<Messages.DeleteGroupResult> =
+        io { java.deleteGroups(groups) }
+
+    /**
+     * Deletes [group]'s committed offsets of [partitions], only of streams no member of the group reads (ADR 0154);
+     * each partition's outcome, in the order given. See [LotseClient.deleteOffsets].
+     */
+    public suspend fun deleteOffsets(group: String, partitions: List<StreamPartition>): List<OffsetDeletion> =
+        io { java.deleteOffsets(group, partitions) }
+
     // ---- admin ----
 
     /** Creates a stream in the configured tenant and returns its id; see [LotseClient.createStream]. */
@@ -199,7 +215,10 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
     /** A resource's settings with where each value comes from. */
     public suspend fun describeConfigs(name: String): List<Messages.ConfigEntry> = io { java.describeConfigs(name) }
 
-    /** Sets a user's SCRAM-SHA-512 password; only a salted credential leaves the client. */
+    /**
+     * Sets a user's password: SCRAM-SHA-512's credential and SCRAM-SHA-256's beside it for Kafka clients (ADR 0157),
+     * as the Java client sets both; only salted credentials leave the client.
+     */
     public suspend fun setUserPassword(user: String, password: String): Unit =
         io { java.setUserPassword(user, password) }
 

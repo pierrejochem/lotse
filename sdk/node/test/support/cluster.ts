@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { LotseClient } from "../../src/client/client.js";
+import { ErrorCode } from "../../src/proto/error-code.js";
 import { address, type Address, formatAddress } from "../../src/net/address.js";
 import { freePort } from "./lotse.js";
 
@@ -128,5 +130,43 @@ export class PlainCluster {
   log(id: number): string {
     const f = this.logFile(id);
     return existsSync(f) ? readFileSync(f, "utf8") : "(no log)";
+  }
+}
+
+/**
+ * Creates a stream and waits until every node of `cluster` knows it, with all its partitions. A node that coordinates a
+ * group keeps only the streams it knows from a member's subscription when it joins: a stream that node has not applied
+ * yet is dropped from the subscription for good, so a member that joins in that moment never gets a partition. The
+ * tests do not want to measure that race (the C# tests' `RealWaits` waits the same way).
+ */
+export async function createStreamEverywhere(
+  cluster: PlainCluster,
+  client: LotseClient,
+  name: string,
+  partitions: number,
+): Promise<void> {
+  await client.createStream(name, partitions, 3);
+  for (let node = 1; node <= cluster.clientAddresses.length; node++) {
+    const probe = new LotseClient({
+      bootstrap: [formatAddress(cluster.address(node))],
+      plaintextOnLoopback: true,
+      requestTimeoutMs: 5_000,
+      retryForMs: 60_000,
+    });
+    try {
+      const deadline = Date.now() + 60_000;
+      for (;;) {
+        const m = await probe.metadata(name);
+        if (m.resources.some((r) => r.name === name && r.error === ErrorCode.NONE && r.partitions.length === partitions)) {
+          break;
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`node ${node} does not know ${name}`);
+        }
+        await sleep(50);
+      }
+    } finally {
+      probe.close();
+    }
   }
 }

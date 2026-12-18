@@ -455,4 +455,56 @@ public class ConformanceTests
         Assert.True(produce && describe);
         Assert.False(Frames.IsPush(Vectors.Hex(Vectors.Lines("responses.hex")[0][2])));
     }
+
+    /// <summary>
+    /// The group admin, ACL and record deletion requests (keys 77 to 82, ADR 0154, 0156, 0161) read as the broker's
+    /// samples wrote them, field by field; the tests above write them again byte for byte.
+    /// </summary>
+    [Fact]
+    public void the_vector_round_trips()
+    {
+        List<Request> requests = Vectors.Lines("requests.hex").Select(v => Frames.DecodeRequest(Vectors.Hex(v[1])).Request).ToList();
+        List<Request.DeleteGroups> groups = requests.OfType<Request.DeleteGroups>().ToList();
+        Assert.Equal(2, groups.Count);
+        Assert.Equal(new[] { "pipe" }, groups[0].GroupIds);
+        Assert.Equal(Messages.DefaultTenant, groups[0].Tenant);
+        Assert.Equal(new[] { "pipe", "old" }, groups[1].GroupIds);
+        Assert.Equal("shop", groups[1].Tenant);
+        Request.DeleteOffsets offsets = requests.OfType<Request.DeleteOffsets>().Single();
+        Assert.Equal(("pipe", "shop"), (offsets.GroupId, offsets.Tenant));
+        Assert.Equal(7ul, offsets.Resources.Single().ResourceId);
+        Assert.Equal(new uint[] { 0, 2 }, offsets.Resources.Single().Partitions);
+        Request.CreateAcls create = requests.OfType<Request.CreateAcls>().Single();
+        Assert.Equal("shop", create.Tenant);
+        Assert.Equal(new Messages.AclBinding(2, "pay", 4, "Group:ops", "10.0.0.7", 4, 2), create.Acls[1]);
+        Assert.Equal(
+            new Messages.AclFilter(2, "orders", Messages.AclCode.Match, null, null, Messages.AclCode.Any, 3),
+            requests.OfType<Request.DescribeAcls>().ElementAt(1).Filter);
+        Request.DeleteAcls delete = requests.OfType<Request.DeleteAcls>().Single();
+        Assert.Equal(new[] { "User:alice", null }, delete.Filters.Select(f => f.Principal));
+        Assert.Equal(Messages.AclFilter.All, delete.Filters[1]);
+        Request.DeleteRecords records = requests.OfType<Request.DeleteRecords>().Single();
+        Assert.Equal(30_000u, records.TimeoutMs);
+        Assert.Equal(
+            new[] { new Messages.DeleteRecordsPartition(0, 120), new Messages.DeleteRecordsPartition(2, -1) },
+            records.Resources.Single().Partitions);
+
+        List<Response> responses = Vectors.Lines("responses.hex")
+            .Where(v => !Tagged(v))
+            .Select(v => Frames.DecodeResponse(Vectors.Hex(v[2]), new ApiKey(ushort.Parse(v[1]))).Response)
+            .ToList();
+        Assert.Equal(
+            new[] { ErrorCode.None, ErrorCode.GroupNotEmpty, ErrorCode.GroupNotFound },
+            responses.OfType<Response.DeleteGroups>().Single().Results.Select(g => g.Error));
+        Assert.Equal(
+            new[]
+            {
+                new Messages.DeleteRecordsPartitionResult(0, ErrorCode.None, 120, null),
+                new Messages.DeleteRecordsPartitionResult(2, ErrorCode.NotLeader, 0, new LeaderHint(3, 4)),
+            },
+            responses.OfType<Response.DeleteRecords>().Single().Resources.Single().Partitions);
+        List<Response.DeleteAcls> deleted = responses.OfType<Response.DeleteAcls>().ToList();
+        Assert.Equal(new[] { 2, 0 }, deleted.Select(d => d.Results.Count));
+        Assert.Equal("ACLs need cluster version 0.5", deleted[1].ErrorMsg);
+    }
 }

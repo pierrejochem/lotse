@@ -1688,3 +1688,126 @@ fn a_retry_of_a_batch_taken_is_a_duplicate_without_enough_in_sync() {
         assert!(matches!(refused, Err(ProposeError::NotEnoughReplicas { in_sync: 1, min: 2 })), "{refused:?}");
     });
 }
+
+/// Commits a log-start batch at `offset` through `r`, the only replica.
+async fn delete_below(r: &mut Replica<SimRuntime, Recorder>, offset: u64) {
+    r.propose_internal(lotse_record::log_start_batch(offset).unwrap()).unwrap();
+    r.process().await.unwrap();
+    r.process().await.unwrap();
+}
+
+#[test]
+fn a_log_start_batch_raises_the_start_on_apply() {
+    Sim::new(41).run(|rt| async move {
+        let retention = Retention::Stream { ms: None, bytes: None, compact: None };
+        let mut r = open_kept(&rt, "s", retention, false).await;
+        elect(&mut r).await;
+        for i in 0..6 {
+            commit(&mut r, batch(1, &format!("v{i}"))).await;
+        }
+        let physical = r.log().start_offset();
+        assert_eq!(r.log_start(), physical, "no logical start yet");
+        // Proposed, not applied: readers honour it at once, retention not yet.
+        r.propose_internal(lotse_record::log_start_batch(4).unwrap()).unwrap();
+        assert_eq!((r.log_start(), r.logical_log_start()), (4, 0));
+        r.process().await.unwrap();
+        r.process().await.unwrap();
+        assert_eq!((r.log_start(), r.logical_log_start()), (4, 4));
+        assert_eq!(r.log().start_offset(), physical, "nothing is cut by the batch itself");
+        assert_eq!(applied(&r), ["v0", "v1", "v2", "v3", "v4", "v5"], "the state machine never sees it");
+    });
+}
+
+#[test]
+fn a_log_start_never_moves_back() {
+    Sim::new(42).run(|rt| async move {
+        let retention = Retention::Stream { ms: None, bytes: None, compact: None };
+        let mut r = open_kept(&rt, "s", retention, false).await;
+        elect(&mut r).await;
+        for i in 0..6 {
+            commit(&mut r, batch(1, &format!("v{i}"))).await;
+        }
+        delete_below(&mut r, 5).await;
+        delete_below(&mut r, 2).await;
+        assert_eq!(r.log_start(), 5, "a lower start written later changes nothing");
+        drop(r);
+        rt.crash();
+        let mut r = open_kept(&rt, "s", retention, false).await;
+        elect(&mut r).await;
+        assert_eq!(r.log_start(), 5, "nor when the log is applied again");
+    });
+}
+
+#[test]
+fn a_log_start_survives_restart_and_snapshot_install() {
+    Sim::new(43).run(|rt| async move {
+        let retention = Retention::Stream { ms: None, bytes: Some(800), compact: None };
+        let hosts: Vec<SimRuntime> = (1..=3).map(|id| rt.node(&format!("n{id}"))).collect();
+        let mut rs = Vec::new();
+        for id in 1..=3u64 {
+            let options = ReplicaOptions { retention, ..ReplicaOptions::default() };
+            let cfg = Config::new(id, vec![1, 2, 3]);
+            let host = hosts[id as usize - 1].clone();
+            rs.push(Replica::open_with(host, "g", cfg, Recorder::default(), SMALL, options).await.unwrap());
+        }
+        // Node 3 is away while the others write, delete and trim.
+        let up = [true, true, false];
+        rounds(&mut rs, &up, 80).await;
+        let l = (0..2).find(|&i| rs[i].raft_ref().role() == lotse_raft::Role::Leader).expect("1 or 2 leads");
+        for i in 0..20 {
+            rs[l].propose(batch(1, &format!("value-{i:02}"))).unwrap();
+            rounds(&mut rs, &up, 3).await;
+        }
+        let deleted = rs[l].raft_ref().commit() - 3;
+        let at = rs[l].propose_internal(lotse_record::log_start_batch(deleted).unwrap()).unwrap().last;
+        rounds(&mut rs, &up, 10).await;
+        for r in &rs[..2] {
+            assert_eq!(r.logical_log_start(), deleted, "the leader and its follower each applied it");
+        }
+        for i in 20..40 {
+            rs[l].propose(batch(1, &format!("value-{i:02}"))).unwrap();
+            rounds(&mut rs, &up, 3).await;
+        }
+        let start = rs[l].retain(0).await.unwrap().expect("old segments go");
+        assert!(start > deleted, "the snapshot is taken after the batch applied");
+        assert_eq!(rs[l].logical_log_start(), deleted);
+        // Node 3 comes back with nothing and installs the snapshot, which
+        // carries the logical start: the batch itself is below it.
+        rounds(&mut rs, &[true, true, true], 80).await;
+        assert_eq!(rs[2].raft_ref().log().snapshot_index(), start, "node 3 installed the snapshot");
+        assert_eq!(rs[2].logical_log_start(), deleted, "the logical start came with it");
+        // Restarted, a replica reads it from its own snapshot.
+        let follower = if l == 0 { 1 } else { 0 };
+        rs[follower].retain(0).await.unwrap();
+        assert!(rs[follower].raft_ref().log().snapshot_index() >= at, "its snapshot holds the batch");
+        let host = hosts[follower].clone();
+        drop(rs);
+        let options = ReplicaOptions { retention, ..ReplicaOptions::default() };
+        let cfg = Config::new(follower as u64 + 1, vec![1, 2, 3]);
+        let again = Replica::open_with(host, "g", cfg, Recorder::default(), SMALL, options).await.unwrap();
+        assert_eq!(again.logical_log_start(), deleted, "read back from the snapshot");
+    });
+}
+
+#[test]
+fn segments_wholly_below_the_log_start_go_at_the_next_boundary() {
+    Sim::new(44).run(|rt| async move {
+        let retention = Retention::Stream { ms: None, bytes: None, compact: None };
+        let mut r = open_kept(&rt, "s", retention, false).await;
+        elect(&mut r).await;
+        for i in 0..40 {
+            commit(&mut r, batch(1, &format!("value-{i:02}"))).await;
+        }
+        assert!(r.log().segment_count() > 4);
+        assert_eq!(r.retain(0).await.unwrap(), None, "nothing goes without a reason");
+        // A start inside a segment: the segments before it go, not that one.
+        let inside = r.log().segments().nth(2).map(|s| s.base_offset + 1).unwrap();
+        delete_below(&mut r, inside).await;
+        let cut = r.retain(0).await.unwrap().expect("whole segments go");
+        assert!(cut <= inside, "never past the start: {cut} {inside}");
+        assert_eq!(r.log().start_offset(), r.log().segments().next().unwrap().base_offset);
+        assert!(r.log().segments().next().unwrap().next_offset > inside, "the segment holding the start stays");
+        assert_eq!(r.log_start(), inside);
+        assert_eq!(r.retain(0).await.unwrap(), None, "nothing more to go");
+    });
+}

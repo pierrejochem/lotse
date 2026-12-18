@@ -82,6 +82,68 @@ fn a_verify_txn_s_add_is_tag_2_and_absent_without_it() {
     }
 }
 
+/// `AlterUser`'s tag 0 `credential_256` (ADR 0157): absent, the request is
+/// written exactly as before, so a node of an earlier release reads it and
+/// stores the SHA-512 credential alone.
+#[test]
+fn an_alter_user_s_sha256_credential_is_tag_0_and_absent_without_one() {
+    let data = |len: usize, fill: u8| ScramCredentialData {
+        iterations: 4096,
+        salt: Bytes::from(vec![fill; 16]),
+        stored_key: Bytes::from(vec![fill; len]),
+        server_key: Bytes::from(vec![fill + 1; len]),
+    };
+    let alter = |credential_256| {
+        Request::AlterUser(AlterUserRequest {
+            user: "alice".into(),
+            credential: Some(data(64, 1)),
+            credential_256,
+            mechanisms: None,
+        })
+    };
+    let plain = encode_request(1, &alter(None));
+    assert_eq!(plain.last(), Some(&0), "no tags without it");
+    let both = encode_request(1, &alter(Some(Box::new(data(32, 7)))));
+    assert_eq!(both[..plain.len() - 1], plain[..plain.len() - 1], "the rest is as before");
+    // One tag: count 1 and tag 0 as zigzag varints, then its bytes.
+    assert_eq!(&both[plain.len() - 1..plain.len() + 1], &[2, 0]);
+    for req in [alter(None), alter(Some(Box::new(data(32, 7))))] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
+/// `AlterUser`'s tag 1 `mechanisms` and `DescribeUsers`' tag 0
+/// `each_mechanism` (ADR 0157): absent, each request is written exactly as
+/// before.
+#[test]
+fn an_alter_of_one_mechanism_is_tag_1_and_a_describe_of_each_mechanism_tag_0() {
+    let only = |mechanisms| {
+        Request::AlterUser(AlterUserRequest {
+            user: "alice".into(),
+            credential: None,
+            credential_256: None,
+            mechanisms,
+        })
+    };
+    let before = encode_request(1, &only(None));
+    assert_eq!(before.last(), Some(&0), "no tags without it");
+    let tagged = encode_request(1, &only(Some(1)));
+    // One tag: count 1 and tag 1 as zigzag varints, its length (u32) and its byte.
+    assert_eq!(&tagged[before.len() - 1..], &[2, 2, 1, 0, 0, 0, 1]);
+    let all = Request::DescribeUsers(DescribeUsersRequest::default());
+    let each = Request::DescribeUsers(DescribeUsersRequest { each_mechanism: true });
+    assert_eq!(encode_request(1, &all).last(), Some(&0));
+    for req in [only(None), only(Some(1)), only(Some(2)), all, each] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
+}
+
+#[test]
+fn a_session_mechanism_names_sha256_and_reserves_plain() {
+    assert_eq!(session_mechanism::SCRAM_SHA_256, 5);
+    assert_eq!(session_mechanism::PLAIN, 6);
+}
+
 #[test]
 fn every_response_round_trips() {
     for (i, (key, resp)) in responses().into_iter().enumerate() {
@@ -537,11 +599,30 @@ fn token_messages_round_trip() {
         owner: "alice".into(),
         lifetime: 2,
         secret_hash: Bytes::from(vec![0xab; 32]),
+        kafka: None,
     });
+    let cred = |n: u8| ScramCredentialData {
+        iterations: 4096,
+        salt: Bytes::from(vec![n; 16]),
+        stored_key: Bytes::from(vec![n + 1; 32]),
+        server_key: Bytes::from(vec![n + 2; 32]),
+    };
+    let kafka = Request::CreateToken(CreateTokenRequest {
+        name: "kafka".into(),
+        owner: "alice".into(),
+        lifetime: 1,
+        secret_hash: Bytes::from(vec![0xcd; 32]),
+        kafka: Some(Box::new(KafkaTokenData { id: (1 << 63) | 7, sha256: cred(1), sha512: cred(9) })),
+    });
+    // Without the tag a request is written as before it existed.
+    let Request::CreateToken(plain) = &create else { unreachable!() };
+    let mut w = crate::codec::Writer::new();
+    plain.put(&mut w);
+    assert_eq!(w.finish().last(), Some(&0), "no tagged fields");
     let list_all = Request::DescribeTokens(DescribeTokensRequest { owner: None });
     let list_one = Request::DescribeTokens(DescribeTokensRequest { owner: Some("alice".into()) });
     let revoke = Request::RevokeToken(RevokeTokenRequest { id: u64::MAX - 1 });
-    for (i, req) in [create, list_all, list_one, revoke].into_iter().enumerate() {
+    for (i, req) in [create, kafka, list_all, list_one, revoke].into_iter().enumerate() {
         let key = req.api_key();
         assert!([ApiKey::CREATE_TOKEN, ApiKey::DESCRIBE_TOKENS, ApiKey::REVOKE_TOKEN].contains(&key));
         let (header, back) = decode_request(encode_request(i as u32, &req)).unwrap();
@@ -870,6 +951,103 @@ fn quota_messages_round_trip() {
     }
 }
 
+fn acl(name: &str) -> AclBinding {
+    AclBinding {
+        resource_type: 2,
+        resource_name: name.into(),
+        pattern: 3,
+        principal: "User:alice".into(),
+        host: "*".into(),
+        operation: 3,
+        permission: 3,
+    }
+}
+
+#[test]
+fn acl_messages_round_trip() {
+    let any = AclFilter::default();
+    assert_eq!(
+        (any.resource_type, any.pattern, any.operation, any.permission),
+        (acl_code::ANY, acl_code::ANY, acl_code::ANY, acl_code::ANY),
+        "the default filter matches everything"
+    );
+    let narrow = AclFilter {
+        resource_type: 2,
+        resource_name: Some("orders".into()),
+        pattern: acl_code::MATCH,
+        principal: Some("Group:ops".into()),
+        host: Some("10.0.0.1".into()),
+        operation: 8,
+        permission: 2,
+    };
+    let requests = [
+        Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![acl("orders"), acl("*")] }),
+        Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![] }),
+        Request::DescribeAcls(DescribeAclsRequest { tenant: "shop".into(), filter: any.clone() }),
+        Request::DescribeAcls(DescribeAclsRequest { tenant: "lab".into(), filter: narrow.clone() }),
+        Request::DeleteAcls(DeleteAclsRequest { tenant: "shop".into(), filters: vec![any, narrow] }),
+    ];
+    for (i, req) in requests.into_iter().enumerate() {
+        let key = req.api_key();
+        assert!([ApiKey::CREATE_ACLS, ApiKey::DESCRIBE_ACLS, ApiKey::DELETE_ACLS].contains(&key));
+        let (header, back) = decode_request(encode_request(i as u32, &req)).unwrap();
+        assert_eq!((back, header.api_key), (req, key));
+    }
+    assert_eq!((ApiKey::CREATE_ACLS.0, ApiKey::DESCRIBE_ACLS.0, ApiKey::DELETE_ACLS.0), (79, 80, 81));
+    for key in [ApiKey::CREATE_ACLS, ApiKey::DESCRIBE_ACLS, ApiKey::DELETE_ACLS] {
+        assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == key), "{key:?} is advertised");
+    }
+    let responses = [
+        (
+            ApiKey::CREATE_ACLS,
+            Response::Admin(AdminResponse {
+                error: ErrorCode::UNSUPPORTED_VERSION,
+                error_msg: Some("ACLs need cluster version 0.5".into()),
+                leader_hint: None,
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                acls: vec![acl("orders"), acl("*")],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NOT_LEADER,
+                error_msg: None,
+                leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                acls: vec![],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                results: vec![vec![acl("a"), acl("b")], vec![], vec![acl("c")]],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::INVALID_REQUEST,
+                error_msg: Some("no such pattern type".into()),
+                leader_hint: None,
+                results: vec![],
+            }),
+        ),
+    ];
+    for (key, resp) in responses {
+        assert_eq!(decode_response(encode_response(9, &resp), key).unwrap().1, resp);
+    }
+}
+
 #[test]
 fn quota_exceeded_is_not_retriable() {
     assert!(!ErrorCode::QUOTA_EXCEEDED.retriable());
@@ -881,6 +1059,29 @@ fn connection_limit_is_retriable() {
     assert_eq!(ErrorCode::CONNECTION_LIMIT, ErrorCode(36));
     assert!(ErrorCode::CONNECTION_LIMIT.retriable());
     assert_eq!(ErrorCode::CONNECTION_LIMIT.name(), "CONNECTION_LIMIT");
+}
+
+/// `AlterRate`'s tag 0 `directions` (ADR 0158): absent, the request is
+/// written exactly as before.
+#[test]
+fn an_alter_of_one_direction_is_tag_0() {
+    let only = |directions| {
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: None,
+            in_bps: Some(7),
+            out_bps: None,
+            directions,
+        })
+    };
+    let before = encode_request(1, &only(None));
+    assert_eq!(before.last(), Some(&0), "no tags without it");
+    let tagged = encode_request(1, &only(Some(1)));
+    // One tag: count 1 and tag 0 as zigzag varints, its length (u32) and its byte.
+    assert_eq!(&tagged[before.len() - 1..], &[2, 0, 1, 0, 0, 0, 1]);
+    for req in [only(None), only(Some(1)), only(Some(2)), only(Some(3))] {
+        assert_eq!(decode_request(encode_request(1, &req)).unwrap().1, req);
+    }
 }
 
 /// Rates and connection limits (ADR 0148) round-trip; their samples join
@@ -895,8 +1096,15 @@ fn limit_requests_and_answers_round_trip() {
             subject: None,
             in_bps: Some(1 << 20),
             out_bps: None,
+            directions: None,
         }),
-        Request::AlterRate(AlterRateRequest { tenant: "shop".into(), subject: ops(), in_bps: None, out_bps: Some(5) }),
+        Request::AlterRate(AlterRateRequest {
+            tenant: "shop".into(),
+            subject: ops(),
+            in_bps: None,
+            out_bps: Some(5),
+            directions: None,
+        }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: ada(), max: None }),
         Request::DescribeLimits(DescribeLimitsRequest { tenant: None }),
@@ -1062,4 +1270,45 @@ fn group_admin_round_trips() {
         assert_eq!(ErrorCode(code).name(), name);
         assert!(!ErrorCode(code).retriable(), "{name} is not retried");
     }
+}
+
+#[test]
+fn delete_records_round_trips_at_key_82() {
+    assert_eq!(ApiKey::DELETE_RECORDS.0, 82);
+    assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == ApiKey::DELETE_RECORDS), "advertised");
+    let req = Request::DeleteRecords(DeleteRecordsRequest {
+        resources: vec![
+            DeleteRecordsResource {
+                resource_id: 1 << 40,
+                partitions: vec![
+                    DeleteRecordsPartition { partition: 0, offset: 0 },
+                    DeleteRecordsPartition { partition: 9, offset: delete_records::HIGH_WATERMARK },
+                ],
+            },
+            DeleteRecordsResource { resource_id: 3, partitions: vec![] },
+        ],
+        timeout_ms: 1,
+    });
+    let (header, back) = decode_request(encode_request(4, &req)).unwrap();
+    assert_eq!((header.api_key, back), (ApiKey::DELETE_RECORDS, req));
+    let resp = Response::DeleteRecords(DeleteRecordsResponse {
+        resources: vec![DeleteRecordsResourceResponse {
+            resource_id: 1 << 40,
+            partitions: vec![
+                DeleteRecordsPartitionResponse {
+                    partition: 0,
+                    error: ErrorCode::NONE,
+                    low_watermark: u64::MAX,
+                    leader_hint: None,
+                },
+                DeleteRecordsPartitionResponse {
+                    partition: 9,
+                    error: ErrorCode::NOT_LEADER,
+                    low_watermark: 0,
+                    leader_hint: Some(LeaderHint { leader: 2, term: 7 }),
+                },
+            ],
+        }],
+    });
+    assert_eq!(decode_response(encode_response(4, &resp), ApiKey::DELETE_RECORDS).unwrap().1, resp);
 }

@@ -79,6 +79,25 @@ fn binding(b: &RoleBinding) -> Value {
     json!({ "subject": subject(&b.subject), "role": b.role.name(), "tenant": b.tenant, "prefix": b.prefix })
 }
 
+/// A Kafka ACL entry (ADR 0156), each field by Kafka's name.
+fn acl(a: &lotse_auth::acl::Acl) -> Value {
+    json!({
+        "resource_type": format!("{:?}", a.resource_type),
+        "resource_name": a.resource_name,
+        "pattern": format!("{:?}", a.pattern),
+        "principal": a.principal,
+        "host": a.host,
+        "operation": format!("{:?}", a.operation),
+        "permission": format!("{:?}", a.permission),
+    })
+}
+
+/// The ACL that denied a request, as a denial names it in the audit log
+/// (ADR 0156): the entry as JSON, as a change names it.
+pub(crate) fn acl_json(a: &lotse_auth::acl::Acl) -> String {
+    text(acl(a))
+}
+
 /// A runtime resource's name and tenant, or its id where it is not known.
 fn resource(state: &MetadataState, id: u64) -> (String, String) {
     if let Some(s) = state.streams.get(&id) {
@@ -191,7 +210,7 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
                 .map_or(Value::Null, |s| json!({ "settings": format!("{:?}", s.settings) }));
             d(&tenant, "alter_stream", name, before, json!({ "change": format!("{change:?}") }))
         }
-        Change::SetUser { user, credential } => {
+        Change::SetUser { user, credential, .. } => {
             let was = if state.users.contains_key(user) { json!({ "credential": "set" }) } else { Value::Null };
             let now = if credential.is_some() { "set" } else { "removed" };
             d("", "set_user", user.clone(), was, json!({ "credential": now }))
@@ -244,9 +263,15 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             let before = state.targets.get(g).map_or(Value::Null, |v| json!({ "voters": v }));
             d(&tenant, action, name, before, json!({ "voters": voters }))
         }
-        Change::PinLeader { group: g, node } => {
+        Change::PinLeader { group: g, node, releases } => {
             let (name, tenant) = group(state, *g);
-            d(&tenant, "pin_leader", name, json!({ "node": state.pins.get(g) }), json!({ "node": node }))
+            // A Kafka preferred election's pin says it goes once its node leads (ADR 0160).
+            let after = if *releases { json!({ "node": node, "releases": true }) } else { json!({ "node": node }) };
+            d(&tenant, "pin_leader", name, json!({ "node": state.pins.get(g) }), after)
+        }
+        Change::ReleasePin { group: g, node } => {
+            let (name, tenant) = group(state, *g);
+            d(&tenant, "release_pin", name, json!({ "node": state.pins.get(g) }), json!({ "led_by": node }))
         }
         Change::RevokeSessions { subject: s, before_ms } => {
             d("", "revoke_sessions", subject_name(s), Value::Null, json!({ "before_ms": before_ms }))
@@ -348,6 +373,13 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             let name = s.as_ref().map(subject_name).unwrap_or_default();
             d(tenant, "set_rate", name, was, json!({ "in_bps": in_bps, "out_bps": out_bps }))
         }
+        Change::AlterRate { tenant, subject: s, directions, in_bps, out_bps, .. } => {
+            let held = state.rates.get(&(tenant.clone(), s.clone()));
+            let was = held.map_or(Value::Null, |r| json!({ "in_bps": r.in_bps, "out_bps": r.out_bps }));
+            let (in_bps, out_bps) = crate::metadata::merged_rate(held, *directions, *in_bps, *out_bps);
+            let name = s.as_ref().map(subject_name).unwrap_or_default();
+            d(tenant, "set_rate", name, was, json!({ "in_bps": in_bps, "out_bps": out_bps }))
+        }
         Change::SetConnectionLimit { subject: s, max } => {
             let was = state.connection_limits.get(s).map_or(Value::Null, |m| json!({ "max": m }));
             let name = s.as_ref().map(subject_name).unwrap_or_default();
@@ -386,20 +418,58 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             json!({ "cert": cert(renews) }),
             json!({ "cert": cert(c), "not_before_ms": not_before_ms, "not_after_ms": not_after_ms }),
         ),
-        Change::CreateToken { id, name, owner, expires_at_ms, created_by, .. } => d(
-            "",
-            "create_token",
-            owner.clone(),
-            Value::Null,
-            json!({ "id": id, "name": name, "expires_at_ms": expires_at_ms, "created_by": created_by }),
-        ),
+        Change::CreateToken { id, name, owner, expires_at_ms, created_by, scram, .. } => {
+            let mut after = json!({ "id": id, "name": name, "expires_at_ms": expires_at_ms, "created_by": created_by });
+            // A Kafka delegation token (ADR 0159) says it signs in with
+            // SCRAM, never with what: no salt, no key.
+            if scram.is_some() {
+                after["scram"] = json!(["SCRAM-SHA-256", "SCRAM-SHA-512"]);
+            }
+            d("", "create_token", owner.clone(), Value::Null, after)
+        }
         Change::RevokeToken { id } => {
             let was = state.tokens.get(id).map_or(Value::Null, |t| json!({ "name": t.name, "owner": t.owner }));
             let owner = state.tokens.get(id).map(|t| t.owner.clone()).unwrap_or_default();
             d("", "revoke_token", owner, was, json!({ "id": id }))
         }
+        Change::AddAcls { tenant, acls } => d(
+            tenant,
+            "add_acls",
+            String::new(),
+            json!({ "acls": state.acls_of(tenant).acls.len() }),
+            json!({ "add": acls.iter().map(acl).collect::<Vec<_>>() }),
+        ),
+        Change::RemoveAcls { tenant, acls } => d(
+            tenant,
+            "remove_acls",
+            String::new(),
+            json!({ "acls": state.acls_of(tenant).acls.len() }),
+            json!({ "remove": acls.iter().map(acl).collect::<Vec<_>>() }),
+        ),
+        // Which mechanisms the user holds and which one changes, with its
+        // iterations: never a salt or a key.
+        Change::AlterScram { user, hash, credential } => {
+            let held = |u: &crate::metadata::UserCredentials| {
+                let mut held = vec![lotse_auth::scram::ScramHash::Sha512.mechanism()];
+                if u.sha256.is_some() {
+                    held.insert(0, lotse_auth::scram::ScramHash::Sha256.mechanism());
+                }
+                json!({ "mechanisms": held })
+            };
+            let was = state.users.get(user).map_or(Value::Null, held);
+            let now = match credential {
+                Some(c) => json!({ "mechanism": hash.mechanism(), "credential": "set", "iterations": c.iterations }),
+                None => json!({ "mechanism": hash.mechanism(), "credential": "removed" }),
+            };
+            d("", "set_user", user.clone(), was, now)
+        }
         Change::Attributed { change, .. } => describe(state, change),
         Change::AuditCopied { index } => d("", "audit_copied", String::new(), Value::Null, json!({ "index": index })),
+        // That a key was drawn, never the key (ADR 0163).
+        Change::ScramSaltKey { .. } => {
+            let was = if state.scram_salt_key.is_some() { json!({ "key": "set" }) } else { Value::Null };
+            d("", "scram_salt_key", String::new(), was, json!({ "key": "set" }))
+        }
     }
 }
 

@@ -2013,6 +2013,7 @@ fn the_coordinator_confirms_only_an_open_transaction_with_the_partition() {
         decisions: 0,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     };
     let ask = |producer_id, producer_epoch, partition| lotse_proto::VerifyTxnRequest {
         tenant: lotse_proto::DEFAULT_TENANT.into(),
@@ -2073,6 +2074,44 @@ fn a_compressed_batch_that_does_not_decode_is_never_written() {
         let (batch, _) = Batch::parse(&stored).unwrap();
         assert_eq!(batch.attributes().compression, lotse_record::Compression::Zstd, "stored compressed");
         assert_eq!(batch.records().unwrap().len(), 50);
+    });
+}
+
+/// A gzip block is one member with nothing after it (ADR 0162): one with a
+/// second member, or other bytes after the first, is refused like a block
+/// that does not decode and never written, since the SDKs would read the
+/// second member or refuse the rest; the same records in one member are
+/// taken.
+#[test]
+fn a_gzip_batch_with_bytes_after_its_member_is_never_written() {
+    Sim::new(5).run(|rt| async move {
+        let mut r = single(&rt).await;
+        lead(&mut r).await;
+        let mut options = BatchOptions::default();
+        options.attributes.compression = lotse_record::Compression::Gzip;
+        let mut b = BatchBuilder::new(options);
+        for _ in 0..3 {
+            b.push(0, None, Some(b"one member"), &[]);
+        }
+        let good = b.finish().unwrap();
+        // The gzip member of nothing: header, an empty final deflate block,
+        // CRC 0 and length 0.
+        let empty_member: &[u8] = b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x03\0\0\0\0\0\0\0\0\0";
+        let last = r.raft_ref().last_index();
+        for after in [empty_member, b"\0"] {
+            let mut bad = bytes::BytesMut::from(&good[..]);
+            bad.extend_from_slice(after);
+            let len = (bad.len() - lotse_record::LEN_PREFIX) as u32;
+            bad[8..12].copy_from_slice(&len.to_le_bytes());
+            let crc = crc32c::crc32c(&bad[25..]);
+            bad[21..25].copy_from_slice(&crc.to_le_bytes());
+            let bad = bad.freeze();
+            let (parsed, _) = Batch::parse(&bad).expect("header and checksum are fine");
+            assert_eq!(parsed.records().unwrap().len(), 3, "a reader would see the first member");
+            assert!(matches!(r.propose(bad), Err(ProposeError::Invalid(_))), "{after:?} after the member is refused");
+            assert_eq!(r.raft_ref().last_index(), last, "and not written");
+        }
+        r.propose(good).expect("one member");
     });
 }
 
@@ -4042,7 +4081,7 @@ fn a_read_at_zero_is_served_by_a_current_follower() {
         // Every zone read of the metadata group is served the same way.
         let reads = [
             Request::DescribeNodes(lotse_proto::DescribeNodesRequest { applied_at_least: None }),
-            Request::DescribeUsers(lotse_proto::DescribeUsersRequest),
+            Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
             Request::DescribeTokens(lotse_proto::DescribeTokensRequest { owner: None }),
             Request::DescribeCertificates(lotse_proto::DescribeCertificatesRequest),
             Request::DescribeCertificateRequests(lotse_proto::DescribeCertificateRequestsRequest),
@@ -4121,7 +4160,7 @@ fn a_follower_behind_refuses_before_it_judges_access() {
             assert_ne!(error_of(&r).0, ErrorCode::NOT_LEADER, "{read:?}");
         }
         // This user may not list users.
-        let read = Request::DescribeUsers(lotse_proto::DescribeUsersRequest);
+        let read = Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default());
         let r = zone_ask(&mut five, 2, &view, read, at(G, applied), user).await;
         assert!(matches!(r, Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }), "{r:?}");
     });
@@ -4132,7 +4171,7 @@ fn metadata_zone_reads(id: u64) -> [Request; 9] {
     [
         describe_configs(id),
         Request::DescribeNodes(lotse_proto::DescribeNodesRequest { applied_at_least: None }),
-        Request::DescribeUsers(lotse_proto::DescribeUsersRequest),
+        Request::DescribeUsers(lotse_proto::DescribeUsersRequest::default()),
         Request::DescribeTokens(lotse_proto::DescribeTokensRequest { owner: None }),
         Request::DescribeCertificates(lotse_proto::DescribeCertificatesRequest),
         Request::DescribeCertificateRequests(lotse_proto::DescribeCertificateRequestsRequest),
@@ -4652,6 +4691,7 @@ fn a_node_behind_does_not_call_a_name_unknown() {
     });
 }
 
+mod behind;
 mod throttling;
 
 #[test]
@@ -5061,6 +5101,7 @@ fn txn_meta(phase: crate::coordinator::Phase) -> crate::coordinator::TxnMeta {
         decisions: 3,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     }
 }
 
@@ -5194,6 +5235,82 @@ fn native_end(producer_id: u64, producer_epoch: u16, commit: bool) -> Request {
     })
 }
 
+/// A transaction holds a group's offsets for a Kafka `TxnOffsetCommit` below version 5 only while it is ongoing and
+/// `AddOffsetsToTxn` added the group; one that records no groups (a record of version 2 or 3, ADR 0155) holds any
+/// group while it is ongoing, as before.
+#[test]
+fn a_transaction_holds_only_the_groups_add_offsets_to_txn_added() {
+    use super::kafka::txn::holds_offsets_of;
+    use crate::coordinator::Phase;
+    let added = |groups: &[&str]| Some(groups.iter().map(|g| g.to_string()).collect::<BTreeSet<_>>());
+    let ongoing = |offset_groups| crate::coordinator::TxnMeta { offset_groups, ..txn_meta(Phase::Ongoing) };
+    assert!(holds_offsets_of(Some(&ongoing(added(&["readers"]))), "readers"));
+    assert!(!holds_offsets_of(Some(&ongoing(added(&["others"]))), "readers"), "another group");
+    assert!(!holds_offsets_of(Some(&ongoing(added(&[]))), "readers"), "only data partitions");
+    assert!(holds_offsets_of(Some(&ongoing(None)), "readers"), "no groups recorded: any group, as before");
+    assert!(!holds_offsets_of(None, "readers"));
+    for phase in [Phase::Empty, Phase::PrepareCommit, Phase::PrepareAbort, Phase::CompleteCommit, Phase::CompleteAbort]
+    {
+        for offset_groups in [None, added(&["readers"])] {
+            let m = crate::coordinator::TxnMeta { offset_groups, ..txn_meta(phase) };
+            assert!(!holds_offsets_of(Some(&m), "readers"), "{phase:?} holds nothing");
+        }
+    }
+}
+
+/// Which transactions start recording their groups: one a Kafka request opens while the record may take the form of
+/// 0.5, never a native one, and never one whose form would depend on a version this node cannot tell (ADR 0164); an
+/// ongoing transaction keeps what it records.
+#[test]
+fn only_a_kafka_transaction_under_0_5_records_its_groups() {
+    use crate::client::Version;
+    use crate::coordinator::Phase;
+    let native = crate::coordinator::TxnMeta { same_epoch: false, decisions: 0, ..txn_meta(Phase::CompleteCommit) };
+    assert!(!native.has_kafka_fields());
+    let written = txn_meta(Phase::CompleteCommit);
+    assert!(written.has_kafka_fields());
+    for (m, kafka, version, want) in [
+        (&native, true, Version::InForce, Some(BTreeSet::new())),
+        (&native, true, Version::Unknown, None),
+        (&native, true, Version::NotYet, None),
+        (&written, true, Version::Unknown, Some(BTreeSet::new())),
+        (&native, false, Version::InForce, None),
+        (&written, false, Version::InForce, None),
+    ] {
+        assert_eq!(coord::offset_groups_after(m, kafka, version), want, "kafka {kafka}, {version:?}, {m:?}");
+    }
+    let recorded = Some(BTreeSet::from(["readers".to_string()]));
+    let ongoing = crate::coordinator::TxnMeta { offset_groups: recorded.clone(), ..txn_meta(Phase::Ongoing) };
+    for kafka in [false, true] {
+        assert_eq!(coord::offset_groups_after(&ongoing, kafka, Version::Unknown), recorded);
+    }
+    let untracked = txn_meta(Phase::Ongoing);
+    assert_eq!(coord::offset_groups_after(&untracked, true, Version::InForce), None, "an ongoing one stays untracked");
+}
+
+/// A native transaction records no groups, so its records keep the native form while 0.4 is in force and after it.
+#[test]
+fn a_native_transaction_records_no_groups() {
+    for version in [crate::version::AUDIT_SINCE, crate::version::KAFKA_SINCE] {
+        Sim::new(33).run(move |rt| async move {
+            let mut groups = coordinator_at(&rt, version).await;
+            let mut d = CoordDriver::new(&rt);
+            let Some(Response::InitProducer(p)) = d.ask(&mut groups, Some(native_init())).await else { panic!() };
+            assert_eq!(p.error, ErrorCode::NONE);
+            let Some(Response::AddPartitionsToTxn(a)) =
+                d.ask(&mut groups, Some(native_add(p.producer_id, p.producer_epoch))).await
+            else {
+                panic!()
+            };
+            assert!(a.resources.iter().flat_map(|r| &r.partitions).all(|p| p.error == ErrorCode::NONE), "{a:?}");
+            let m = groups[&G].coordinator().get("t").cloned().unwrap();
+            assert_eq!(m.phase, crate::coordinator::Phase::Ongoing);
+            assert_eq!(m.offset_groups, None, "version {version}");
+            assert!(!m.has_kafka_fields(), "version {version}: a native record");
+        });
+    }
+}
+
 /// While 0.4 is in force no meta can keep the epoch (`coordinator::record`
 /// refuses one, ADR 0155), and the marker job reads the decision from the
 /// meta alone: native transactions write version-0 markers.
@@ -5308,6 +5425,7 @@ fn meta_at(producer_id: u64, epoch: u16, phase: crate::coordinator::Phase) -> cr
         decisions: 0,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     }
 }
 
@@ -6214,5 +6332,71 @@ fn a_v2_producer_rotates_its_producer_id_at_epoch_32766() {
         assert_eq!(groups[&G].coordinator().get("t").unwrap().prev_producer_id, new, "the previous id moved on");
         let old = d.ask(&mut groups, Some(Request::VerifyTxn(verify_add(limit, true)))).await;
         assert!(matches!(old, Some(Response::Outcome(o)) if o.error == ErrorCode::PRODUCER_FENCED), "{old:?}");
+    });
+}
+
+/// A change of one SCRAM mechanism is checked against the applied state, so
+/// a write ahead of it in the log can make it do nothing when it applies
+/// (ADR 0157): it is then answered `INVALID_REQUEST`, never success. Both
+/// requests are taken before either is written: the user removed, then
+/// SCRAM-SHA-256 set for them, checked while the user was still there.
+#[test]
+fn a_scram_change_that_did_nothing_when_it_applied_is_refused() {
+    use lotse_auth::scram::{ScramCredential, ScramHash};
+    use lotse_proto::{AlterUserRequest, ScramCredentialData};
+    Sim::new(36).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let c512 = ScramCredential::new(ScramHash::Sha512, "pw", b"salt-512", 4096);
+        let c256 = ScramCredential::new(ScramHash::Sha256, "pw", b"salt-256", 4096);
+        let set = crate::metadata::Change::SetUser { user: "sam".into(), credential: Some(c512), credential_256: None };
+        let r = groups.get_mut(&G).unwrap();
+        r.propose_internal(crate::metadata::record(&set)).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        assert!(r.metadata().users.contains_key("sam"));
+        let data = |c: ScramCredential| ScramCredentialData {
+            iterations: c.iterations,
+            salt: c.salt.into(),
+            stored_key: c.stored_key.into(),
+            server_key: c.server_key.into(),
+        };
+        let requests = [
+            AlterUserRequest { user: "sam".into(), credential: None, credential_256: None, mechanisms: None },
+            AlterUserRequest {
+                user: "sam".into(),
+                credential: None,
+                credential_256: Some(Box::new(data(c256))),
+                mechanisms: Some(1),
+            },
+        ];
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let mut outboxes = Vec::new();
+        for request in requests {
+            let outbox = Arc::new(Outbox::default());
+            let header = RequestHeader { api_key: ApiKey::ALTER_USER, api_version: 0, correlation_id: 1, flags: 0 };
+            let req = ClientRequest {
+                outbox: outbox.clone(),
+                header,
+                request: Request::AlterUser(request),
+                principal: Principal::Anonymous,
+                mechanism: 0,
+                read_at_least: Vec::new(),
+                dialect: Dialect::Native,
+            };
+            d.clients.handle(req, &view, &mut groups).await.unwrap();
+            outboxes.push(outbox);
+        }
+        d.rounds(&mut groups).await;
+        let codes: Vec<ErrorCode> = outboxes
+            .iter()
+            .map(|o| match &drain(o, ApiKey::ALTER_USER).0[..] {
+                [Response::Admin(a)] => a.error,
+                other => panic!("expected one answer, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(codes, [ErrorCode::NONE, ErrorCode::INVALID_REQUEST], "the second did nothing and says so");
+        assert!(!groups[&G].metadata().users.contains_key("sam"), "SCRAM-SHA-256 alone is not held");
     });
 }

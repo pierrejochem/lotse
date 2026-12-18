@@ -16,8 +16,8 @@ use crate::auth::Identity;
 use crate::error::ApiResult;
 use crate::metrics::{ChartSample, Visibility};
 use crate::model::{
-    AuditParams, AuditView, BindingRow, BindingsView, CertificateRequestsView, CertificatesView, ClusterRef,
-    CreateQueue, CreateTokenBody, CreatedTokenView, Credential, Isolation, MoveLeader, NodesView, Overview,
+    AclChange, AclsView, AuditParams, AuditView, BindingRow, BindingsView, CertificateRequestsView, CertificatesView,
+    ClusterRef, CreateQueue, CreateTokenBody, CreatedTokenView, Credential, Isolation, MoveLeader, NodesView, Overview,
     PlacePartition, QueueDetail, QueueRow, RecordView, SessionsView, SetConnectionLimit, SetQuota, SetRate,
     SetReplication, StreamDetail, StreamRow, TenantsView, TokensView, UsersView,
 };
@@ -108,6 +108,17 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// Adds or removes one binding.
     async fn alter_binding(&self, who: &Identity, binding: &BindingRow, add: bool) -> ApiResult<()>;
+
+    /// `tenant`'s Kafka ACLs (ADR 0156); only an admin of the whole tenant
+    /// or a cluster admin may list them, the cluster decides.
+    async fn acls(&self, who: &Identity, tenant: &str) -> ApiResult<AclsView>;
+
+    /// Adds one ACL entry to a tenant.
+    async fn create_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()>;
+
+    /// Deletes exactly one ACL entry of a tenant, every field as given;
+    /// `NotFound` when there is no such entry.
+    async fn delete_acl(&self, who: &Identity, change: &AclChange) -> ApiResult<()>;
 
     /// The client certificates the cluster has seen or had revoked (ADR 0091).
     async fn certificates(&self, who: &Identity) -> ApiResult<CertificatesView>;

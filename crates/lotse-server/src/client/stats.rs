@@ -80,6 +80,9 @@ pub(crate) struct NodeView<'a> {
     /// Byte rates and connection limits as this node applied them
     /// (ADR 0148).
     pub(crate) limits: &'a crate::throttle::Limits,
+    /// Whether access tokens sign in (`[auth] tokens`, ADR 0133): Kafka's
+    /// delegation token requests are refused while they do not (ADR 0159).
+    pub(crate) tokens: bool,
 }
 
 static NO_LIMITS: crate::throttle::Limits = crate::throttle::Limits::NONE;
@@ -119,6 +122,7 @@ impl Default for NodeView<'_> {
             quotas_full: &NO_FULL_QUOTAS,
             quota_usage: None,
             limits: &NO_LIMITS,
+            tokens: true,
         }
     }
 }
@@ -172,6 +176,7 @@ impl Clients {
         who: &Principal,
     ) {
         let mut resp = self.metrics(view, groups);
+        let host = crate::access::acl_host(&outbox.peer);
         // Who answers its leaders lately is told to other nodes, which
         // judge from it whether one may stop, and to who sees the whole
         // cluster (ADR 0117).
@@ -184,14 +189,14 @@ impl Clients {
         // The cluster's own groups (metadata, coordinator) belong to no
         // resource: only cluster admins and viewers see them.
         let visible = |r: u64| match view.access.resources.get(&r) {
-            Some((name, tenant)) => view.access.may(who, Operation::Describe, tenant, name),
+            Some((name, tenant)) => view.access.may(who, host, Operation::Describe, tenant, name),
             None => view.access.sees_cluster(who),
         };
         resp.partitions.retain(|p| visible(p.resource_id));
         resp.queues.retain(|q| visible(q.resource_id));
         resp.groups.retain(|g| {
             // The group itself, by its tenant and id (ADR 0062).
-            if !view.access.may(who, Operation::Describe, &g.tenant, &g.group_id) {
+            if view.access.describe_group_id(who, host, &g.tenant, &g.group_id).is_err() {
                 return false;
             }
             let owned = g.members.iter().flat_map(|m| m.owned.iter().map(|t| t.resource_id));
@@ -269,8 +274,8 @@ impl Clients {
                 leader: raft.leads_with_quorum(),
                 term: raft.term(),
                 high_watermark: hw,
-                last_stable: replica.txns().last_stable_offset(replica.applied()).min(hw),
-                log_start: replica.log().start_offset(),
+                last_stable: replica.last_stable_offset(),
+                log_start: replica.log_start(),
                 log_end: replica.log().next_offset(),
                 size_bytes: replica.log().size_bytes(),
                 produce_bytes: c.produce_bytes,

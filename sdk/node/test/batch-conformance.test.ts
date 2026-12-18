@@ -252,6 +252,7 @@ test("batches: control markers are read", () => {
   assert.equal(controlKind(parse(b.get("raft-noop") as Uint8Array)), ControlKind.RAFT_NOOP);
   assert.equal(controlKind(parse(b.get("raft-config") as Uint8Array)), ControlKind.RAFT_CONFIG);
   assert.equal(controlKind(parse(b.get("internal-metadata") as Uint8Array)), ControlKind.METADATA);
+  assert.equal(controlKind(parse(b.get("log-start") as Uint8Array)), ControlKind.LOG_START);
   const data = parse(b.get("data-stamped") as Uint8Array);
   assert.equal(controlKind(data), null);
   assert.equal(data.attributes.control, false);

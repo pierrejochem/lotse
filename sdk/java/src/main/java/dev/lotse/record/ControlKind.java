@@ -26,7 +26,11 @@ public enum ControlKind {
     /** Coordinator keys of a tenant incarnation that is gone, to forget (ADR 0069). */
     FORGET(9),
     /** Producers a partition's leader found idle long enough to forget (ADR 0110). */
-    EXPIRE_PRODUCERS(10);
+    EXPIRE_PRODUCERS(10),
+    /** A classic Kafka consumer group's stable generation, in the coordinator group (ADR 0154). */
+    CLASSIC_GROUP(11),
+    /** A stream partition's new log start after {@code DeleteRecords} (ADR 0161); a reader skips it like any other. */
+    LOG_START(12);
 
     private final int code;
 

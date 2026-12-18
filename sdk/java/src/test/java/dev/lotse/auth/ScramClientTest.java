@@ -4,12 +4,20 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import dev.lotse.proto.Frames;
+import dev.lotse.proto.Messages;
 import dev.lotse.proto.Request;
+import dev.lotse.record.ByteString;
 import dev.lotse.record.Vectors;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 
 class ScramClientTest {
@@ -177,6 +185,73 @@ class ScramClientTest {
         assertEquals(null, ScramCredential.removal("bob").credential());
         assertThrows(IllegalArgumentException.class, () -> ScramCredential.of("pw", SALT, 4095));
         assertThrows(IllegalArgumentException.class, () -> ScramCredential.of("pw", SALT, (1 << 20) + 1));
+    }
+
+    private static byte[] hmac256(byte[] key, byte[] data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data);
+    }
+
+    /** RFC 7677's example exchange: user "user", password "pencil". */
+    @Test
+    void aScramSha256CredentialIsRfc7677s() throws Exception {
+        Base64.Decoder b64 = Base64.getDecoder();
+        ScramCredential c = ScramCredential.ofSha256("pencil", b64.decode("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096);
+        assertEquals(32, c.storedKey().length);
+        assertEquals(32, c.serverKey().length);
+        byte[] auth = bytes("n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+                + "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0");
+        // ServerSignature = HMAC(ServerKey, AuthMessage).
+        assertArrayEquals(b64.decode("6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="), hmac256(c.serverKey(), auth));
+        // ClientKey = ClientProof XOR HMAC(StoredKey, AuthMessage), and StoredKey = H(ClientKey).
+        byte[] proof = b64.decode("dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+        byte[] signature = hmac256(c.storedKey(), auth);
+        byte[] clientKey = new byte[proof.length];
+        for (int i = 0; i < proof.length; i++) {
+            clientKey[i] = (byte) (proof[i] ^ signature[i]);
+        }
+        assertArrayEquals(c.storedKey(), MessageDigest.getInstance("SHA-256").digest(clientKey));
+        assertThrows(IllegalArgumentException.class, () -> ScramCredential.ofSha256("pw", SALT, 4095));
+        ScramCredential fresh = ScramCredential.forPasswordSha256("pw", new SecureRandom());
+        assertEquals(16, fresh.salt().length);
+        assertEquals(4096, fresh.iterations());
+        assertEquals(false, Arrays.equals(fresh.salt(), ScramCredential.forPasswordSha256("pw", new SecureRandom()).salt()));
+    }
+
+    private static Messages.ScramCredentialData data(int len, int fill) {
+        byte[] salt = new byte[16];
+        byte[] stored = new byte[len];
+        byte[] server = new byte[len];
+        Arrays.fill(salt, (byte) fill);
+        Arrays.fill(stored, (byte) fill);
+        Arrays.fill(server, (byte) (fill + 1));
+        return new Messages.ScramCredentialData(
+                4096, ByteString.copyOf(salt), ByteString.copyOf(stored), ByteString.copyOf(server));
+    }
+
+    @Test
+    void alterUserCarriesAScramSha256CredentialInTag0AsLotseProtoWritesIt() {
+        ScramCredential a = ScramCredential.forPassword("pw", new SecureRandom());
+        ScramCredential b = ScramCredential.forPasswordSha256("pw", new SecureRandom());
+        Request.AlterUser request = a.alterUser("bob", b);
+        assertArrayEquals(b.storedKey(), request.credential256().storedKey().toByteArray());
+        assertArrayEquals(b.salt(), request.credential256().salt().toByteArray());
+        assertEquals(null, a.alterUser("bob").credential256(), "left out without it");
+        assertEquals(null, a.alterUser("bob", null).credential256());
+        // A SCRAM-SHA-512 credential is not taken for SCRAM-SHA-256's.
+        assertThrows(IllegalArgumentException.class, () -> a.alterUser("bob", a));
+
+        // The bytes lotse-proto's encode_request writes for this request (crates/lotse-proto/src/tests.rs builds it
+        // the same way): SCRAM-SHA-512's credential, then tag 0 with SCRAM-SHA-256's.
+        String rust = "20000000050000000000000500616c6963650100100000100000000101010101010101010101010101010140000000010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101014000000002020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020060000000001000001000000007070707070707070707070707070707200000000707070707070707070707070707070707070707070707070707070707070707200000000808080808080808080808080808080808080808080808080808080808080808";
+        Request.AlterUser both = new Request.AlterUser("alice", data(64, 1), data(32, 7));
+        assertEquals(rust, HexFormat.of().formatHex(Frames.encodeRequest(5, both)));
+        Request back = Frames.decodeRequest(HexFormat.of().parseHex(rust)).request();
+        assertEquals(both, back);
+        byte[] before = Frames.encodeRequest(5, new Request.AlterUser("alice", data(64, 1)));
+        assertEquals(0, before[before.length - 1], "no tags without it");
+        assertEquals(null, ((Request.AlterUser) Frames.decodeRequest(before).request()).credential256());
     }
 
     @Test

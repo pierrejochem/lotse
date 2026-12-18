@@ -14,13 +14,15 @@
 //! looking at the applied state.
 //!
 //! Users' SCRAM credentials live here too, so every node can check a login
-//! without asking anyone.
+//! without asking anyone: SHA-512's for every user, and SHA-256's beside it
+//! for a password set from cluster version 0.5 (ADR 0157).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use lotse_auth::acl::{Acl, AclOperation, Acls, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Role, RoleBinding, Subject};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{SaltKey, ScramCredential, ScramHash};
 use lotse_raft::NodeId;
 use lotse_route::{Binding, ExchangeKind};
 
@@ -69,8 +71,11 @@ pub(crate) enum Change {
     /// Some of a stream's settings set or reset; the others stay as they
     /// are when this applies, so two changes of different keys both hold.
     AlterStream { resource_id: u64, change: StreamChange },
-    /// A user's SCRAM credential set, or removed with `None`.
-    SetUser { user: String, credential: Option<ScramCredential> },
+    /// A user's SCRAM credentials set, or removed with `None`: SHA-512's,
+    /// and SHA-256's beside it (ADR 0157; written only from cluster version
+    /// 0.5). Setting them replaces both, so a SHA-256 credential of an
+    /// earlier password goes when one is set without it.
+    SetUser { user: String, credential: Option<ScramCredential>, credential_256: Option<ScramCredential> },
     /// A tenant created.
     /// A tenant is created. `incarnated` (every create since ADR 0069)
     /// gives it the record's index as its incarnation; an older record's
@@ -94,8 +99,12 @@ pub(crate) enum Change {
     /// one else) in its Raft membership.
     Settled { group: GroupId, voters: Vec<NodeId> },
     /// An operator pins a group's preferred leader to a node, or unpins it
-    /// with `None` (ADR 0065).
-    PinLeader { group: GroupId, node: Option<NodeId> },
+    /// with `None` (ADR 0065). A pin with `releases` is a Kafka preferred
+    /// election's (ADR 0160): the metadata leader removes it with
+    /// [`Change::ReleasePin`] once the node leads the group. Such a pin is
+    /// written only from cluster version 0.5, as tag 17 with the flag 2;
+    /// every other pin, and an unpin, replaces it.
+    PinLeader { group: GroupId, node: Option<NodeId>, releases: bool },
     /// Sessions of a user or group authenticated before `before_ms`, and
     /// its tokens issued before it, no longer count (ADR 0070).
     RevokeSessions { subject: Subject, before_ms: u64 },
@@ -206,6 +215,12 @@ pub(crate) enum Change {
     /// change applies at, so every replica derives the same one; tokens
     /// that expired before `created_at_ms` are dropped. Proposed only once
     /// the cluster version allows it.
+    ///
+    /// A Kafka delegation token (ADR 0159) carries its SCRAM credentials in
+    /// `scram` and its own `id`, which the node that drew the secret chose
+    /// (at least 2^63): it is kept under that id, and is without effect if
+    /// a token holds the id already. Written as tag 50, only from cluster
+    /// version 0.5.
     CreateToken {
         id: u64,
         name: String,
@@ -214,6 +229,7 @@ pub(crate) enum Change {
         created_at_ms: u64,
         expires_at_ms: u64,
         created_by: String,
+        scram: Option<Box<TokenScram>>,
     },
     /// An access token was revoked; one that is not there stays absent.
     RevokeToken { id: u64 },
@@ -250,6 +266,52 @@ pub(crate) enum Change {
         segment_ms: Option<u64>,
         kafka_configs: BTreeMap<String, Option<String>>,
     },
+    /// Kafka ACLs added to a tenant (ADR 0156); an entry already there
+    /// stays as it is. Does nothing in a deleted tenant, nor when the
+    /// tenant would hold more than [`MAX_ACLS_PER_TENANT`]. Written only
+    /// from cluster version 0.5.
+    AddAcls { tenant: String, acls: Vec<Acl> },
+    /// Kafka ACLs removed from a tenant (ADR 0156); one not there is
+    /// skipped. Written only from cluster version 0.5.
+    RemoveAcls { tenant: String, acls: Vec<Acl> },
+    /// One of a user's SCRAM credentials set, or removed with `None`, the
+    /// other kept as it is when this applies (ADR 0157), as Kafka's
+    /// `AlterUserScramCredentials` changes one mechanism. SCRAM-SHA-256's
+    /// is held only beside SCRAM-SHA-512's: setting it for a user without
+    /// one, or removing SCRAM-SHA-512's while it stays, does nothing (the
+    /// metadata leader refuses both before it writes, so only a change
+    /// that came between its check and this does); removing the last one
+    /// removes the user, as `SetUser` with `None` does. Written only from
+    /// cluster version 0.5.
+    AlterScram { user: String, hash: ScramHash, credential: Option<ScramCredential> },
+    /// The byte rate of a tenant or of a user or IdP group in it in the
+    /// directions named (1 in, 2 out, 3 both), set from `in_bps` and
+    /// `out_bps` or removed when absent, the other kept as it is when this
+    /// applies (ADR 0158), as Kafka's `AlterClientQuotas` changes one quota
+    /// key; no direction left removes the rate. Does nothing for a deleted
+    /// tenant, for a rate a cluster admin set when this was not written by
+    /// one, or for a new subject over a tenant's cap (the metadata leader
+    /// refuses each before it writes, so only a change that came between
+    /// its check and this does). Written only from cluster version 0.5.
+    AlterRate {
+        tenant: String,
+        subject: Option<Subject>,
+        directions: u8,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+        by_cluster_admin: bool,
+    },
+    /// Removes `group`'s pin if it is still the releasing pin of a Kafka
+    /// preferred election on `node` (ADR 0160): the metadata leader saw
+    /// `node` lead the group. Any other pin stays. Written only from cluster
+    /// version 0.5, as tag 52.
+    ReleasePin { group: GroupId, node: NodeId },
+    /// The key SCRAM's made-up salts are keyed under (ADR 0163), drawn by
+    /// the metadata leader once the cluster version allows it. The first
+    /// one applied stays: a second, from a leader that drew before it
+    /// applied the first, does nothing, so every node holds the same key.
+    /// Written only from cluster version 0.5, as tag 51.
+    ScramSaltKey { key: SaltKey },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -584,6 +646,32 @@ pub(crate) const MAX_SUBJECT_RATES: usize = 1_000;
 /// included (ADR 0148).
 pub(crate) const MAX_CONNECTION_LIMITS: usize = 10_000;
 
+/// The most Kafka ACLs a tenant holds (ADR 0156).
+pub(crate) const MAX_ACLS_PER_TENANT: usize = 10_000;
+
+/// What [`MetadataState::acls_of`] gives for a tenant without ACLs.
+const NO_ACLS: &Acls = &Acls { acls: BTreeSet::new() };
+
+/// A runtime user's SCRAM credentials (ADR 0157).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserCredentials {
+    /// SCRAM-SHA-512's: every user has it.
+    pub(crate) sha512: ScramCredential,
+    /// SCRAM-SHA-256's, for Kafka clients: only for a password set from
+    /// cluster version 0.5.
+    pub(crate) sha256: Option<ScramCredential>,
+}
+
+impl UserCredentials {
+    /// The credential for the mechanism built on `hash`, if the user has one.
+    pub(crate) fn get(&self, hash: ScramHash) -> Option<&ScramCredential> {
+        match hash {
+            ScramHash::Sha512 => Some(&self.sha512),
+            ScramHash::Sha256 => self.sha256.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MetadataState {
     pub(crate) streams: BTreeMap<u64, DynStream>,
@@ -595,7 +683,7 @@ pub(crate) struct MetadataState {
     /// still hold (ADR 0035, ADR 0100).
     pub(crate) deleted: BTreeMap<u64, Tombstone>,
     /// Users with a SCRAM credential, set at runtime.
-    pub(crate) users: BTreeMap<String, ScramCredential>,
+    pub(crate) users: BTreeMap<String, UserCredentials>,
     /// Tenants created at runtime.
     pub(crate) tenants: BTreeSet<String>,
     /// Role bindings made at runtime.
@@ -654,6 +742,10 @@ pub(crate) struct MetadataState {
     /// Groups whose preferred leader an operator chose (ADR 0065); it
     /// counts only while the node is one of the group's voters.
     pub(crate) pins: BTreeMap<GroupId, NodeId>,
+    /// The pins of [`MetadataState::pins`] that a Kafka preferred election
+    /// set and that go once their node leads (ADR 0160); every other pin
+    /// stays until an operator removes it.
+    pub(crate) releasing_pins: BTreeSet<GroupId>,
     /// Runtime resources' `replication.factor`, where one is set
     /// (ADR 0115).
     pub(crate) replication: BTreeMap<u64, u32>,
@@ -674,6 +766,8 @@ pub(crate) struct MetadataState {
     /// Runtime streams' stored Kafka topic configs (ADR 0150), where one is
     /// set: name to value.
     pub(crate) kafka_configs: BTreeMap<u64, BTreeMap<String, String>>,
+    /// Kafka ACLs (ADR 0156), by tenant; a tenant without any has no entry.
+    pub(crate) acls: BTreeMap<String, Acls>,
     /// The index of the `AuditCopied` record that said so: itself nothing
     /// the audit log waits for.
     pub(crate) audit_copied_at: u64,
@@ -697,6 +791,10 @@ pub(crate) struct MetadataState {
     pub(crate) turn: Option<Turn>,
     /// Whether restart turns are paused (ADR 0127).
     pub(crate) turns_held: bool,
+    /// The key SCRAM's made-up salts are keyed under (ADR 0163); `None`
+    /// until the metadata leader drew it, which it does once the cluster
+    /// version is at least 0.5. Never shown to anyone.
+    pub(crate) scram_salt_key: Option<SaltKey>,
 }
 
 /// An access token as the state keeps it (ADR 0133): the SHA-256 hash of
@@ -711,7 +809,34 @@ pub(crate) struct StoredToken {
     pub(crate) expires_at_ms: u64,
     /// Who asked for it: the owner, or a cluster admin for them.
     pub(crate) created_by: String,
+    /// A Kafka delegation token's SCRAM credentials (ADR 0159); `None` for
+    /// a token made natively, which signs in natively only.
+    pub(crate) scram: Option<Box<TokenScram>>,
 }
+
+/// A Kafka delegation token's SCRAM credentials (ADR 0159), derived from
+/// its text with a random salt each: neither is the secret, and neither
+/// signs anyone in without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenScram {
+    pub(crate) sha256: ScramCredential,
+    pub(crate) sha512: ScramCredential,
+}
+
+impl TokenScram {
+    /// The credential for the mechanism built on `hash`.
+    pub(crate) fn get(&self, hash: ScramHash) -> &ScramCredential {
+        match hash {
+            ScramHash::Sha256 => &self.sha256,
+            ScramHash::Sha512 => &self.sha512,
+        }
+    }
+}
+
+/// The lowest id of a Kafka delegation token (ADR 0159): the node that
+/// draws its secret draws its id at or above it, where no record's index
+/// reaches.
+pub(crate) const KAFKA_TOKEN_IDS: u64 = 1 << 63;
 
 /// A node's release and the cluster versions it runs with (ADR 0127).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +889,30 @@ impl MetadataState {
             partitions.into_iter().enumerate().map(|(p, voters)| (group_id(index, p as u32), voters)).collect();
         self.streams.insert(id, DynStream { name, tenant, resource_id: id, partitions, settings });
         true
+    }
+
+    /// `user`'s runtime credential for the SCRAM mechanism built on `hash`:
+    /// none for a user without one, as one whose password was set before
+    /// cluster version 0.5 has none for SHA-256 (ADR 0157). Sessions read
+    /// the node's copy of the users instead (`Auth::credential`, which
+    /// SASL PLAIN uses too), as they run outside the main loop.
+    #[cfg(test)]
+    pub(crate) fn user_credential(&self, user: &str, hash: ScramHash) -> Option<&ScramCredential> {
+        self.users.get(user)?.get(hash)
+    }
+
+    /// Removes a runtime user's credentials, and the tokens that act as them.
+    fn remove_user(&mut self, user: &str) {
+        self.users.remove(user);
+        // A token acts as its owner; without the user it must not outlive
+        // them.
+        self.tokens.retain(|_, t| t.owner != user);
+    }
+
+    /// `tenant`'s Kafka ACLs (ADR 0156): none for a tenant without any, or
+    /// one that does not exist.
+    pub(crate) fn acls_of(&self, tenant: &str) -> &Acls {
+        self.acls.get(tenant).unwrap_or(NO_ACLS)
     }
 
     /// Whether a format introduced by cluster version `since` may be
@@ -949,6 +1098,15 @@ impl MetadataState {
 
     /// Applies a committed `Metadata` record at `index`.
     pub(crate) fn apply(&mut self, index: u64, payload: &[u8]) -> Result<(), String> {
+        let applied = self.apply_change(index, payload);
+        // A pin removed in any way (a deleted resource, a forgotten node, a
+        // placement elsewhere) takes its releasing mark with it.
+        let pins = &self.pins;
+        self.releasing_pins.retain(|g| pins.contains_key(g));
+        applied
+    }
+
+    fn apply_change(&mut self, index: u64, payload: &[u8]) -> Result<(), String> {
         let change = match decode_change(payload)? {
             Change::Attributed { change, .. } => *change,
             change => change,
@@ -956,6 +1114,9 @@ impl MetadataState {
         let id = resource_id(index);
         match change {
             Change::Attributed { .. } => return Err("an attributed metadata change inside another".into()),
+            Change::ScramSaltKey { key } => {
+                self.scram_salt_key.get_or_insert(key);
+            }
             Change::AuditCopied { index: copied } => {
                 if copied >= self.audit_copied {
                     self.audit_copied = copied;
@@ -1065,15 +1226,20 @@ impl MetadataState {
                     change.apply(&mut s.settings);
                 }
             }
-            Change::SetUser { user, credential: Some(c) } => {
-                self.users.insert(user, c);
+            Change::SetUser { user, credential: Some(c), credential_256 } => {
+                self.users.insert(user, UserCredentials { sha512: c, sha256: credential_256 });
             }
-            Change::SetUser { user, credential: None } => {
-                self.users.remove(&user);
-                // A token acts as its owner; without the user it must not
-                // outlive them.
-                self.tokens.retain(|_, t| t.owner != user);
-            }
+            Change::SetUser { user, credential: None, .. } => self.remove_user(&user),
+            Change::AlterScram { user, hash, credential } => match (hash, credential, self.users.get_mut(&user)) {
+                (ScramHash::Sha512, Some(c), Some(u)) => u.sha512 = c,
+                (ScramHash::Sha512, Some(c), None) => {
+                    self.users.insert(user, UserCredentials { sha512: c, sha256: None });
+                }
+                (ScramHash::Sha256, c, Some(u)) => u.sha256 = c,
+                (ScramHash::Sha512, None, Some(u)) if u.sha256.is_none() => self.remove_user(&user),
+                // SCRAM-SHA-256's alone, which cannot be held.
+                (ScramHash::Sha256, _, None) | (ScramHash::Sha512, None, _) => {}
+            },
             Change::CreateTenant { name, incarnated } => {
                 self.deleted_tenants.remove(&name);
                 if incarnated {
@@ -1091,6 +1257,32 @@ impl MetadataState {
                     self.bindings_of_roles.retain(|b| b.role.cluster_wide() || b.tenant != name);
                     self.quotas.retain(|(t, _), _| *t != name);
                     self.rates.retain(|(t, _), _| *t != name);
+                    self.acls.remove(&name);
+                }
+            }
+            Change::AddAcls { tenant, acls } => {
+                // Checked when proposed; a delete of the tenant, or other
+                // ACLs, may have come in between.
+                if !self.tenant_open(&tenant) {
+                    return Ok(());
+                }
+                let held = self.acls_of(&tenant);
+                let new: BTreeSet<Acl> = acls.into_iter().filter(|a| !held.acls.contains(a)).collect();
+                if held.acls.len() + new.len() > MAX_ACLS_PER_TENANT {
+                    return Ok(());
+                }
+                if !new.is_empty() {
+                    self.acls.entry(tenant).or_default().acls.extend(new);
+                }
+            }
+            Change::RemoveAcls { tenant, acls } => {
+                if let Some(held) = self.acls.get_mut(&tenant) {
+                    for a in &acls {
+                        held.acls.remove(a);
+                    }
+                    if held.acls.is_empty() {
+                        self.acls.remove(&tenant);
+                    }
                 }
             }
             Change::SetBindings { add, remove } => {
@@ -1183,6 +1375,27 @@ impl MetadataState {
                 }
                 self.rates.insert(key, Rate { in_bps, out_bps, by_cluster_admin });
             }
+            Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin } => {
+                if self.deleted_tenants.contains(&tenant) {
+                    return Ok(());
+                }
+                let key = (tenant, subject);
+                let held = self.rates.get(&key);
+                if held.is_some_and(|r| r.by_cluster_admin) && !by_cluster_admin {
+                    return Ok(());
+                }
+                let (in_bps, out_bps) = merged_rate(held, directions, in_bps, out_bps);
+                if in_bps.is_none() && out_bps.is_none() {
+                    self.rates.remove(&key);
+                    return Ok(());
+                }
+                let new_subject = key.1.is_some() && held.is_none();
+                let count = self.rates.keys().filter(|(t, s)| *t == key.0 && s.is_some()).count();
+                if new_subject && count >= MAX_SUBJECT_RATES {
+                    return Ok(());
+                }
+                self.rates.insert(key, Rate { in_bps, out_bps, by_cluster_admin });
+            }
             Change::SetConnectionLimit { subject, max } => match max {
                 None => {
                     self.connection_limits.remove(&subject);
@@ -1243,9 +1456,19 @@ impl MetadataState {
                     self.renewed.insert(cert, RenewedCert { principal, not_after_ms, renews });
                 }
             }
-            Change::CreateToken { id: _, name, owner, hash, created_at_ms, expires_at_ms, created_by } => {
+            Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by, scram } => {
                 self.tokens.retain(|_, t| t.expires_at_ms > created_at_ms);
-                self.tokens.insert(index, StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by });
+                // A Kafka token keeps the id its text names, and never
+                // replaces a token: a second record with the id does nothing.
+                let id = if scram.is_some() { id } else { index };
+                // A Kafka token's id is never one an index could give: a
+                // record that says otherwise does nothing.
+                if scram.is_some() && id < KAFKA_TOKEN_IDS {
+                    return Ok(());
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) = self.tokens.entry(id) {
+                    e.insert(StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by, scram });
+                }
             }
             Change::RevokeToken { id } => {
                 self.tokens.remove(&id);
@@ -1326,14 +1549,24 @@ impl MetadataState {
                 }
                 self.settled.insert(group, voters);
             }
-            Change::PinLeader { group, node } => match node {
+            Change::PinLeader { group, node, releases } => match node {
                 Some(n) => {
                     self.pins.insert(group, n);
+                    if releases {
+                        self.releasing_pins.insert(group);
+                    } else {
+                        self.releasing_pins.remove(&group);
+                    }
                 }
                 None => {
                     self.pins.remove(&group);
                 }
             },
+            Change::ReleasePin { group, node } => {
+                if self.releasing_pins.contains(&group) && self.pins.get(&group) == Some(&node) {
+                    self.pins.remove(&group);
+                }
+            }
             Change::AddPartitions { resource_id, partitions } => {
                 // A stream deleted since, or one that would pass the limit,
                 // stays as it is. The groups keep the stream's own index,
@@ -1486,7 +1719,7 @@ impl MetadataState {
         b.put_u32_le(self.users.len() as u32);
         for (name, c) in &self.users {
             put_str(&mut b, name);
-            put_credential(&mut b, c);
+            put_credential(&mut b, &c.sha512);
         }
         for set in [&self.tenants, &self.deleted_tenants] {
             b.put_u32_le(set.len() as u32);
@@ -1542,7 +1775,12 @@ impl MetadataState {
         // segment ages (ADR 0146, the same), storage limits (ADR 0147, the
         // same), rates and connection limits (ADR 0148, the same), the audit
         // copy (ADR 0149, the same), streams' stored Kafka configs (ADR 0150,
-        // the same). A later section needs the ones before it, empty or not.
+        // the same), Kafka ACLs (ADR 0156, the same), users' SCRAM-SHA-256
+        // credentials (ADR 0157, the same), Kafka delegation tokens' SCRAM
+        // credentials (ADR 0159, the same), the made-up salt key (ADR
+        // 0163, the same), the pins a Kafka preferred election set, which
+        // go once their node leads (ADR 0160, the same). A later section needs
+        // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
         let levels: Vec<(u64, u8)> = self
@@ -1564,7 +1802,21 @@ impl MetadataState {
             .filter(|q| q.limits.length != lotse_queue::LengthLimit::default())
             .map(|q| (q.resource_id, q.limits.length))
             .collect();
-        let sections = if !self.kafka_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let sha256: Vec<(&String, &ScramCredential)> =
+            self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
+        let token_scram: Vec<(&u64, &TokenScram)> =
+            self.tokens.iter().filter_map(|(id, t)| Some((id, t.scram.as_deref()?))).collect();
+        let sections = if !self.releasing_pins.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            29
+        } else if self.scram_salt_key.is_some() && self.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
+            28
+        } else if !token_scram.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            27
+        } else if !sha256.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            26
+        } else if !self.acls.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            25
+        } else if !self.kafka_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             24
         } else if self.audit_copied > 0 && self.writes(crate::version::AUDIT_SINCE) {
             23
@@ -1823,6 +2075,41 @@ impl MetadataState {
                 }
             }
         }
+        if sections >= 25 {
+            b.put_u32_le(self.acls.len() as u32);
+            for (tenant, acls) in &self.acls {
+                put_str(&mut b, tenant);
+                put_acls(&mut b, acls.acls.iter());
+            }
+        }
+        if sections >= 26 {
+            b.put_u32_le(sha256.len() as u32);
+            for (name, c) in sha256 {
+                put_str(&mut b, name);
+                put_credential(&mut b, c);
+            }
+        }
+        if sections >= 27 {
+            b.put_u32_le(token_scram.len() as u32);
+            for (id, c) in token_scram {
+                b.put_u64_le(*id);
+                put_credential(&mut b, &c.sha256);
+                put_credential(&mut b, &c.sha512);
+            }
+        }
+        if sections >= 28 {
+            // Whether a key is held, then the key.
+            b.put_u8(u8::from(self.scram_salt_key.is_some()));
+            if let Some(key) = &self.scram_salt_key {
+                b.put_slice(key.as_bytes());
+            }
+        }
+        if sections >= 29 {
+            b.put_u32_le(self.releasing_pins.len() as u32);
+            for g in &self.releasing_pins {
+                b.put_u64_le(*g);
+            }
+        }
         b.freeze()
     }
 
@@ -1885,7 +2172,7 @@ impl MetadataState {
         }
         for _ in 0..count(b)? {
             let name = get_str(b)?;
-            s.users.insert(name, get_credential(b)?);
+            s.users.insert(name, UserCredentials { sha512: get_credential(b)?, sha256: None });
         }
         for _ in 0..count(b)? {
             s.tenants.insert(get_str(b)?);
@@ -2088,7 +2375,8 @@ impl MetadataState {
                 b.copy_to_slice(&mut hash);
                 let (created_at_ms, expires_at_ms) = (b.get_u64_le(), b.get_u64_le());
                 let created_by = get_str(b)?;
-                s.tokens.insert(id, StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by });
+                let t = StoredToken { name, owner, hash, created_at_ms, expires_at_ms, created_by, scram: None };
+                s.tokens.insert(id, t);
             }
         }
         if b.has_remaining() {
@@ -2135,6 +2423,51 @@ impl MetadataState {
                     configs.insert(get_str(b)?, get_str(b)?);
                 }
                 s.kafka_configs.insert(id, configs);
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                let tenant = get_str(b)?;
+                s.acls.insert(tenant, Acls { acls: get_acls(b)?.into_iter().collect() });
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                let name = get_str(b)?;
+                let c = get_credential(b)?;
+                s.users.get_mut(&name).ok_or("a SHA-256 credential of a user without one")?.sha256 = Some(c);
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                need(b, 8)?;
+                let id = b.get_u64_le();
+                let c = TokenScram { sha256: get_credential(b)?, sha512: get_credential(b)? };
+                s.tokens.get_mut(&id).ok_or("SCRAM credentials of a token that is not there")?.scram =
+                    Some(Box::new(c));
+            }
+        }
+        if b.has_remaining() {
+            need(b, 1)?;
+            match b.get_u8() {
+                0 => {}
+                1 => {
+                    need(b, 32)?;
+                    let mut key = [0; 32];
+                    b.copy_to_slice(&mut key);
+                    s.scram_salt_key = Some(SaltKey::from_bytes(key));
+                }
+                _ => return Err("bad salt key flag".into()),
+            }
+        }
+        if b.has_remaining() {
+            for _ in 0..count(b)? {
+                need(b, 8)?;
+                let g = b.get_u64_le();
+                if !s.pins.contains_key(&g) {
+                    return Err("a releasing pin that is no pin".into());
+                }
+                s.releasing_pins.insert(g);
             }
         }
         if b.has_remaining() {
@@ -2289,11 +2622,22 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u64_le(*group);
             put_nodes(&mut b, voters);
         }
-        Change::PinLeader { group, node } => {
+        Change::PinLeader { group, node, releases } => {
             b.put_u8(17);
             b.put_u64_le(*group);
-            b.put_u8(u8::from(node.is_some()));
+            // 0 an unpin, 1 a pin, 2 a releasing pin (ADR 0160), which a
+            // release that reads only `!= 0` takes as a pin.
+            b.put_u8(match (node, releases) {
+                (None, _) => 0,
+                (Some(_), false) => 1,
+                (Some(_), true) => 2,
+            });
             b.put_u64_le(node.unwrap_or(0));
+        }
+        Change::ReleasePin { group, node } => {
+            b.put_u8(52);
+            b.put_u64_le(*group);
+            b.put_u64_le(*node);
         }
         Change::SetQuota { tenant, prefix, bytes, by_cluster_admin } => {
             b.put_u8(38);
@@ -2308,6 +2652,17 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(40);
             put_str(&mut b, tenant);
             put_opt_subject(&mut b, subject.as_ref());
+            put_rate(&mut b, *in_bps, *out_bps, *by_cluster_admin);
+        }
+        Change::ScramSaltKey { key } => {
+            b.put_u8(51);
+            b.put_slice(key.as_bytes());
+        }
+        Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin } => {
+            b.put_u8(49);
+            put_str(&mut b, tenant);
+            put_opt_subject(&mut b, subject.as_ref());
+            b.put_u8(*directions);
             put_rate(&mut b, *in_bps, *out_bps, *by_cluster_admin);
         }
         Change::SetConnectionLimit { subject, max } => {
@@ -2373,8 +2728,10 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(34);
             b.put_u8(u8::from(*held));
         }
-        Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by } => {
-            b.put_u8(35);
+        Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by, scram } => {
+            // A Kafka token's is a new format (ADR 0159): tag 50, the same
+            // fields, then its two credentials.
+            b.put_u8(if scram.is_some() { 50 } else { 35 });
             b.put_u64_le(*id);
             put_str(&mut b, name);
             put_str(&mut b, owner);
@@ -2382,6 +2739,10 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u64_le(*created_at_ms);
             b.put_u64_le(*expires_at_ms);
             put_str(&mut b, created_by);
+            if let Some(c) = scram {
+                put_credential(&mut b, &c.sha256);
+                put_credential(&mut b, &c.sha512);
+            }
         }
         Change::RevokeToken { id } => {
             b.put_u8(36);
@@ -2433,6 +2794,26 @@ fn change_bytes(change: &Change) -> Bytes {
                 if let Some(v) = value {
                     put_str(&mut b, v);
                 }
+            }
+        }
+        Change::AddAcls { tenant, acls } => {
+            b.put_u8(46);
+            put_str(&mut b, tenant);
+            put_acls(&mut b, acls.iter());
+        }
+        Change::RemoveAcls { tenant, acls } => {
+            b.put_u8(47);
+            put_str(&mut b, tenant);
+            put_acls(&mut b, acls.iter());
+        }
+        Change::AlterScram { user, hash, credential } => {
+            b.put_u8(48);
+            put_str(&mut b, user);
+            // Kafka's mechanism numbers: 1 SCRAM-SHA-256, 2 SCRAM-SHA-512.
+            b.put_u8(scram_code(*hash));
+            b.put_u8(u8::from(credential.is_some()));
+            if let Some(c) = credential {
+                put_credential(&mut b, c);
             }
         }
         Change::Reassign { group, voters } => {
@@ -2500,12 +2881,23 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u64_le(*at_ms);
             put_str(&mut b, reason);
         }
-        Change::SetUser { user, credential } => {
+        Change::SetUser { user, credential, credential_256 } => {
             b.put_u8(7);
             put_str(&mut b, user);
-            b.put_u8(u8::from(credential.is_some()));
-            if let Some(c) = credential {
-                put_credential(&mut b, c);
+            // 2: SHA-256's follows SHA-512's (ADR 0157), a flag a node
+            // before 0.5 refuses, so the metadata leader writes it only
+            // from cluster version 0.5.
+            match (credential, credential_256) {
+                (Some(c), Some(c256)) => {
+                    b.put_u8(2);
+                    put_credential(&mut b, c);
+                    put_credential(&mut b, c256);
+                }
+                (Some(c), None) => {
+                    b.put_u8(1);
+                    put_credential(&mut b, c);
+                }
+                (None, _) => b.put_u8(0),
             }
         }
         Change::CreateTenant { name, incarnated } => {
@@ -2627,12 +3019,13 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
         7 => {
             let user = get_str(b)?;
             need(b, 1)?;
-            let credential = match b.get_u8() {
-                0 => None,
-                1 => Some(get_credential(b)?),
+            let (credential, credential_256) = match b.get_u8() {
+                0 => (None, None),
+                1 => (Some(get_credential(b)?), None),
+                2 => (Some(get_credential(b)?), Some(get_credential(b)?)),
                 _ => return Err("bad credential flag".into()),
             };
-            Change::SetUser { user, credential }
+            Change::SetUser { user, credential, credential_256 }
         }
         8 => {
             let name = get_str(b)?;
@@ -2699,9 +3092,12 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
         17 => {
             need(b, 17)?;
             let group = b.get_u64_le();
-            let pinned = b.get_u8() != 0;
+            let flag = b.get_u8();
+            if flag > 2 {
+                return Err("bad pin flag".into());
+            }
             let node = b.get_u64_le();
-            Change::PinLeader { group, node: pinned.then_some(node) }
+            Change::PinLeader { group, node: (flag != 0).then_some(node), releases: flag == 2 }
         }
         19 => {
             need(b, 8)?;
@@ -2805,7 +3201,7 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             need(b, 1)?;
             Change::HoldTurns { held: b.get_u8() != 0 }
         }
-        35 => {
+        tag @ (35 | 50) => {
             need(b, 8)?;
             let id = b.get_u64_le();
             let name = get_str(b)?;
@@ -2814,7 +3210,13 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             let mut hash = [0u8; 32];
             b.copy_to_slice(&mut hash);
             let (created_at_ms, expires_at_ms) = (b.get_u64_le(), b.get_u64_le());
-            Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by: get_str(b)? }
+            let created_by = get_str(b)?;
+            let scram = if tag == 50 {
+                Some(Box::new(TokenScram { sha256: get_credential(b)?, sha512: get_credential(b)? }))
+            } else {
+                None
+            };
+            Change::CreateToken { id, name, owner, hash, created_at_ms, expires_at_ms, created_by, scram }
         }
         36 => {
             need(b, 8)?;
@@ -2913,12 +3315,83 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             let change = StreamChange { retention_ms, retention_bytes, cleanup, delete_retention_ms };
             Change::AlterTopic { resource_id, change, segment_ms, kafka_configs }
         }
+        46 => Change::AddAcls { tenant: get_str(b)?, acls: get_acls(b)? },
+        47 => Change::RemoveAcls { tenant: get_str(b)?, acls: get_acls(b)? },
+        48 => {
+            let user = get_str(b)?;
+            need(b, 2)?;
+            let hash = scram_hash(b.get_u8()).ok_or("unknown SCRAM mechanism")?;
+            let credential = match b.get_u8() {
+                0 => None,
+                1 => Some(get_credential(b)?),
+                _ => return Err("bad credential flag".into()),
+            };
+            Change::AlterScram { user, hash, credential }
+        }
+        49 => {
+            let tenant = get_str(b)?;
+            let subject = get_opt_subject(b)?;
+            need(b, 1)?;
+            let directions = b.get_u8();
+            if !(1..=3).contains(&directions) {
+                return Err("bad rate directions".into());
+            }
+            let (in_bps, out_bps, by_cluster_admin) = get_rate(b)?;
+            Change::AlterRate { tenant, subject, directions, in_bps, out_bps, by_cluster_admin }
+        }
+        52 => {
+            need(b, 16)?;
+            Change::ReleasePin { group: b.get_u64_le(), node: b.get_u64_le() }
+        }
+        51 => {
+            need(b, 32)?;
+            let mut key = [0; 32];
+            b.copy_to_slice(&mut key);
+            Change::ScramSaltKey { key: SaltKey::from_bytes(key) }
+        }
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
         return Err("metadata record has trailing bytes".into());
     }
     Ok(change)
+}
+
+/// Kafka ACL entries (ADR 0156): each field by Kafka's code or as text.
+fn put_acls<'a>(b: &mut BytesMut, acls: impl ExactSizeIterator<Item = &'a Acl>) {
+    b.put_u32_le(acls.len() as u32);
+    for a in acls {
+        b.put_u8(a.resource_type.code());
+        put_str(b, &a.resource_name);
+        b.put_u8(a.pattern.code());
+        put_str(b, &a.principal);
+        put_str(b, &a.host);
+        b.put_u8(a.operation.code());
+        b.put_u8(a.permission.code());
+    }
+}
+
+fn get_acls(b: &mut &[u8]) -> Result<Vec<Acl>, String> {
+    let code = |b: &mut &[u8]| -> Result<u8, String> {
+        need(b, 1)?;
+        Ok(b.get_u8())
+    };
+    let unknown = |what: &str, c: u8| format!("an ACL with an unknown {what} {c}");
+    let mut acls = Vec::new();
+    for _ in 0..count(b)? {
+        let t = code(b)?;
+        let resource_type = ResourceType::from_code(t).ok_or_else(|| unknown("resource type", t))?;
+        let resource_name = get_str(b)?;
+        let p = code(b)?;
+        let pattern = PatternType::from_code(p).ok_or_else(|| unknown("pattern type", p))?;
+        let (principal, host) = (get_str(b)?, get_str(b)?);
+        let o = code(b)?;
+        let operation = AclOperation::from_code(o).ok_or_else(|| unknown("operation", o))?;
+        let m = code(b)?;
+        let permission = Permission::from_code(m).ok_or_else(|| unknown("permission", m))?;
+        acls.push(Acl { resource_type, resource_name, pattern, principal, host, operation, permission });
+    }
+    Ok(acls)
 }
 
 fn put_limits(b: &mut BytesMut, l: &QueueLimits) {
@@ -3072,6 +3545,19 @@ fn get_opt_subject(b: &mut &[u8]) -> Result<Option<Subject>, String> {
     get_subject(b).map(Some)
 }
 
+/// The rate `held` becomes when the `directions` named (1 in, 2 out) are set
+/// to `in_bps` and `out_bps` and the others kept (ADR 0158).
+pub(crate) fn merged_rate(
+    held: Option<&Rate>,
+    directions: u8,
+    in_bps: Option<u64>,
+    out_bps: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let in_bps = if directions & 1 != 0 { in_bps } else { held.and_then(|r| r.in_bps) };
+    let out_bps = if directions & 2 != 0 { out_bps } else { held.and_then(|r| r.out_bps) };
+    (in_bps, out_bps)
+}
+
 /// A rate: flags (1 in, 2 out, 4 set by a cluster admin), then each
 /// direction present.
 fn put_rate(b: &mut BytesMut, in_bps: Option<u64>, out_bps: Option<u64>, by_cluster_admin: bool) {
@@ -3127,6 +3613,24 @@ fn get_role_bindings(b: &mut &[u8]) -> Result<Vec<RoleBinding>, String> {
             Ok(RoleBinding { subject, role, tenant: get_str(b)?, prefix: get_str(b)? })
         })
         .collect()
+}
+
+/// Kafka's number for the SCRAM mechanism on `hash` (`ScramMechanism.type`).
+pub(crate) fn scram_code(hash: ScramHash) -> u8 {
+    match hash {
+        ScramHash::Sha256 => 1,
+        ScramHash::Sha512 => 2,
+    }
+}
+
+/// The hash of Kafka's SCRAM mechanism number `code`; `None` for `UNKNOWN`
+/// (0) and any other.
+pub(crate) fn scram_hash(code: u8) -> Option<ScramHash> {
+    match code {
+        1 => Some(ScramHash::Sha256),
+        2 => Some(ScramHash::Sha512),
+        _ => None,
+    }
 }
 
 fn put_credential(b: &mut BytesMut, c: &ScramCredential) {

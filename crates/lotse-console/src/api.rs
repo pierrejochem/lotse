@@ -55,6 +55,9 @@ use crate::model::*;
         bindings,
         add_binding,
         remove_binding,
+        acls,
+        create_acl,
+        delete_acl,
         revoke_sessions,
         tokens,
         audit,
@@ -611,6 +614,70 @@ fn binding_text(b: &BindingRow) -> String {
         (false, true) => format!("{} in {}", b.role, b.tenant),
         (false, false) => format!("{} in {} for {}*", b.role, b.tenant, b.prefix),
     }
+}
+
+/// Query of the ACL list.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AclsParams {
+    /// The tenant whose ACLs to list.
+    pub tenant: String,
+}
+
+/// A tenant's Kafka ACLs (ADR 0156), for an admin of the whole tenant or a
+/// cluster admin; anyone else is refused, whatever ACLs they hold.
+#[utoipa::path(get, path = "/api/v1/clusters/{cluster}/acls",
+    params(("cluster" = String, Path, description = "Cluster ID"), AclsParams),
+    responses((status = 200, description = "Success.", body = AclsView), (status = 403, description = "The signed-in user may not manage ACLs in the tenant.", body = ErrorBody), (status = 409, description = "The cluster does not keep ACLs yet.", body = ErrorBody)))]
+pub async fn acls(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Query(q): Query<AclsParams>,
+) -> ApiResult<Json<AclsView>> {
+    if q.tenant.is_empty() {
+        return Err(ApiError::BadRequest("Name the tenant whose ACLs to list.".into()));
+    }
+    Ok(Json(cluster(&st, &id)?.acls(&who, &q.tenant).await?))
+}
+
+/// Adds one ACL entry to a tenant.
+#[utoipa::path(post, path = "/api/v1/clusters/{cluster}/acls",
+    params(("cluster" = String, Path, description = "Cluster ID")),
+    request_body = AclChange,
+    responses((status = 200, description = "Success.", body = Done), (status = 400, description = "The request is not valid.", body = ErrorBody), (status = 403, description = "The signed-in user may not manage ACLs in the tenant.", body = ErrorBody), (status = 409, description = "The cluster does not keep ACLs yet.", body = ErrorBody)))]
+pub async fn create_acl(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Json(req): Json<AclChange>,
+) -> ApiResult<Json<Done>> {
+    let c = cluster(&st, &id)?;
+    crate::acls::entry(&req.acl)?;
+    c.create_acl(&who, &req).await?;
+    let what = crate::acls::text(&req.acl);
+    tracing::info!(principal = %who.principal, cluster = %id, tenant = %req.tenant, acl = %what, "acl created");
+    Ok(Json(Done { message: format!("Added to {}: {what}.", req.tenant), cli: cli::acl(&req, true) }))
+}
+
+/// Deletes exactly one ACL entry of a tenant: the one every field of the
+/// body names, never others a broader filter would match.
+#[utoipa::path(delete, path = "/api/v1/clusters/{cluster}/acls",
+    params(("cluster" = String, Path, description = "Cluster ID")),
+    request_body = AclChange,
+    responses((status = 200, description = "Success.", body = Done), (status = 400, description = "The request is not valid.", body = ErrorBody), (status = 403, description = "The signed-in user may not manage ACLs in the tenant.", body = ErrorBody), (status = 404, description = "No such ACL entry.", body = ErrorBody)))]
+pub async fn delete_acl(
+    State(st): State<AppState>,
+    who: Identity,
+    Path(id): Path<String>,
+    Json(req): Json<AclChange>,
+) -> ApiResult<Json<Done>> {
+    let c = cluster(&st, &id)?;
+    crate::acls::entry(&req.acl)?;
+    c.delete_acl(&who, &req).await?;
+    let what = crate::acls::text(&req.acl);
+    tracing::info!(principal = %who.principal, cluster = %id, tenant = %req.tenant, acl = %what, "acl deleted");
+    Ok(Json(Done { message: format!("Deleted from {}: {what}.", req.tenant), cli: cli::acl(&req, false) }))
 }
 
 /// Ends the sessions of a user or an IdP group that began before now.

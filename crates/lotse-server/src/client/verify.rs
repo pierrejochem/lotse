@@ -171,7 +171,7 @@ impl Clients {
             p.held = rest;
             for h in now {
                 let resource_id = p.response.resources[h.resource].resource_id;
-                let max_len = super::batch_limit(view, groups, resource_id);
+                let max_len = super::batch_limits(view, groups, resource_id);
                 let min_insync = super::min_insync(view, groups, resource_id);
                 let out = &mut p.response.resources[h.resource].partitions[h.partition];
                 match groups.get_mut(&key.group) {

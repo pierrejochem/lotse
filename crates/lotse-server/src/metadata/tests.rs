@@ -1008,6 +1008,7 @@ fn token_change(name: &str, owner: &str, created_at_ms: u64, expires_at_ms: u64)
         created_at_ms,
         expires_at_ms,
         created_by: owner.into(),
+        scram: None,
     }
 }
 
@@ -1067,6 +1068,7 @@ fn stored(owner: &str, expires_at_ms: u64) -> crate::metadata::StoredToken {
         created_at_ms: 0,
         expires_at_ms,
         created_by: owner.into(),
+        scram: None,
     }
 }
 
@@ -1108,7 +1110,7 @@ fn a_snapshot_without_section_19_reads_with_no_tokens() {
 #[test]
 fn deleting_a_user_drops_their_tokens() {
     let mut s = tokens_state();
-    s.apply(4, &payload(&Change::SetUser { user: "alice".into(), credential: None })).unwrap();
+    s.apply(4, &payload(&Change::SetUser { user: "alice".into(), credential: None, credential_256: None })).unwrap();
     assert!(!s.tokens.contains_key(&2), "alice's token is gone");
     assert!(s.tokens.contains_key(&3), "bob's stays");
 }
@@ -1497,4 +1499,484 @@ fn kafka_configs_are_stored_from_0_5_only() {
     let (s, _) = kafka_configured(crate::version::AUDIT_SINCE);
     let decoded = MetadataState::decode(&s.encode()).unwrap();
     assert!(decoded.kafka_configs.is_empty(), "section 24 is not written before 0.5");
+}
+
+// Kafka ACLs in the metadata group (ADR 0156): per tenant, from cluster version 0.5.
+
+use lotse_auth::acl::{Acl, AclOperation, PatternType, Permission, ResourceType};
+
+fn kafka_acl(name: &str, principal: &str, op: AclOperation, permission: Permission) -> Acl {
+    Acl {
+        resource_type: ResourceType::Topic,
+        resource_name: name.into(),
+        pattern: PatternType::Literal,
+        principal: principal.into(),
+        host: "*".into(),
+        operation: op,
+        permission,
+    }
+}
+
+fn add_acls(tenant: &str, acls: Vec<Acl>) -> Change {
+    Change::AddAcls { tenant: tenant.into(), acls }
+}
+
+fn remove_acls(tenant: &str, acls: Vec<Acl>) -> Change {
+    Change::RemoveAcls { tenant: tenant.into(), acls }
+}
+
+/// A state at cluster version 0.5 with tenants `shop` and `lab`.
+fn acl_state() -> MetadataState {
+    let mut s = MetadataState::default();
+    s.apply(1, &payload(&Change::SetClusterVersion { version: crate::version::KAFKA_SINCE })).unwrap();
+    s.apply(2, &payload(&Change::CreateTenant { name: "shop".into(), incarnated: true })).unwrap();
+    s.apply(3, &payload(&Change::CreateTenant { name: "lab".into(), incarnated: true })).unwrap();
+    s
+}
+
+#[test]
+fn acl_changes_read_back() {
+    let read = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    let deny = Acl {
+        resource_type: ResourceType::Cluster,
+        resource_name: lotse_auth::acl::CLUSTER_NAME.into(),
+        pattern: PatternType::Prefixed,
+        host: "10.0.0.1".into(),
+        ..kafka_acl("x", "Group:ops", AclOperation::IdempotentWrite, Permission::Deny)
+    };
+    for change in
+        [add_acls("shop", vec![read.clone(), deny.clone()]), remove_acls("lab", vec![deny]), add_acls("shop", vec![])]
+    {
+        assert_eq!(decode_change(&payload(&change)).unwrap(), change);
+    }
+}
+
+#[test]
+fn acls_are_kept_per_tenant() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    let b = kafka_acl("orders", "User:bob", AclOperation::Write, Permission::Deny);
+    s.apply(4, &payload(&add_acls("shop", vec![a.clone()]))).unwrap();
+    s.apply(5, &payload(&add_acls("lab", vec![b.clone()]))).unwrap();
+    assert_eq!(s.acls_of("shop").acls, BTreeSet::from([a.clone()]));
+    assert_eq!(s.acls_of("lab").acls, BTreeSet::from([b.clone()]));
+    assert!(s.acls_of("nowhere").acls.is_empty());
+    // Removing in one tenant leaves the other's alone, even the same entry.
+    s.apply(6, &payload(&add_acls("lab", vec![a.clone()]))).unwrap();
+    s.apply(7, &payload(&remove_acls("shop", vec![a.clone()]))).unwrap();
+    assert!(s.acls_of("shop").acls.is_empty());
+    assert!(!s.acls.contains_key("shop"), "a tenant without ACLs leaves no entry");
+    assert_eq!(s.acls_of("lab").acls, BTreeSet::from([a, b]));
+    // They go with their tenant, and a tenant created again starts without them.
+    s.apply(8, &payload(&Change::DeleteTenant { name: "lab".into() })).unwrap();
+    assert!(s.acls.is_empty());
+    let late = kafka_acl("t", "User:carol", AclOperation::All, Permission::Allow);
+    s.apply(9, &payload(&add_acls("lab", vec![late.clone()]))).unwrap();
+    assert!(s.acls.is_empty(), "nothing is added to a deleted tenant");
+    s.apply(10, &payload(&Change::CreateTenant { name: "lab".into(), incarnated: true })).unwrap();
+    assert!(s.acls_of("lab").acls.is_empty());
+}
+
+#[test]
+fn adding_an_acl_twice_keeps_one() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    s.apply(4, &payload(&add_acls("shop", vec![a.clone(), a.clone()]))).unwrap();
+    s.apply(5, &payload(&add_acls("shop", vec![a.clone()]))).unwrap();
+    assert_eq!(s.acls_of("shop").acls.len(), 1);
+}
+
+#[test]
+fn removing_what_is_not_there_changes_nothing() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    s.apply(4, &payload(&add_acls("shop", vec![a.clone()]))).unwrap();
+    let before = s.clone();
+    let other = kafka_acl("orders", "User:alice", AclOperation::Write, Permission::Allow);
+    s.apply(5, &payload(&remove_acls("shop", vec![other.clone()]))).unwrap();
+    s.apply(6, &payload(&remove_acls("lab", vec![a]))).unwrap();
+    s.apply(7, &payload(&remove_acls("nowhere", vec![other]))).unwrap();
+    assert_eq!(s, before);
+}
+
+#[test]
+fn acls_survive_a_snapshot_and_replay() {
+    let mut s = acl_state();
+    let a = kafka_acl("orders", "User:alice", AclOperation::Read, Permission::Allow);
+    let b =
+        Acl { pattern: PatternType::Prefixed, ..kafka_acl("ord", "Group:ops", AclOperation::All, Permission::Deny) };
+    let records =
+        [add_acls("shop", vec![a.clone(), b.clone()]), add_acls("lab", vec![b.clone()]), remove_acls("shop", vec![b])];
+    for (i, r) in records.iter().enumerate() {
+        s.apply(4 + i as u64, &payload(r)).unwrap();
+    }
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(decoded, s, "in the snapshot and back");
+    assert_eq!(decoded.acls_of("shop").acls, BTreeSet::from([a]));
+    assert_eq!(decoded.acls_of("lab").acls.len(), 1);
+    // A replica that replays the records from the start ends where the leader did.
+    let mut replayed = acl_state();
+    for (i, r) in records.iter().enumerate() {
+        replayed.apply(4 + i as u64, &payload(r)).unwrap();
+    }
+    assert_eq!(replayed, s);
+}
+
+#[test]
+fn acls_are_not_snapshotted_before_0_5() {
+    let mut s = acl_state();
+    s.apply(4, &payload(&add_acls("shop", vec![kafka_acl("t", "User:a", AclOperation::Read, Permission::Allow)])))
+        .unwrap();
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.acls.is_empty(), "a 0.4 node could not read the ACL section");
+}
+
+#[test]
+fn acls_beyond_the_cap_are_not_kept() {
+    let mut s = acl_state();
+    let many: Vec<Acl> = (0..crate::metadata::MAX_ACLS_PER_TENANT)
+        .map(|i| kafka_acl(&format!("t{i}"), "User:a", AclOperation::Read, Permission::Allow))
+        .collect();
+    s.apply(4, &payload(&add_acls("shop", many.clone()))).unwrap();
+    assert_eq!(s.acls_of("shop").acls.len(), crate::metadata::MAX_ACLS_PER_TENANT);
+    // One more, beside one already there: the whole record is ignored.
+    let extra = kafka_acl("extra", "User:a", AclOperation::Read, Permission::Allow);
+    s.apply(5, &payload(&add_acls("shop", vec![many[0].clone(), extra.clone()]))).unwrap();
+    assert!(!s.acls_of("shop").acls.contains(&extra));
+    // Those already there may come again; another tenant has its own room.
+    s.apply(6, &payload(&add_acls("shop", vec![many[1].clone()]))).unwrap();
+    s.apply(7, &payload(&add_acls("lab", vec![extra.clone()]))).unwrap();
+    assert!(s.acls_of("lab").acls.contains(&extra));
+}
+
+fn set_user(user: &str, password: &str, with_256: bool) -> Change {
+    use lotse_auth::scram::ScramHash;
+    Change::SetUser {
+        user: user.into(),
+        credential: Some(ScramCredential::new(ScramHash::Sha512, password, b"salt-512-of-user", 4096)),
+        credential_256: with_256.then(|| ScramCredential::new(ScramHash::Sha256, password, b"salt-256-of-user", 4096)),
+    }
+}
+
+/// ADR 0157: a user's SHA-256 credential beside SHA-512's, in the record
+/// and in the snapshot; a record or snapshot from before reads, its users
+/// with SHA-512 alone.
+#[test]
+fn a_snapshot_with_both_credentials_round_trips_and_an_old_one_reads() {
+    use lotse_auth::scram::ScramHash;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    let both = set_user("alice", "pw", true);
+    let old = set_user("bob", "pw", false);
+    for change in [&both, &old] {
+        assert_eq!(&decode_change(&payload(change)).unwrap(), change, "the record and back");
+    }
+    s.apply(1, &payload(&both)).unwrap();
+    s.apply(2, &payload(&old)).unwrap();
+    assert!(s.user_credential("alice", ScramHash::Sha256).is_some_and(|c| c.is_valid(ScramHash::Sha256)));
+    assert!(s.user_credential("alice", ScramHash::Sha512).is_some_and(|c| c.is_valid(ScramHash::Sha512)));
+    assert!(s.user_credential("bob", ScramHash::Sha256).is_none(), "bob's password was set without one");
+    assert!(s.user_credential("bob", ScramHash::Sha512).is_some());
+    assert!(s.user_credential("carol", ScramHash::Sha512).is_none());
+
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(decoded, s, "in the snapshot and back");
+
+    // A snapshot without the section, as a 0.4 node writes it, reads: its
+    // users keep SHA-512 alone.
+    let mut before = MetadataState { cluster_version: Some(crate::version::AUDIT_SINCE), ..MetadataState::default() };
+    before.apply(1, &payload(&old)).unwrap();
+    let decoded = MetadataState::decode(&before.encode()).unwrap();
+    assert_eq!(decoded, before);
+    assert!(decoded.user_credential("bob", ScramHash::Sha256).is_none());
+
+    // Setting the password again without SHA-256's drops the old one, which
+    // belongs to the old password.
+    s.apply(3, &payload(&set_user("alice", "new", false))).unwrap();
+    assert!(s.user_credential("alice", ScramHash::Sha256).is_none());
+    // Removing the user removes both.
+    s.apply(4, &payload(&Change::SetUser { user: "bob".into(), credential: None, credential_256: None })).unwrap();
+    assert!(s.user_credential("bob", ScramHash::Sha512).is_none());
+}
+
+/// While 0.4 is in force the section is not written: a 0.4 node could not
+/// read it.
+#[test]
+fn sha256_credentials_are_not_snapshotted_before_0_5() {
+    use lotse_auth::scram::ScramHash;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(1, &payload(&set_user("alice", "pw", true))).unwrap();
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.user_credential("alice", ScramHash::Sha256).is_none());
+    assert!(decoded.user_credential("alice", ScramHash::Sha512).is_some());
+}
+
+fn alter_scram(user: &str, hash: lotse_auth::scram::ScramHash, password: Option<&str>) -> Change {
+    let credential = password.map(|p| ScramCredential::new(hash, p, b"salt-of-one-mechanism", 4096));
+    Change::AlterScram { user: user.into(), hash, credential }
+}
+
+/// ADR 0157: a change of one mechanism keeps the other as it is when it
+/// applies, so two of them for one user both hold whichever the leader
+/// checked first; SCRAM-SHA-256's alone is never held.
+#[test]
+fn a_change_of_one_mechanism_keeps_the_other_when_it_applies() {
+    use lotse_auth::scram::ScramHash::{Sha256, Sha512};
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    for change in [alter_scram("a", Sha256, Some("pw")), alter_scram("a", Sha512, None)] {
+        assert_eq!(decode_change(&payload(&change)).unwrap(), change, "the record and back");
+    }
+    // SCRAM-SHA-256's for a user without SCRAM-SHA-512's does nothing.
+    s.apply(1, &payload(&alter_scram("a", Sha256, Some("pw")))).unwrap();
+    assert!(!s.users.contains_key("a"));
+    s.apply(2, &payload(&alter_scram("a", Sha512, Some("pw512")))).unwrap();
+    s.apply(3, &payload(&alter_scram("a", Sha256, Some("pw256")))).unwrap();
+    let a = &s.users["a"];
+    assert!(a.sha512.matches_password(Sha512, "pw512") && a.sha256.as_ref().unwrap().matches_password(Sha256, "pw256"));
+    // A new SCRAM-SHA-512 keeps SCRAM-SHA-256's.
+    s.apply(4, &payload(&alter_scram("a", Sha512, Some("other")))).unwrap();
+    assert!(s.users["a"].sha256.is_some() && s.users["a"].sha512.matches_password(Sha512, "other"));
+    // SCRAM-SHA-512's does not go while SCRAM-SHA-256's stays.
+    s.apply(5, &payload(&alter_scram("a", Sha512, None))).unwrap();
+    assert!(s.users["a"].sha256.is_some());
+    s.apply(6, &payload(&alter_scram("a", Sha256, None))).unwrap();
+    assert!(s.users["a"].sha256.is_none() && s.users.contains_key("a"));
+    // The last one going removes the user, as `SetUser` with `None` does.
+    s.apply(7, &payload(&alter_scram("a", Sha512, None))).unwrap();
+    assert!(!s.users.contains_key("a"));
+    // Removing what is not there does nothing.
+    s.apply(8, &payload(&alter_scram("a", Sha512, None))).unwrap();
+    s.apply(9, &payload(&alter_scram("a", Sha256, None))).unwrap();
+    assert!(!s.users.contains_key("a"));
+}
+
+/// A Kafka delegation token's change (ADR 0159): its own id and credentials.
+fn kafka_token_change(id: u64, owner: &str, hash: [u8; 32], created_at_ms: u64, expires_at_ms: u64) -> Change {
+    use lotse_auth::scram::ScramHash;
+    let text = format!("text-of-{id}");
+    Change::CreateToken {
+        id,
+        name: "kafka".into(),
+        owner: owner.into(),
+        hash,
+        created_at_ms,
+        expires_at_ms,
+        created_by: owner.into(),
+        scram: Some(Box::new(crate::metadata::TokenScram {
+            sha256: ScramCredential::new(ScramHash::Sha256, &text, b"salt-256", 4096),
+            sha512: ScramCredential::new(ScramHash::Sha512, &text, b"salt-512", 4096),
+        })),
+    }
+}
+
+#[test]
+fn a_kafka_token_keeps_its_id_and_never_replaces_a_token() {
+    use crate::metadata::KAFKA_TOKEN_IDS;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    let id = KAFKA_TOKEN_IDS | 5;
+    s.apply(10, &payload(&kafka_token_change(id, "alice", [1; 32], 1_000, 5_000))).unwrap();
+    let t = s.live_token(id, 2_000).expect("kept under the id it names, not the index");
+    assert!(s.live_token(10, 2_000).is_none());
+    assert_eq!((t.owner.as_str(), t.hash), ("alice", [1; 32]));
+    let scram = t.scram.as_ref().expect("its credentials are kept");
+    assert!(scram.sha256.matches_password(lotse_auth::scram::ScramHash::Sha256, &format!("text-of-{id}")));
+    // A second record of the id does nothing, whoever's it is.
+    s.apply(11, &payload(&kafka_token_change(id, "mallory", [2; 32], 1_500, 9_000))).unwrap();
+    let t = s.live_token(id, 2_000).unwrap();
+    assert_eq!((t.owner.as_str(), t.hash, t.expires_at_ms), ("alice", [1; 32], 5_000));
+    // A native token beside it still takes its index.
+    s.apply(12, &payload(&token_change("ci", "bob", 1_500, 9_000))).unwrap();
+    assert!(s.live_token(12, 2_000).is_some_and(|t| t.scram.is_none()));
+    s.apply(13, &payload(&Change::RevokeToken { id })).unwrap();
+    assert!(s.live_token(id, 2_000).is_none());
+    // A Kafka token's record with an id an index could give does nothing.
+    let before = s.tokens.clone();
+    s.apply(14, &payload(&kafka_token_change(12, "mallory", [5; 32], 1_500, 9_000))).unwrap();
+    s.apply(15, &payload(&kafka_token_change(KAFKA_TOKEN_IDS - 1, "mallory", [5; 32], 1_500, 9_000))).unwrap();
+    assert_eq!(s.tokens, before);
+}
+
+#[test]
+fn a_kafka_token_record_is_tag_50_and_round_trips() {
+    let change = kafka_token_change(KAFKA_TOKEN_IDS_OF_TEST, "alice", [3; 32], 1, 2);
+    let bytes = super::change_bytes(&change);
+    // A version byte, then the tag.
+    assert_eq!(bytes[1], 50);
+    assert_eq!(super::decode_change(&bytes).unwrap(), change);
+    let native = token_change("ci", "alice", 1, 2);
+    let native = super::change_bytes(&native);
+    assert_eq!(native[1], 35, "a native token's record is as before");
+}
+
+const KAFKA_TOKEN_IDS_OF_TEST: u64 = crate::metadata::KAFKA_TOKEN_IDS + 77;
+
+#[test]
+fn kafka_tokens_survive_a_snapshot_and_native_ones_add_no_section() {
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&token_change("ci", "alice", 1_000, 5_000))).unwrap();
+    let native_only = s.encode();
+    let id = KAFKA_TOKEN_IDS_OF_TEST;
+    s.apply(3, &payload(&kafka_token_change(id, "bob", [4; 32], 1_000, 6_000))).unwrap();
+    let with_kafka = s.encode();
+    assert!(with_kafka.len() > native_only.len());
+    let decoded = MetadataState::decode(&with_kafka).unwrap();
+    assert_eq!(decoded, s);
+    assert!(decoded.tokens[&id].scram.is_some() && decoded.tokens[&2].scram.is_none());
+    // The section of the credentials is the last: a count, then the id and both credentials (iterations, then
+    // salt, stored key and server key with their lengths). Any cut into it does not read; cut off whole, the
+    // rest is the state without the credentials.
+    let credential = |key: usize| 4 + (4 + 8) + (4 + key) + (4 + key);
+    let section = 4 + 8 + credential(32) + credential(64);
+    for cut in 1..section {
+        assert!(MetadataState::decode(&with_kafka[..with_kafka.len() - cut]).is_err(), "cut {cut} reads");
+    }
+    let mut stripped = s.clone();
+    for t in stripped.tokens.values_mut() {
+        t.scram = None;
+    }
+    assert_eq!(MetadataState::decode(&with_kafka[..with_kafka.len() - section]).unwrap(), stripped);
+}
+
+#[test]
+fn the_salt_key_record_is_tag_51_and_the_first_key_stays() {
+    use lotse_auth::scram::SaltKey;
+    let change = Change::ScramSaltKey { key: SaltKey::from_bytes([9; 32]) };
+    let bytes = super::change_bytes(&change);
+    assert_eq!(bytes[1], 51);
+    assert_eq!(bytes.len(), 2 + 32);
+    assert_eq!(super::decode_change(&bytes).unwrap(), change);
+    assert!(super::decode_change(&bytes[..bytes.len() - 1]).is_err(), "a short key does not read");
+    // The first key applied stays: a second, drawn by a leader that had not
+    // applied the first, changes nothing, so every node holds the same.
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&change)).unwrap();
+    s.apply(3, &payload(&Change::ScramSaltKey { key: SaltKey::from_bytes([1; 32]) })).unwrap();
+    assert_eq!(s.scram_salt_key, Some(SaltKey::from_bytes([9; 32])));
+    // It is never shown in a change's description, nor in its Debug.
+    let d = crate::audit::changes::describe(&s, &change);
+    assert!(!format!("{d:?}").contains("9, 9") && !format!("{change:?}").contains("9, 9"), "{d:?} {change:?}");
+}
+
+#[test]
+fn the_salt_key_survives_a_snapshot_in_section_28_only_from_0_5() {
+    use lotse_auth::scram::SaltKey;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    let without = s.encode();
+    s.apply(2, &payload(&Change::ScramSaltKey { key: SaltKey::from_bytes([6; 32]) })).unwrap();
+    let with = s.encode();
+    let decoded = MetadataState::decode(&with).unwrap();
+    assert_eq!(decoded.scram_salt_key, Some(SaltKey::from_bytes([6; 32])));
+    assert_eq!(decoded, s);
+    // The section is a flag and the key, after 27 empty ones; cut off
+    // whole, the rest reads as the state without it, and any other cut does
+    // not read.
+    assert!(MetadataState::decode(&with[..with.len() - 33]).unwrap().scram_salt_key.is_none());
+    for cut in 1..33 {
+        assert!(MetadataState::decode(&with[..with.len() - cut]).is_err(), "cut {cut} reads");
+    }
+    assert!(with.len() > without.len());
+    // Below 0.5 the section is not written, so a node of 0.4 reads the
+    // snapshot (the leader never draws a key then; this checks the gate).
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let at_0_4 = s.encode();
+    s.scram_salt_key = None;
+    assert_eq!(at_0_4, s.encode(), "no section for the key at 0.4");
+}
+
+fn pin(group: u64, node: Option<u64>, releases: bool) -> Change {
+    Change::PinLeader { group, node, releases }
+}
+
+#[test]
+fn a_releasing_pin_record_is_flag_2_of_tag_17_and_a_release_tag_52() {
+    let releasing = pin(7, Some(3), true);
+    let bytes = super::change_bytes(&releasing);
+    assert_eq!((bytes[1], bytes[10]), (17, 2));
+    assert_eq!(super::decode_change(&bytes).unwrap(), releasing);
+    // A pin and an unpin are written as before.
+    assert_eq!(super::change_bytes(&pin(7, Some(3), false))[10], 1);
+    assert_eq!(super::change_bytes(&pin(7, None, false))[10], 0);
+    // A release that reads only whether the flag is set takes flag 2 as a
+    // pin, so a node of 0.4 would keep it as one.
+    let release = Change::ReleasePin { group: 7, node: 3 };
+    let bytes = super::change_bytes(&release);
+    assert_eq!(bytes[1], 52);
+    assert_eq!(super::decode_change(&bytes).unwrap(), release);
+    let mut bad = super::change_bytes(&releasing).to_vec();
+    bad[10] = 3;
+    assert!(super::decode_change(&bad).is_err(), "an unknown flag");
+}
+
+#[test]
+fn a_release_removes_only_the_releasing_pin_it_names() {
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&pin(7, Some(3), true))).unwrap();
+    assert!(s.releasing_pins.contains(&7));
+    // Another node: nothing.
+    s.apply(3, &payload(&Change::ReleasePin { group: 7, node: 4 })).unwrap();
+    assert_eq!(s.pins.get(&7), Some(&3));
+    // Its node: the pin goes, and its mark.
+    s.apply(4, &payload(&Change::ReleasePin { group: 7, node: 3 })).unwrap();
+    assert_eq!(s.pins.get(&7), None);
+    assert!(s.releasing_pins.is_empty());
+    // An operator's pin, also one that replaced a releasing pin, stays.
+    s.apply(5, &payload(&pin(8, Some(3), true))).unwrap();
+    s.apply(6, &payload(&pin(8, Some(3), false))).unwrap();
+    s.apply(7, &payload(&Change::ReleasePin { group: 8, node: 3 })).unwrap();
+    assert_eq!(s.pins.get(&8), Some(&3), "an operator's pin is never released");
+    assert!(s.releasing_pins.is_empty());
+    // A releasing pin removed another way takes its mark with it, so a
+    // later operator's pin is not taken for one.
+    s.apply(8, &payload(&pin(9, Some(2), true))).unwrap();
+    s.apply(9, &payload(&Change::ForgetNode { id: 2 })).unwrap();
+    assert!(s.releasing_pins.is_empty());
+    s.apply(10, &payload(&pin(9, Some(5), false))).unwrap();
+    s.apply(11, &payload(&Change::ReleasePin { group: 9, node: 5 })).unwrap();
+    assert_eq!(s.pins.get(&9), Some(&5));
+}
+
+#[test]
+fn releasing_pins_survive_a_snapshot_in_section_29_only_from_0_5() {
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&pin(7, Some(3), true))).unwrap();
+    s.apply(3, &payload(&pin(8, Some(4), false))).unwrap();
+    let with = s.encode();
+    let decoded = MetadataState::decode(&with).unwrap();
+    assert_eq!(decoded, s);
+    assert_eq!(decoded.releasing_pins.iter().copied().collect::<Vec<_>>(), [7]);
+    // Section 28 is written without a key (one flag byte) so that 29 can
+    // follow; cut off whole, 29 leaves the pins as they are, unmarked.
+    let section = 4 + 8;
+    let stripped = MetadataState::decode(&with[..with.len() - section]).unwrap();
+    assert_eq!(stripped.pins, s.pins);
+    assert!(stripped.releasing_pins.is_empty());
+    for cut in 1..section {
+        assert!(MetadataState::decode(&with[..with.len() - cut]).is_err(), "cut {cut} reads");
+    }
+    // Below 0.5 neither section is written: a node of 0.4 reads it, the
+    // pin then permanent there.
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let at_0_4 = MetadataState::decode(&s.encode()).unwrap();
+    assert_eq!(at_0_4.pins, s.pins);
+    assert!(at_0_4.releasing_pins.is_empty());
+}
+
+#[test]
+fn a_salt_key_and_releasing_pins_survive_a_snapshot_together() {
+    use lotse_auth::scram::SaltKey;
+    let mut s = MetadataState { cluster_version: Some(crate::version::KAFKA_SINCE), ..MetadataState::default() };
+    s.apply(2, &payload(&Change::ScramSaltKey { key: SaltKey::from_bytes([5; 32]) })).unwrap();
+    s.apply(3, &payload(&pin(7, Some(3), true))).unwrap();
+    let bytes = s.encode();
+    let decoded = MetadataState::decode(&bytes).unwrap();
+    assert_eq!(decoded, s);
+    assert_eq!(decoded.scram_salt_key, Some(SaltKey::from_bytes([5; 32])));
+    assert!(decoded.releasing_pins.contains(&7));
+    // Section 28 ends in the flag 1 and the key, then section 29: cut off
+    // whole, 29 leaves the key as it was.
+    let stripped = MetadataState::decode(&bytes[..bytes.len() - (4 + 8)]).unwrap();
+    assert_eq!(stripped.scram_salt_key, s.scram_salt_key);
+    assert!(stripped.releasing_pins.is_empty());
+    assert_eq!(bytes[bytes.len() - (4 + 8) - 33], 1, "the key's flag");
 }

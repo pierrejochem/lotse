@@ -44,7 +44,7 @@ fn ada() -> Option<SubjectRef> {
 }
 
 fn rate(tenant: &str, subject: Option<SubjectRef>, in_bps: Option<u64>) -> AlterRateRequest {
-    AlterRateRequest { tenant: tenant.into(), subject, in_bps, out_bps: None }
+    AlterRateRequest { tenant: tenant.into(), subject, in_bps, out_bps: None, directions: None }
 }
 
 fn apply(s: &mut MetadataState, at: u64, change: &Change) {
@@ -210,7 +210,7 @@ fn refused_before_0_3() {
 fn the_access_check_refuses_early_on_any_node() {
     use lotse_proto::Request;
     let (_, access) = world(V);
-    let check = |who: &str, req: Request| access.check(&user(who), &req).is_ok();
+    let check = |who: &str, req: Request| access.check(&user(who), "h", &req).is_ok();
     let tenant_rate = || Request::AlterRate(rate("shop", None, Some(1)));
     let users_rate = || Request::AlterRate(rate("shop", ada(), Some(1)));
     let limit = || Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(1) });
@@ -221,4 +221,76 @@ fn the_access_check_refuses_early_on_any_node() {
     assert!(!check("ta", users_rate()), "an admin of a prefix does not");
     assert!(!check("whole", limit()), "connection limits are a cluster admin's");
     assert!(check("v", describe()), "anyone lists what concerns them");
+}
+
+/// One direction of `ada`'s rate in `shop` (ADR 0158): `d` 1 in, 2 out.
+fn one_way(d: u8, bps: Option<u64>) -> AlterRateRequest {
+    let (in_bps, out_bps) = if d == 1 { (bps, None) } else { (None, bps) };
+    AlterRateRequest { tenant: "shop".into(), subject: ada(), in_bps, out_bps, directions: Some(d) }
+}
+
+fn held(s: &MetadataState) -> Option<(Option<u64>, Option<u64>)> {
+    s.rates.get(&("shop".to_string(), Some(Subject::User("ada".into())))).map(|r| (r.in_bps, r.out_bps))
+}
+
+/// ADR 0158: two changes of one direction each, both judged against the
+/// same applied state, both hold whichever applies first; the record and
+/// back.
+#[test]
+fn changes_of_one_direction_keep_the_other_when_they_apply() {
+    let (mut s, access) = world(crate::version::KAFKA_SINCE);
+    let both = AlterRateRequest { out_bps: Some(20), ..rate("shop", ada(), Some(10)) };
+    let c = alter_rate_change(&access, &s, &user("whole"), &both).unwrap();
+    apply(&mut s, 10, &c);
+    let a = alter_rate_change(&access, &s, &user("whole"), &one_way(1, Some(100))).unwrap();
+    let b = alter_rate_change(&access, &s, &user("whole"), &one_way(2, Some(200))).unwrap();
+    for c in [&a, &b] {
+        assert!(matches!(c, Change::AlterRate { .. }), "{c:?}");
+        assert_eq!(&crate::metadata::decode_record(&record_payload(c)).unwrap(), c, "the record and back");
+    }
+    apply(&mut s, 11, &a);
+    apply(&mut s, 12, &b);
+    assert_eq!(held(&s), Some((Some(100), Some(200))), "neither is lost");
+    assert!(rate_held(&s, "shop", &Some(Subject::User("ada".into())), 1, Some(100), None));
+    // Removing one direction keeps the other; removing the last removes the rate.
+    let c = alter_rate_change(&access, &s, &user("whole"), &one_way(1, None)).unwrap();
+    apply(&mut s, 13, &c);
+    assert_eq!(held(&s), Some((None, Some(200))));
+    let c = alter_rate_change(&access, &s, &user("whole"), &one_way(2, None)).unwrap();
+    apply(&mut s, 14, &c);
+    assert_eq!(held(&s), None);
+}
+
+/// A change that came between the leader's check and the record leaves it
+/// without effect, and the answer says so: a cluster admin's rate stays.
+#[test]
+fn a_change_of_one_direction_does_nothing_to_a_cluster_admins_rate() {
+    let (mut s, access) = world(crate::version::KAFKA_SINCE);
+    let theirs = alter_rate_change(&access, &s, &user("whole"), &one_way(1, Some(5))).unwrap();
+    let c = alter_rate_change(&access, &s, &user("root"), &rate("shop", ada(), Some(7))).unwrap();
+    apply(&mut s, 10, &c);
+    apply(&mut s, 11, &theirs);
+    assert_eq!(held(&s), Some((Some(7), None)));
+    assert!(!rate_held(&s, "shop", &Some(Subject::User("ada".into())), 1, Some(5), None), "refused, not success");
+}
+
+/// Tag 0 asks for a direction, values only for those named, and cluster
+/// version 0.5.
+#[test]
+fn a_change_of_one_direction_is_checked() {
+    let (s, access) = world(crate::version::KAFKA_SINCE);
+    for bad in [
+        AlterRateRequest { directions: Some(0), ..one_way(1, None) },
+        AlterRateRequest { directions: Some(4), ..one_way(1, Some(1)) },
+        AlterRateRequest { out_bps: Some(3), ..one_way(1, Some(1)) },
+        AlterRateRequest { in_bps: Some(3), ..one_way(2, None) },
+        one_way(1, Some(0)),
+    ] {
+        let (code, why) = alter_rate_change(&access, &s, &user("whole"), &bad).unwrap_err();
+        assert_eq!(code, ErrorCode::INVALID_REQUEST, "{bad:?}: {why}");
+    }
+    let (old, access) = world(crate::version::AUDIT_SINCE);
+    let (code, _) = alter_rate_change(&access, &old, &user("whole"), &one_way(1, Some(1))).unwrap_err();
+    assert_eq!(code, ErrorCode::UNSUPPORTED_VERSION, "a format of 0.5");
+    assert!(alter_rate_change(&access, &old, &user("whole"), &rate("shop", ada(), Some(1))).is_ok(), "as before");
 }

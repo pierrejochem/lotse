@@ -330,3 +330,30 @@ fn a_copy_of_a_decision_in_the_unapplied_tail_is_covered() {
     s.truncated(2);
     assert_eq!(s.check_marker(7, 5, 1, Some(1)), MarkerCheck::Append, "cut: the marker is needed again");
 }
+
+#[test]
+fn the_log_start_rides_after_the_decisions_and_never_moves_back() {
+    let mut s = TxnState::default();
+    apply(&mut s, 1, &data(7, 0));
+    let plain = s.encode();
+    s.raise_log_start(40);
+    s.raise_log_start(12);
+    assert_eq!(s.log_start(), 40, "a lower start changes nothing");
+    let bytes = s.encode();
+    // An empty decisions section, then the start.
+    assert_eq!(bytes.len(), plain.len() + 4 + 8);
+    let mut back = TxnState::default();
+    back.restore(&bytes).unwrap();
+    assert_eq!(back.log_start(), 40);
+    assert_eq!(back.encode(), bytes);
+    // A state written before (no section, or decisions alone) has none.
+    let mut old = TxnState::default();
+    old.restore(&plain).unwrap();
+    assert_eq!(old.log_start(), 0);
+    for cut in plain.len() + 1..bytes.len() {
+        if cut == plain.len() + 4 {
+            continue; // the decisions section alone: read as before
+        }
+        assert!(TxnState::default().restore(&bytes[..cut]).is_err(), "cut at {cut}");
+    }
+}

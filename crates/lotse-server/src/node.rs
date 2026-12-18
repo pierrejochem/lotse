@@ -452,6 +452,7 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     configured_voters: &[NodeId],
     moves: &mut Moves,
     client: &Arc<lotse_client::Client<R>>,
+    leaders: &crate::leaders::Leaders,
     shared: &Arc<Shared>,
     jobs: &Live,
 ) {
@@ -461,6 +462,7 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     let preferred = crate::membership::preferred_leaders(
         &crate::client::managed_groups(state, &core, configured_voters),
         &state.pins,
+        &state.releasing_pins,
     );
     let now = rt.now();
     moves.steadiness.retain(|g, _| groups.contains_key(g));
@@ -528,6 +530,18 @@ fn membership_pass<R: Runtime, S: StateMachine>(
             }
         }
     }
+    // The pins of Kafka preferred elections whose node leads their group
+    // now go (ADR 0160): who leads it this node knows from its own replica
+    // of the group, else from the leader reports (ADR 0151).
+    let releases = if state.writes(crate::version::KAFKA_SINCE) {
+        let now = rt.now();
+        crate::membership::pins_to_release(state, |g| match groups.get(&g) {
+            Some(r) => r.raft_ref().leader(),
+            None => leaders.leader(g, now).map(|(n, _)| n),
+        })
+    } else {
+        Vec::new()
+    };
     // The planner runs on the metadata group's leader, one batch of
     // changes at a time: only once everything it proposed has applied.
     let Some(meta) = cfg.metadata.and_then(|g| groups.get_mut(&g)) else { return };
@@ -542,7 +556,20 @@ fn membership_pass<R: Runtime, S: StateMachine>(
     // The node's own changes are attributed to it (ADR 0149).
     let me = crate::audit::Actor { principal: format!("node:{}", cfg.id), mechanism: None, group: None };
     let own = |change| crate::metadata::record(&crate::audit::changes::attribute(state, &me, change));
-    for change in crate::membership::plan(state, &core, configured_voters, &known.active, &sizes) {
+    // The key SCRAM's made-up salts are keyed under (ADR 0163): drawn once,
+    // as soon as the cluster version allows its record. Until every node
+    // has applied it, a node answers the unkeyed salt, as nodes of the
+    // release before do.
+    if state.scram_salt_key.is_none() && state.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
+        let mut key = [0; 32];
+        rt.fill_secret(&mut key);
+        let _ = meta.propose_internal(own(crate::metadata::Change::ScramSaltKey {
+            key: lotse_auth::scram::SaltKey::from_bytes(key),
+        }));
+    }
+    for change in
+        releases.into_iter().chain(crate::membership::plan(state, &core, configured_voters, &known.active, &sizes))
+    {
         let _ = meta.propose_internal(own(change));
     }
     // Tombstones go once every node the cluster lists has removed their
@@ -941,6 +968,10 @@ struct Shared {
     /// How many same-epoch markers reached a partition this node leads
     /// again, after a copy was written (ADR 0155), for tests.
     markers_again: std::sync::atomic::AtomicU64,
+    /// When the main loop last took the requests handed to it, of the takes
+    /// whose requests it has all handled since, for tests
+    /// ([`NodeHandle::handled_through`]).
+    handled_through: Mutex<Option<lotse_rt::Instant>>,
     work: Signal,
     stop: Signal,
 }
@@ -1035,6 +1066,19 @@ impl NodeHandle {
     /// started again by a new coordinator. Counted since the node started.
     pub fn markers_again(&self) -> u64 {
         self.shared.markers_again.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// When the main loop last took the client requests handed to it from
+    /// its queue, of the takes whose requests it has all handled since:
+    /// every request a connection handed over before then has been handled,
+    /// or this node instance stopped. A client connection hands a request
+    /// over in the step that reads its frame, unless it holds a throttled
+    /// data request (ADR 0148), so a simulation's oracle can tell from it,
+    /// and from the network's record of which frames were read when, that a
+    /// request whose answer was lost can no longer act (the Kafka
+    /// transactions simulation, ADR 0155). `None` before the first take.
+    pub fn handled_through(&self) -> Option<lotse_rt::Instant> {
+        *self.shared.handled_through.lock().expect("handled lock")
     }
 
     /// Asks the node to stop; its task finishes once everything is closed.
@@ -1263,6 +1307,12 @@ async fn run<R: Runtime, S: StateMachine>(
 ) -> Result<(), Error> {
     let auth = Auth::new(rt.clone(), cfg.auth.clone());
     auth.audit.set_node(cfg.id);
+    // The made-up salt's key as the opened metadata replica holds it, before
+    // any client connection is accepted (ADR 0163); the main loop's refresh
+    // keeps it current from then on.
+    if let Some(meta) = cfg.metadata.and_then(|g| groups.get(&g)) {
+        auth.set_salt_key(meta.metadata().scram_salt_key);
+    }
     let mut tasks = Vec::new();
     let jobs = Live::default();
     let mut links = Links { peers: BTreeMap::new() };
@@ -1698,6 +1748,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         let rt = rt.clone();
         move || rt.next_u64()
     }));
+    clients.secret = Some(Box::new({
+        let rt = rt.clone();
+        move |buf: &mut [u8]| rt.fill_secret(buf)
+    }));
     // The coordinator writes markers through the native protocol, like a client.
     let marker_client = Arc::new(lotse_client::Client::new(
         rt.clone(),
@@ -1955,6 +2009,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 quotas_full: &quotas_full,
                 quota_usage: quota_usage.as_deref(),
                 limits: &known.limits,
+                tokens: auth.cfg.tokens,
             },
             now: rt.now(),
             unix_ms: rt.unix_time().as_millis() as u64,
@@ -1975,6 +2030,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         for (from, led) in reports {
             clients.leaders.report(from, &led, rt.now());
         }
+        let taken_at = rt.now();
         let commands: Vec<Command> = shared.commands.lock().expect("commands lock").drain(..).collect();
         for command in commands {
             let (group, batch, reply) = match command {
@@ -2033,6 +2089,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 w.wake();
             }
         }
+        *shared.handled_through.lock().expect("handled lock") = Some(taken_at);
         let inbox: Vec<_> = shared.inbox.lock().expect("inbox lock").drain(..).collect();
         let core = core_groups(cfg);
         let mut stepped = BTreeSet::new();
@@ -2197,7 +2254,19 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         audit_events(rt, cfg, &known.state, &auth.audit, &marker_client, shared, jobs);
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;
-            membership_pass(rt, cfg, groups, &known, &configured_voters, &mut moves, &marker_client, shared, jobs);
+            let leaders = &clients.leaders;
+            membership_pass(
+                rt,
+                cfg,
+                groups,
+                &known,
+                &configured_voters,
+                &mut moves,
+                &marker_client,
+                leaders,
+                shared,
+                jobs,
+            );
             report_certificates(rt, &known, auth, &marker_client, shared, jobs);
         }
         if let Some(within) = *shared.leaving.lock().expect("leaving lock") {
@@ -2779,6 +2848,7 @@ impl Known {
         auth.set_revoked_certs(&state.revoked_certs);
         auth.set_renewed(&state.renewed);
         auth.set_tokens(&state.tokens);
+        auth.set_salt_key(state.scram_salt_key);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
         auth.set_tenants(known.access.tenants.keys().cloned());
@@ -2921,6 +2991,7 @@ impl Known {
                         crate::membership::preferred_leaders(
                             &crate::client::managed_groups(&state, &core_groups(cfg), configured_voters),
                             &state.pins,
+                            &state.releasing_pins,
                         )
                     });
                     match preferred.get(&g) {

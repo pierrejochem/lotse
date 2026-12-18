@@ -12,10 +12,11 @@ import type { BatchRecord } from "../src/record/types.js";
 import { field, hex, lines, recordLine } from "./vectors.js";
 
 /**
- * zstd and lz4 record blocks (ADR 0058, ADR 0085): the broker's compressed batches read like their plain twins, batches
- * compressed here read back, a block that does not decode or decodes to too much is refused, and a codec this Node.js
- * lacks is named. lz4 is written in the SDK and always runs; zstd needs `node:zlib` to have it (Node.js 22.15, 23.8, 24),
- * and its tests say so when they are skipped.
+ * zstd, lz4, gzip and snappy record blocks (ADR 0058, ADR 0085, ADR 0162): the broker's compressed batches read like
+ * their plain twins, batches compressed here read back, a block that does not decode or decodes to too much is refused,
+ * and a codec this Node.js lacks is named. lz4 and snappy are written in the SDK and gzip comes from `node:zlib`, so
+ * they always run; zstd needs `node:zlib` to have it (Node.js 22.15, 23.8, 24), and its tests say so when they are
+ * skipped.
  */
 
 const ZSTD_SKIP = codecAvailable(Compression.ZSTD) ? false : `SKIPPED: node ${process.version} has no zstd in node:zlib`;
@@ -23,7 +24,20 @@ const TS = 1_700_000_000_000n;
 const CODECS: readonly (readonly [Compression, string, string | false])[] = [
   [Compression.ZSTD, "ZSTD", ZSTD_SKIP],
   [Compression.LZ4, "LZ4", false],
+  [Compression.GZIP, "GZIP", false],
+  [Compression.SNAPPY, "SNAPPY", false],
 ];
+
+/** The codec a vector's label names: `zstd-`, `lz4-`, `gzip-`, `snappy-` or `snappy-xerial-`. */
+function codecOf(label: string): Compression {
+  const name = label.split("-")[0] as string;
+  const codec = (Compression as Record<string, Compression>)[name.toUpperCase()];
+  assert.ok(codec !== undefined && codec !== Compression.NONE, label);
+  return codec;
+}
+
+/** The plain batch whose records a compressed vector holds. */
+const twinOf = (label: string): string => (label.endsWith("-stamped") ? "data-stamped" : "data-large");
 
 const attrs = (compression: Compression): Attributes => ({ compression, transactional: false, control: false, kind: BatchKind.DATA });
 const options = (compression: Compression) => ({ attributes: attrs(compression), producerId: 9n, producerEpoch: 1, baseSequence: 4 });
@@ -48,21 +62,15 @@ function sum(b: Uint8Array): Uint8Array {
 const lines2 = (label: string, batch: Batch): string[] => batch.records().map((r, i) => recordLine(label, i, r));
 
 test("compressed batches parse and their headers match their plain twins", () => {
-  const twin: Record<string, string> = {
-    "zstd-stamped": "data-stamped",
-    "zstd-large": "data-large",
-    "lz4-stamped": "data-stamped",
-    "lz4-large": "data-large",
-  };
   const plain = new Map(lines("batches.hex").map((v) => [field(v, 0), Batch.parse(hex(field(v, 1))).batch]));
   const compressed = lines("compressed.hex");
-  assert.equal(compressed.length, 4);
+  assert.equal(compressed.length, 10);
   for (const v of compressed) {
     const label = field(v, 0);
     const b = Batch.parse(hex(field(v, 1))).batch;
-    const o = plain.get(twin[label] as string);
+    const o = plain.get(twinOf(label));
     assert.ok(o !== undefined, label);
-    assert.equal(b.attributes.compression, label.startsWith("zstd") ? Compression.ZSTD : Compression.LZ4, label);
+    assert.equal(b.attributes.compression, codecOf(label), label);
     assert.equal(b.isCompacted, false, label);
     assert.equal(b.baseOffset, o.baseOffset, label);
     assert.equal(b.term, o.term, label);
@@ -160,7 +168,8 @@ for (const [codec, name, skip] of CODECS) {
 
   test(`${name}: the codec itself stops at the limit instead of producing what a bomb holds`, { skip }, () => {
     const bomb = compress(codec, new Uint8Array(2 * MAX_RECORDS_LEN));
-    assert.ok(bomb.length < 1_000_000, `a small frame: ${bomb.length}`);
+    // Snappy shrinks at most about 21 times (a copy of 64 bytes takes 3), the others far more.
+    assert.ok(bomb.length < (codec === Compression.SNAPPY ? 2_000_000 : 1_000_000), `a small frame: ${bomb.length}`);
     // The batch reads one byte past the limit and refuses; the codec must not hand back all 32 MiB first.
     assert.throws(() => decompress(codec, bomb), (e: unknown) => e instanceof RecordFormatError && e.kind === "TOO_LARGE");
     assert.equal(decompress(codec, compress(codec, new Uint8Array(1000))).length, 1000);

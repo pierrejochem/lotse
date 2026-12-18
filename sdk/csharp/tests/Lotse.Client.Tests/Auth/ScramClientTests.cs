@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using Lotse.Auth;
 using Lotse.Proto;
+using Lotse.Record;
 using Xunit;
 
 namespace Lotse.Client.Tests.Auth;
@@ -194,6 +196,62 @@ public class ScramClientTests
         Assert.Throws<ArgumentOutOfRangeException>(() => ScramCredential.Of("pw", Salt, 4095));
         Assert.Throws<ArgumentOutOfRangeException>(() => ScramCredential.Of("pw", Salt, (1 << 20) + 1));
         Assert.Equal(ScramCredential.Of("pw", Salt, 4096), ScramCredential.Of("pw", Salt, 4096));
+    }
+
+    /// <summary>RFC 7677's example exchange: user "user", password "pencil".</summary>
+    [Fact]
+    public void AScramSha256CredentialIsRfc7677s()
+    {
+        var c = ScramCredential.OfSha256("pencil", Convert.FromBase64String("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096);
+        Assert.Equal(32, c.StoredKey.Length);
+        Assert.Equal(32, c.ServerKey.Length);
+        byte[] auth = Bytes("n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+            + "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0");
+        // ServerSignature = HMAC(ServerKey, AuthMessage).
+        Assert.Equal(
+            Convert.FromBase64String("6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="), HMACSHA256.HashData(c.ServerKey, auth));
+        // ClientKey = ClientProof XOR HMAC(StoredKey, AuthMessage), and StoredKey = H(ClientKey).
+        byte[] proof = Convert.FromBase64String("dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+        byte[] signature = HMACSHA256.HashData(c.StoredKey, auth);
+        byte[] clientKey = proof.Select((b, i) => (byte)(b ^ signature[i])).ToArray();
+        Assert.Equal(c.StoredKey, SHA256.HashData(clientKey));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScramCredential.OfSha256("pw", Salt, 4095));
+        var fresh = ScramCredential.ForPasswordSha256("pw");
+        Assert.Equal(16, fresh.Salt.Length);
+        Assert.Equal(4096, fresh.Iterations);
+        Assert.False(fresh.Salt.AsSpan().SequenceEqual(ScramCredential.ForPasswordSha256("pw").Salt));
+    }
+
+    private static Messages.ScramCredentialData Data(int len, byte fill) =>
+        new(
+            4096,
+            ByteString.CopyOf(Enumerable.Repeat(fill, 16).ToArray()),
+            ByteString.CopyOf(Enumerable.Repeat(fill, len).ToArray()),
+            ByteString.CopyOf(Enumerable.Repeat((byte)(fill + 1), len).ToArray()));
+
+    [Fact]
+    public void AlterUserCarriesAScramSha256CredentialInTag0AsLotseProtoWritesIt()
+    {
+        var a = ScramCredential.ForPassword("pw");
+        var b = ScramCredential.ForPasswordSha256("pw");
+        Request.AlterUser request = a.AlterUser("bob", b);
+        Assert.Equal(b.StoredKey, request.Credential256!.StoredKey.ToByteArray());
+        Assert.Equal(b.Salt, request.Credential256.Salt.ToByteArray());
+        Assert.Null(a.AlterUser("bob").Credential256); // left out without it
+        // A SCRAM-SHA-512 credential is not taken for SCRAM-SHA-256's.
+        Assert.Throws<ArgumentException>(() => a.AlterUser("bob", a));
+
+        // The bytes lotse-proto's encode_request writes for this request (crates/lotse-proto/src/tests.rs builds it the
+        // same way): SCRAM-SHA-512's credential, then tag 0 with SCRAM-SHA-256's.
+        const string Rust = "20000000050000000000000500616c6963650100100000100000000101010101010101010101010101010140000000010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101014000000002020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020060000000001000001000000007070707070707070707070707070707200000000707070707070707070707070707070707070707070707070707070707070707200000000808080808080808080808080808080808080808080808080808080808080808";
+        var both = new Request.AlterUser("alice", Data(64, 1), Data(32, 7));
+        Assert.Equal(Rust, Convert.ToHexString(Frames.EncodeRequest(5, both)).ToLowerInvariant());
+        var back = Assert.IsType<Request.AlterUser>(Frames.DecodeRequest(Convert.FromHexString(Rust)).Request);
+        Assert.Equal(Enumerable.Repeat((byte)7, 32).ToArray(), back.Credential256!.StoredKey.ToByteArray());
+        Assert.Equal(Rust, Convert.ToHexString(Frames.EncodeRequest(5, back)).ToLowerInvariant());
+        byte[] before = Frames.EncodeRequest(5, new Request.AlterUser("alice", Data(64, 1)));
+        Assert.Equal(0, before[^1]); // no tags without it
+        Assert.Null(Assert.IsType<Request.AlterUser>(Frames.DecodeRequest(before).Request).Credential256);
     }
 
     [Fact]

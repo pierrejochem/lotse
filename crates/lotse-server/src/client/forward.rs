@@ -21,6 +21,7 @@ use lotse_rt::Runtime;
 
 use super::kafka::topics::{Resolved, TopicRef, resolve};
 use super::{ClientRequest, Clients, ClusterView, Dialect, Outbox};
+use crate::access::acl_host;
 use crate::auth::Principal;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
@@ -35,12 +36,26 @@ pub(crate) const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) type Then = Box<dyn FnOnce(Response) + Send>;
 
 /// Whether `request` may be forwarded: the admin writes a Kafka client
-/// sends that only the metadata leader carries out.
+/// sends that only the metadata leader carries out, Kafka ACLs among them
+/// (ADR 0156), a change of one SCRAM mechanism (ADR 0157), a byte rate
+/// a client quota sets (ADR 0158), a Kafka delegation token made or
+/// expired (ADR 0159), and a leader pinned or a partition placed for
+/// Kafka's `ElectLeaders` and `AlterPartitionReassignments` (ADR 0160).
 pub(crate) fn forwardable(request: &Request) -> bool {
     matches!(
         request,
-        Request::CreateStream(_) | Request::DeleteResource(_) | Request::CreatePartitions(_) | Request::AlterConfigs(_)
-    )
+        Request::CreateStream(_)
+            | Request::DeleteResource(_)
+            | Request::CreatePartitions(_)
+            | Request::AlterConfigs(_)
+            | Request::CreateAcls(_)
+            | Request::DeleteAcls(_)
+            | Request::AlterRate(_)
+            | Request::RevokeToken(_)
+            | Request::MoveLeader(_)
+            | Request::ReassignPartition(_)
+    ) || matches!(request, Request::AlterUser(r) if r.mechanisms.is_some())
+        || matches!(request, Request::CreateToken(r) if r.kafka.is_some())
 }
 
 /// The answer to a write that could not be forwarded, or whose answer did
@@ -181,7 +196,8 @@ impl Clients {
             // A Kafka topic resolved here, from the leader's own state.
             let request = match topic {
                 None => request,
-                Some(topic) => match resolve(&topic, request, view, Some(meta.metadata()), principal) {
+                Some(topic) => match resolve(&topic, request, view, Some(meta.metadata()), (principal, acl_host(peer)))
+                {
                     Resolved::Write(request) => request,
                     Resolved::Answer(response, denied) => {
                         if let Some(denied) = denied {
@@ -323,7 +339,9 @@ impl Clients {
             }
         };
         if !forwardable(&inner) {
-            let why = "only CreateStream, DeleteResource, CreatePartitions and AlterConfigs are forwarded";
+            let why = "only CreateStream, DeleteResource, CreatePartitions, AlterConfigs, CreateAcls, DeleteAcls, \
+                       AlterUser of named mechanisms, AlterRate, CreateToken of a Kafka token, RevokeToken, \
+                       MoveLeader and ReassignPartition are forwarded";
             refuse(ErrorCode::INVALID_REQUEST, why);
             return Ok(());
         }
@@ -354,7 +372,7 @@ impl Clients {
             }
             Some(Ok(topic)) => {
                 let state = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
-                match resolve(&topic, inner, view, state, &principal) {
+                match resolve(&topic, inner, view, state, (&principal, acl_host(&req.peer))) {
                     Resolved::Write(inner) => inner,
                     Resolved::Answer(response, denied) => {
                         if let Some(denied) = denied {
@@ -384,7 +402,12 @@ impl Clients {
     }
 }
 
-/// A native request as `principal`, answered into `outbox`.
+/// A native request as `principal`, answered into `outbox`. Only a node's
+/// own translation of a Kafka request reaches here, on this node or
+/// through a `Forward` that only member nodes may send: it is
+/// [`Dialect::Translated`], so what only a node may write (a Kafka
+/// delegation token's credentials, ADR 0159) is taken from it and never
+/// from a client's own request.
 fn native(outbox: Arc<Outbox>, id: u32, request: Request, principal: Principal, mechanism: u8) -> ClientRequest {
     ClientRequest {
         outbox,
@@ -393,7 +416,7 @@ fn native(outbox: Arc<Outbox>, id: u32, request: Request, principal: Principal, 
         principal,
         mechanism,
         read_at_least: Vec::new(),
-        dialect: Dialect::Native,
+        dialect: Dialect::Translated { acks_all: true, member: None, txn_version: None },
     }
 }
 

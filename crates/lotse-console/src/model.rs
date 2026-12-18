@@ -618,7 +618,8 @@ pub struct SessionRow {
     pub principal: String,
     /// `user`, `node` or `anonymous`.
     pub kind: String,
-    /// How it signed in: `certificate`, `SCRAM-SHA-512`, `OAUTHBEARER` or `none`.
+    /// How it signed in: `certificate`, `SCRAM-SHA-512`, `SCRAM-SHA-256`,
+    /// `PLAIN`, `OAUTHBEARER`, `LOTSE-TOKEN` or `none`.
     pub mechanism: String,
     /// Groups at the identity provider (OAUTHBEARER only).
     pub groups: Vec<String>,
@@ -909,10 +910,28 @@ pub struct UsersView {
     pub users: Vec<UserRow>,
 }
 
-/// A SCRAM credential derived in the browser (ADR 0089). There is no
+/// A SCRAM-SHA-512 credential derived in the browser (ADR 0089), with the
+/// SCRAM-SHA-256 one for Kafka clients beside it (ADR 0157). There is no
 /// password field: the console never sees one.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct Credential {
+    /// Salt, base64.
+    pub salt: String,
+    /// PBKDF2 iterations; the broker refuses fewer than its minimum.
+    pub iterations: u32,
+    /// `H(ClientKey)`, base64.
+    pub stored_key: String,
+    /// `ServerKey`, base64.
+    pub server_key: String,
+    /// The SCRAM-SHA-256 credential, with a salt of its own; the cluster
+    /// keeps it from cluster version 0.5.
+    #[serde(default)]
+    pub scram_sha_256: Option<Sha256Credential>,
+}
+
+/// A SCRAM-SHA-256 credential derived in the browser (ADR 0157).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct Sha256Credential {
     /// Salt, base64.
     pub salt: String,
     /// PBKDF2 iterations; the broker refuses fewer than its minimum.
@@ -1264,4 +1283,48 @@ pub struct ErrorBody {
     pub code: String,
     /// What went wrong and what to do.
     pub message: String,
+}
+
+/// One Kafka ACL entry of a tenant (ADR 0156), every field by the
+/// lower-case name `lotse mcp` uses too.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+pub struct AclRow {
+    /// `topic`, `group`, `cluster`, `transactional_id` or `delegation_token`.
+    pub resource_type: String,
+    /// The resource's name, a prefix, or `*` for every name of its type;
+    /// `kafka-cluster` for the cluster.
+    pub resource_name: String,
+    /// `literal` (the name itself, or `*`) or `prefixed` (every name that
+    /// starts with it).
+    pub pattern: String,
+    /// `User:<name>`, `User:*` or `Group:<name>`.
+    pub principal: String,
+    /// The client's address, or `*` for any.
+    pub host: String,
+    /// `all`, `read`, `write`, `create`, `delete`, `alter`, `describe`,
+    /// `cluster_action`, `describe_configs`, `alter_configs`,
+    /// `idempotent_write`, `create_tokens` or `describe_tokens`.
+    pub operation: String,
+    /// `allow` or `deny`.
+    pub permission: String,
+}
+
+/// A tenant's ACLs: only an admin of the whole tenant or a cluster admin
+/// sees them.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AclsView {
+    /// The tenant.
+    pub tenant: String,
+    /// Its entries, in the cluster's order.
+    pub acls: Vec<AclRow>,
+}
+
+/// One ACL entry of a tenant to add or delete. A delete removes exactly
+/// this entry, every field as given.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AclChange {
+    /// The tenant.
+    pub tenant: String,
+    /// The entry.
+    pub acl: AclRow,
 }

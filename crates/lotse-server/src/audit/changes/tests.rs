@@ -26,7 +26,7 @@ fn changes_with_secrets() -> Vec<Change> {
     let mut hash = [0u8; 32];
     hash[..6].copy_from_slice(SECRET.as_bytes());
     vec![
-        Change::SetUser { user: "alice".into(), credential: Some(cred) },
+        Change::SetUser { user: "alice".into(), credential: Some(cred.clone()), credential_256: Some(cred.clone()) },
         Change::RequestCertificate {
             id: [3; 32],
             principal: "alice".into(),
@@ -51,6 +51,18 @@ fn changes_with_secrets() -> Vec<Change> {
             created_at_ms: 1,
             expires_at_ms: 2,
             created_by: "alice".into(),
+            scram: None,
+        },
+        // A Kafka delegation token's (ADR 0159): its credentials stay out too.
+        Change::CreateToken {
+            id: crate::metadata::KAFKA_TOKEN_IDS | 9,
+            name: "kafka".into(),
+            owner: "alice".into(),
+            hash,
+            created_at_ms: 1,
+            expires_at_ms: 2,
+            created_by: "alice".into(),
+            scram: Some(Box::new(crate::metadata::TokenScram { sha256: cred.clone(), sha512: cred.clone() })),
         },
     ]
 }

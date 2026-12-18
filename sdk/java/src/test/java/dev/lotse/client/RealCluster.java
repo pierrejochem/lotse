@@ -168,6 +168,32 @@ final class RealCluster implements AutoCloseable {
         }
     }
 
+    /**
+     * Creates a stream and waits until every node knows it, with all its partitions. A node that coordinates a group
+     * keeps only the streams it knows from a member's subscription when it joins: a stream that node has not applied
+     * yet is dropped from the subscription for good, so a member that joins in that moment never gets a partition. The
+     * tests do not want to measure that race (the C# tests' {@code RealWaits} waits the same way). Plain TCP only.
+     */
+    void createStreamEverywhere(LotseClient client, String name, int partitions) throws InterruptedException {
+        client.createStream(name, partitions, 3);
+        for (int node = 1; node < processes.length; node++) {
+            try (LotseClient probe = new LotseClient(ClientConfig.builder(List.of(address(node).toString()))
+                    .plaintextOnLoopback()
+                    .requestTimeout(java.time.Duration.ofSeconds(5))
+                    .retryFor(java.time.Duration.ofSeconds(60))
+                    .build())) {
+                long deadline = System.nanoTime() + java.time.Duration.ofSeconds(60).toNanos();
+                while (probe.metadata(name).resources().stream()
+                        .noneMatch(r -> r.name().equals(name) && r.error().isOk() && r.partitions().size() == partitions)) {
+                    if (System.nanoTime() > deadline) {
+                        throw new AssertionError("node " + node + " does not know " + name + "\n" + log(node));
+                    }
+                    Thread.sleep(50);
+                }
+            }
+        }
+    }
+
     /** Who leads {@code name}'s first partition and since which term: {@code "leader@term"}, or {@code "none"}. */
     static String leaderTerm(LotseClient client, String name) {
         dev.lotse.proto.Messages.PartitionMetadata p = partition0(client, name);

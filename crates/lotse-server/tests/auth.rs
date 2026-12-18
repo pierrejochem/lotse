@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::scram::{ScramClient, ScramCredential};
+use lotse_auth::scram::{ScramClient, ScramCredential, ScramHash};
 use lotse_auth::testing::TestIssuer;
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
@@ -111,7 +111,7 @@ fn issuer_of(cert: &[u8]) -> Vec<u8> {
 
 fn auth() -> AuthConfig {
     let mut users = BTreeMap::new();
-    users.insert("admin".to_string(), ScramCredential::new("admin-pw", b"configured-salt", 4096));
+    users.insert("admin".to_string(), ScramCredential::new(ScramHash::Sha512, "admin-pw", b"configured-salt", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -186,15 +186,30 @@ async fn cluster_on(
     auth: AuthConfig,
     versions: lotse_server::version::Versions,
 ) -> Vec<Node<SimRuntime>> {
+    cluster_on_hosts(rt, &hosts(rt), auth, versions).await
+}
+
+/// Nodes 1 to 3's hosts, each proving its id. A host keeps its disk: a node
+/// started again on it goes on from what it stored.
+fn hosts(rt: &SimRuntime) -> Vec<SimRuntime> {
+    (1..=3).map(|id| rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))).collect()
+}
+
+/// [`cluster_on`] on these hosts.
+async fn cluster_on_hosts(
+    rt: &SimRuntime,
+    hosts: &[SimRuntime],
+    auth: AuthConfig,
+    versions: lotse_server::version::Versions,
+) -> Vec<Node<SimRuntime>> {
     rt.net().verify_peers(true);
     let idp = issuer("k1");
     rt.http().serve(&lotse_auth::oauth::discovery_url(ISSUER), idp.discovery(JWKS));
     rt.http().serve(JWKS, idp.jwks());
     let mut nodes = Vec::new();
-    for id in 1..=3 {
-        let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+    for (id, host) in (1..=3).zip(hosts) {
         let config = NodeConfig { versions: versions.clone(), ..config(id, auth.clone()) };
-        nodes.push(Node::start(host, config, |_| Nothing).await.unwrap());
+        nodes.push(Node::start(host.clone(), config, |_| Nothing).await.unwrap());
     }
     // Authenticated is not enough: the users here also get roles.
     let admin = client(rt, "setup", scram("admin", "admin-pw"));
@@ -431,7 +446,7 @@ async fn call(rt: &SimRuntime, conn: &lotse_sim::SimConn, id: u32, req: &Request
 async fn login(rt: &SimRuntime, conn: &lotse_sim::SimConn, user: &str, password: &str) -> Result<u64, ErrorCode> {
     let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
     assert!(matches!(call(rt, conn, 10, &hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
-    let mut c = ScramClient::new(user, password, "rawclientnonce");
+    let mut c = ScramClient::new(ScramHash::Sha512, user, password, "rawclientnonce");
     let step = |b: Vec<u8>| Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(b) });
     let Response::SaslAuthenticate(first) = call(rt, conn, 11, &step(c.first())).await else { panic!("not an answer") };
     if first.error != ErrorCode::NONE {
@@ -504,6 +519,76 @@ fn sessions_end_and_keep_their_principal() {
                         ["SCRAM-SHA-512", "OAUTHBEARER", "LOTSE-TOKEN"].map(String::from).to_vec()
                     );
                 }
+                other => panic!("{other:?}"),
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// SCRAM-SHA-256 is for Kafka clients (ADR 0157): a native listener neither
+/// offers nor takes it, also for a user who has a SHA-256 credential.
+#[test]
+fn a_native_listener_does_not_offer_sha256() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            // Set from cluster version 0.5: eve has both credentials.
+            admin.set_user_password("eve", "eve-pw").await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let conn = raw(&rt, "r1").await;
+            let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-256".into() });
+            match call(&rt, &conn, 1, &hs).await {
+                Response::SaslHandshake(r) => {
+                    assert_eq!(r.error, ErrorCode::UNSUPPORTED_SASL_MECHANISM);
+                    assert_eq!(
+                        r.mechanisms,
+                        ["SCRAM-SHA-512", "OAUTHBEARER", "LOTSE-TOKEN"].map(String::from).to_vec(),
+                        "neither SCRAM-SHA-256 nor PLAIN"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            // A SHA-256 exchange without a chosen mechanism goes nowhere.
+            let mut c = ScramClient::new(ScramHash::Sha256, "eve", "eve-pw", "rawclientnonce");
+            let first = Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(c.first()) });
+            match call(&rt, &conn, 2, &first).await {
+                Response::SaslAuthenticate(r) => assert_eq!(r.error, ErrorCode::AUTHENTICATION_FAILED),
+                other => panic!("{other:?}"),
+            }
+            // SHA-512 signs eve in as before.
+            let conn = raw(&rt, "r2").await;
+            login(&rt, &conn, "eve", "eve-pw").await.expect("SCRAM-SHA-512 still signs eve in");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// PLAIN is for Kafka clients over TLS (ADR 0157): a native listener neither
+/// names nor chooses it, and a PLAIN message signs nobody in there.
+#[test]
+fn plain_is_not_offered_on_a_native_listener() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let conn = raw(&rt, "r1").await;
+            let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "PLAIN".into() });
+            match call(&rt, &conn, 1, &hs).await {
+                Response::SaslHandshake(r) => {
+                    assert_eq!(r.error, ErrorCode::UNSUPPORTED_SASL_MECHANISM);
+                    assert_eq!(
+                        r.mechanisms,
+                        ["SCRAM-SHA-512", "OAUTHBEARER", "LOTSE-TOKEN"].map(String::from).to_vec()
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            let plain = Request::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from_static(b"\0admin\0admin-pw"),
+            });
+            match call(&rt, &conn, 2, &plain).await {
+                Response::SaslAuthenticate(r) => assert_eq!(r.error, ErrorCode::AUTHENTICATION_FAILED),
                 other => panic!("{other:?}"),
             }
             stop(nodes).await;
@@ -1370,6 +1455,7 @@ impl AsUser {
             owner: owner.into(),
             lifetime,
             secret_hash: Bytes::from(secret_hash),
+            kafka: None,
         };
         match self.call(rt, &Request::CreateToken(req)).await {
             Response::CreateToken(r) => r,
@@ -1969,6 +2055,7 @@ fn a_token_session_cannot_create_tokens() {
                 owner: String::new(),
                 lifetime: 5,
                 secret_hash: Bytes::from(secret_hash(2)),
+                kafka: None,
             });
             // On every node, the metadata leader included.
             let mut answers = Vec::new();
@@ -2306,6 +2393,223 @@ fn a_renewed_certificate_cannot_send_forward() {
             }
             let admin = client(&rt, "c1", scram("admin", "admin-pw"));
             assert!(admin.metadata(&["s"]).await.unwrap().resources[0].error == ErrorCode::NONE, "nothing was deleted");
+            stop(nodes).await;
+        });
+    });
+}
+
+// Kafka's delegation tokens (ADR 0159): the native side. Only a node sends
+// a Kafka token's tag; here a raw client tries to.
+
+/// The Kafka part of a token whose secret is 32 bytes of `seed`: `id` and the
+/// SCRAM credentials of its text in base64, as a node derives them.
+fn kafka_part(id: u64, seed: u8) -> lotse_proto::KafkaTokenData {
+    use base64::Engine as _;
+    let password = base64::engine::general_purpose::STANDARD.encode(token_text(id, seed));
+    let data = |hash| {
+        let c = ScramCredential::new(hash, &password, &[seed; 16], 4096);
+        lotse_proto::ScramCredentialData {
+            iterations: c.iterations,
+            salt: c.salt.into(),
+            stored_key: c.stored_key.into(),
+            server_key: c.server_key.into(),
+        }
+    };
+    lotse_proto::KafkaTokenData { id, sha256: data(ScramHash::Sha256), sha512: data(ScramHash::Sha512) }
+}
+
+impl AsUser {
+    async fn create_kafka(
+        &mut self,
+        rt: &SimRuntime,
+        kafka: lotse_proto::KafkaTokenData,
+        seed: u8,
+    ) -> (ErrorCode, u64) {
+        let req = lotse_proto::CreateTokenRequest {
+            name: "kafka".into(),
+            owner: String::new(),
+            lifetime: 1,
+            secret_hash: Bytes::from(secret_hash(seed)),
+            kafka: Some(Box::new(kafka)),
+        };
+        match self.call(rt, &Request::CreateToken(req)).await {
+            Response::CreateToken(r) => (r.error, r.id),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// ADR 0159: a Kafka delegation token's id and credentials come only from a node that drew its secret. A client
+/// that sends them itself is refused, whatever else it sends, and nothing is written.
+#[test]
+fn a_native_client_cannot_send_a_kafka_token() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = token_cluster(&rt).await;
+            let admin = client(&rt, "tv", scram("admin", "admin-pw"));
+            cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
+            let mut alice = AsUser::new("alice", "alice-pw");
+            let id = (1u64 << 63) | 42;
+            assert_eq!(alice.create_kafka(&rt, kafka_part(id, 1), 1).await.0, ErrorCode::INVALID_REQUEST);
+            // A cluster admin too.
+            let mut root = AsUser::new("admin", "admin-pw");
+            assert_eq!(root.create_kafka(&rt, kafka_part(id + 1, 2), 2).await.0, ErrorCode::INVALID_REQUEST);
+            assert!(alice.list(&rt, None).await.is_empty(), "nothing was written");
+            assert!(refused(&rt, "r1", &token_text(id, 1)).await, "no token signs in");
+            // Without the tag the same client makes a token as before.
+            assert_eq!(alice.create(&rt, "", "ci", 1).await.error, ErrorCode::NONE);
+            stop(nodes).await;
+        });
+    });
+}
+
+// The made-up salt of a user without a credential (ADR 0163).
+
+/// The salt node `node` shows `user` in SCRAM-SHA-512's first answer, from a
+/// connection of its own.
+async fn made_up_salt_from(rt: &SimRuntime, host: &str, node: NodeId, user: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let conn = rt.node(host).connect(&format!("n{node}:9000"), Link::Client).await.unwrap();
+    let hs = Request::SaslHandshake(SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
+    assert!(matches!(call(rt, &conn, 1, &hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
+    let mut c = ScramClient::new(ScramHash::Sha512, user, "whatever", "rawclientnonce");
+    let first = Request::SaslAuthenticate(SaslAuthenticateRequest { auth_bytes: Bytes::from(c.first()) });
+    let Response::SaslAuthenticate(r) = call(rt, &conn, 2, &first).await else { panic!("not an answer") };
+    assert_eq!(r.error, ErrorCode::NONE, "{r:?}");
+    let text = String::from_utf8(r.auth_bytes.to_vec()).unwrap();
+    assert!(text.starts_with("r=rawclientnonce") && text.ends_with(",i=4096"), "the answer's form: {text}");
+    let salt = text.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt");
+    base64::engine::general_purpose::STANDARD.decode(salt).unwrap()
+}
+
+/// The unkeyed made-up salt of ADR 0038, written out here: what anyone
+/// computes from the name.
+fn computable_salt(user: &str) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha512::digest(format!("lotse unknown user {user}"))[..16].to_vec()
+}
+
+/// Waits until every node shows `user` a salt other than the computable one:
+/// each has applied the cluster's salt key.
+async fn keyed_everywhere(rt: &SimRuntime, user: &str) {
+    for _ in 0..200 {
+        let mut keyed = true;
+        for node in 1..=3 {
+            keyed &= made_up_salt_from(rt, "probe", node, user).await != computable_salt(user);
+        }
+        if keyed {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("a node still shows the computable salt");
+}
+
+/// With cluster version 0.5 in force, an unknown user's made-up salt is
+/// keyed under the cluster's key: not what anyone computes from the name,
+/// the same on every node and every time, another for another name, and a
+/// known user still signs in.
+#[test]
+fn an_unknown_users_salt_is_keyed_and_alike_on_every_node() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
+            keyed_everywhere(&rt, "mallory").await;
+            let one = made_up_salt_from(&rt, "a", 1, "mallory").await;
+            assert_eq!(one.len(), 16);
+            for node in 1..=3 {
+                assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, one, "node {node} answers alike");
+            }
+            let other = made_up_salt_from(&rt, "a", 2, "trudy").await;
+            assert_ne!(other, one, "another name, another salt");
+            assert_ne!(other, computable_salt("trudy"));
+            // A known user is shown their own salt and signs in.
+            admin.set_user_password("eve", "eve-pw").await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let conn = raw(&rt, "r1").await;
+            login(&rt, &conn, "eve", "eve-pw").await.expect("eve signs in");
+            assert_ne!(made_up_salt_from(&rt, "a", 3, "eve").await, made_up_salt_from(&rt, "a", 3, "mallory").await);
+            stop(nodes).await;
+        });
+    });
+}
+
+/// The keyed salt follows the cluster version (ADR 0163, ADR 0127): while
+/// 0.4 is in force every node answers the unkeyed salt, as nodes of 0.4 do,
+/// so a client that asks two nodes of a cluster being upgraded is shown one
+/// salt; once the version is raised to 0.5 every node answers the keyed one.
+#[test]
+fn the_keyed_salt_waits_for_cluster_version_0_5() {
+    use lotse_proto::cluster_version::of;
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // Nodes of this release in a cluster that runs at 0.4.
+            let at_0_4 = lotse_server::version::Versions { newest: of(0, 4), ..Default::default() };
+            let hosts = hosts(&rt);
+            let nodes = cluster_on_hosts(&rt, &hosts, auth(), at_0_4).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_is(&rt, &admin, of(0, 4)).await;
+            rt.sleep(TICK * 100).await;
+            for node in 1..=3 {
+                assert_eq!(
+                    made_up_salt_from(&rt, "a", node, "mallory").await,
+                    computable_salt("mallory"),
+                    "node {node} at 0.4: the salt nodes of 0.4 answer"
+                );
+            }
+            // Every node restarts on its own disk with 0.5 among its
+            // versions, and the cluster admin raises the cluster version.
+            stop(nodes).await;
+            let mut nodes = Vec::new();
+            for (id, host) in (1..=3).zip(&hosts) {
+                nodes.push(Node::start(host.clone(), config(id, auth()), |_| Nothing).await.unwrap());
+            }
+            let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
+            let mut raised = false;
+            for _ in 0..200 {
+                if admin.alter_upgrade(raise).await.is_ok() {
+                    raised = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(raised, "the cluster version was raised to 0.5");
+            cluster_version_is(&rt, &admin, of(0, 5)).await;
+            keyed_everywhere(&rt, "mallory").await;
+            let one = made_up_salt_from(&rt, "a", 1, "mallory").await;
+            for node in 2..=3 {
+                assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, one, "node {node} answers alike");
+            }
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A restarted node answers the same keyed salt as the others (ADR 0163):
+/// the key comes back with its metadata replica, from its snapshot or its
+/// log, and is never drawn again.
+#[test]
+fn a_restarted_node_answers_the_same_keyed_salt() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let hosts = hosts(&rt);
+            let mut nodes = cluster_on_hosts(&rt, &hosts, auth(), Default::default()).await;
+            let admin = client(&rt, "c1", scram("admin", "admin-pw"));
+            cluster_version_at_least(&rt, &admin, lotse_server::version::KAFKA_SINCE).await;
+            keyed_everywhere(&rt, "mallory").await;
+            let before = made_up_salt_from(&rt, "a", 2, "mallory").await;
+            let n1 = nodes.remove(0);
+            n1.handle().stop();
+            n1.join().await.unwrap();
+            nodes.insert(0, Node::start(hosts[0].clone(), config(1, auth()), |_| Nothing).await.unwrap());
+            // Its first answer, before it has heard anyone: the key it stored.
+            assert_eq!(made_up_salt_from(&rt, "first", 1, "mallory").await, before, "at once");
+            keyed_everywhere(&rt, "mallory").await;
+            for node in 1..=3 {
+                assert_eq!(made_up_salt_from(&rt, "b", node, "mallory").await, before, "node {node}");
+            }
             stop(nodes).await;
         });
     });

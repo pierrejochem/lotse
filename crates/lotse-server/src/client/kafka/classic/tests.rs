@@ -563,3 +563,83 @@ fn a_record_too_long_for_a_batch_resets_the_group_to_its_record_and_answers_ever
         assert!(frames(&outbox).is_empty(), "and nothing is answered twice");
     });
 }
+
+/// A classic group's record asked for while this node's metadata view may be behind and does not have 0.5 in force
+/// (ADR 0164) waits, unwritten, with its members' answers, instead of the group going back with `UNSUPPORTED_VERSION`;
+/// it is written in the first round that can tell the version is in force.
+#[test]
+fn a_record_asked_for_while_the_version_is_unknown_waits() {
+    Sim::new(5).run(|rt| async move {
+        // Leading, no cluster version applied yet.
+        let r = Replica::open(rt.clone(), "c", Config::new(1, vec![1]), Nothing, LogConfig::default()).await.unwrap();
+        let mut groups = BTreeMap::from([(G, r)]);
+        for _ in 0..40 {
+            let replica = groups.get_mut(&G).unwrap();
+            replica.raft().tick();
+            replica.process().await.unwrap();
+        }
+        let mut clients = Clients::default();
+        let listener = Arc::new(KafkaListener {
+            tenant: crate::DEFAULT_TENANT.into(),
+            port: Some(9092),
+            server_names: Vec::new(),
+            advertise: DEFAULT_ADVERTISE.into(),
+            auto_create_topics: true,
+        });
+        let outbox = Arc::new(Outbox::kafka(listener));
+        let start = rt.now();
+        let behind = |ms: u64| ClusterView { metadata_behind: true, ..view(start + Duration::from_millis(ms)) };
+        let join = JoinGroupRequest {
+            group_id: "g".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 10_000,
+            protocol_type: "consumer".into(),
+            protocols: vec![JoinGroupRequestProtocol { name: "range".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(outbox.kafka_reserve(1));
+        let req = ClassicRequest { header: header(11, 3, 1), key: "g".into(), call: ClassicCall::Join(join) };
+        clients.classic(outbox.clone(), req, &behind(0), &mut groups);
+        clients.classic_round(&behind(3_001), &mut groups);
+        let [j] = &frames(&outbox)[..] else { panic!("one join answer") };
+        let j = JoinGroupResponse::decode(&mut j.clone(), 3).unwrap();
+        assert_eq!((j.error_code, j.generation_id), (0, 1), "{j:?}");
+
+        let last = groups[&G].raft_ref().last_index();
+        let sync = SyncGroupRequest {
+            group_id: "g".into(),
+            generation_id: 1,
+            member_id: j.member_id.clone(),
+            assignments: vec![SyncGroupRequestAssignment { member_id: j.member_id.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(outbox.kafka_reserve(2));
+        let req = ClassicRequest { header: header(14, 3, 2), key: "g".into(), call: ClassicCall::Sync(sync) };
+        clients.classic(outbox.clone(), req, &behind(3_010), &mut groups);
+        for ms in [3_020, 3_030] {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+            clients.classic_round(&behind(ms), &mut groups);
+        }
+        assert!(frames(&outbox).is_empty(), "the sync waits for its record");
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "and no record is written");
+
+        // The view catches up: 0.5 is in force.
+        let version = crate::version::KAFKA_SINCE;
+        let replica = groups.get_mut(&G).unwrap();
+        replica
+            .propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version }))
+            .unwrap();
+        for _ in 0..3 {
+            replica.process().await.unwrap();
+        }
+        for _ in 0..6 {
+            clients.classic_round(&view(start + Duration::from_millis(3_040)), &mut groups);
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+        }
+        let [s] = &frames(&outbox)[..] else { panic!("the sync answered") };
+        let s = SyncGroupResponse::decode(&mut s.clone(), 3).unwrap();
+        assert_eq!(s.error_code, 0, "{s:?}");
+        let state = groups[&G].coordinator().groups().classic.get("g").cloned().expect("the group is recorded");
+        assert_eq!(state.generation, 1, "{state:?}");
+    });
+}

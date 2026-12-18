@@ -16,6 +16,7 @@ export const keys = {
   tenants: (c: string) => ['tenants', c] as const,
   users: (c: string) => ['users', c] as const,
   bindings: (c: string) => ['bindings', c] as const,
+  acls: (c: string, tenant: string) => ['acls', c, tenant] as const,
   certificates: (c: string) => ['certificates', c] as const,
   certificateRequests: (c: string) => ['certificate-requests', c] as const,
   sessions: (c: string) => ['sessions', c] as const,
@@ -316,6 +317,25 @@ export function useAlterBinding(cluster: string) {
       void qc.invalidateQueries({ queryKey: keys.users(cluster) });
       void qc.invalidateQueries({ queryKey: keys.tenants(cluster) });
     },
+  });
+}
+
+/** A tenant's Kafka ACLs (ADR 0156); only an admin of the whole tenant or a cluster admin may list them. */
+export const useAcls = (cluster: string, tenant: string) =>
+  useQuery({
+    queryKey: keys.acls(cluster, tenant),
+    queryFn: () => unwrap(api.GET('/api/v1/clusters/{cluster}/acls', { params: { path: { cluster }, query: { tenant } } })),
+  });
+
+/** Adds one ACL entry, or deletes exactly the one the row shows. */
+export function useAclChange(cluster: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ tenant, acl, add }: { tenant: string; acl: S['AclRow']; add: boolean }) =>
+      add
+        ? unwrap(api.POST('/api/v1/clusters/{cluster}/acls', { ...path(cluster), body: { tenant, acl } }))
+        : unwrap(api.DELETE('/api/v1/clusters/{cluster}/acls', { ...path(cluster), body: { tenant, acl } })),
+    onSettled: (_d, _e, v) => void qc.invalidateQueries({ queryKey: keys.acls(cluster, v.tenant) }),
   });
 }
 

@@ -402,6 +402,7 @@ class FetchTest {
                 vector("transactional"), // producer 17, offset 200
                 vector("raft-noop"),
                 vector("raft-config"),
+                vector("log-start"), // a log start after DeleteRecords (ADR 0161)
                 vector("control-commit")); // producer 17
         Fetched committed = fetched(records, List.of());
         assertEquals(1, committed.committedBatches().size());

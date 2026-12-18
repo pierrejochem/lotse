@@ -35,7 +35,7 @@ use lotse_record::Batch;
 use super::sessions::{FetchChanges, Owner, Sent, SessionView, Topic};
 use super::{
     KafkaCtx, Plan, Reply, SharedSessions, Then, Translating, advertised, code, epoch_check, kafka_error,
-    kafka_name_ok, node_id, refusal, stream_by_id,
+    kafka_name_ok, node_id, refusal, stream_by_id, unseen_code,
 };
 use crate::kafka::KafkaListener;
 use crate::replica::StateMachine;
@@ -157,7 +157,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
         &MetadataRequest { names: if asked.is_empty() { vec![String::new()] } else { asked.into_iter().collect() } },
         view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     );
     let committed = f.isolation_level == 1;
     let native_isolation = if committed { isolation::COMMITTED } else { isolation::UNCOMMITTED };
@@ -181,7 +181,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
         let unknown = if by_id { code::UNKNOWN_TOPIC_ID } else { code::UNKNOWN_TOPIC_OR_PARTITION };
         let topic: Result<&lotse_proto::ResourceMetadata, i16> = match res {
             Some(r) if r.error == ErrorCode::NONE && r.kind == kind::STREAM && r.tenant == tenant => {
-                match view.access.check(at.principal, &probe(r.resource_id)) {
+                match view.access.check(at.principal, at.host, &probe(r.resource_id)) {
                     Ok(()) => Ok(r),
                     Err(_) => {
                         denied.push(probe(r.resource_id));
@@ -192,6 +192,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
             // This node's state may be behind (ADR 0145): the client asks
             // for metadata and tries again.
             Some(r) if r.error == ErrorCode::NOT_LEADER => Err(code::NOT_LEADER_OR_FOLLOWER),
+            _ if !by_id => Err(unseen_code(view.access, at.principal, at.host, &tenant, &t.topic, unknown)),
             _ => Err(unknown),
         };
         let mut out = TopicOut {

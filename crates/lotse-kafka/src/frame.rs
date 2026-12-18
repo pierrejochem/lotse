@@ -80,6 +80,11 @@ pub const MAX_FRAME_BEFORE_SIGN_IN: usize = 512 * 1024;
 pub const BEFORE_SIGN_IN: [i16; 3] =
     [ApiVersionsRequest::API_KEY, SaslHandshakeRequest::API_KEY, SaslAuthenticateRequest::API_KEY];
 
+/// APIs Lotse answers when a client sends them but leaves out of [`api_versions_table`]: `GetTelemetrySubscriptions` and
+/// `PushTelemetry` (KIP-714). A Kafka broker lists them only with a client-telemetry reporter configured, and Lotse keeps
+/// no client metrics, so a client is not invited to send any.
+pub const NOT_ADVERTISED: [i16; 2] = [GetTelemetrySubscriptionsRequest::API_KEY, PushTelemetryRequest::API_KEY];
+
 /// Lists the APIs Lotse answers: `Variant(Request, Response)`, with `lowest = n` where the table starts above
 /// the generated range.
 macro_rules! apis {
@@ -153,6 +158,7 @@ macro_rules! apis {
                     ..Default::default()
                 }
             ),+];
+            table.retain(|a| !NOT_ADVERTISED.contains(&a.api_key));
             table.sort_by_key(|a| a.api_key);
             table
         }
@@ -196,6 +202,32 @@ apis! {
     ConsumerGroupDescribe(ConsumerGroupDescribeRequest, ConsumerGroupDescribeResponse),
     DeleteGroups(DeleteGroupsRequest, DeleteGroupsResponse),
     OffsetDelete(OffsetDeleteRequest, OffsetDeleteResponse),
+    // Version 0 knows no pattern types and is no longer stable in Kafka 4.4.0: not offered.
+    DescribeAcls(DescribeAclsRequest, DescribeAclsResponse),
+    CreateAcls(CreateAclsRequest, CreateAclsResponse),
+    DeleteAcls(DeleteAclsRequest, DeleteAclsResponse),
+    DescribeUserScramCredentials(DescribeUserScramCredentialsRequest, DescribeUserScramCredentialsResponse),
+    AlterUserScramCredentials(AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse),
+    DescribeClientQuotas(DescribeClientQuotasRequest, DescribeClientQuotasResponse),
+    AlterClientQuotas(AlterClientQuotasRequest, AlterClientQuotasResponse),
+    CreateDelegationToken(CreateDelegationTokenRequest, CreateDelegationTokenResponse),
+    RenewDelegationToken(RenewDelegationTokenRequest, RenewDelegationTokenResponse),
+    ExpireDelegationToken(ExpireDelegationTokenRequest, ExpireDelegationTokenResponse),
+    DescribeDelegationToken(DescribeDelegationTokenRequest, DescribeDelegationTokenResponse),
+    ElectLeaders(ElectLeadersRequest, ElectLeadersResponse),
+    AlterPartitionReassignments(AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse),
+    ListPartitionReassignments(ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse),
+    DeleteRecords(DeleteRecordsRequest, DeleteRecordsResponse),
+    DescribeProducers(DescribeProducersRequest, DescribeProducersResponse),
+    DescribeTransactions(DescribeTransactionsRequest, DescribeTransactionsResponse),
+    ListTransactions(ListTransactionsRequest, ListTransactionsResponse),
+    // Version 0 is no longer stable in Kafka 4.4.0: not generated, not offered.
+    DescribeLogDirs(DescribeLogDirsRequest, DescribeLogDirsResponse),
+    DescribeTopicPartitions(DescribeTopicPartitionsRequest, DescribeTopicPartitionsResponse),
+    // Answered, not advertised: `NOT_ADVERTISED`.
+    GetTelemetrySubscriptions(GetTelemetrySubscriptionsRequest, GetTelemetrySubscriptionsResponse),
+    PushTelemetry(PushTelemetryRequest, PushTelemetryResponse),
+    ListConfigResources(ListConfigResourcesRequest, ListConfigResourcesResponse),
 }
 
 /// Reads a request frame of a signed-in client.

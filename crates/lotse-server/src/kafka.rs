@@ -28,8 +28,14 @@ mod code {
     pub(super) const SASL_AUTHENTICATION_FAILED: i16 = 58;
 }
 
-/// The SASL mechanisms Kafka clients sign in with, of those a node offers. `LOTSE-TOKEN` is Lotse's own.
-const MECHANISMS: [&str; 2] = [lotse_auth::scram::MECHANISM, lotse_auth::oauth::MECHANISM];
+/// The SASL mechanisms Kafka clients sign in with, of those a node offers. `LOTSE-TOKEN` is Lotse's own;
+/// SCRAM-SHA-256 and PLAIN are offered on Kafka listeners alone, PLAIN only over TLS (ADR 0157).
+const MECHANISMS: [&str; 4] = [
+    lotse_auth::scram::MECHANISM,
+    lotse_auth::scram::MECHANISM_256,
+    lotse_auth::plain::MECHANISM,
+    lotse_auth::oauth::MECHANISM,
+];
 
 /// A node's Kafka listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,7 +428,30 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::DescribeGroups(_)
         | KafkaRequest::ConsumerGroupDescribe(_)
         | KafkaRequest::DeleteGroups(_)
-        | KafkaRequest::OffsetDelete(_) => None,
+        | KafkaRequest::OffsetDelete(_)
+        | KafkaRequest::DescribeAcls(_)
+        | KafkaRequest::CreateAcls(_)
+        | KafkaRequest::DeleteAcls(_)
+        | KafkaRequest::DescribeUserScramCredentials(_)
+        | KafkaRequest::AlterUserScramCredentials(_)
+        | KafkaRequest::DescribeClientQuotas(_)
+        | KafkaRequest::AlterClientQuotas(_)
+        | KafkaRequest::CreateDelegationToken(_)
+        | KafkaRequest::RenewDelegationToken(_)
+        | KafkaRequest::ExpireDelegationToken(_)
+        | KafkaRequest::DescribeDelegationToken(_)
+        | KafkaRequest::ElectLeaders(_)
+        | KafkaRequest::AlterPartitionReassignments(_)
+        | KafkaRequest::ListPartitionReassignments(_)
+        | KafkaRequest::DeleteRecords(_)
+        | KafkaRequest::DescribeProducers(_)
+        | KafkaRequest::DescribeTransactions(_)
+        | KafkaRequest::ListTransactions(_)
+        | KafkaRequest::DescribeLogDirs(_)
+        | KafkaRequest::DescribeTopicPartitions(_)
+        | KafkaRequest::GetTelemetrySubscriptions(_)
+        | KafkaRequest::PushTelemetry(_)
+        | KafkaRequest::ListConfigResources(_) => None,
     }
 }
 

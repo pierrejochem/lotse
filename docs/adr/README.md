@@ -159,5 +159,15 @@ Each record states one decision: why it was needed, what was decided and what fo
 | 0153 | [The Kafka client suite is a required check](0153-the-kafka-client-suite-is-a-required-check.md) | Accepted; amends 0082 and 0088 |
 | 0154 | [Kafka consumer groups on the coordinator](0154-kafka-consumer-groups-on-the-coordinator.md) | Accepted |
 | 0155 | [Kafka transactions on the native coordinator](0155-kafka-transactions-on-the-native-coordinator.md) | Accepted |
+| 0156 | [Kafka ACLs as a second authorization model](0156-kafka-acls-as-a-second-authorization-model.md) | Accepted |
+| 0157 | [SCRAM-SHA-256 and PLAIN on Kafka listeners](0157-scram-sha-256-and-plain-on-kafka-listeners.md) | Accepted |
+| 0158 | [Kafka client quotas map onto principal byte rates](0158-kafka-client-quotas-map-onto-principal-byte-rates.md) | Accepted |
+| 0159 | [Kafka delegation tokens on access tokens](0159-kafka-delegation-tokens-on-access-tokens.md) | Accepted |
+| 0160 | [Kafka elections and reassignments on pins and placements](0160-kafka-elections-and-reassignments-on-pins-and-placements.md) | Proposed |
+| 0161 | [DeleteRecords writes a log start into the log](0161-delete-records-writes-a-log-start-into-the-log.md) | Proposed |
+| 0162 | [gzip and snappy in the SDKs](0162-gzip-and-snappy-in-the-sdks.md) | Proposed |
+| 0163 | [SCRAM's made-up salts are keyed under a cluster secret](0163-scram-made-up-salts-are-keyed-under-a-cluster-secret.md) | Proposed |
+| 0164 | [A node behind does not call a cluster version unsupported](0164-a-node-behind-does-not-call-a-cluster-version-unsupported.md) | Proposed |
+| 0165 | [A Kafka listener answers 29 for a name the principal may not describe](0165-a-kafka-listener-answers-29-for-a-name-the-principal-may-not-describe.md) | Proposed |
 
 To add one: copy [template.md](template.md), take the next number, and link it here in the same change.

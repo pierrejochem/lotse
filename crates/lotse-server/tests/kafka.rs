@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, Credentials};
 use lotse_kafka::messages::fetch_request::{FetchPartition, FetchTopic};
 use lotse_kafka::messages::fetch_response::PartitionData;
@@ -22,7 +22,7 @@ use lotse_kafka::messages::{
     ApiVersionsRequest, ApiVersionsResponse, DescribeClusterRequest, DescribeClusterResponse, FetchRequest,
     FetchResponse, InitProducerIdRequest, InitProducerIdResponse, ListOffsetsRequest, ListOffsetsResponse,
     MetadataRequest, MetadataResponse, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse, ProduceRequest,
-    ProduceResponse, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    ProduceResponse, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use lotse_kafka::testing;
 use lotse_kafka::wire::{Decode, Encode};
@@ -57,17 +57,17 @@ const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 const UNKNOWN_TOPIC_ID: i16 = 100;
-const UNSUPPORTED_ENDPOINT_TYPE: i16 = 119;
+const UNSUPPORTED_ENDPOINT_TYPE: i16 = 115;
 const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
 const UNSUPPORTED_VERSION: i16 = 35;
 const SASL_AUTHENTICATION_FAILED: i16 = 58;
 
 fn auth() -> AuthConfig {
     let mut users = BTreeMap::new();
-    users.insert("alice".to_string(), ScramCredential::new("alice-pw", b"salt-of-alice", 4096));
-    users.insert("bob".to_string(), ScramCredential::new("bob-pw", b"salt-of-bob", 4096));
-    users.insert("carol".to_string(), ScramCredential::new("carol-pw", b"salt-of-carol", 4096));
-    users.insert("dave".to_string(), ScramCredential::new("dave-pw", b"salt-of-dave", 4096));
+    users.insert("alice".to_string(), ScramCredential::new(ScramHash::Sha512, "alice-pw", b"salt-of-alice", 4096));
+    users.insert("bob".to_string(), ScramCredential::new(ScramHash::Sha512, "bob-pw", b"salt-of-bob", 4096));
+    users.insert("carol".to_string(), ScramCredential::new(ScramHash::Sha512, "carol-pw", b"salt-of-carol", 4096));
+    users.insert("dave".to_string(), ScramCredential::new(ScramHash::Sha512, "dave-pw", b"salt-of-dave", 4096));
     AuthConfig {
         required: true,
         mtls: true,
@@ -304,7 +304,11 @@ fn sasl_scram_sha_512_signs_in_over_kafka() {
             .await;
             let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
             assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
-            assert_eq!(hs.mechanisms, vec!["SCRAM-SHA-512".to_string()], "SCRAM only: OAUTHBEARER is not set up");
+            assert_eq!(
+                hs.mechanisms,
+                ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN"].map(String::from).to_vec(),
+                "SCRAM and PLAIN, over TLS: OAUTHBEARER is not set up"
+            );
             assert!(closed(&rt, &conn).await, "a mechanism the node does not offer closes the connection, as in Kafka");
 
             let conn = connect(&rt, "c1").await;
@@ -323,6 +327,493 @@ fn sasl_scram_sha_512_signs_in_over_kafka() {
             let refused = scram(&wrong, "alice", "not-the-password").await;
             assert_eq!(refused.error_code, SASL_AUTHENTICATION_FAILED);
             assert!(closed(&rt, &wrong).await);
+            stop(node).await;
+        })
+    });
+}
+
+/// Signs in on `conn` with SCRAM-SHA-256 (ADR 0157).
+async fn scram_256(conn: &SimConn, user: &str, password: &str) -> SaslAuthenticateResponse {
+    testing::sign_in_with(conn, ScramHash::Sha256, user, password, "fixed-client-nonce")
+        .await
+        .expect("SCRAM-SHA-256 is offered and answered")
+}
+
+/// What a SCRAM-SHA-256 sign-in that fails answers: the code, the message, and whether the connection closed.
+async fn refused_256(rt: &SimRuntime, host: &str, user: &str, password: &str) -> (i16, Option<String>, bool) {
+    let conn = connect(rt, host).await;
+    let r = scram_256(&conn, user, password).await;
+    (r.error_code, r.error_message, closed(rt, &conn).await)
+}
+
+/// Raises a node of this release to cluster version 0.5.
+async fn raise_to_0_5(rt: &SimRuntime, root: &Client<SimRuntime>) {
+    use lotse_proto::cluster_version::of;
+    let raise = lotse_proto::AlterUpgradeRequest { cluster_version: Some(of(0, 5)), ..Default::default() };
+    let mut raised = false;
+    for _ in 0..100 {
+        if root.alter_upgrade(raise).await.is_ok() {
+            raised = true;
+            break;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    assert!(raised, "the cluster version was raised to 0.5");
+    cluster_version_is(rt, root, of(0, 5)).await;
+}
+
+#[test]
+fn a_kafka_listener_offers_sha512_sha256_plain_and_oauthbearer() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let oidc = lotse_server::OidcConfig::new("https://idp.example", "lotse");
+            let config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+            let config = NodeConfig { auth: AuthConfig { oidc: Some(oidc), ..config.auth }, ..config };
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            // Lotse's own LOTSE-TOKEN is neither named nor chosen, and asking for it closes the connection.
+            let conn = connect(&rt, "c1").await;
+            let hs = SaslHandshakeRequest { mechanism: "LOTSE-TOKEN".into(), ..Default::default() };
+            send(&conn, 17, 1, 1, i16::MAX, &hs).await;
+            let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+            assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM);
+            assert_eq!(
+                hs.mechanisms,
+                ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN", "OAUTHBEARER"].map(String::from).to_vec(),
+                "no LOTSE-TOKEN, which is Lotse's own"
+            );
+            assert!(closed(&rt, &conn).await);
+            // Each one offered is chosen.
+            for (i, m) in ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN", "OAUTHBEARER"].into_iter().enumerate() {
+                let conn = connect(&rt, &format!("c{}", i + 2)).await;
+                send(&conn, 17, 1, 1, i16::MAX, &SaslHandshakeRequest { mechanism: m.into(), ..Default::default() })
+                    .await;
+                let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+                assert_eq!(hs.error_code, 0, "{m}");
+                assert!(!closed(&rt, &conn).await, "{m}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_client_signs_in_with_scram_sha_256() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let conn = connect(&rt, "c1").await;
+            let signed = scram_256(&conn, "erin", "erin-pw").await;
+            assert_eq!(signed.error_code, 0, "{:?}", signed.error_message);
+            let max = i64::try_from(MAX_SESSION.as_millis()).unwrap();
+            assert_eq!(signed.session_lifetime_ms, max);
+            send(&conn, 3, 12, 4, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 4, 12, true).await;
+            assert!(!closed(&rt, &conn).await, "signed in, the connection serves requests");
+
+            // The session says how it signed in.
+            let sessions = root.node_sessions().await.unwrap();
+            let erin: Vec<u8> = sessions
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().ok())
+                .flat_map(|r| &r.sessions)
+                .filter(|e| e.name == "erin")
+                .map(|e| e.mechanism)
+                .collect();
+            assert_eq!(erin, vec![lotse_proto::session_mechanism::SCRAM_SHA_256]);
+
+            // And SCRAM-SHA-512 signs the same user in too.
+            let conn = connect(&rt, "c2").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0);
+
+            // A wrong password fails as with SHA-512.
+            let (code, _, closed) = refused_256(&rt, "c3", "erin", "nope").await;
+            assert_eq!((code, closed), (SASL_AUTHENTICATION_FAILED, true));
+
+            // The audit log names the mechanism.
+            let mut found = false;
+            for _ in 0..300 {
+                let log = audit_log(&root).await;
+                if log.iter().any(|r| {
+                    r.kind == "sign_in" && r.principal == "user:erin" && r.mechanism.as_deref() == Some("scram-sha-256")
+                }) {
+                    found = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(found, "the sign-in is audited as SCRAM-SHA-256");
+            stop(node).await;
+        })
+    });
+}
+
+/// Asks for SASL PLAIN on `conn` with Kafka's `SaslHandshake` v1: its answer.
+async fn plain_handshake(conn: &SimConn) -> SaslHandshakeResponse {
+    let hs = SaslHandshakeRequest { mechanism: "PLAIN".into(), ..Default::default() };
+    send(conn, 17, 1, 1, i16::MAX, &hs).await;
+    answer(conn, 1, 1, false).await
+}
+
+/// Sends one `SaslAuthenticate` v2 carrying `bytes`: its answer.
+async fn sasl_authenticate(conn: &SimConn, correlation_id: i32, bytes: &[u8]) -> SaslAuthenticateResponse {
+    let req = SaslAuthenticateRequest { auth_bytes: Bytes::copy_from_slice(bytes), ..Default::default() };
+    send(conn, 36, 2, correlation_id, 2, &req).await;
+    answer(conn, correlation_id, 2, true).await
+}
+
+/// SASL PLAIN's one message: `authzid NUL user NUL password` (RFC 4616).
+fn plain_message(authzid: &str, user: &str, password: &str) -> Vec<u8> {
+    format!("{authzid}\0{user}\0{password}").into_bytes()
+}
+
+/// Signs in on `conn` with SASL PLAIN (ADR 0157): the handshake must choose it.
+async fn plain(conn: &SimConn, authzid: &str, user: &str, password: &str) -> SaslAuthenticateResponse {
+    let hs = plain_handshake(conn).await;
+    assert_eq!(hs.error_code, 0, "PLAIN is chosen: {:?}", hs.mechanisms);
+    sasl_authenticate(conn, 2, &plain_message(authzid, user, password)).await
+}
+
+/// What a PLAIN sign-in on a new connection from `host` answers: the code, the message, and whether the
+/// connection closed after it.
+async fn plain_outcome(
+    rt: &SimRuntime,
+    host: &str,
+    authzid: &str,
+    user: &str,
+    pw: &str,
+) -> (i16, Option<String>, bool) {
+    let conn = connect(rt, host).await;
+    let r = plain(&conn, authzid, user, pw).await;
+    let closed = if r.error_code == 0 { false } else { closed(rt, &conn).await };
+    (r.error_code, r.error_message, closed)
+}
+
+#[test]
+fn plain_signs_in_with_the_scram_password() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            // A user of the node's file: its SCRAM-SHA-512 credential is what PLAIN checks.
+            let conn = connect(&rt, "c1").await;
+            let signed = plain(&conn, "", "alice", "alice-pw").await;
+            assert_eq!(signed.error_code, 0, "{:?}", signed.error_message);
+            let max = i64::try_from(MAX_SESSION.as_millis()).unwrap();
+            assert_eq!(signed.session_lifetime_ms, max, "the session lasts what the node allows");
+            assert!(signed.auth_bytes.is_empty(), "PLAIN's server sends nothing back");
+            send(&conn, 3, 12, 4, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 4, 12, true).await;
+            assert!(!closed(&rt, &conn).await, "signed in, the connection serves requests");
+
+            // An authorization id naming the user is the user.
+            assert_eq!(plain_outcome(&rt, "c2", "alice", "alice", "alice-pw").await.0, 0);
+
+            // A runtime user signs in with the password set through the client.
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let erin_conn = connect(&rt, "c3").await;
+            assert_eq!(plain(&erin_conn, "", "erin", "erin-pw").await.error_code, 0);
+
+            // The session, open while its connection is, says how it signed in.
+            let sessions = root.node_sessions().await.unwrap();
+            let erin: Vec<u8> = sessions
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().ok())
+                .flat_map(|r| &r.sessions)
+                .filter(|e| e.name == "erin")
+                .map(|e| e.mechanism)
+                .collect();
+            assert_eq!(erin, vec![lotse_proto::session_mechanism::PLAIN]);
+            drop(erin_conn);
+            stop(node).await;
+        })
+    });
+}
+
+/// Review focus 4 (ADR 0157): PLAIN carries the password itself, so a Kafka listener without TLS neither names it
+/// nor takes it, and a PLAIN message sent anyway signs nobody in.
+#[test]
+fn plain_is_not_offered_or_accepted_on_a_plain_tcp_connection() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // No peer verification: connections are plain TCP, as on loopback without TLS. A node there cannot
+            // require authentication (nodes prove themselves with certificates), but it still signs clients in.
+            rt.net().verify_peers(false);
+            let host = rt.node("n1");
+            let config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+            let config = NodeConfig { auth: AuthConfig { required: false, mtls: false, ..config.auth }, ..config };
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+
+            let conn = connect(&rt, "c1").await;
+            let hs = plain_handshake(&conn).await;
+            assert_eq!(hs.error_code, UNSUPPORTED_SASL_MECHANISM, "PLAIN is not chosen without TLS");
+            assert_eq!(
+                hs.mechanisms,
+                ["SCRAM-SHA-512", "SCRAM-SHA-256"].map(String::from).to_vec(),
+                "nor named among the mechanisms"
+            );
+            assert!(closed(&rt, &conn).await, "asking for it closes the connection, as any mechanism not offered");
+
+            // A PLAIN message without a handshake that chose PLAIN signs nobody in.
+            let conn = connect(&rt, "c2").await;
+            let r = sasl_authenticate(&conn, 1, &plain_message("", "alice", "alice-pw")).await;
+            assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED);
+            assert!(closed(&rt, &conn).await);
+            // Nor after a handshake that chose another mechanism.
+            let conn = connect(&rt, "c3").await;
+            let hs = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+            send(&conn, 17, 1, 1, i16::MAX, &hs).await;
+            let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+            assert_eq!(hs.error_code, 0);
+            let r = sasl_authenticate(&conn, 2, &plain_message("", "alice", "alice-pw")).await;
+            assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED);
+            assert!(closed(&rt, &conn).await);
+
+            // SCRAM, which never sends the password, still signs in on this connection.
+            let conn = connect(&rt, "c4").await;
+            assert_eq!(scram(&conn, "alice", "alice-pw").await.error_code, 0);
+            stop(node).await;
+        })
+    });
+}
+
+/// Review focus 4 (ADR 0157): a wrong password, an unknown user and a malformed message answer the same
+/// `SASL_AUTHENTICATION_FAILED` with the same message, and each closes the connection.
+#[test]
+fn a_wrong_password_and_an_unknown_user_give_the_same_58() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let wrong = plain_outcome(&rt, "c1", "", "alice", "not-the-password").await;
+            assert_eq!(wrong.0, SASL_AUTHENTICATION_FAILED);
+            assert!(wrong.2, "the connection closes");
+            assert_eq!(plain_outcome(&rt, "c2", "", "nobody", "alice-pw").await, wrong, "an unknown user");
+            assert_eq!(plain_outcome(&rt, "c3", "", "alice", "").await, wrong, "an empty password");
+            let conn = connect(&rt, "c4").await;
+            assert_eq!(plain_handshake(&conn).await.error_code, 0);
+            let r = sasl_authenticate(&conn, 2, b"alice-pw").await;
+            assert_eq!((r.error_code, r.error_message, closed(&rt, &conn).await), wrong, "a malformed message");
+            stop(node).await;
+        })
+    });
+}
+
+/// As Kafka's `PlainSaslServer`: the authorization id is empty or the user's own name.
+#[test]
+fn a_different_authorization_id_is_refused() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let (code, _, closed) = plain_outcome(&rt, "c1", "bob", "alice", "alice-pw").await;
+            assert_eq!((code, closed), (SASL_AUTHENTICATION_FAILED, true), "alice cannot act as bob");
+            let (code, _, closed) = plain_outcome(&rt, "c2", "alice", "bob", "alice-pw").await;
+            assert_eq!((code, closed), (SASL_AUTHENTICATION_FAILED, true), "nor bob as alice with her password");
+            assert_eq!(plain_outcome(&rt, "c3", "", "alice", "alice-pw").await.0, 0);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn plain_sign_ins_and_refusals_are_audited_with_mechanism_plain() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            assert_eq!(plain_outcome(&rt, "c1", "", "bob", "bob-pw").await.0, 0);
+            assert_eq!(plain_outcome(&rt, "c2", "", "carol", "wrong").await.0, SASL_AUTHENTICATION_FAILED);
+            let signed_in = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in"
+                        && r.principal == "user:bob"
+                        && r.peer.starts_with("c1")
+                        && r.mechanism.as_deref() == Some("plain")
+                })
+            };
+            let refused = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in_refused"
+                        && r.principal == "carol"
+                        && r.peer.starts_with("c2")
+                        && r.mechanism.as_deref() == Some("plain")
+                        && r.outcome == Some(lotse_proto::ErrorCode::AUTHENTICATION_FAILED.0)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if signed_in(&log) && refused(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(signed_in(&log), "the sign-in is audited as plain: {log:?}");
+            assert!(refused(&log), "and the refusal, naming the user tried: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// PLAIN derives on the node, so the node bounds the work for all connections together (ADR 0157): a burst of
+/// attempts at once is let through 32 at a time, then 32 a second, each waiting at most 5 s for its turn, and the
+/// rest are refused with the same 58 as a wrong password. Wrong passwords and unknown users take turns alike.
+#[test]
+fn plain_attempts_beyond_the_node_wide_budget_wait_or_are_refused() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            // 250 attempts from 250 hosts at once, so no address limit applies.
+            let started = rt.now();
+            let mut attempts = Vec::new();
+            for i in 0..250 {
+                let rt2 = rt.clone();
+                attempts.push(rt.spawn(async move {
+                    let conn = connect(&rt2, &format!("p{i}")).await;
+                    let r = plain(&conn, "", "alice", "alice-pw").await;
+                    (r.error_code, r.error_message, rt2.now().saturating_duration_since(started))
+                }));
+            }
+            let mut signed = Vec::new();
+            let mut refused = Vec::new();
+            for a in attempts {
+                let (code, message, took) = a.await;
+                if code == 0 { signed.push(took) } else { refused.push((code, message, took)) }
+            }
+            // 32 at once and 32 a second for 5 s: about 192 sign in, the rest are refused.
+            assert!((150..=200).contains(&signed.len()), "{} signed in", signed.len());
+            assert!(!refused.is_empty(), "the attempts beyond 5 s of turns are refused");
+            let wrong = plain_outcome(&rt, "w1", "", "alice", "not-the-password").await;
+            for (code, message, took) in &refused {
+                assert_eq!((*code, message), (wrong.0, &wrong.1), "refused as a wrong password is");
+                assert!(*took < Duration::from_secs(1), "at once, not after waiting: {took:?}");
+            }
+            let last = signed.iter().max().unwrap();
+            assert!(*last >= Duration::from_secs(4), "the later ones waited their turn: {last:?}");
+            assert!(*last <= Duration::from_secs(7), "each at most 5 s: {last:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// Re-authenticating with PLAIN derives on the node too, so one connection cannot loop it (ADR 0157): a PLAIN
+/// attempt on a signed-in connection before half its session has passed is refused with 58 and closes it; Kafka
+/// clients re-authenticate near the session's end.
+#[test]
+fn a_connection_cannot_loop_plain_re_authentication() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = connect(&rt, "c1").await;
+            assert_eq!(plain(&conn, "", "alice", "alice-pw").await.error_code, 0);
+            rt.sleep(Duration::from_secs(1)).await;
+            let again = plain(&conn, "", "alice", "alice-pw").await;
+            assert_eq!(again.error_code, SASL_AUTHENTICATION_FAILED, "too early: {:?}", again.error_message);
+            assert!(closed(&rt, &conn).await, "and the connection closes");
+
+            // Past half the session (60 s), re-authentication works, again and again at that pace.
+            let conn = connect(&rt, "c2").await;
+            assert_eq!(plain(&conn, "", "alice", "alice-pw").await.error_code, 0);
+            for _ in 0..2 {
+                rt.sleep(MAX_SESSION / 2 + Duration::from_secs(1)).await;
+                let r = plain(&conn, "", "alice", "alice-pw").await;
+                assert_eq!(r.error_code, 0, "{:?}", r.error_message);
+                assert_eq!(r.session_lifetime_ms, i64::try_from(MAX_SESSION.as_millis()).unwrap());
+            }
+            send(&conn, 3, 12, 9, 9, &metadata_request()).await;
+            let _: MetadataResponse = answer(&conn, 9, 12, true).await;
+            stop(node).await;
+        })
+    });
+}
+
+/// Review focus 3 (ADR 0157): a password set while 0.4 was in force has no SHA-256 credential. SCRAM-SHA-256 then
+/// fails exactly as a wrong password does, SHA-512 works, and setting the password again gives both.
+#[test]
+fn a_user_set_before_0_5_cannot_sign_in_with_sha256_and_gets_the_wrong_password_error() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            stop(node).await;
+
+            let node = node_at(&rt, &host, Default::default()).await;
+            raise_to_0_5(&rt, &root).await;
+            let conn = connect(&rt, "c1").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0, "SCRAM-SHA-512 works");
+            assert_eq!(plain_outcome(&rt, "c5", "", "erin", "erin-pw").await.0, 0, "and PLAIN, against it");
+
+            let right = refused_256(&rt, "c2", "erin", "erin-pw").await;
+            let wrong = refused_256(&rt, "c3", "erin", "not-the-password").await;
+            assert_eq!(right.0, SASL_AUTHENTICATION_FAILED);
+            assert!(right.2, "the connection closes");
+            assert_eq!(right, wrong, "the right password fails at the proof exactly as a wrong one");
+            assert_eq!(right, refused_256(&rt, "c4", "nobody", "erin-pw").await, "and as an unknown user");
+            // That its first answer carries a made-up salt, not the SHA-512 credential's, is `lotse-auth`'s
+            // `sha256_scram_round_trips_between_client_and_server`; that salt is keyed from 0.5 (ADR 0163,
+            // `a_keyed_made_up_salt_is_not_the_computable_one`).
+
+            // Setting the password again, now at 0.5, stores both.
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = connect(&rt, "c6").await;
+            assert_eq!(scram_256(&conn, "erin", "erin-pw").await.error_code, 0, "SCRAM-SHA-256 works now");
+            stop(node).await;
+        })
+    });
+}
+
+/// The SHA-256 credential is a new format (ADR 0127): a password set while 0.4 is in force stores SHA-512's alone,
+/// whatever the client sent; one set from 0.5 stores both.
+#[test]
+fn setting_the_password_stores_both_from_0_5_and_only_sha512_before() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            // A 0.5 node in a cluster still at 0.4: it could write the SHA-256 credential, and must not.
+            let node =
+                node_at(&rt, &host, lotse_server::version::Versions { newest: of(0, 4), ..Default::default() }).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            // The client sends both; the node keeps SHA-512's alone.
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = connect(&rt, "c1").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0);
+            let (code, _, _) = refused_256(&rt, "c2", "erin", "erin-pw").await;
+            assert_eq!(code, SASL_AUTHENTICATION_FAILED, "no SHA-256 credential was stored at 0.4");
+            stop(node).await;
+            // A 0.4 node reads what was written (it is that release's format).
+            let node = node_at(&rt, &host, old).await;
+            let conn = connect(&rt, "c3").await;
+            assert_eq!(scram(&conn, "erin", "erin-pw").await.error_code, 0, "a 0.4 node reads the user");
+            stop(node).await;
+
+            // From 0.5, both.
+            let node = node_at(&rt, &host, Default::default()).await;
+            raise_to_0_5(&rt, &root).await;
+            root.set_user_password("frank", "frank-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = connect(&rt, "c4").await;
+            assert_eq!(scram(&conn, "frank", "frank-pw").await.error_code, 0);
+            let conn = connect(&rt, "c5").await;
+            assert_eq!(scram_256(&conn, "frank", "frank-pw").await.error_code, 0, "both stored from 0.5");
             stop(node).await;
         })
     });
@@ -619,6 +1110,7 @@ fn metadata_lists_the_tenant_s_streams_at_advertised_addresses() {
             send(&payments, 60, 1, 8, 0, &DescribeClusterRequest { endpoint_type: 2, ..Default::default() }).await;
             let d: DescribeClusterResponse = answer(&payments, 8, 1, true).await;
             assert_eq!(d.error_code, UNSUPPORTED_ENDPOINT_TYPE);
+            assert_eq!(d.error_code, 115, "Kafka's UNSUPPORTED_ENDPOINT_TYPE");
             stop(node).await;
         })
     });
@@ -1891,9 +2383,20 @@ fn a_produce_without_the_producer_role_is_refused_with_29() {
             assert_eq!(codes, vec![("orders".to_string(), TOPIC_AUTHORIZATION_FAILED), ("open".to_string(), 0)]);
             assert!(native_records(&root, "orders", 0).await.is_empty());
             assert_eq!(native_records(&root, "open", 0).await.len(), 1);
-            // Carol has no role at all: the topic is unknown to her.
+            // Carol has no role at all and may not describe the name: 29, as Kafka answers it (ADR 0165),
+            // whether a topic of that name is there or not, so the answer tells her nothing about topics.
             let carol = kafka_as(&rt, "c2", KAFKA_ADDR, "carol", "carol-pw").await;
             let r = produce(&carol, 4, 9, &produce_to("orders", 0, Some(one(b"no")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, TOPIC_AUTHORIZATION_FAILED);
+            let r = produce(&carol, 4, 9, &produce_to("nope", 0, Some(one(b"no")), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, TOPIC_AUTHORIZATION_FAILED, "a name that is not there is no different");
+            let r = metadata(&carol, 5, 12, Some(&["orders", "nope"]), false).await;
+            let codes: Vec<i16> = r.topics.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TOPIC_AUTHORIZATION_FAILED, TOPIC_AUTHORIZATION_FAILED], "{r:?}");
+            let r = metadata(&carol, 6, 12, None, false).await;
+            assert!(r.topics.is_empty(), "a listing of every topic still leaves out what she may not see: {r:?}");
+            // Bob may describe every name of the tenant: one that is not there is unknown to him.
+            let r = produce(&bob, 7, 9, &produce_to("nope", 0, Some(one(b"no")), -1, 5000)).await;
             assert_eq!(only(&r).error_code, UNKNOWN_TOPIC_OR_PARTITION);
             // The refusal is in the audit log, with who asked and from where.
             let denied = |log: &[lotse_proto::AuditRecord]| {
@@ -10150,7 +10653,11 @@ fn end_txn_v2_follows_kafkas_table() {
             assert_eq!(ids(&r), (0, id, e + 2), "CompleteCommit + abort at the current epoch");
 
             // Fenced and unknown producers.
-            // The abort just decided completes first: until then its write is in flight, which is asked to wait.
+            // The abort just decided must complete before the checks below: while its markers are written, a
+            // request at the current epoch is asked to wait, but a fenced epoch is answered fenced all the same,
+            // so only the abort retried at its own epoch, which waits until it completed, shows that it did.
+            let r = end_txn_v5_settled(&rt, &conn, 1450, (id, e + 1), false).await;
+            assert_eq!(ids(&r), (0, id, e + 2), "the abort completed");
             let r = end_txn_v5_settled(&rt, &conn, 1550, (id, e0), true).await;
             assert_eq!(ids(&r), (PRODUCER_FENCED, -1, -1), "an epoch neither current nor one below");
             let r = end_txn(&conn, 1751, 5, "tx", (id, -1), true).await;
@@ -10601,8 +11108,8 @@ async fn end_txn_v1_settled(
 }
 
 /// Final ruling on ADR 0155's ruling 6: below version 5 a `TxnOffsetCommit` is taken only while the transaction is
-/// ongoing, as Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the offsets partition; from
-/// version 5 (transaction version 2) it adds them itself.
+/// ongoing and holds the group, as Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the
+/// group's offsets partition; from version 5 (transaction version 2) it adds them itself.
 #[test]
 fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
     lotse_sim::check_few_seeds(2, |seed| {
@@ -10624,7 +11131,9 @@ fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
                     orders(6),
                 )
                 .await;
-                assert_eq!(txn_commit_codes(&r), [INVALID_TXN_STATE], "v{version}: {r:?}");
+                // Kafka's codes by version (`AddPartitionsToTxnManager`): `TRANSACTION_ABORTABLE` from version 4.
+                let want = if version >= 4 { TRANSACTION_ABORTABLE } else { INVALID_TXN_STATE };
+                assert_eq!(txn_commit_codes(&r), [want], "v{version}: {r:?}");
             }
             let r = end_txn(&conn, 310, 1, "tx", producer, true).await;
             assert_eq!(r.error_code, INVALID_TXN_STATE, "no transaction was opened: {r:?}");
@@ -10663,6 +11172,80 @@ fn txn_offset_commit_below_v5_needs_an_ongoing_transaction() {
             let r = end_txn(&conn, 910, 1, "tx", producer, false).await;
             assert_eq!(r.error_code, INVALID_TXN_STATE, "no transaction holds the late copy: {r:?}");
             assert_eq!(offset_of(&rt, "readers", 0).await, 9, "the group's offset stays");
+            stop(node).await;
+        })
+    });
+}
+
+/// A late copy of a version-1 `TxnOffsetCommit` (ADR 0155): the request of an earlier transaction whose answer was
+/// lost reaches the coordinator while a later transaction of the same producer is open, at the same producer id and
+/// epoch. (i) The later transaction added the group with `AddOffsetsToTxn`: Kafka's version-1 verification finds the
+/// group's offsets partition in the transaction and takes the copy, and so does Lotse. (ii) It added only a data
+/// partition, or (iii) another group: Kafka's verification finds the group's offsets partition missing and refuses
+/// the copy, `INVALID_TXN_STATE` up to version 3 and `TRANSACTION_ABORTABLE` at version 4
+/// (`AddPartitionsToTxnManager`), and so does Lotse, which records the groups `AddOffsetsToTxn` added.
+#[test]
+fn a_late_v1_txn_offset_commit_is_taken_only_for_a_group_the_transaction_added() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let producer = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let orders = |offset| vec![txn_topic("orders", [0; 16], &[(0, offset)])];
+            // A transaction that commits `offset` for the group through `AddOffsetsToTxn` and `TxnOffsetCommit`.
+            let commit = |ids: i32, offset: i64| {
+                let (rt, conn) = (rt.clone(), &conn);
+                async move {
+                    let r = add_offsets(conn, ids, 3, "tx", producer, "readers").await;
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    let r =
+                        txn_offset_commit(conn, ids + 1, 3, "tx", producer, "readers", ("", -1), orders(offset)).await;
+                    assert_eq!(txn_commit_codes(&r), [0], "{r:?}");
+                    let r = end_txn_v1_settled(&rt, conn, ids + 2, producer, true).await;
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    assert_eq!(offset_settles(&rt, "readers", 0, offset).await, offset, "seed {seed}");
+                }
+            };
+            // T0 commits 6: a copy of its `TxnOffsetCommit` is the late one below.
+            commit(100, 6).await;
+            commit(200, 9).await;
+            // (i) T2 adds the group, then T0's copy arrives: taken, as Kafka takes it, and committed with T2.
+            let r = add_offsets(&conn, 300, 3, "tx", producer, "readers").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let copy = txn_offset_commit(&conn, 310, 3, "tx", producer, "readers", ("", -1), orders(6)).await;
+            assert_eq!(txn_commit_codes(&copy), [0], "(i) the group was added: {copy:?}");
+            let r = end_txn_v1_settled(&rt, &conn, 320, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "readers", 0, 6).await, 6, "(i) Kafka's weakness, kept");
+            commit(400, 12).await;
+            // (ii) T4 adds only a data partition, then T0's copy arrives: refused at every version below 5.
+            let r = add_partitions(&conn, 500, 3, "tx", producer, &[("orders", &[0])]).await;
+            assert!(add_codes(&r).iter().all(|&(_, _, code)| code == 0), "{r:?}");
+            for (version, want) in [(0, INVALID_TXN_STATE), (3, INVALID_TXN_STATE), (4, TRANSACTION_ABORTABLE)] {
+                let copy = txn_offset_commit(
+                    &conn,
+                    510 + i32::from(version),
+                    version,
+                    "tx",
+                    producer,
+                    "readers",
+                    ("", -1),
+                    orders(6),
+                )
+                .await;
+                assert_eq!(txn_commit_codes(&copy), [want], "(ii) v{version}: {copy:?}");
+            }
+            // (iii) T4 adds another group: the copy for this one is still refused.
+            let r = add_offsets(&conn, 520, 3, "tx", producer, "others").await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let copy = txn_offset_commit(&conn, 530, 3, "tx", producer, "readers", ("", -1), orders(6)).await;
+            assert_eq!(txn_commit_codes(&copy), [INVALID_TXN_STATE], "(iii) another group: {copy:?}");
+            let r = txn_offset_commit(&conn, 535, 3, "tx", producer, "others", ("", -1), orders(3)).await;
+            assert_eq!(txn_commit_codes(&r), [0], "(iii) the group added while the transaction was ongoing: {r:?}");
+            let r = end_txn_v1_settled(&rt, &conn, 540, producer, true).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert_eq!(offset_settles(&rt, "others", 0, 3).await, 3);
+            assert_eq!(offset_of(&rt, "readers", 0).await, 12, "the group's offset stays");
             stop(node).await;
         })
     });
@@ -11180,7 +11763,17 @@ mod transactions_simulation {
     //! - (a) after the faults stop, a read_committed reader of every partition sees each transaction whose commit
     //!   was answered 0 whole, none whose commit was never asked for or was refused before it was written, and each
     //!   transaction whose outcome the client does not know whole or not at all, across partitions and topics;
-    //!   no record is there twice, and none that no transaction sent;
+    //!   no record is there twice, and none that no transaction sent. One exception, for Kafka's transaction version
+    //!   1 only: a transaction that a late copy of an earlier transaction's `EndTxn` of the same instance may have
+    //!   reached while it was open (`Txn::late_commit`, `Txn::late_abort`) may be decided in part by that copy: a
+    //!   commit's copy may make any part visible unless its own commit was answered 0, and its records seen before
+    //!   its client asked to commit (d); an abort's copy may leave any part of a commit unseen; either may leave its
+    //!   inputs without output, or with it twice, in (c), and its markers deciding as the copy did in (e). Likewise a
+    //!   late copy of an earlier transaction's `TxnOffsetCommit` (or `AddOffsetsToTxn`) of the same version-1
+    //!   instance may join a transaction that `AddOffsetsToTxn` gave the same group, as Kafka's version-1
+    //!   verification takes it (`Txn::late_offsets`; a transaction that did not add the group refuses it, ADR 0155):
+    //!   if that transaction commits, the group's offset may fall back to the copy's, and the inputs from there up
+    //!   to where it stood may be transformed twice or lie above it in (c);
     //! - (b) no record a fenced instance sent after the instance that fenced it was initialised is visible, and
     //!   nothing a fenced instance asks for afterwards (a produce, a commit) is answered 0;
     //! - (c) each input record below the group's committed offset is in the transformed output exactly once among
@@ -11194,7 +11787,8 @@ mod transactions_simulation {
     //!   with, so the epoch stays fixed between fencings, and every version-2 `EndTxn` answered 0 names the next
     //!   epoch, one higher, at which the transaction's markers are written.
     //!
-    //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`: commits, aborts, fencings, timeouts,
+    //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`, with every check a late copy excused by
+    //! name and how many lost copies there were: commits, aborts, fencings, timeouts,
     //! same-epoch (version-1) markers that reached a partition again (`NodeHandle::markers_again`), and coordinator
     //! failovers (new terms of the coordinator group's leader). `LOTSE_SIM_TRACE` prints what the clients do.
 
@@ -11222,6 +11816,8 @@ mod transactions_simulation {
     const PARTITIONS: i32 = 3;
     /// The transaction timeout every producer asks for.
     const TXN_TIMEOUT_MS: i32 = 2_000;
+    /// While the network is slow, a frame takes from 300 ms to just under this to arrive ([`run`]).
+    const SLOW_LATENCY_MS: u64 = 1_500;
     const CLASSIC_SESSION_MS: i32 = 6_000;
     const CLASSIC_REBALANCE_MS: i32 = 3_000;
 
@@ -11297,6 +11893,9 @@ mod transactions_simulation {
         acked: Option<bool>,
     }
 
+    /// The offsets a `send_offsets` carries: group, input partition, the position its transaction read from, offset.
+    type Offsets = (&'static str, i32, i64, i64);
+
     #[derive(Debug, Clone)]
     struct Txn {
         instance: usize,
@@ -11310,6 +11909,42 @@ mod transactions_simulation {
         marker_epoch: Option<i16>,
         /// The consume-transform-producer's group, input partition and the offset it commits.
         ctp: Option<(&'static str, i32, i64)>,
+        /// Whether a late copy of an earlier transaction's `EndTxn` asking to commit may have reached the coordinator
+        /// while this one was open (Kafka's transaction version 1 only; ADR 0155). A version-1 instance keeps its
+        /// producer id and epoch from one transaction to the next, and its `EndTxn` names nothing else, so the
+        /// coordinator cannot tell a copy of an earlier transaction's `EndTxn` from one of the open transaction's, as
+        /// Kafka's `endTransactionWithTV1` cannot. When an earlier transaction of the same instance sent an `EndTxn`
+        /// whose answer never came (the call may still have been answered 0 by a retry), that copy may reach the
+        /// coordinator later, until [`settled`] says that no request of its host can any more; a transaction that began
+        /// before then may be open when it arrives, and the copy decides it there and then, with whatever partitions it
+        /// holds at that moment. The instance's own later requests start a new transaction at the same epoch, which the
+        /// client still counts as this one. A commit's copy makes the partitions held so far visible: unless its own
+        /// commit was answered 0 (then the rest follows, and it is whole), any part of it may be visible, and seen
+        /// before its client asked to commit. Version 2 raises the epoch with every `EndTxn`, so a late copy is fenced,
+        /// and its transactions are never marked.
+        late_commit: bool,
+        /// The same for a late copy asking to abort: it aborts the partitions held so far, so a commit answered 0
+        /// leaves only those added after it visible, and an unknown outcome any part; nothing becomes visible that
+        /// its client did not ask to commit.
+        late_abort: bool,
+        /// The offsets of an earlier transaction's `send_offsets` of the same version-1 instance, `(group, input
+        /// partition, the position it read from, offset)`, a late copy of which may have joined this one while it was open, until [`settled`] says
+        /// that none can any more: Kafka's version-1 verification takes a `TxnOffsetCommit` once the transaction holds
+        /// the group's offsets partition, and the producer id and epoch are the same, so the copy's offsets commit or
+        /// abort with this transaction. Lotse takes it only in a transaction that `AddOffsetsToTxn` gave the group, as
+        /// Kafka does (ADR 0155); the oracle does not narrow it down to those. Version 2 raises the epoch with every
+        /// `EndTxn`, so a late copy is fenced, and its transactions are never marked.
+        late_offsets: Vec<Offsets>,
+        /// The order in which it began, and how many transactions had begun when its client ended it.
+        seq: u64,
+        ended_seq: Option<u64>,
+    }
+
+    impl Txn {
+        /// Whether a late copy of an earlier `EndTxn` may have decided a part of it.
+        fn late(&self) -> bool {
+            self.late_commit || self.late_abort
+        }
     }
 
     /// One initialised producer instance of a transactional id.
@@ -11320,6 +11955,12 @@ mod transactions_simulation {
         producer: (i64, i16),
         /// When the next instance of its transactional id was initialised.
         fenced_at: Option<Instant>,
+        /// The requests of its `EndTxn` calls whose answer never came and that may still reach the coordinator,
+        /// each with when it was sent and whether it asked to commit ([`Txn::late_commit`], [`Txn::late_abort`]);
+        /// emptied when a transaction begins once [`settled`] says none can any more.
+        late_copies: Vec<(Instant, bool)>,
+        /// The same for its `send_offsets` calls: when, and the offsets the copy carries ([`Txn::late_offsets`]).
+        late_offsets: Vec<(Instant, Offsets)>,
     }
 
     #[derive(Debug, Default)]
@@ -11332,6 +11973,19 @@ mod transactions_simulation {
         abandoned_committed: u64,
         unknown: u64,
         not_committed: u64,
+        /// Version-1 transactions a late `EndTxn` asking to commit, or to abort, may have decided
+        /// ([`Txn::late_commit`], [`Txn::late_abort`]).
+        late_commits: u64,
+        late_aborts: u64,
+        /// `EndTxn` calls of version-1 instances that sent a request whose answer never came.
+        lost_ends: u64,
+        /// Version-1 transactions a late copy of an earlier `send_offsets` may have joined ([`Txn::late_offsets`]), and
+        /// the `send_offsets` calls of version-1 instances that sent a request whose answer never came.
+        late_offset_txns: u64,
+        lost_offsets: u64,
+        /// The longest a lost `EndTxn` of a version-1 instance had been sent when a transaction of the instance began
+        /// while it could still arrive ([`settled`]): how long the copies the oracle had to allow for stayed live.
+        longest_live_copy: Duration,
         ctp_commits: u64,
         ctp_refusals: BTreeMap<i16, u64>,
         zombie_codes: BTreeMap<i16, u64>,
@@ -11375,15 +12029,43 @@ mod transactions_simulation {
                     assert!(producer.1 > b.producer.1, "(e) {slot}: {producer:?} after {:?}", b.producer);
                 }
             }
-            self.instances.push(Instance { slot, version, producer, fenced_at: None });
+            self.instances.push(Instance {
+                slot,
+                version,
+                producer,
+                fenced_at: None,
+                late_copies: Vec::new(),
+                late_offsets: Vec::new(),
+            });
             let i = self.instances.len() - 1;
             self.latest.insert(slot, i);
             i
         }
 
-        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16)) -> String {
+        /// A transaction of `instance` begun at `now`, before its first request; `settled` whether no request its
+        /// host sent before now can still be handled ([`settled`]).
+        fn begin(&mut self, slot: &str, instance: usize, producer: (i64, i16), now: Instant, settled: bool) -> String {
             self.next_txn += 1;
             let id = format!("{slot}.{:06}", self.next_txn);
+            if settled {
+                self.instances[instance].late_copies.clear();
+                self.instances[instance].late_offsets.clear();
+            }
+            let i = &self.instances[instance];
+            let v1 = i.version == TxnVersion::V1;
+            let late = |commit: bool| v1 && i.late_copies.iter().any(|(_, c)| *c == commit);
+            let (late_commit, late_abort) = (late(true), late(false));
+            if v1 && let Some((sent, _)) = i.late_copies.first() {
+                self.stats.longest_live_copy = self.stats.longest_live_copy.max(now - *sent);
+            }
+            self.stats.late_commits += u64::from(late_commit);
+            self.stats.late_aborts += u64::from(late_abort);
+            let late_offsets: Vec<Offsets> =
+                if v1 { i.late_offsets.iter().map(|(_, o)| *o).collect() } else { Vec::new() };
+            if let Some((sent, _)) = i.late_offsets.first().filter(|_| v1) {
+                self.stats.longest_live_copy = self.stats.longest_live_copy.max(now - *sent);
+            }
+            self.stats.late_offset_txns += u64::from(!late_offsets.is_empty());
             let t = Txn {
                 instance,
                 producer,
@@ -11392,6 +12074,11 @@ mod transactions_simulation {
                 end: End::Running,
                 marker_epoch: None,
                 ctp: None,
+                late_commit,
+                late_abort,
+                late_offsets,
+                seq: self.next_txn,
+                ended_seq: None,
             };
             self.txns.insert(id.clone(), t);
             id
@@ -11429,16 +12116,22 @@ mod transactions_simulation {
             self.instances[instance].fenced_at.is_some()
         }
 
-        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after.
+        /// The client's own `EndTxn` (`commit` or not) answered `r`; the producer it holds after, and when the call
+        /// last sent a request whose answer never came (`TxnProducer::sent_unanswered`).
         fn ended(
             &mut self,
             id: &str,
             commit: bool,
             r: &Result<(), KafkaError>,
-            after: (i64, i16),
+            (after, unanswered): ((i64, i16), Option<Instant>),
             abandoned: bool,
         ) -> End {
             let t = self.txns.get_mut(id).expect("begun");
+            t.ended_seq = Some(self.next_txn);
+            if let Some(sent) = unanswered {
+                self.instances[t.instance].late_copies.push((sent, commit));
+                self.stats.lost_ends += u64::from(self.instances[t.instance].version == TxnVersion::V1);
+            }
             let instance = &self.instances[t.instance];
             let zombie = instance.fenced_at.is_some();
             let code = match r {
@@ -11500,9 +12193,23 @@ mod transactions_simulation {
             t.end
         }
 
+        /// The transaction's `send_offsets` of `offsets` returned; when it last sent a request whose answer never came
+        /// (`TxnProducer::sent_unanswered`), a copy of which may join a later transaction ([`Txn::late_offsets`]).
+        fn offsets_sent(&mut self, id: &str, offsets: Offsets, unanswered: Option<Instant>) {
+            let t = &self.txns[id];
+            let instance = &mut self.instances[t.instance];
+            if let Some(sent) = unanswered
+                && instance.version == TxnVersion::V1
+            {
+                instance.late_offsets.push((sent, offsets));
+                self.stats.lost_offsets += 1;
+            }
+        }
+
         /// A transaction given up before a commit was asked for.
         fn dropped(&mut self, id: &str) {
             let t = self.txns.get_mut(id).expect("begun");
+            t.ended_seq.get_or_insert(self.next_txn);
             if t.end == End::Running {
                 t.end = End::NotCommitted;
                 self.stats.not_committed += 1;
@@ -11511,6 +12218,55 @@ mod transactions_simulation {
     }
 
     type Shared = Arc<Mutex<Book>>;
+
+    /// What each node's host runs, for [`settled`]: kept by [`World`] as it starts and stops nodes.
+    #[derive(Clone)]
+    enum Life {
+        /// An instance is starting since then: it may read frames before its handle is known.
+        Starting(Instant),
+        /// An instance runs since then.
+        Running(NodeHandle, Instant),
+        /// No instance runs: the last one stopped, its tasks ended.
+        Stopped,
+    }
+
+    type Lives = Arc<Mutex<BTreeMap<String, Life>>>;
+
+    /// Whether no request `rt`'s host sent before now can still be handled by a node, so none can still decide a
+    /// transaction that begins now ([`Txn::late_commit`], [`Txn::late_abort`]). A fact of the run, not a bound on
+    /// time: a request goes from the client to a node's main loop in three steps, and each is observed.
+    ///
+    /// 1. On the network: a frame is on its way until its receiver reads it, or it is lost with a broken connection
+    ///    (`SimNet::in_flight_from`), however long the receiver leaves it, also on a connection the client dropped
+    ///    after its timeout, whose frames the node still reads.
+    /// 2. In the node: a Kafka connection hands each request to the main loop in the step that reads its frame,
+    ///    never holding it (`lotse_server`'s `kafka::direction` names no transaction request among those a
+    ///    throttled connection holds, which its unit test `transaction_requests_are_never_held` pins), so by
+    ///    `SimNet::last_read` a request is in the main loop's queue from when its frame was last read.
+    /// 3. The main loop decides a transaction request while it handles it (the coordinator proposes its record
+    ///    then, and refuses everything else of that transactional id until the record is decided), and
+    ///    `NodeHandle::handled_through` says when it last took requests from its queue that it has all handled
+    ///    since. A request read before then was handled. A node instance that stopped handles nothing more: its
+    ///    queue went with it, and one that started after the frame was read never had it.
+    ///
+    /// Any request handled before a transaction's first request was sent decides at most the transactions before it:
+    /// what it decides is fixed when it is handled, and its record, if it commits at all, is applied before anything a
+    /// later leader of the coordinator group decides, as a leader answers only once it applied an entry of its own
+    /// term. The check is coarser than one request: any frame of the host on its way keeps it false, and a version-1
+    /// instance's lost copies stay live until a transaction of it begins while this holds.
+    fn settled(rt: &SimRuntime, lives: &Lives) -> bool {
+        let net = rt.net();
+        if net.in_flight_from(rt.host()) {
+            return false;
+        }
+        let lives = lives.lock().unwrap();
+        net.last_read(rt.host()).into_iter().all(|(host, read)| match lives.get(&host) {
+            Some(Life::Stopped) => true,
+            Some(Life::Starting(since)) => read < *since,
+            Some(Life::Running(handle, since)) => read < *since || handle.handled_through().is_some_and(|t| t > read),
+            None => false,
+        })
+    }
 
     async fn init(
         rt: &SimRuntime,
@@ -11526,7 +12282,14 @@ mod transactions_simulation {
     }
 
     /// Runs transactions under the transactional id `slot`; see the module documentation.
-    async fn producer(rt: SimRuntime, slot: &'static str, version: TxnVersion, book: Shared, stop: Arc<AtomicBool>) {
+    async fn producer(
+        rt: SimRuntime,
+        slot: &'static str,
+        version: TxnVersion,
+        book: Shared,
+        lives: Lives,
+        stop: Arc<AtomicBool>,
+    ) {
         let mut current: Option<(TxnProducer<SimRuntime>, usize)> = None;
         while !stop.load(Ordering::SeqCst) {
             let (mut p, instance) = match current.take() {
@@ -11544,7 +12307,8 @@ mod transactions_simulation {
                     }
                 },
             };
-            let id = book.lock().unwrap().begin(slot, instance, p.producer());
+            let quiet = settled(&rt, &lives);
+            let id = book.lock().unwrap().begin(slot, instance, p.producer(), rt.now(), quiet);
             let n = 1 + rt.below(4);
             // Now and then a second instance starts while this transaction is open and opens a transaction of its
             // own, and this one goes on.
@@ -11562,7 +12326,8 @@ mod transactions_simulation {
                                 i
                             };
                             trace(&rt, format!("{slot} instance {i} {:?} fences {instance}", q.producer()));
-                            let id2 = book.lock().unwrap().begin(slot, i, q.producer());
+                            let quiet = settled(&rt, &lives);
+                            let id2 = book.lock().unwrap().begin(slot, i, q.producer(), rt.now(), quiet);
                             let partition = pick(&rt);
                             let values = book.lock().unwrap().sending(&id2, partition.clone(), 1, rt.now());
                             let r = q.produce(&partition.0, partition.1, &[Bytes::from(values[0].clone())]).await;
@@ -11614,7 +12379,7 @@ mod transactions_simulation {
                 book.lock().unwrap().txns.get_mut(&id).expect("begun").commit_at = Some(rt.now());
                 let r = p.commit().await;
                 trace(&rt, format!("{id} zombie commit: {r:?}"));
-                book.lock().unwrap().ended(&id, true, &r, p.producer(), false);
+                book.lock().unwrap().ended(&id, true, &r, (p.producer(), p.sent_unanswered()), false);
                 // The successor ends its transaction.
                 let Some(id2) = open else { continue };
                 let commit = !rt.chance(1, 4);
@@ -11624,7 +12389,7 @@ mod transactions_simulation {
                 let r = if commit { q.commit().await } else { q.abort().await };
                 trace(&rt, format!("{id2} {}: {r:?} -> {:?}", if commit { "commit" } else { "abort" }, q.producer()));
                 let ok = r.is_ok();
-                book.lock().unwrap().ended(&id2, commit, &r, q.producer(), false);
+                book.lock().unwrap().ended(&id2, commit, &r, (q.producer(), q.sent_unanswered()), false);
                 if ok {
                     current = Some((q, i));
                 }
@@ -11644,7 +12409,7 @@ mod transactions_simulation {
             let r = if commit { p.commit().await } else { p.abort().await };
             trace(&rt, format!("{id} {}: {r:?} -> {:?}", if commit { "commit" } else { "abort" }, p.producer()));
             let ok = r.is_ok();
-            book.lock().unwrap().ended(&id, commit, &r, p.producer(), abandoned);
+            book.lock().unwrap().ended(&id, commit, &r, (p.producer(), p.sent_unanswered()), abandoned);
             if ok {
                 current = Some((p, instance));
             }
@@ -11666,6 +12431,7 @@ mod transactions_simulation {
         group: &'static str,
         version: TxnVersion,
         book: Shared,
+        lives: Lives,
         stop: Arc<AtomicBool>,
     ) {
         let mut current: Option<(TxnProducer<SimRuntime>, usize)> = None;
@@ -11777,7 +12543,8 @@ mod transactions_simulation {
                 continue;
             }
             let (mut p_txn, instance) = current.take().expect("initialised");
-            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer());
+            let quiet = settled(&rt, &lives);
+            let id = book.lock().unwrap().begin(slot, instance, p_txn.producer(), rt.now(), quiet);
             book.lock().unwrap().txns.get_mut(&id).expect("begun").ctp = Some((group, p, next));
             let mut failed = false;
             for (o, v) in &taken {
@@ -11802,6 +12569,7 @@ mod transactions_simulation {
             }
             let r = p_txn.send_offsets(group, Some((&member.member_id, member.generation)), &[(INPUT, p, next)]).await;
             trace(&rt, format!("{id} offsets {p} {next} g{}: {r:?}", member.generation));
+            book.lock().unwrap().offsets_sent(&id, (group, p, at, next), p_txn.sent_unanswered());
             let commit = match &r {
                 Ok(()) => !rt.chance(1, 6),
                 Err(KafkaError::Refused { code, .. }) => {
@@ -11818,7 +12586,7 @@ mod transactions_simulation {
             }
             let r = if commit { p_txn.commit().await } else { p_txn.abort().await };
             trace(&rt, format!("{id} {}: {r:?}", if commit { "commit" } else { "abort" }));
-            let end = book.lock().unwrap().ended(&id, commit, &r, p_txn.producer(), false);
+            let end = book.lock().unwrap().ended(&id, commit, &r, (p_txn.producer(), p_txn.sent_unanswered()), false);
             match end {
                 End::Committed => {
                     positions.as_mut().expect("read").insert(p, next);
@@ -11918,6 +12686,8 @@ mod transactions_simulation {
         hosts: BTreeMap<NodeId, SimRuntime>,
         cfgs: BTreeMap<NodeId, NodeConfig>,
         running: BTreeMap<NodeId, Option<(Node<SimRuntime>, NodeHandle)>>,
+        /// The same by host, for [`settled`].
+        lives: Lives,
         down_until: BTreeMap<NodeId, Instant>,
         crashes: u64,
         coordinator_crashes: u64,
@@ -11936,6 +12706,7 @@ mod transactions_simulation {
                     .collect(),
                 cfgs: (1..=NODES).map(|id| (id, node_config(id, log))).collect(),
                 running: BTreeMap::new(),
+                lives: Lives::default(),
                 down_until: BTreeMap::new(),
                 crashes: 0,
                 coordinator_crashes: 0,
@@ -11950,11 +12721,18 @@ mod transactions_simulation {
         }
 
         async fn start(&mut self, id: NodeId) {
+            let since = self.rt.now();
+            self.live(id, Life::Starting(since));
             let node = Node::start(self.hosts[&id].clone(), self.cfgs[&id].clone(), |_| Nothing)
                 .await
                 .unwrap_or_else(|e| panic!("node {id} cannot start from its disk: {e}"));
             let handle = node.handle();
+            self.live(id, Life::Running(handle.clone(), since));
             self.running.insert(id, Some((node, handle)));
+        }
+
+        fn live(&self, id: NodeId, life: Life) {
+            self.lives.lock().unwrap().insert(format!("n{id}"), life);
         }
 
         fn down_for_a_while(&mut self, id: NodeId) {
@@ -11971,6 +12749,7 @@ mod transactions_simulation {
             }
             handle.stop();
             let _ = node.join().await; // an error is the power loss itself
+            self.live(id, Life::Stopped);
             self.markers_again += handle.markers_again();
             host.crash();
             self.crashes += 1;
@@ -11983,6 +12762,7 @@ mod transactions_simulation {
             let Some(Some((node, handle))) = self.running.insert(id, None) else { return };
             handle.leave(Duration::from_secs(2));
             let _ = node.join().await;
+            self.live(id, Life::Stopped);
             self.markers_again += handle.markers_again();
             trace(&self.rt, format!("handed over n{id}"));
             self.handovers += 1;
@@ -12090,10 +12870,11 @@ mod transactions_simulation {
         for (slot, version) in
             [("t1", TxnVersion::V1), ("t2", TxnVersion::V1), ("t3", TxnVersion::V2), ("t4", TxnVersion::V2)]
         {
-            tasks.push(rt.spawn(producer(rt.node(slot), slot, version, book.clone(), stop.clone())));
+            tasks.push(rt.spawn(producer(rt.node(slot), slot, version, book.clone(), w.lives.clone(), stop.clone())));
         }
         for (slot, group, version) in [("c1", "ctp-v1", TxnVersion::V1), ("c2", "ctp-v2", TxnVersion::V2)] {
-            tasks.push(rt.spawn(transformer(rt.node(slot), slot, group, version, book.clone(), stop.clone())));
+            let lives = w.lives.clone();
+            tasks.push(rt.spawn(transformer(rt.node(slot), slot, group, version, book.clone(), lives, stop.clone())));
         }
         // Both groups formed before the faults begin: a classic group's first join waits out its initial delay,
         // longer than the coordinator's leader stays in place under the faults.
@@ -12119,7 +12900,7 @@ mod transactions_simulation {
             // sent again on a new connection overtakes them, and they arrive after it, a marker among them after
             // the producer's next transaction began.
             if slow_until.is_none() && rt.chance(1, 100) {
-                rt.net().set_max_latency(Duration::from_millis(300 + rt.below(1_200)));
+                rt.net().set_max_latency(Duration::from_millis(300 + rt.below(SLOW_LATENCY_MS - 300)));
                 slow_until = Some(rt.now() + TICK * (5 + rt.below(25) as u32));
                 slowdowns += 1;
             }
@@ -12255,6 +13036,16 @@ mod transactions_simulation {
 
         // The oracle.
         let b = std::mem::take(&mut *book.lock().unwrap());
+        // A rule that a late copy of an earlier version-1 `EndTxn` ([`Txn::late_commit`], [`Txn::late_abort`]) or
+        // `send_offsets` ([`Txn::late_offsets`]) may break: asserted when no such copy can explain it, and counted by
+        // the name of the first copy that does.
+        let mut excused: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut check = |holds: bool, by: &[(bool, &'static str)], why: &dyn Fn() -> String| {
+            if !holds {
+                let Some((_, rule)) = by.iter().find(|(late, _)| *late) else { panic!("{}", why()) };
+                *excused.entry(rule).or_default() += 1;
+            }
+        };
         for (v, (p, o)) in &visible {
             if v.starts_with("marker-") || v.starts_with("first-") {
                 continue;
@@ -12263,11 +13054,9 @@ mod transactions_simulation {
             let t = &b.txns[id];
             let batch = t.batches.iter().find(|s| s.values.contains(v)).expect("its batch");
             assert_eq!(&batch.partition, p, "(a) {v} is visible in {p:?}, sent to {:?}", batch.partition);
-            assert!(
-                matches!(t.end, End::Committed | End::Unknown),
-                "(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}",
-                t.end
-            );
+            check(matches!(t.end, End::Committed | End::Unknown), &[(t.late_commit, "(a) visible")], &|| {
+                format!("(a) {p:?}: {v} at {o} is visible, of {id}, which ended {:?}: {t:?}", t.end)
+            });
             // (b)
             let instance = &b.instances[t.instance];
             if let Some(fenced) = instance.fenced_at {
@@ -12282,20 +13071,27 @@ mod transactions_simulation {
             assert_ne!(t.end, End::Running, "{id} never ended");
             let sent: Vec<&String> = t.batches.iter().flat_map(|s| s.values.iter()).collect();
             let seen = sent.iter().filter(|v| visible.contains_key(**v)).count();
+            // A late commit's copy may have made the part it held visible, and a late abort's copy may have aborted
+            // it, the rest decided by the client's own `EndTxn`.
             match t.end {
-                End::Committed => assert_eq!(seen, sent.len(), "(a) {id} was committed and is not whole: {t:?}"),
-                End::Unknown => assert!(seen == 0 || seen == sent.len(), "(a) {id} is visible in part: {t:?}"),
-                _ => assert_eq!(seen, 0, "(a) {id} ended {:?} and is visible: {t:?}", t.end),
+                End::Committed => check(seen == sent.len(), &[(t.late_abort, "(a) committed in part")], &|| {
+                    format!("(a) {id} was committed and is not whole: {t:?}")
+                }),
+                End::Unknown => check(seen == 0 || seen == sent.len(), &[(t.late(), "(a) unknown in part")], &|| {
+                    format!("(a) {id} is visible in part: {t:?}")
+                }),
+                _ => check(seen == 0, &[(t.late_commit, "(a) not committed")], &|| {
+                    format!("(a) {id} ended {:?} and is visible: {t:?}", t.end)
+                }),
             }
         }
         // (d)
         for (p, o, v, at) in &b.reads {
             let id = b.owner.get(v).unwrap_or_else(|| panic!("(d) {p:?}: {v} at {o} was read and never sent"));
             let t = &b.txns[id];
-            assert!(
-                t.commit_at.is_some_and(|c| c < *at),
-                "(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}"
-            );
+            check(t.commit_at.is_some_and(|c| c < *at), &[(t.late_commit, "(d) read early")], &|| {
+                format!("(d) {p:?}: {v} at {o} was read at {at:?}, before its client asked to commit it: {t:?}")
+            });
             assert_eq!(visible.get(v), Some(&(p.clone(), *o)), "(d) {p:?}: {v} was read at {o} and is not there after");
         }
         // (e): the markers that close each transaction its client ended, in the log as written.
@@ -12349,11 +13145,12 @@ mod transactions_simulation {
                         panic!("(e) {id}: no marker after its batch at {} in {p:?}: {around:?}", last.base_offset)
                     });
                 let commit = marker.records.first().and_then(|r| r.key.as_deref()) == Some(&[0, 0, 0, 1]);
-                assert_eq!(
-                    commit,
-                    t.end == End::Committed,
-                    "(e) {id}: the marker in {p:?} decides otherwise: {marker:?}"
-                );
+                // A late copy of an earlier `EndTxn` may have decided the partitions held when it came
+                // ([`Txn::late_commit`], [`Txn::late_abort`]).
+                let by_copy = if commit { t.late_commit } else { t.late_abort };
+                check(commit == (t.end == End::Committed), &[(by_copy, "(e) marker")], &|| {
+                    format!("(e) {id}: the marker in {p:?} decides otherwise: {marker:?}")
+                });
                 assert_eq!(
                     marker.producer_epoch, epoch,
                     "(e) {id} ({:?}): its marker in {p:?} at {} carries another epoch",
@@ -12363,27 +13160,75 @@ mod transactions_simulation {
         }
         // (c)
         for (group, c) in &offsets {
+            // The inputs of transactions a late copy of an earlier `EndTxn` may have decided in part
+            // ([`Txn::late_commit`], [`Txn::late_abort`]): their output and their offsets need not be decided alike,
+            // so such an input may be below the committed offset without output, or in it twice.
+            let late: BTreeSet<(i32, i64)> = b
+                .outputs
+                .iter()
+                .filter(|(v, (g, ..))| g == group && b.txns[&b.owner[*v]].late())
+                .map(|(_, (_, p, o, _))| (*p, *o))
+                .collect();
+            // What a late copy of an earlier `send_offsets` may have done ([`Txn::late_offsets`]): a transaction that
+            // may have committed with the copy in it set the group's offset of that partition to the copy's (`stale`),
+            // so the inputs from the position the copy's transaction read from up to where the offset stood then, at
+            // most the highest offset asked for by a transaction of the group that began before that one ended, may
+            // be transformed twice, lie above the offset, or lie below it without output.
+            let mut stale: BTreeSet<(i32, i64)> = BTreeSet::new();
+            let mut by_offsets: BTreeSet<(i32, i64)> = BTreeSet::new();
+            for t in b.txns.values().filter(|t| matches!(t.end, End::Committed | End::Unknown) || t.late_commit) {
+                for &(g, p, from, next) in t.late_offsets.iter().filter(|(g, ..)| g == group) {
+                    stale.insert((p, next));
+                    let ended = t.ended_seq.unwrap_or(u64::MAX);
+                    let stood = b
+                        .txns
+                        .values()
+                        .filter(|u| u.seq <= ended)
+                        .filter_map(|u| u.ctp)
+                        .filter(|(ug, up, _)| *ug == g && *up == p)
+                        .map(|(_, _, n)| n)
+                        .max()
+                        .unwrap_or(0);
+                    let upto = stood.max(next);
+                    by_offsets.extend(
+                        inputs
+                            .get(&p)
+                            .into_iter()
+                            .flat_map(|r| r.keys())
+                            .filter(|i| (from..upto).contains(*i))
+                            .map(|i| (p, *i)),
+                    );
+                }
+            }
+            let excuses = |p: i32, o: i64, rule: &'static str, offsets_rule: &'static str| {
+                [(late.contains(&(p, o)), rule), (by_offsets.contains(&(p, o)), offsets_rule)]
+            };
+
             let mut out: BTreeMap<(i32, i64), Vec<&String>> = BTreeMap::new();
             for v in visible.keys() {
                 if let Some((g, p, o, input)) = b.outputs.get(v)
                     && g == group
                 {
                     assert_eq!(inputs[p].get(o), Some(input), "(c) {group}: {v} transformed {input} from {p} {o}");
-                    assert!(
+                    check(
                         *o < c.get(p).copied().unwrap_or(0),
-                        "(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}"
+                        &excuses(*p, *o, "(c) above", "(c) above, by a late TxnOffsetCommit"),
+                        &|| format!("(c) {group}: {v} is output of {p} {o}, at or above the committed offset {c:?}"),
                     );
                     out.entry((*p, *o)).or_default().push(v);
                 }
             }
             for ((p, o), vs) in &out {
-                assert_eq!(vs.len(), 1, "(c) {group}: {p} {o} is in the output {} times: {vs:?}", vs.len());
+                check(vs.len() == 1, &excuses(*p, *o, "(c) twice", "(c) twice, by a late TxnOffsetCommit"), &|| {
+                    format!("(c) {group}: {p} {o} is in the output {} times: {vs:?}", vs.len())
+                });
             }
             for (p, records) in &inputs {
                 for o in records.keys().filter(|o| **o < c.get(p).copied().unwrap_or(0)) {
-                    assert!(
+                    check(
                         out.contains_key(&(*p, *o)),
-                        "(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output"
+                        &excuses(*p, *o, "(c) missing", "(c) missing, by a late TxnOffsetCommit"),
+                        &|| format!("(c) {group}: {p} {o} is below the committed offset {c:?} and not in the output"),
                     );
                 }
             }
@@ -12391,12 +13236,21 @@ mod transactions_simulation {
             for (g, at, seen) in b.observed.iter().filter(|(g, _, _)| g == group) {
                 for (p, o) in seen {
                     let last = before.insert(*p, *o).unwrap_or(0);
-                    assert!(*o >= last, "(c) {g}: the committed offset of {p} falls from {last} to {o}");
+                    check(*o >= last, &[(stale.contains(&(*p, *o)), "(c) falls, by a late TxnOffsetCommit")], &|| {
+                        format!("(c) {g}: the committed offset of {p} falls from {last} to {o}")
+                    });
                     for i in inputs[p].keys().filter(|i| *i < o) {
                         let from = out.get(&(*p, *i)).and_then(|vs| vs.first()).map(|v| &b.txns[&b.owner[*v]]);
-                        assert!(
-                            from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at)),
-                            "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed before"
+                        let holds = from.is_some_and(|t| t.commit_at.is_some_and(|c| c < *at));
+                        check(
+                            holds,
+                            &excuses(*p, *i, "(c) read early", "(c) read early, by a late TxnOffsetCommit"),
+                            &|| {
+                                format!(
+                                    "(c) {g}: {p} {i} is below the offset {o} read at {at:?} without output committed \
+                                 before"
+                                )
+                            },
                         );
                     }
                 }
@@ -12408,7 +13262,7 @@ mod transactions_simulation {
             eprintln!(
                 "kafka transactions sim seed {seed}: commits {}, aborts {}, fencings {}, timeouts {}, markers again \
                  {markers_again}, coordinator failovers {failovers}; crashes {} (coordinator {}), handovers {}, cuts \
-                 {cuts}, slowdowns {slowdowns}, {s:?}",
+                 {cuts}, slowdowns {slowdowns}, excused by a late copy {excused:?}, {s:?}",
                 s.commits, s.aborts, s.fencings, s.timeouts, w.crashes, w.coordinator_crashes, w.handovers
             );
         }
@@ -12424,4 +13278,5106 @@ mod transactions_simulation {
     fn kafka_transactions_keep_kafka_s_guarantees_under_faults() {
         check_seeds(10, |seed| Sim::new(seed).run(move |rt| run(rt, seed)));
     }
+}
+
+// Kafka's ACL requests (ADR 0156): `CreateAcls`, `DescribeAcls` and `DeleteAcls`, answered as Kafka's
+// `KafkaApis` answers them, for the listener's tenant, by an admin of it by role only.
+
+use lotse_kafka::messages::create_acls_request::AclCreation;
+use lotse_kafka::messages::delete_acls_request::DeleteAclsFilter;
+use lotse_kafka::messages::{
+    CreateAclsRequest, CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest,
+    DescribeAclsResponse,
+};
+
+/// Kafka's numbers for ACL fields (`ResourceType`, `PatternType`, `AclOperation`, `AclPermissionType`).
+mod k {
+    pub const UNKNOWN: i8 = 0;
+    pub const ANY: i8 = 1;
+    pub const TOPIC: i8 = 2;
+    pub const GROUP: i8 = 3;
+    pub const CLUSTER: i8 = 4;
+    pub const DELEGATION_TOKEN: i8 = 6;
+    pub const MATCH: i8 = 2;
+    pub const LITERAL: i8 = 3;
+    pub const PREFIXED: i8 = 4;
+    pub const ALL: i8 = 2;
+    pub const READ: i8 = 3;
+    pub const WRITE: i8 = 4;
+    pub const DESCRIBE: i8 = 8;
+    pub const DENY: i8 = 2;
+    pub const ALLOW: i8 = 3;
+}
+
+/// An ACL as a describe names it: resource type, name, pattern type, principal, host, operation, permission.
+type AclRow = (i8, String, i8, String, String, i8, i8);
+
+fn creation(resource_type: i8, name: &str, pattern: i8, principal: &str, operation: i8, permission: i8) -> AclCreation {
+    AclCreation {
+        resource_type,
+        resource_name: name.into(),
+        resource_pattern_type: pattern,
+        principal: principal.into(),
+        host: "*".into(),
+        operation,
+        permission_type: permission,
+        ..Default::default()
+    }
+}
+
+fn row_of(c: &AclCreation) -> AclRow {
+    (
+        c.resource_type,
+        c.resource_name.clone(),
+        c.resource_pattern_type,
+        c.principal.clone(),
+        c.host.clone(),
+        c.operation,
+        c.permission_type,
+    )
+}
+
+/// A filter that matches every ACL.
+fn any_acl() -> DescribeAclsRequest {
+    DescribeAclsRequest {
+        resource_type_filter: k::ANY,
+        resource_name_filter: None,
+        pattern_type_filter: k::ANY,
+        principal_filter: None,
+        host_filter: None,
+        operation: k::ANY,
+        permission_type: k::ANY,
+        ..Default::default()
+    }
+}
+
+fn deleting(f: &DescribeAclsRequest) -> DeleteAclsFilter {
+    DeleteAclsFilter {
+        resource_type_filter: f.resource_type_filter,
+        resource_name_filter: f.resource_name_filter.clone(),
+        pattern_type_filter: f.pattern_type_filter,
+        principal_filter: f.principal_filter.clone(),
+        host_filter: f.host_filter.clone(),
+        operation: f.operation,
+        permission_type: f.permission_type,
+        ..Default::default()
+    }
+}
+
+/// The ACLs of a describe, sorted.
+fn rows(d: &DescribeAclsResponse) -> Vec<AclRow> {
+    let mut out: Vec<AclRow> = d
+        .resources
+        .iter()
+        .flat_map(|r| {
+            r.acls.iter().map(|a| {
+                (
+                    r.resource_type,
+                    r.resource_name.clone(),
+                    r.pattern_type,
+                    a.principal.clone(),
+                    a.host.clone(),
+                    a.operation,
+                    a.permission_type,
+                )
+            })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Per filter of a delete, its code and the ACLs it removed, sorted.
+fn removed(d: &DeleteAclsResponse) -> Vec<(i16, Vec<AclRow>)> {
+    d.filter_results
+        .iter()
+        .map(|f| {
+            assert!(f.matching_acls.iter().all(|m| m.error_code == 0), "{f:?}");
+            let mut acls: Vec<AclRow> = f
+                .matching_acls
+                .iter()
+                .map(|m| {
+                    (
+                        m.resource_type,
+                        m.resource_name.clone(),
+                        m.pattern_type,
+                        m.principal.clone(),
+                        m.host.clone(),
+                        m.operation,
+                        m.permission_type,
+                    )
+                })
+                .collect();
+            acls.sort();
+            (f.error_code, acls)
+        })
+        .collect()
+}
+
+fn codes(c: &CreateAclsResponse) -> Vec<i16> {
+    c.results.iter().map(|r| r.error_code).collect()
+}
+
+/// A Kafka admin client on `host` for the listener at `addr`, signed in as `user`.
+fn acl_admin(rt: &SimRuntime, host: &str, addr: &str, user: &str, password: &str) -> testing::Client<SimRuntime> {
+    testing::Client::connect(rt.node(host), testing::Config::new(vec![addr.to_string()], user, password))
+}
+
+/// One node for the default tenant at cluster version 0.5, and a native client as alice.
+async fn acl_node(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>) {
+    let node = node(rt, lotse_server::DEFAULT_TENANT).await;
+    let root = native(rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+    kafka_groups_on(rt, &root).await;
+    (node, root)
+}
+
+/// Four ACLs of different kinds: bob reads topic `orders`, carol writes it, bob may not describe topics starting
+/// with `pay`, bob reads group `g`.
+fn four_acls() -> Vec<AclCreation> {
+    vec![
+        creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+        creation(k::TOPIC, "orders", k::LITERAL, "User:carol", k::WRITE, k::ALLOW),
+        creation(k::TOPIC, "pay", k::PREFIXED, "User:bob", k::DESCRIBE, k::DENY),
+        creation(k::GROUP, "g", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+    ]
+}
+
+#[test]
+fn acl_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(CreateAclsRequest::API_KEY), Some((1, 3)));
+    assert_eq!(range(DescribeAclsRequest::API_KEY), Some((1, 3)));
+    assert_eq!(range(DeleteAclsRequest::API_KEY), Some((1, 3)));
+}
+
+#[test]
+fn create_then_describe_returns_the_acl() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            // Version 1 is not flexible, version 3 is: both are read and answered.
+            let created = alice.create_acls(1, vec![read.clone()]).await.unwrap();
+            assert_eq!(codes(&created), [0]);
+            let group = creation(k::GROUP, "g", k::PREFIXED, "Group:ops", k::ALL, k::DENY);
+            let created = alice.create_acls(3, vec![group.clone()]).await.unwrap();
+            assert_eq!(codes(&created), [0]);
+            // Created again: still one ACL.
+            assert_eq!(codes(&alice.create_acls(3, vec![read.clone()]).await.unwrap()), [0]);
+
+            let mut expected = vec![row_of(&read), row_of(&group)];
+            expected.sort();
+            for version in [1, 2, 3] {
+                let described = alice.describe_acls(version, any_acl()).await.unwrap();
+                assert_eq!(described.error_code, 0, "{described:?}");
+                assert_eq!(rows(&described), expected, "v{version}");
+                // One entry per resource pattern, its ACLs under it.
+                assert_eq!(described.resources.len(), 2, "{described:?}");
+            }
+            let native_view = root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap();
+            assert_eq!(native_view.len(), 2, "the native request sees the same entries: {native_view:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_filters_by_resource_principal_operation_and_pattern() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = four_acls();
+            assert_eq!(codes(&alice.create_acls(3, all.clone()).await.unwrap()), [0, 0, 0, 0]);
+            let pick = |idx: &[usize]| {
+                let mut v: Vec<AclRow> = idx.iter().map(|i| row_of(&all[*i])).collect();
+                v.sort();
+                v
+            };
+            let cases: Vec<(DescribeAclsRequest, Vec<AclRow>)> = vec![
+                (any_acl(), pick(&[0, 1, 2, 3])),
+                (DescribeAclsRequest { resource_type_filter: k::TOPIC, ..any_acl() }, pick(&[0, 1, 2])),
+                (DescribeAclsRequest { resource_type_filter: k::CLUSTER, ..any_acl() }, pick(&[])),
+                (DescribeAclsRequest { principal_filter: Some("User:carol".into()), ..any_acl() }, pick(&[1])),
+                (DescribeAclsRequest { operation: k::READ, ..any_acl() }, pick(&[0, 3])),
+                (DescribeAclsRequest { pattern_type_filter: k::PREFIXED, ..any_acl() }, pick(&[2])),
+                (DescribeAclsRequest { pattern_type_filter: k::LITERAL, ..any_acl() }, pick(&[0, 1, 3])),
+                (DescribeAclsRequest { resource_name_filter: Some("orders".into()), ..any_acl() }, pick(&[0, 1])),
+                (DescribeAclsRequest { permission_type: k::DENY, ..any_acl() }, pick(&[2])),
+                (DescribeAclsRequest { host_filter: Some("10.0.0.1".into()), ..any_acl() }, pick(&[])),
+                (
+                    DescribeAclsRequest {
+                        resource_type_filter: k::TOPIC,
+                        principal_filter: Some("User:bob".into()),
+                        operation: k::READ,
+                        ..any_acl()
+                    },
+                    pick(&[0]),
+                ),
+            ];
+            for (filter, expected) in cases {
+                let d = alice.describe_acls(3, filter.clone()).await.unwrap();
+                assert_eq!(d.error_code, 0, "{filter:?}: {d:?}");
+                assert_eq!(rows(&d), expected, "{filter:?}");
+            }
+            // A filter value no ACL can have is refused as Kafka refuses it.
+            let unknown = alice.describe_acls(3, DescribeAclsRequest { operation: k::UNKNOWN, ..any_acl() }).await;
+            assert_eq!(unknown.unwrap().error_code, INVALID_REQUEST);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_returns_the_matching_acls_per_filter() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = four_acls();
+            assert_eq!(codes(&alice.create_acls(3, all.clone()).await.unwrap()), [0, 0, 0, 0]);
+            let row = |i: usize| row_of(&all[i]);
+            let sorted = |mut v: Vec<AclRow>| {
+                v.sort();
+                v
+            };
+            let filters = vec![
+                deleting(&DescribeAclsRequest { principal_filter: Some("User:bob".into()), ..any_acl() }),
+                // Overlaps the first: an ACL two filters match is named for each.
+                deleting(&DescribeAclsRequest { resource_type_filter: k::TOPIC, ..any_acl() }),
+                deleting(&DescribeAclsRequest { resource_name_filter: Some("nothing".into()), ..any_acl() }),
+            ];
+            let deleted = alice.delete_acls(3, filters).await.unwrap();
+            assert_eq!(
+                removed(&deleted),
+                vec![
+                    (0, sorted(vec![row(0), row(2), row(3)])),
+                    (0, sorted(vec![row(0), row(1), row(2)])),
+                    (0, Vec::new()),
+                ]
+            );
+            assert!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()).is_empty(), "every ACL is gone");
+            assert!(root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap().is_empty());
+            // A delete at version 1 that matches nothing answers each filter with nothing.
+            let none = alice.delete_acls(1, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(removed(&none), vec![(0, Vec::new())]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_match_filter_returns_literal_star_and_prefix_matches() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let acls = vec![
+                creation(k::TOPIC, "orders-eu", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "*", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders-", k::PREFIXED, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "pay", k::PREFIXED, "User:bob", k::READ, k::ALLOW),
+                creation(k::GROUP, "*", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+            ];
+            assert_eq!(codes(&alice.create_acls(3, acls.clone()).await.unwrap()), [0; 6]);
+            let mut covering: Vec<AclRow> = acls[..3].iter().map(row_of).collect();
+            covering.sort();
+            let matching = DescribeAclsRequest {
+                resource_type_filter: k::TOPIC,
+                resource_name_filter: Some("orders-eu".into()),
+                pattern_type_filter: k::MATCH,
+                ..any_acl()
+            };
+            let d = alice.describe_acls(3, matching.clone()).await.unwrap();
+            assert_eq!((d.error_code, rows(&d)), (0, covering.clone()));
+            let gone = alice.delete_acls(3, vec![deleting(&matching)]).await.unwrap();
+            assert_eq!(removed(&gone), vec![(0, covering)]);
+            let mut left: Vec<AclRow> = acls[3..].iter().map(row_of).collect();
+            left.sort();
+            assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), left);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_invalid_acl_answers_42_and_creates_nothing_else_of_the_request() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let first = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            let last = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            let invalid = vec![
+                creation(k::ANY, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::UNKNOWN, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::MATCH, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::ANY, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "", k::LITERAL, "User:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "Role:bob", k::READ, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::ANY, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::UNKNOWN, k::ALLOW),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ANY),
+                creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::UNKNOWN),
+                creation(k::CLUSTER, "my-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+            ];
+            // Kafka 4.4.0's controller takes a literal name with `*` in it: that name alone.
+            let starred = creation(k::TOPIC, "ord*", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            let mut request = vec![first.clone()];
+            request.extend(invalid.iter().cloned());
+            request.push(starred.clone());
+            request.push(last.clone());
+            let answer = alice.create_acls(3, request).await.unwrap();
+            let mut expected = vec![0];
+            expected.extend(std::iter::repeat_n(INVALID_REQUEST, invalid.len()));
+            expected.extend([0, 0]);
+            assert_eq!(codes(&answer), expected, "{answer:?}");
+            assert!(
+                answer
+                    .results
+                    .iter()
+                    .filter(|r| r.error_code != 0)
+                    .all(|r| r.error_message.as_ref().is_some_and(|m| !m.is_empty())),
+                "each refusal says why: {answer:?}"
+            );
+            // Kafka answers per creation: the valid ones are created, nothing of the invalid ones.
+            let mut created = vec![row_of(&first), row_of(&starred), row_of(&last)];
+            created.sort();
+            assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), created);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_non_admin_gets_31_for_all_three() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(
+                vec![
+                    user_binding("bob", role::PRODUCER, tenant),
+                    user_binding("carol", role::TENANT_ADMIN, tenant),
+                    user_binding("dave", role::CLUSTER_VIEWER, tenant),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // An ACL allowing everything on the Cluster resource makes no admin (ADR 0156).
+            let everything = vec![
+                creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+                creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:dave", k::ALL, k::ALLOW),
+            ];
+            assert_eq!(codes(&alice.create_acls(3, everything).await.unwrap()), [0, 0]);
+            rt.sleep(TICK * 20).await;
+            let before = rows(&alice.describe_acls(3, any_acl()).await.unwrap());
+
+            for (user, password) in [("bob", "bob-pw"), ("dave", "dave-pw")] {
+                let mut them = acl_admin(&rt, user, KAFKA_ADDR, user, password);
+                let topic = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                let created = them.create_acls(3, vec![topic.clone(), topic]).await.unwrap();
+                assert_eq!(codes(&created), [CLUSTER_AUTHORIZATION_FAILED; 2], "{user} creates");
+                let described = them.describe_acls(3, any_acl()).await.unwrap();
+                assert_eq!(described.error_code, CLUSTER_AUTHORIZATION_FAILED, "{user} describes");
+                assert!(described.resources.is_empty(), "{user} sees no ACL");
+                let deleted = them.delete_acls(3, vec![deleting(&any_acl()), deleting(&any_acl())]).await.unwrap();
+                let refusals: Vec<i16> = deleted.filter_results.iter().map(|f| f.error_code).collect();
+                assert_eq!(refusals, [CLUSTER_AUTHORIZATION_FAILED; 2], "{user} deletes");
+                assert!(deleted.filter_results.iter().all(|f| f.matching_acls.is_empty()));
+            }
+            assert_eq!(rows(&alice.describe_acls(3, any_acl()).await.unwrap()), before, "nothing changed");
+
+            // An admin of the whole tenant, by role, manages its ACLs.
+            let mut carol = acl_admin(&rt, "carol", KAFKA_ADDR, "carol", "carol-pw");
+            let topic = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            assert_eq!(codes(&carol.create_acls(3, vec![topic]).await.unwrap()), [0]);
+            assert_eq!(carol.describe_acls(3, any_acl()).await.unwrap().resources.len(), 2);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acls_are_per_listener_tenant() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node_with(&rt, two_listeners()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            kafka_groups_on(&rt, &root).await;
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            root.alter_role_bindings(vec![user_binding("carol", role::TENANT_ADMIN, "billing")], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut payments = acl_admin(&rt, "k", "n1:9092", "alice", "alice-pw");
+            let mut billing = acl_admin(&rt, "k", "n1:9093", "alice", "alice-pw");
+            let p = creation(k::TOPIC, "invoices", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            let b = creation(k::TOPIC, "invoices", k::LITERAL, "User:bob", k::WRITE, k::ALLOW);
+            assert_eq!(codes(&payments.create_acls(3, vec![p.clone()]).await.unwrap()), [0]);
+            assert_eq!(codes(&billing.create_acls(3, vec![b.clone()]).await.unwrap()), [0]);
+
+            assert_eq!(rows(&payments.describe_acls(3, any_acl()).await.unwrap()), [row_of(&p)]);
+            assert_eq!(rows(&billing.describe_acls(3, any_acl()).await.unwrap()), [row_of(&b)]);
+            let native_payments = root.describe_acls("payments", Default::default()).await.unwrap();
+            assert_eq!(native_payments.len(), 1, "{native_payments:?}");
+            // A delete through one listener removes nothing of the other tenant's.
+            let gone = billing.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(removed(&gone), vec![(0, vec![row_of(&b)])]);
+            assert_eq!(rows(&payments.describe_acls(3, any_acl()).await.unwrap()), [row_of(&p)]);
+            assert!(root.describe_acls("billing", Default::default()).await.unwrap().is_empty());
+
+            // An admin of one tenant manages its ACLs, and only through its listener.
+            let mut carol_billing = acl_admin(&rt, "c", "n1:9093", "carol", "carol-pw");
+            let mut carol_payments = acl_admin(&rt, "c", "n1:9092", "carol", "carol-pw");
+            assert_eq!(codes(&carol_billing.create_acls(3, vec![b.clone()]).await.unwrap()), [0]);
+            let refused = carol_payments.create_acls(3, vec![b.clone()]).await.unwrap();
+            assert_eq!(codes(&refused), [CLUSTER_AUTHORIZATION_FAILED]);
+            let refused = carol_payments.describe_acls(3, any_acl()).await.unwrap();
+            assert_eq!(refused.error_code, CLUSTER_AUTHORIZATION_FAILED);
+            assert_eq!(rows(&payments.describe_acls(3, any_acl()).await.unwrap()), [row_of(&p)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acls_are_refused_with_35_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let nodes = cluster(&rt, |_| lotse_server::version::Versions {
+                release: "0.4.2".into(),
+                oldest: of(0, 3),
+                newest: of(0, 4),
+            })
+            .await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            // The leader, and a node that would forward: the same answer from both, not a forward refused.
+            for node in [leader, other] {
+                let addr = format!("n{node}:9092");
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                let invalid = creation(k::ANY, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                let created = alice.create_acls(3, vec![read.clone(), invalid, read]).await.unwrap();
+                assert_eq!(codes(&created), [UNSUPPORTED_VERSION, INVALID_REQUEST, UNSUPPORTED_VERSION], "n{node}");
+                let deleted = alice.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+                let refusals: Vec<i16> = deleted.filter_results.iter().map(|f| f.error_code).collect();
+                assert_eq!(refusals, [UNSUPPORTED_VERSION], "n{node}");
+                // A read needs no new format: answered, with nothing to show.
+                let described = alice.describe_acls(3, any_acl()).await.unwrap();
+                assert_eq!((described.error_code, described.resources.len()), (0, 0), "n{node}");
+                // A non-admin is still refused for access first.
+                let mut bob = acl_admin(&rt, &format!("b{node}"), &addr, "bob", "bob-pw");
+                let one = creation(k::TOPIC, "o", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+                assert_eq!(codes(&bob.create_acls(3, vec![one]).await.unwrap()), [CLUSTER_AUTHORIZATION_FAILED]);
+            }
+            assert!(root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap().is_empty());
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn acl_denials_and_changes_are_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::PRODUCER, tenant)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut bob = acl_admin(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw");
+            let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            assert_eq!(codes(&bob.create_acls(3, vec![read.clone()]).await.unwrap()), [CLUSTER_AUTHORIZATION_FAILED]);
+            assert_eq!(bob.describe_acls(3, any_acl()).await.unwrap().error_code, CLUSTER_AUTHORIZATION_FAILED);
+            let deleted = bob.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(deleted.filter_results[0].error_code, CLUSTER_AUTHORIZATION_FAILED);
+            let mut alice = acl_admin(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(codes(&alice.create_acls(3, vec![read]).await.unwrap()), [0]);
+            assert_eq!(removed(&alice.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap())[0].1.len(), 1);
+
+            let has = |log: &[lotse_proto::AuditRecord], kind: &str, who: &str, action: &str, host: &str| {
+                log.iter().any(|r| {
+                    r.kind == kind
+                        && r.principal == who
+                        && r.action == action
+                        && r.tenant == tenant
+                        && r.peer.starts_with(host)
+                })
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                has(log, "denied", "user:bob", "CreateAcls", "c1")
+                    && has(log, "denied", "user:bob", "DescribeAcls", "c1")
+                    && has(log, "denied", "user:bob", "DeleteAcls", "c1")
+                    // A change names no peer: it is copied from the metadata log.
+                    && has(log, "change", "user:alice", "add_acls", "")
+                    && has(log, "change", "user:alice", "remove_acls", "")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "the refusals and the changes are recorded with who, what and from where: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acl_writes_and_reads_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            // Forwarded to the metadata leader as the principal (ADR 0152).
+            let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
+            let read = creation(k::TOPIC, "orders", k::LITERAL, "User:bob", k::READ, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![read.clone()]).await.unwrap()), [0]);
+            let mut seen = Vec::new();
+            for _ in 0..100 {
+                seen = rows(&alice.describe_acls(3, any_acl()).await.unwrap());
+                if !seen.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(seen, [row_of(&read)], "node {other} serves what leader {leader} wrote");
+            let gone = alice.delete_acls(3, vec![deleting(&any_acl())]).await.unwrap();
+            assert_eq!(removed(&gone), vec![(0, vec![row_of(&read)])]);
+            assert!(root.describe_acls(lotse_server::DEFAULT_TENANT, Default::default()).await.unwrap().is_empty());
+            stop_all(nodes).await;
+        })
+    });
+}
+
+// Kafka's user SCRAM credential requests (ADR 0157).
+
+use lotse_kafka::messages::{
+    AlterUserScramCredentialsRequest, AlterUserScramCredentialsResponse, DescribeUserScramCredentialsRequest,
+    DescribeUserScramCredentialsResponse,
+};
+
+const RESOURCE_NOT_FOUND: i16 = 91;
+const DUPLICATE_RESOURCE: i16 = 92;
+const UNACCEPTABLE_CREDENTIAL: i16 = 93;
+const SHA_256: i8 = 1;
+const SHA_512: i8 = 2;
+
+/// Per user of an alter's answer, sorted: the user and the code.
+fn alter_codes(a: &AlterUserScramCredentialsResponse) -> Vec<(String, i16)> {
+    let mut out: Vec<(String, i16)> = a.results.iter().map(|r| (r.user.clone(), r.error_code)).collect();
+    out.sort();
+    out
+}
+
+/// A user of a describe's answer: the user, the code and its mechanisms with their iterations.
+type Described = (String, i16, Vec<(i8, i32)>);
+
+/// Per user of a describe's answer, sorted: the user, the code and its mechanisms with their iterations, sorted.
+fn described(d: &DescribeUserScramCredentialsResponse) -> Vec<Described> {
+    let mut out: Vec<Described> = d
+        .results
+        .iter()
+        .map(|r| {
+            let mut infos: Vec<(i8, i32)> = r.credential_infos.iter().map(|c| (c.mechanism, c.iterations)).collect();
+            infos.sort();
+            (r.user.clone(), r.error_code, infos)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// One user's mechanisms as a describe of that user alone answers them: the code and the mechanisms.
+async fn mechanisms_of(admin: &mut testing::Client<SimRuntime>, user: &str) -> (i16, Vec<(i8, i32)>) {
+    let d = admin.describe_user_scram_credentials(Some(vec![user.to_string()])).await.unwrap();
+    assert_eq!(d.error_code, 0, "{d:?}");
+    let (_, code, infos) = described(&d).into_iter().next().expect("one result per user asked for");
+    (code, infos)
+}
+
+/// Whether `user` signs in with `password` over SCRAM of `hash`, on a new connection from `host`.
+async fn signs_in(rt: &SimRuntime, host: &str, hash: ScramHash, user: &str, password: &str) -> bool {
+    let conn = connect(rt, host).await;
+    let answer = match hash {
+        ScramHash::Sha256 => scram_256(&conn, user, password).await,
+        ScramHash::Sha512 => scram(&conn, user, password).await,
+    };
+    answer.error_code == 0
+}
+
+/// Upserts `user`'s credential of `hash` for `password` through Kafka, as alice; the code.
+async fn upsert(admin: &mut testing::Client<SimRuntime>, user: &str, hash: ScramHash, password: &str) -> i16 {
+    let u = testing::scram_upsertion(user, hash, password, format!("salt-{user}-{hash:?}").as_bytes(), 4096);
+    let a = admin.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap();
+    assert_eq!(a.results.len(), 1, "{a:?}");
+    a.results[0].error_code
+}
+
+#[test]
+fn user_scram_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(DescribeUserScramCredentialsRequest::API_KEY), Some((0, 0)));
+    assert_eq!(range(AlterUserScramCredentialsRequest::API_KEY), Some((0, 0)));
+}
+
+#[test]
+fn describe_lists_mechanisms_and_iterations_but_no_keys() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let salt = b"a-salt-nobody-else-uses";
+            let both = [ScramHash::Sha512, ScramHash::Sha256];
+            for (hash, iterations) in both.into_iter().zip([4096, 8192]) {
+                let u = testing::scram_upsertion("erin", hash, "erin-pw", salt, iterations);
+                let a = alice.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap();
+                assert_eq!(alter_codes(&a), [("erin".to_string(), 0)]);
+            }
+            root.set_user_password("frank", "frank-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+
+            let all = alice.describe_user_scram_credentials(None).await.unwrap();
+            assert_eq!(all.error_code, 0);
+            let all = described(&all);
+            let of = |user: &str| all.iter().find(|r| r.0 == user).map(|r| (r.1, r.2.clone()));
+            assert_eq!(of("erin"), Some((0, vec![(SHA_256, 8192), (SHA_512, 4096)])));
+            // A configured user has SCRAM-SHA-512's alone; a password set natively from 0.5 has both.
+            assert_eq!(of("bob"), Some((0, vec![(SHA_512, 4096)])));
+            assert_eq!(of("frank").map(|f| f.1.len()), Some(2));
+
+            let asked =
+                alice.describe_user_scram_credentials(Some(vec!["erin".into(), "nobody".into()])).await.unwrap();
+            let asked_rows = described(&asked);
+            assert_eq!(asked_rows[0], ("erin".to_string(), 0, vec![(SHA_256, 8192), (SHA_512, 4096)]));
+            assert_eq!((asked_rows[1].0.as_str(), asked_rows[1].1), ("nobody", RESOURCE_NOT_FOUND));
+            assert!(asked_rows[1].2.is_empty());
+
+            // Nothing of the credentials is in the answer: not the salt, not a key, not the salted password.
+            let mut bytes = BytesMut::new();
+            asked.encode(&mut bytes, 0);
+            let secrets = [
+                salt.to_vec(),
+                ScramHash::Sha512.salted_password("erin-pw", salt, 4096),
+                ScramCredential::new(ScramHash::Sha512, "erin-pw", salt, 4096).stored_key,
+                ScramCredential::new(ScramHash::Sha512, "erin-pw", salt, 4096).server_key,
+                ScramCredential::new(ScramHash::Sha256, "erin-pw", salt, 8192).stored_key,
+            ];
+            for secret in secrets {
+                assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_slice()), "a secret in {asked:?}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_upsert_of_sha256_keeps_sha512() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "erin", ScramHash::Sha256, "new-256").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "SHA-512 is kept");
+            assert!(signs_in(&rt, "c2", ScramHash::Sha256, "erin", "new-256").await, "SHA-256 is the new one");
+            assert!(!signs_in(&rt, "c3", ScramHash::Sha256, "erin", "erin-pw").await, "the old SHA-256 is gone");
+            // And the other way: a new SHA-512 keeps the SHA-256 credential.
+            assert_eq!(upsert(&mut alice, "erin", ScramHash::Sha512, "new-512").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c4", ScramHash::Sha512, "erin", "new-512").await);
+            assert!(signs_in(&rt, "c5", ScramHash::Sha256, "erin", "new-256").await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_upsert_with_a_salted_password_lets_the_user_sign_in() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // The salted password is derived here, in the client; the node never sees the password.
+            let u = testing::scram_upsertion("gina", ScramHash::Sha512, "gina-pw", b"gina-salt-512", 4096);
+            assert_eq!(alter_codes(&alice.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap())[0].1, 0);
+            let u = testing::scram_upsertion("gina", ScramHash::Sha256, "gina-pw", b"gina-salt-256", 4096);
+            assert_eq!(alter_codes(&alice.alter_user_scram_credentials(Vec::new(), vec![u]).await.unwrap())[0].1, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha256, "gina", "gina-pw").await, "SCRAM-SHA-256");
+            assert!(signs_in(&rt, "c2", ScramHash::Sha512, "gina", "gina-pw").await, "SCRAM-SHA-512");
+            assert!(!signs_in(&rt, "c3", ScramHash::Sha256, "gina", "wrong").await);
+            assert_eq!(plain_outcome(&rt, "c4", "", "gina", "gina-pw").await.0, 0, "PLAIN against SHA-512's");
+            stop(node).await;
+        })
+    });
+}
+
+/// SCRAM-SHA-256 alone cannot be held (ADR 0157): a user without SCRAM-SHA-512's gets it first.
+#[test]
+fn sha256_for_a_user_without_sha512_is_refused_with_93() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha256, "hugo-pw").await, UNACCEPTABLE_CREDENTIAL);
+            assert_eq!(mechanisms_of(&mut alice, "hugo").await.0, RESOURCE_NOT_FOUND, "nothing was written");
+            assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha512, "hugo-pw").await, 0);
+            assert_eq!(upsert(&mut alice, "hugo", ScramHash::Sha256, "hugo-pw").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha256, "hugo", "hugo-pw").await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn deleting_one_mechanism_keeps_the_other() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // SCRAM-SHA-512 cannot go while SCRAM-SHA-256 stays: SHA-256 alone cannot be held.
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_512)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("erin".to_string(), UNACCEPTABLE_CREDENTIAL)]);
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_256)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("erin".to_string(), 0)]);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "SHA-512 is kept");
+            assert!(!signs_in(&rt, "c2", ScramHash::Sha256, "erin", "erin-pw").await, "SHA-256 is gone");
+            let (code, infos) = mechanisms_of(&mut alice, "erin").await;
+            assert_eq!((code, infos.iter().map(|i| i.0).collect::<Vec<_>>()), (0, vec![SHA_512]));
+            // Deleting it again: there is nothing to delete.
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("erin", SHA_256)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("erin".to_string(), RESOURCE_NOT_FOUND)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn deleting_the_last_mechanism_removes_the_user_credential() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "ivan", ScramHash::Sha512, "ivan-pw").await, 0);
+            rt.sleep(TICK * 20).await;
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "ivan", "ivan-pw").await);
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("ivan", SHA_512)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("ivan".to_string(), 0)]);
+            rt.sleep(TICK * 20).await;
+            assert!(!signs_in(&rt, "c2", ScramHash::Sha512, "ivan", "ivan-pw").await);
+            assert_eq!(mechanisms_of(&mut alice, "ivan").await.0, RESOURCE_NOT_FOUND);
+            assert!(!root.describe_users().await.unwrap().iter().any(|u| u.name == "ivan"), "the user is gone");
+            let a = alice.alter_user_scram_credentials(vec![testing::scram_deletion("ivan", SHA_512)], Vec::new());
+            assert_eq!(alter_codes(&a.await.unwrap()), [("ivan".to_string(), RESOURCE_NOT_FOUND)]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn unacceptable_iterations_answer_93() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let with = |user: &str, iterations: i32| {
+                testing::scram_upsertion(user, ScramHash::Sha512, "pw", b"some-salt", iterations)
+            };
+            let mut no_salt = with("u-no-salt", 4096);
+            no_salt.salt = Bytes::new();
+            let mut unknown = with("u-unknown", 4096);
+            unknown.mechanism = 3;
+            let mut zero = with("u-zero", 4096);
+            zero.mechanism = 0;
+            let upsertions = vec![
+                with("u-4095", 4095),
+                with("u-4096", 4096),
+                with("u-16384", 16_384),
+                with("u-16385", 16_385),
+                with("u-negative", -1),
+                with("", 4096),
+                no_salt,
+                unknown,
+                zero,
+            ];
+            let a = alice.alter_user_scram_credentials(Vec::new(), upsertions).await.unwrap();
+            let s = |u: &str, c: i16| (u.to_string(), c);
+            assert_eq!(
+                alter_codes(&a),
+                [
+                    s("", UNACCEPTABLE_CREDENTIAL),
+                    s("u-16384", 0),
+                    s("u-16385", UNACCEPTABLE_CREDENTIAL),
+                    s("u-4095", UNACCEPTABLE_CREDENTIAL),
+                    s("u-4096", 0),
+                    s("u-negative", UNACCEPTABLE_CREDENTIAL),
+                    s("u-no-salt", UNACCEPTABLE_CREDENTIAL),
+                    s("u-unknown", UNSUPPORTED_SASL_MECHANISM),
+                    s("u-zero", UNSUPPORTED_SASL_MECHANISM),
+                ]
+            );
+            let deletions = vec![testing::scram_deletion("u-4096", 3), testing::scram_deletion("", SHA_512)];
+            let a = alice.alter_user_scram_credentials(deletions, Vec::new()).await.unwrap();
+            assert_eq!(alter_codes(&a), [s("", UNACCEPTABLE_CREDENTIAL), s("u-4096", UNSUPPORTED_SASL_MECHANISM)]);
+            assert_eq!(UNACCEPTABLE_CREDENTIAL, 93, "Kafka's UNACCEPTABLE_CREDENTIAL");
+            rt.sleep(TICK * 20).await;
+            let all = described(&alice.describe_user_scram_credentials(None).await.unwrap());
+            let names: Vec<&str> = all.iter().map(|r| r.0.as_str()).filter(|n| n.starts_with("u-")).collect();
+            assert_eq!(names, ["u-16384", "u-4096"], "only what was accepted was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn only_cluster_admins_alter_credentials() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::TENANT_ADMIN, tenant)], Vec::new()).await.unwrap();
+            // An ACL never makes an admin: bob may do everything on the Cluster by ACL, and still may not.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![all]).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+
+            let mut bob = acl_admin(&rt, "b", KAFKA_ADDR, "bob", "bob-pw");
+            let upsertions = vec![
+                testing::scram_upsertion("mallory", ScramHash::Sha512, "pw", b"salt", 4096),
+                testing::scram_upsertion("alice", ScramHash::Sha256, "pw", b"salt", 4096),
+            ];
+            let deletions = vec![testing::scram_deletion("carol", SHA_512), testing::scram_deletion("alice", SHA_512)];
+            let a = bob.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
+            let s = |u: &str| (u.to_string(), CLUSTER_AUTHORIZATION_FAILED);
+            assert_eq!(alter_codes(&a), [s("alice"), s("carol"), s("mallory")], "one answer per user, all refused");
+            let d = bob.describe_user_scram_credentials(None).await.unwrap();
+            assert_eq!((d.error_code, d.results.len()), (CLUSTER_AUTHORIZATION_FAILED, 0));
+            let d = bob.describe_user_scram_credentials(Some(vec!["carol".into()])).await.unwrap();
+            assert_eq!(d.error_code, CLUSTER_AUTHORIZATION_FAILED);
+            assert_eq!(d.results.iter().map(|r| r.error_code).collect::<Vec<_>>(), [CLUSTER_AUTHORIZATION_FAILED]);
+
+            rt.sleep(TICK * 20).await;
+            assert_eq!(mechanisms_of(&mut alice, "mallory").await.0, RESOURCE_NOT_FOUND, "nothing was written");
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "carol", "carol-pw").await);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_user_named_twice_answers_92() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let u = |user: &str, hash| testing::scram_upsertion(user, hash, "pw", b"salt", 4096);
+            // Kafka 4.4.0's `ScramControlManager`: a user named a second time is a duplicate, whatever the
+            // mechanisms: the same mechanism upserted twice or three times, two mechanisms upserted, deleted
+            // twice, a deletion with an upsertion of another mechanism, and a second entry that is itself invalid
+            // (the duplicate is found first). The rest of the request is carried out.
+            let mut bad = u("val", ScramHash::Sha256);
+            bad.iterations = 1;
+            let upsertions = vec![
+                u("jo", ScramHash::Sha512),
+                u("jo", ScramHash::Sha512),
+                u("kim", ScramHash::Sha256),
+                u("lu", ScramHash::Sha512),
+                u("lu", ScramHash::Sha512),
+                u("lu", ScramHash::Sha512),
+                u("max", ScramHash::Sha512),
+                u("pat", ScramHash::Sha512),
+                u("pat", ScramHash::Sha256),
+                u("val", ScramHash::Sha512),
+                bad,
+            ];
+            let deletions = vec![
+                testing::scram_deletion("kim", SHA_512),
+                testing::scram_deletion("ned", SHA_512),
+                testing::scram_deletion("ned", SHA_256),
+            ];
+            let a = alice.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
+            let s = |u: &str, c: i16| (u.to_string(), c);
+            assert_eq!(
+                alter_codes(&a),
+                [
+                    s("jo", DUPLICATE_RESOURCE),
+                    s("kim", DUPLICATE_RESOURCE),
+                    s("lu", DUPLICATE_RESOURCE),
+                    s("max", 0),
+                    s("ned", DUPLICATE_RESOURCE),
+                    s("pat", DUPLICATE_RESOURCE),
+                    s("val", DUPLICATE_RESOURCE),
+                ]
+            );
+            rt.sleep(TICK * 20).await;
+            for user in ["jo", "kim", "lu", "pat", "val"] {
+                assert_eq!(mechanisms_of(&mut alice, user).await.0, RESOURCE_NOT_FOUND, "{user}: nothing written");
+            }
+            let d = alice.describe_user_scram_credentials(Some(vec!["max".into(), "max".into()])).await.unwrap();
+            assert_eq!(described(&d).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("max", 92)]);
+            stop(node).await;
+        })
+    });
+}
+
+/// A user's two mechanisms are set one request each, as Kafka's controller takes them (a user named twice in a
+/// request is a duplicate): SCRAM-SHA-512's first, as Lotse holds SCRAM-SHA-256's only beside it, and deleted the
+/// other way round, the last deletion removing the user.
+#[test]
+fn a_user_s_mechanisms_are_set_one_request_each() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let both = vec![
+                testing::scram_upsertion("quinn", ScramHash::Sha256, "quinn-pw", b"quinn-salt-256", 8192),
+                testing::scram_upsertion("quinn", ScramHash::Sha512, "quinn-pw", b"quinn-salt-512", 4096),
+            ];
+            let a = alice.alter_user_scram_credentials(Vec::new(), both).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), DUPLICATE_RESOURCE)], "one answer for the user");
+            for (hash, salt, iterations) in
+                [(ScramHash::Sha512, &b"quinn-salt-512"[..], 4096), (ScramHash::Sha256, &b"quinn-salt-256"[..], 8192)]
+            {
+                let one = vec![testing::scram_upsertion("quinn", hash, "quinn-pw", salt, iterations)];
+                let a = alice.alter_user_scram_credentials(Vec::new(), one).await.unwrap();
+                assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)]);
+            }
+            rt.sleep(TICK * 20).await;
+            assert_eq!(mechanisms_of(&mut alice, "quinn").await, (0, vec![(SHA_256, 8192), (SHA_512, 4096)]));
+            assert!(signs_in(&rt, "c1", ScramHash::Sha256, "quinn", "quinn-pw").await);
+            assert!(signs_in(&rt, "c2", ScramHash::Sha512, "quinn", "quinn-pw").await);
+
+            let both = vec![testing::scram_deletion("quinn", SHA_512), testing::scram_deletion("quinn", SHA_256)];
+            let a = alice.alter_user_scram_credentials(both, Vec::new()).await.unwrap();
+            assert_eq!(alter_codes(&a), [("quinn".to_string(), DUPLICATE_RESOURCE)]);
+            for mechanism in [SHA_256, SHA_512] {
+                let one = vec![testing::scram_deletion("quinn", mechanism)];
+                let a = alice.alter_user_scram_credentials(one, Vec::new()).await.unwrap();
+                assert_eq!(alter_codes(&a), [("quinn".to_string(), 0)]);
+            }
+            rt.sleep(TICK * 20).await;
+            assert_eq!(mechanisms_of(&mut alice, "quinn").await.0, RESOURCE_NOT_FOUND, "the user is gone");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn credentials_are_not_written_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let nodes = cluster(&rt, |_| lotse_server::version::Versions {
+                release: "0.4.2".into(),
+                oldest: of(0, 3),
+                newest: of(0, 4),
+            })
+            .await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.set_user_password("erin", "erin-pw").await.unwrap();
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            for node in [leader, other] {
+                let addr = format!("n{node}:9092");
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                let upsertions = vec![
+                    testing::scram_upsertion("erin", ScramHash::Sha512, "other", b"salt", 4096),
+                    testing::scram_upsertion("new", ScramHash::Sha512, "pw", b"salt", 4096),
+                    testing::scram_upsertion("bad", ScramHash::Sha512, "pw", b"salt", 1),
+                ];
+                let deletions = vec![testing::scram_deletion("frank", SHA_512)];
+                let a = alice.alter_user_scram_credentials(deletions, upsertions).await.unwrap();
+                let s = |u: &str, c: i16| (u.to_string(), c);
+                assert_eq!(
+                    alter_codes(&a),
+                    [
+                        s("bad", UNACCEPTABLE_CREDENTIAL),
+                        s("erin", UNSUPPORTED_VERSION),
+                        s("frank", UNSUPPORTED_VERSION),
+                        s("new", UNSUPPORTED_VERSION)
+                    ],
+                    "n{node}"
+                );
+                // A read needs no new format: SCRAM-SHA-512's alone at 0.4.
+                let mut d = Vec::new();
+                for _ in 0..100 {
+                    d = described(&alice.describe_user_scram_credentials(Some(vec!["erin".into()])).await.unwrap());
+                    if d.first().is_some_and(|r| r.1 == 0) {
+                        break;
+                    }
+                    rt.sleep(TICK * 10).await;
+                }
+                assert_eq!(d, [("erin".to_string(), 0, vec![(SHA_512, 4096)])], "n{node}");
+            }
+            let users = root.describe_users().await.unwrap();
+            assert!(!users.iter().any(|u| u.name == "new"), "nothing was written");
+            assert!(users.iter().any(|u| u.name == "erin"));
+            assert!(signs_in(&rt, "c1", ScramHash::Sha512, "erin", "erin-pw").await, "erin's password is unchanged");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn credential_changes_are_audited_without_secrets() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::PRODUCER, tenant)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw");
+            let salt = b"audited-salt-of-nina";
+            let up = |hash| testing::scram_upsertion("nina", hash, "nina-pw", salt, 4096);
+            for hash in [ScramHash::Sha512, ScramHash::Sha256] {
+                let a = alice.alter_user_scram_credentials(Vec::new(), vec![up(hash)]).await.unwrap();
+                assert_eq!(alter_codes(&a), [("nina".to_string(), 0)]);
+            }
+            let gone = alice.alter_user_scram_credentials(vec![testing::scram_deletion("nina", SHA_256)], Vec::new());
+            assert_eq!(alter_codes(&gone.await.unwrap()), [("nina".to_string(), 0)]);
+            let mut bob = acl_admin(&rt, "c1", KAFKA_ADDR, "bob", "bob-pw");
+            let refused = bob.alter_user_scram_credentials(Vec::new(), vec![up(ScramHash::Sha512)]).await.unwrap();
+            assert_eq!(alter_codes(&refused), [("nina".to_string(), CLUSTER_AUTHORIZATION_FAILED)]);
+            let refused = bob.describe_user_scram_credentials(None).await.unwrap();
+            assert_eq!(refused.error_code, CLUSTER_AUTHORIZATION_FAILED);
+
+            let changes = |log: &[lotse_proto::AuditRecord]| -> Vec<lotse_proto::AuditRecord> {
+                log.iter()
+                    .filter(|r| r.kind == "change" && r.principal == "user:alice" && r.resource == "nina")
+                    .cloned()
+                    .collect()
+            };
+            let denied = |log: &[lotse_proto::AuditRecord], action: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied" && r.principal == "user:bob" && r.action == action && r.peer.starts_with("c1")
+                })
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                changes(log).len() == 3 && denied(log, "AlterUser") && denied(log, "DescribeUsers")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "three changes by alice and bob's two refusals: {log:?}");
+            let secrets: Vec<String> = [
+                salt.to_vec(),
+                ScramHash::Sha512.salted_password("nina-pw", salt, 4096),
+                ScramCredential::new(ScramHash::Sha512, "nina-pw", salt, 4096).stored_key,
+                ScramCredential::new(ScramHash::Sha512, "nina-pw", salt, 4096).server_key,
+                ScramCredential::new(ScramHash::Sha256, "nina-pw", salt, 4096).stored_key,
+            ]
+            .iter()
+            .flat_map(|s| {
+                use base64::Engine as _;
+                let hex: String = s.iter().map(|b| format!("{b:02x}")).collect();
+                [hex, base64::engine::general_purpose::STANDARD.encode(s), String::from_utf8_lossy(s).into_owned()]
+            })
+            .collect();
+            for r in changes(&log) {
+                assert_eq!(r.action, "set_user");
+                let text = format!("{} {}", r.before, r.after);
+                assert!(text.contains("SCRAM-SHA-"), "the change names its mechanism: {text}");
+                for s in &secrets {
+                    assert!(!text.contains(s.as_str()), "a secret in the audit log: {text}");
+                }
+            }
+            stop(node).await;
+        })
+    });
+}
+
+/// Writes go to the metadata leader from any node, as the principal (ADR 0152).
+#[test]
+fn credential_alters_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let addr = format!("n{other}:9092");
+            let mut alice = acl_admin(&rt, "k", &addr, "alice", "alice-pw");
+            assert_eq!(upsert(&mut alice, "olga", ScramHash::Sha512, "olga-pw").await, 0);
+            assert_eq!(upsert(&mut alice, "olga", ScramHash::Sha256, "olga-pw").await, 0);
+            let mut seen = (0, Vec::new());
+            for _ in 0..100 {
+                seen = mechanisms_of(&mut alice, "olga").await;
+                if seen.1.len() == 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(seen, (0, vec![(SHA_256, 4096), (SHA_512, 4096)]), "node {other} serves what {leader} wrote");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// The metadata leader checks the cluster version itself (ADR 0157), not only the node that took the Kafka request:
+/// that node's view may be ahead of a new leader's. A native `AlterUser` of one mechanism while 0.4 is in force is
+/// refused and writes nothing.
+#[test]
+fn the_metadata_leader_writes_no_single_mechanism_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            use lotse_proto::{AlterUserRequest, ErrorCode, Request, Response, ScramCredentialData};
+            let old = lotse_server::version::Versions { newest: of(0, 4), ..Default::default() };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let c = ScramCredential::new(ScramHash::Sha512, "pw", b"salt", 4096);
+            let req = Request::AlterUser(AlterUserRequest {
+                user: "pia".into(),
+                credential: Some(ScramCredentialData {
+                    iterations: c.iterations,
+                    salt: c.salt.into(),
+                    stored_key: c.stored_key.into(),
+                    server_key: c.server_key.into(),
+                }),
+                credential_256: None,
+                mechanisms: Some(SHA_512 as u8),
+            });
+            let conn = native_conn(&rt, "nat", "n1:9000").await;
+            conn.send(lotse_proto::encode_request(1, &req)).await.unwrap();
+            let frame = conn.recv().await.unwrap().expect("an answer");
+            match lotse_proto::decode_response(frame, req.api_key()).unwrap().1 {
+                Response::Admin(a) => assert_eq!(a.error, ErrorCode::UNSUPPORTED_VERSION, "{a:?}"),
+                other => panic!("an admin answer: {other:?}"),
+            }
+            rt.sleep(TICK * 20).await;
+            assert!(!root.describe_users().await.unwrap().iter().any(|u| u.name == "pia"), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's client quotas (ADR 0158): `DescribeClientQuotas` and `AlterClientQuotas` on the byte rates of ADR 0148.
+
+use lotse_auth::roles::Subject;
+use lotse_kafka::messages::alter_client_quotas_request::EntryData as QuotaEntry;
+use lotse_kafka::messages::{AlterClientQuotasResponse, DescribeClientQuotasResponse};
+
+/// Kafka's filter match types.
+const EXACT: i8 = 0;
+const DEFAULT: i8 = 1;
+const SPECIFIED: i8 = 2;
+
+/// An entry setting (`Some`) or removing (`None`) quotas of user `name`, the default user for `None`.
+fn user_quota(name: Option<&str>, ops: &[(&str, Option<f64>)]) -> QuotaEntry {
+    testing::quota_entry(&[("user", name)], ops)
+}
+
+fn quota_codes(a: &AlterClientQuotasResponse) -> Vec<i16> {
+    a.entries.iter().map(|e| e.error_code).collect()
+}
+
+/// A described entry: the user (`None` the default) and its values, sorted.
+type QuotaRow = (Option<String>, Vec<(String, f64)>);
+
+fn quota_rows(d: &DescribeClientQuotasResponse) -> Vec<QuotaRow> {
+    let mut rows: Vec<QuotaRow> = d
+        .entries
+        .iter()
+        .flatten()
+        .map(|e| {
+            assert_eq!(e.entity.len(), 1, "{e:?}");
+            assert_eq!(e.entity[0].entity_type, "user");
+            let mut values: Vec<(String, f64)> = e.values.iter().map(|v| (v.key.clone(), v.value)).collect();
+            values.sort_by(|a, b| a.0.cmp(&b.0));
+            (e.entity[0].entity_name.clone(), values)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn row(user: Option<&str>, values: &[(&str, f64)]) -> QuotaRow {
+    (user.map(str::to_string), values.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+}
+
+/// The native rate of `user` (`None` the tenant's own) in the default tenant: in and out.
+async fn native_rate(root: &Client<SimRuntime>, user: Option<&str>) -> Option<(Option<u64>, Option<u64>)> {
+    let d = root.describe_limits(Some(lotse_server::DEFAULT_TENANT)).await.unwrap();
+    d.rates
+        .iter()
+        .find(|r| match (&r.subject, user) {
+            (None, None) => true,
+            (Some(s), Some(u)) => !s.group && s.name == u,
+            _ => false,
+        })
+        .map(|r| (r.in_bps, r.out_bps))
+}
+
+#[test]
+fn client_quota_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(48), Some((0, 1)), "DescribeClientQuotas");
+    assert_eq!(range(49), Some((0, 1)), "AlterClientQuotas");
+}
+
+#[test]
+fn a_producer_byte_rate_for_a_user_is_the_native_rate_in() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // Version 0 is not flexible, version 1 is: both are read and answered.
+            let set = alice.alter_client_quotas(
+                0,
+                vec![user_quota(Some("bob"), &[("producer_byte_rate", Some(1000.0))])],
+                false,
+            );
+            let a = set.await.unwrap();
+            assert_eq!(quota_codes(&a), [0], "{a:?}");
+            assert_eq!(a.entries[0].entity[0].entity_name.as_deref(), Some("bob"), "the entity is echoed");
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(1000), None)));
+            let a = alice
+                .alter_client_quotas(1, vec![user_quota(Some("bob"), &[("producer_byte_rate", Some(4096.0))])], false)
+                .await
+                .unwrap();
+            assert_eq!(quota_codes(&a), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(4096), None)));
+            // Set natively, read through Kafka.
+            root.alter_rate(lotse_server::DEFAULT_TENANT, Some(Subject::User("carol".into())), Some(77), None)
+                .await
+                .unwrap();
+            for version in [0, 1] {
+                let d = alice.describe_client_quotas(version, Vec::new(), false).await.unwrap();
+                assert_eq!(d.error_code, 0, "{d:?}");
+                let expected = [
+                    row(Some("bob"), &[("producer_byte_rate", 4096.0)]),
+                    row(Some("carol"), &[("producer_byte_rate", 77.0)]),
+                ];
+                assert_eq!(quota_rows(&d), expected, "v{version}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_consumer_byte_rate_is_the_rate_out() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let out = user_quota(Some("bob"), &[("consumer_byte_rate", Some(2000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![out], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((None, Some(2000))));
+            // One direction changed alone keeps the other.
+            let r#in = user_quota(Some("bob"), &[("producer_byte_rate", Some(1000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![r#in], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(1000), Some(2000))));
+            let out = user_quota(Some("bob"), &[("consumer_byte_rate", Some(3000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![out], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(1000), Some(3000))), "and the other way");
+            let both =
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(10.0)), ("consumer_byte_rate", Some(20.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![both], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(10), Some(20))));
+            let d = alice.describe_client_quotas(1, vec![testing::quota_component("user", EXACT, Some("bob"))], true);
+            let expected = [row(Some("bob"), &[("consumer_byte_rate", 20.0), ("producer_byte_rate", 10.0)])];
+            assert_eq!(quota_rows(&d.await.unwrap()), expected);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn the_default_user_entity_answers_42_and_writes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // Lotse has no per-user default (ADR 0158): refused, the other entry goes on.
+            let entries = vec![
+                user_quota(None, &[("producer_byte_rate", Some(5000.0)), ("consumer_byte_rate", Some(6000.0))]),
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(9.0))]),
+            ];
+            for validate_only in [true, false] {
+                let a = alice.alter_client_quotas(1, entries.clone(), validate_only).await.unwrap();
+                assert_eq!(quota_codes(&a), [INVALID_REQUEST, 0], "{a:?}");
+                assert_eq!(a.entries[0].entity[0].entity_name, None, "the entity is echoed");
+                let why = a.entries[0].error_message.as_deref().unwrap();
+                assert!(why.contains("no default user quota") && why.contains("AlterRate"), "{why}");
+            }
+            let removal = user_quota(None, &[("producer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![removal], false).await.unwrap()), [42]);
+            assert_eq!(native_rate(&root, None).await, None, "no tenant rate was written");
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(9), None)));
+
+            // The tenant's own rate, set natively, is not shown as the default user, whatever the filter.
+            root.alter_rate(tenant, None, Some(5000), Some(6000)).await.unwrap();
+            let c = testing::quota_component;
+            let bob = row(Some("bob"), &[("producer_byte_rate", 9.0)]);
+            for (components, strict, expected) in [
+                (vec![c("user", DEFAULT, None)], true, vec![]),
+                (vec![c("user", DEFAULT, None)], false, vec![]),
+                (vec![c("user", SPECIFIED, None)], false, vec![bob.clone()]),
+                (vec![], false, vec![bob.clone()]),
+            ] {
+                let d = alice.describe_client_quotas(1, components.clone(), strict).await.unwrap();
+                assert_eq!(d.error_code, 0, "not an error: {d:?}");
+                assert_eq!(quota_rows(&d), expected, "{components:?} strict {strict}");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_strict_returns_exact_entities_only() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let entries = vec![
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(1.0))]),
+                user_quota(Some("carol"), &[("consumer_byte_rate", Some(2.0))]),
+            ];
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, entries, false).await.unwrap()), [0, 0]);
+            // An IdP group's rate has no Kafka entity, and the tenant's own rate is not Kafka's default user: neither
+            // is ever described (ADR 0158).
+            root.alter_rate(tenant, Some(Subject::Group("ops".into())), Some(4), None).await.unwrap();
+            root.alter_rate(tenant, None, Some(3), None).await.unwrap();
+            let bob = row(Some("bob"), &[("producer_byte_rate", 1.0)]);
+            let carol = row(Some("carol"), &[("consumer_byte_rate", 2.0)]);
+            let c = testing::quota_component;
+            let cases: Vec<(Vec<_>, bool, Vec<QuotaRow>)> = vec![
+                (vec![c("user", EXACT, Some("bob"))], true, vec![bob.clone()]),
+                (vec![c("user", EXACT, Some("bob"))], false, vec![bob.clone()]),
+                (vec![c("user", DEFAULT, None)], true, vec![]),
+                (vec![c("user", DEFAULT, None)], false, vec![]),
+                (vec![c("user", SPECIFIED, None)], true, vec![bob.clone(), carol.clone()]),
+                (vec![], false, vec![bob.clone(), carol.clone()]),
+                // Strict with no components names entities of no type: none.
+                (vec![], true, vec![]),
+                (vec![c("client-id", SPECIFIED, None)], false, vec![]),
+                // Non-strict, every type named must be the entity's: a user entity has no client id.
+                (vec![c("user", EXACT, Some("bob")), c("client-id", SPECIFIED, None)], false, vec![]),
+                (vec![c("user", EXACT, Some("nobody"))], true, vec![]),
+            ];
+            for (components, strict, expected) in cases {
+                let d = alice.describe_client_quotas(1, components.clone(), strict).await.unwrap();
+                assert_eq!(d.error_code, 0, "{components:?} {d:?}");
+                assert_eq!(quota_rows(&d), expected, "{components:?} strict {strict}");
+            }
+            let refused: Vec<(Vec<_>, i16)> = vec![
+                (vec![c("user", SPECIFIED, None), c("user", EXACT, Some("bob"))], INVALID_REQUEST),
+                (vec![c("ip", SPECIFIED, None), c("user", SPECIFIED, None)], INVALID_REQUEST),
+                (vec![c("user", EXACT, None)], INVALID_REQUEST),
+                (vec![c("user", DEFAULT, Some("bob"))], INVALID_REQUEST),
+                (vec![c("", SPECIFIED, None)], INVALID_REQUEST),
+                (vec![c("topic", SPECIFIED, None)], UNSUPPORTED_VERSION),
+                (vec![c("user", 7, None)], UNSUPPORTED_VERSION),
+            ];
+            for (components, code) in refused {
+                let d = alice.describe_client_quotas(1, components.clone(), false).await.unwrap();
+                assert_eq!((d.error_code, d.entries.is_none()), (code, true), "{components:?} {d:?}");
+                assert!(d.error_message.is_some());
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_removed_quota_removes_the_rate() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let both =
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(10.0)), ("consumer_byte_rate", Some(20.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![both], false).await.unwrap()), [0]);
+            let remove_in = user_quota(Some("bob"), &[("producer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![remove_in], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((None, Some(20))));
+            let remove_out = user_quota(Some("bob"), &[("consumer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![remove_out], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, None, "no direction left: the rate is gone");
+            assert!(quota_rows(&alice.describe_client_quotas(1, Vec::new(), false).await.unwrap()).is_empty());
+            // Removing what is not there is no error, as in Kafka.
+            let again = user_quota(Some("bob"), &[("consumer_byte_rate", None)]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![again], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, None);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_client_id_entity_answers_42_and_changes_nothing_else_of_the_request() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let rate = [("producer_byte_rate", Some(100.0))];
+            let entries = vec![
+                testing::quota_entry(&[("client-id", Some("app"))], &rate),
+                user_quota(Some("bob"), &rate),
+                testing::quota_entry(&[("user", Some("carol")), ("client-id", Some("app"))], &rate),
+                testing::quota_entry(&[("ip", Some("10.0.0.1"))], &[("connection_creation_rate", Some(5.0))]),
+                user_quota(Some("dave"), &[("connection_creation_rate", Some(5.0))]),
+                user_quota(Some("erin"), &[("request_percentage", Some(50.0))]),
+                user_quota(Some("frank"), &[("no_such_key", Some(1.0))]),
+                user_quota(Some("gina"), &[("producer_byte_rate", Some(1.5))]),
+                user_quota(Some("hal"), &[("producer_byte_rate", Some(0.0))]),
+                user_quota(Some(""), &rate),
+                testing::quota_entry(&[], &rate),
+                testing::quota_entry(&[("topic", Some("t"))], &rate),
+                // One valid change and one refused in the same entry: the entry changes nothing.
+                user_quota(Some("ivy"), &[("producer_byte_rate", Some(5.0)), ("request_percentage", Some(5.0))]),
+            ];
+            let a = alice.alter_client_quotas(1, entries, false).await.unwrap();
+            let mut expected = vec![INVALID_REQUEST; 13];
+            expected[1] = 0;
+            assert_eq!(quota_codes(&a), expected, "{a:?}");
+            assert!(a.entries.iter().filter(|e| e.error_code != 0).all(|e| e.error_message.is_some()));
+            let named = a.entries[0].error_message.as_deref().unwrap();
+            assert!(named.contains("client id"), "names what Lotse does not take: {named}");
+            let named = a.entries[2].error_message.as_deref().unwrap();
+            assert!(named.contains("a user alone, not of a client id"), "a user with a client id: {named}");
+            let named = a.entries[3].error_message.as_deref().unwrap();
+            assert!(named.contains("IP address"), "an IP entity: {named}");
+            let named = a.entries[4].error_message.as_deref().unwrap();
+            assert!(named.contains("connection_creation_rate"), "{named}");
+
+            let rates = root.describe_limits(Some(lotse_server::DEFAULT_TENANT)).await.unwrap().rates;
+            let users: Vec<&str> = rates.iter().filter_map(|r| r.subject.as_ref().map(|s| s.name.as_str())).collect();
+            assert_eq!(users, ["bob"], "only the valid entry wrote: {rates:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn validate_only_writes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("carol", role::TENANT_ADMIN, tenant)], Vec::new())
+                .await
+                .unwrap();
+            rt.sleep(TICK * 20).await;
+            // A rate a cluster admin set, which only a cluster admin changes.
+            root.alter_rate(tenant, Some(Subject::User("erin".into())), Some(7), None).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let entries = vec![
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(100.0))]),
+                user_quota(Some("erin"), &[("consumer_byte_rate", Some(100.0))]),
+                testing::quota_entry(&[("client-id", Some("app"))], &[("producer_byte_rate", Some(100.0))]),
+            ];
+            let a = alice.alter_client_quotas(1, entries.clone(), true).await.unwrap();
+            assert_eq!(quota_codes(&a), [0, 0, INVALID_REQUEST]);
+            // Validated as the write is judged: a tenant admin may not change a cluster admin's rate.
+            let mut carol = acl_admin(&rt, "c", KAFKA_ADDR, "carol", "carol-pw");
+            let a = carol.alter_client_quotas(1, entries, true).await.unwrap();
+            assert_eq!(quota_codes(&a), [0, CLUSTER_AUTHORIZATION_FAILED, INVALID_REQUEST]);
+            rt.sleep(TICK * 20).await;
+            let rates = root.describe_limits(Some(tenant)).await.unwrap().rates;
+            assert_eq!(rates.len(), 1, "nothing was written: {rates:?}");
+            assert_eq!(native_rate(&root, Some("erin")).await, Some((Some(7), None)));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_throttled_users_produce_answer_carries_throttle_time_ms() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("bob", role::PRODUCER, tenant)], Vec::new()).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // 1 KB/s in for bob alone.
+            let rate = user_quota(Some("bob"), &[("producer_byte_rate", Some(1000.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![rate], false).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+
+            // alice is not limited: her answers carry no throttle time.
+            let big = vec![b'x'; 2000];
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for id in 10..20 {
+                let r = produce(&conn, id, 9, &produce_to("orders", 0, Some(one(&big)), -1, 5000)).await;
+                assert_eq!((only(&r).error_code, r.throttle_time_ms), (0, 0), "alice has no rate");
+            }
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "bob", "bob-pw").await;
+            let mut throttled = 0;
+            for id in 20..80 {
+                let r = produce(&conn, id, 9, &produce_to("orders", 0, Some(one(&big)), -1, 5000)).await;
+                assert_eq!(only(&r).error_code, 0, "being over a rate is never an error");
+                if r.throttle_time_ms > 0 {
+                    throttled = r.throttle_time_ms;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(throttled > 0, "bob's answer over his rate says how long to pause");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn only_admins_alter_quotas() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(
+                vec![
+                    user_binding("bob", role::PRODUCER, tenant),
+                    user_binding("carol", role::TENANT_ADMIN, tenant),
+                    user_binding("dave", role::CLUSTER_VIEWER, tenant),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            // An ACL never makes an admin: bob may do everything on the Cluster by ACL, and still may not.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![all]).await.unwrap()), [0]);
+            let set = user_quota(Some("erin"), &[("producer_byte_rate", Some(100.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![set], false).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+
+            let entries = || {
+                vec![
+                    user_quota(Some("bob"), &[("producer_byte_rate", Some(1.0))]),
+                    testing::quota_entry(&[("client-id", Some("app"))], &[("producer_byte_rate", Some(1.0))]),
+                ]
+            };
+            for (user, password) in [("bob", "bob-pw"), ("dave", "dave-pw")] {
+                let mut them = acl_admin(&rt, user, KAFKA_ADDR, user, password);
+                let a = them.alter_client_quotas(1, entries(), false).await.unwrap();
+                assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED; 2], "{user}: refused as a whole");
+                let a = them.alter_client_quotas(1, entries(), true).await.unwrap();
+                assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED; 2], "{user} validates");
+            }
+            let mut bob = acl_admin(&rt, "b2", KAFKA_ADDR, "bob", "bob-pw");
+            let d = bob.describe_client_quotas(1, Vec::new(), false).await.unwrap();
+            assert_eq!((d.error_code, d.entries.is_none()), (CLUSTER_AUTHORIZATION_FAILED, true), "{d:?}");
+            // A cluster viewer reads every rate natively too (ADR 0148), and so through Kafka.
+            let mut dave = acl_admin(&rt, "d2", KAFKA_ADDR, "dave", "dave-pw");
+            let d = dave.describe_client_quotas(1, Vec::new(), false).await.unwrap();
+            assert_eq!(quota_rows(&d), [row(Some("erin"), &[("producer_byte_rate", 100.0)])]);
+            assert_eq!(native_rate(&root, Some("bob")).await, None, "nothing was written");
+
+            // An admin of the whole tenant, by role, sets and reads users' rates.
+            let mut carol = acl_admin(&rt, "c", KAFKA_ADDR, "carol", "carol-pw");
+            let a = carol.alter_client_quotas(1, entries(), false).await.unwrap();
+            assert_eq!(quota_codes(&a), [0, INVALID_REQUEST]);
+            assert_eq!(carol.describe_client_quotas(1, Vec::new(), false).await.unwrap().entries.unwrap().len(), 2);
+            // A rate a cluster admin set only a cluster admin changes.
+            let erin = user_quota(Some("erin"), &[("producer_byte_rate", Some(5.0))]);
+            let a = carol.alter_client_quotas(1, vec![erin], false).await.unwrap();
+            assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED]);
+            assert_eq!(native_rate(&root, Some("erin")).await, Some((Some(100), None)));
+
+            let has = |log: &[lotse_proto::AuditRecord], who: &str, action: &str, host: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == who
+                        && r.action == action
+                        && r.tenant == tenant
+                        && r.peer.starts_with(host)
+                })
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                has(log, "user:bob", "AlterRate", "bob")
+                    && has(log, "user:bob", "DescribeLimits", "b2")
+                    && has(log, "user:carol", "AlterRate", "c")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "the refusals are recorded: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn quota_changes_need_cluster_version_0_3_and_answer_35_before() {
+    use lotse_proto::cluster_version::of;
+    let at =
+        |release: &str, oldest, newest| lotse_server::version::Versions { release: release.into(), oldest, newest };
+    // The native rates are a format of 0.3 (ADR 0148): 0.2 refuses them, 0.4 and 0.5 take them. Below 0.5 a node
+    // forwards no admin write (ADR 0152), so only the metadata leader takes one there.
+    for versions in [at("0.2.3", of(0, 1), of(0, 2)), at("0.4.2", of(0, 3), of(0, 4)), Default::default()] {
+        lotse_sim::check_few_seeds(2, |seed| {
+            let versions = versions.clone();
+            Sim::new(seed).run(|rt| async move {
+                let newest = versions.newest;
+                let nodes = cluster(&rt, |_| versions.clone()).await;
+                let root = cluster_admin(&rt);
+                cluster_version_is(&rt, &root, newest).await;
+                let leader = metadata_leader(&rt, &nodes).await;
+                let other = (1..=NODES).find(|n| *n != leader).unwrap();
+                let mut taken = Vec::new();
+                for node in [leader, other] {
+                    let addr = format!("n{node}:9092");
+                    let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                    let user = format!("u{node}");
+                    let entries = vec![
+                        user_quota(Some(&user), &[("producer_byte_rate", Some(100.0))]),
+                        testing::quota_entry(&[("client-id", Some("app"))], &[("producer_byte_rate", Some(1.0))]),
+                    ];
+                    let a = alice.alter_client_quotas(1, entries, false).await.unwrap();
+                    let expected = if newest < of(0, 3) {
+                        UNSUPPORTED_VERSION
+                    } else if node == leader || newest >= of(0, 5) {
+                        taken.push(user);
+                        0
+                    } else {
+                        LEADER_NOT_AVAILABLE
+                    };
+                    assert_eq!(quota_codes(&a), [expected, INVALID_REQUEST], "n{node} at {newest:#x}: {a:?}");
+                    // A read needs no new format: answered either way.
+                    let d = alice.describe_client_quotas(1, Vec::new(), false).await.unwrap();
+                    assert_eq!(d.error_code, 0, "n{node}");
+                    // A non-admin is refused for access first.
+                    let mut bob = acl_admin(&rt, &format!("b{node}"), &addr, "bob", "bob-pw");
+                    let one = user_quota(Some("bob"), &[("producer_byte_rate", Some(1.0))]);
+                    let a = bob.alter_client_quotas(1, vec![one], false).await.unwrap();
+                    assert_eq!(quota_codes(&a), [CLUSTER_AUTHORIZATION_FAILED]);
+                }
+                let rates = root.describe_limits(None).await.unwrap().rates;
+                let mut users: Vec<String> = rates.iter().filter_map(|r| r.subject.clone().map(|s| s.name)).collect();
+                users.sort();
+                taken.sort();
+                assert_eq!(users, taken, "only what was taken was written, at {newest:#x}");
+                stop_all(nodes).await;
+            })
+        });
+    }
+}
+
+/// ADR 0158: two changes of one direction each, in flight together, both hold: the metadata leader keeps the
+/// direction a change does not name as it is when the change applies, not as some node saw it before.
+#[test]
+fn two_single_direction_changes_in_flight_both_hold() {
+    lotse_sim::check_few_seeds(4, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_kafka::messages::AlterClientQuotasRequest;
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let both =
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(10.0)), ("consumer_byte_rate", Some(20.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![both], false).await.unwrap()), [0]);
+            let a = kafka_as(&rt, "a", KAFKA_ADDR, "alice", "alice-pw").await;
+            let one = |key: &str, value: f64| AlterClientQuotasRequest {
+                entries: vec![user_quota(Some("bob"), &[(key, Some(value))])],
+                ..Default::default()
+            };
+            // Both sent on one connection before either is answered: the node takes them in one round, so neither
+            // has applied when the other is judged.
+            send(&a, AlterClientQuotasRequest::API_KEY, 1, 7, 1, &one("producer_byte_rate", 100.0)).await;
+            send(&a, AlterClientQuotasRequest::API_KEY, 1, 8, 1, &one("consumer_byte_rate", 200.0)).await;
+            let ra: AlterClientQuotasResponse = answer(&a, 7, 1, true).await;
+            let rb: AlterClientQuotasResponse = answer(&a, 8, 1, true).await;
+
+            assert_eq!((quota_codes(&ra), quota_codes(&rb)), (vec![0], vec![0]), "{ra:?} {rb:?}");
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(100), Some(200))), "neither change was lost");
+            stop(node).await;
+        })
+    });
+}
+
+/// ADR 0158: a change of one direction is a format of 0.5; while 0.4 is in force the metadata leader refuses it
+/// and writes nothing, and a Kafka listener does not send it (it sets both directions, as before).
+#[test]
+fn the_metadata_leader_writes_no_single_direction_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            use lotse_proto::{AlterRateRequest, ErrorCode, Request, Response, SubjectRef};
+            let old = lotse_server::version::Versions { newest: of(0, 4), ..Default::default() };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let req = Request::AlterRate(AlterRateRequest {
+                tenant: lotse_server::DEFAULT_TENANT.into(),
+                subject: Some(SubjectRef { group: false, name: "pia".into() }),
+                in_bps: Some(5),
+                out_bps: None,
+                directions: Some(1),
+            });
+            let conn = native_conn(&rt, "nat", "n1:9000").await;
+            conn.send(lotse_proto::encode_request(1, &req)).await.unwrap();
+            let frame = conn.recv().await.unwrap().expect("an answer");
+            match lotse_proto::decode_response(frame, req.api_key()).unwrap().1 {
+                Response::Admin(a) => assert_eq!(a.error, ErrorCode::UNSUPPORTED_VERSION, "{a:?}"),
+                other => panic!("an admin answer: {other:?}"),
+            }
+            rt.sleep(TICK * 20).await;
+            assert_eq!(native_rate(&root, Some("pia")).await, None, "nothing was written");
+
+            // Through Kafka at 0.4 a change of one direction still works, filled from the node's applied state.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let both =
+                user_quota(Some("bob"), &[("producer_byte_rate", Some(10.0)), ("consumer_byte_rate", Some(20.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![both], false).await.unwrap()), [0]);
+            let one = user_quota(Some("bob"), &[("producer_byte_rate", Some(30.0))]);
+            assert_eq!(quota_codes(&alice.alter_client_quotas(1, vec![one], false).await.unwrap()), [0]);
+            assert_eq!(native_rate(&root, Some("bob")).await, Some((Some(30), Some(20))));
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's delegation tokens on access tokens (ADR 0159).
+
+use lotse_kafka::messages::{
+    CreateDelegationTokenRequest, CreateDelegationTokenResponse, DescribeDelegationTokenRequest,
+    ExpireDelegationTokenRequest, RenewDelegationTokenRequest,
+};
+
+const TOKEN_AUTH_DISABLED: i16 = 61;
+const TOKEN_NOT_FOUND: i16 = 62;
+const TOKEN_OWNER_MISMATCH: i16 = 63;
+const TOKEN_REQUEST_NOT_ALLOWED: i16 = 64;
+const TOKEN_AUTHORIZATION_FAILED: i16 = 65;
+const TOKEN_EXPIRED: i16 = 66;
+const INVALID_PRINCIPAL_TYPE: i16 = 67;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A delegation token's SCRAM password as Kafka's clients make it: its HMAC in base64 with padding.
+fn token_password(hmac: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(hmac)
+}
+
+/// Creates a delegation token through `admin` for itself, version 3; the answer, checked to be a success.
+async fn delegation_token(
+    admin: &mut testing::Client<SimRuntime>,
+    max_lifetime_ms: i64,
+) -> CreateDelegationTokenResponse {
+    let c = admin.create_delegation_token(3, None, Vec::new(), max_lifetime_ms).await.unwrap();
+    assert_eq!(c.error_code, 0, "{c:?}");
+    c
+}
+
+/// A Kafka sign-in with a delegation token over SCRAM of `hash` on a new connection from `host`: the last answer,
+/// and the connection.
+async fn token_sign_in(
+    rt: &SimRuntime,
+    host: &str,
+    hash: ScramHash,
+    token_id: &str,
+    password: &str,
+) -> (SaslAuthenticateResponse, SimConn) {
+    let conn = connect(rt, host).await;
+    let r = testing::sign_in_as(&conn, hash, token_id, password, "fixed-client-nonce", true)
+        .await
+        .expect("SCRAM is offered and answered");
+    (r, conn)
+}
+
+/// What a delegation token's sign-in that fails answers: the code, the message, and whether the connection closed.
+async fn token_refused(rt: &SimRuntime, host: &str, token_id: &str, password: &str) -> (i16, Option<String>, bool) {
+    let (r, conn) = token_sign_in(rt, host, ScramHash::Sha512, token_id, password).await;
+    (r.error_code, r.error_message, closed(rt, &conn).await)
+}
+
+/// A Kafka admin client signed in with a delegation token.
+fn token_admin(rt: &SimRuntime, host: &str, c: &CreateDelegationTokenResponse) -> testing::Client<SimRuntime> {
+    let config = testing::Config {
+        token_auth: true,
+        ..testing::Config::new(vec![KAFKA_ADDR.to_string()], &c.token_id, &token_password(&c.hmac))
+    };
+    testing::Client::connect(rt.node(host), config)
+}
+
+/// A native client signed in with an access token's text.
+fn native_token(rt: &SimRuntime, host: &str, text: &str) -> Client<SimRuntime> {
+    Client::new(
+        rt.node(host),
+        ClientConfig {
+            retry_for: Duration::from_secs(10),
+            credentials: Some(Credentials::Token(text.into())),
+            ..ClientConfig::new(vec!["n1:9000".into()])
+        },
+    )
+}
+
+#[test]
+fn delegation_token_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(CreateDelegationTokenRequest::API_KEY), Some((1, 3)));
+    assert_eq!(range(RenewDelegationTokenRequest::API_KEY), Some((1, 2)));
+    assert_eq!(range(ExpireDelegationTokenRequest::API_KEY), Some((1, 2)));
+    assert_eq!(range(DescribeDelegationTokenRequest::API_KEY), Some((1, 3)));
+}
+
+#[test]
+fn a_delegation_token_is_a_native_access_token_with_the_next_lifetime() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            // 40 days asks for 90; the expiry is the native token's.
+            let c = delegation_token(&mut alice, 40 * DAY_MS).await;
+            assert_eq!(c.expiry_timestamp_ms - c.issue_timestamp_ms, 90 * DAY_MS);
+            assert_eq!(c.max_timestamp_ms, c.expiry_timestamp_ms, "lifetimes are fixed");
+            assert_eq!((c.principal_type.as_str(), c.principal_name.as_str()), ("User", "alice"));
+            assert_eq!(
+                (c.token_requester_principal_type.as_str(), c.token_requester_principal_name.as_str()),
+                ("User", "alice")
+            );
+            let id: u64 = c.token_id.parse().expect("the id in decimal");
+            assert!(id >= 1 << 63, "a Kafka token's id is drawn at or above 2^63: {id}");
+            let listed = root.describe_tokens(None).await.unwrap();
+            let t = listed.iter().find(|t| t.id == id).expect("the native request lists it");
+            assert_eq!((t.owner.as_str(), t.expires_at_ms as i64), ("alice", c.expiry_timestamp_ms));
+            assert_eq!(t.created_at_ms as i64, c.issue_timestamp_ms);
+
+            // -1, 0 and anything up to 7 days are 7 days; versions 1 and 2 have no owner fields.
+            for (version, asked) in [(1, -1), (2, 0), (3, 7 * DAY_MS)] {
+                let c = alice.create_delegation_token(version, None, Vec::new(), asked).await.unwrap();
+                assert_eq!(c.error_code, 0, "v{version}");
+                assert_eq!(c.expiry_timestamp_ms - c.issue_timestamp_ms, 7 * DAY_MS, "v{version} {asked}");
+            }
+            let c = alice.create_delegation_token(3, None, Vec::new(), 365 * DAY_MS).await.unwrap();
+            assert_eq!(c.expiry_timestamp_ms - c.issue_timestamp_ms, 365 * DAY_MS);
+            // Over a year is refused, and so are principals that are not users.
+            let over = alice.create_delegation_token(3, None, Vec::new(), 365 * DAY_MS + 1).await.unwrap();
+            assert_eq!(over.error_code, INVALID_REQUEST);
+            assert!(over.hmac.is_empty() && over.token_id.is_empty());
+            let group = alice.create_delegation_token(3, Some(("Group", "ops")), Vec::new(), -1).await.unwrap();
+            assert_eq!(group.error_code, INVALID_PRINCIPAL_TYPE);
+            let renewer = alice.create_delegation_token(3, None, vec![("Group", "ops")], -1).await.unwrap();
+            assert_eq!(renewer.error_code, INVALID_PRINCIPAL_TYPE);
+            let ok = alice.create_delegation_token(3, None, vec![("User", "bob")], -1).await.unwrap();
+            assert_eq!(ok.error_code, 0, "user renewers are taken, and not kept");
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), 6, "nothing more was made");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn the_hmac_is_the_text_a_native_client_signs_in_with() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            let text = String::from_utf8(c.hmac.to_vec()).expect("the HMAC is the token's text");
+            let parsed = lotse_auth::token::Token::parse(&text).expect("a token's text");
+            assert_eq!(parsed.id.to_string(), c.token_id);
+            rt.sleep(TICK * 20).await;
+            // LOTSE-TOKEN with it acts as bob, the owner.
+            let native = native_token(&rt, "c1", &text);
+            let mine = native.describe_tokens(None).await.expect("signed in with the text");
+            assert_eq!(mine.iter().map(|t| (t.id, t.owner.as_str())).collect::<Vec<_>>(), [(parsed.id, "bob")]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_kafka_client_signs_in_with_scram_and_the_token() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            let password = token_password(&c.hmac);
+            rt.sleep(TICK * 20).await;
+            for (i, hash) in [ScramHash::Sha256, ScramHash::Sha512].into_iter().enumerate() {
+                let (r, conn) = token_sign_in(&rt, &format!("t{i}"), hash, &c.token_id, &password).await;
+                assert_eq!(r.error_code, 0, "{hash:?}: {r:?}");
+                assert!(r.session_lifetime_ms > 0);
+                // The same connection serves requests.
+                send(&conn, 3, 12, 9, 9, &metadata_request()).await;
+                let m: MetadataResponse = answer(&conn, 9, 12, true).await;
+                assert!(!m.brokers.is_empty());
+            }
+            // Only with the token's password, and only as a token login: the same name and password as a user's
+            // login, the user's own password as a token's, the text itself, and a wrong password all fail alike.
+            let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
+            assert_eq!(wrong.0, SASL_AUTHENTICATION_FAILED);
+            assert!(wrong.2, "the connection closes");
+            let text = String::from_utf8(c.hmac.to_vec()).unwrap();
+            assert_eq!(token_refused(&rt, "w2", &c.token_id, &text).await, wrong, "the text unencoded");
+            assert_eq!(token_refused(&rt, "w3", "bob", "bob-pw").await, wrong, "a user's password as a token");
+            let conn = connect(&rt, "w4").await;
+            let as_user = scram(&conn, &c.token_id, &password).await;
+            assert_eq!(
+                (as_user.error_code, as_user.error_message, closed(&rt, &conn).await),
+                wrong,
+                "a token's id and password as a user's login"
+            );
+            // The sessions act as bob, signed in with a token.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                let tokens = log
+                    .iter()
+                    .filter(|r| {
+                        r.kind == "sign_in" && r.principal == "user:bob" && r.mechanism.as_deref() == Some("token")
+                    })
+                    .count();
+                if tokens >= 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(
+                log.iter()
+                    .filter(|r| r.kind == "sign_in"
+                        && r.principal == "user:bob"
+                        && r.mechanism.as_deref() == Some("token"))
+                    .count()
+                    >= 2,
+                "{log:?}"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_token_session_cannot_create_tokens() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            // Alice is a cluster admin, and still: nothing a token's session asks about tokens is done.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let c = delegation_token(&mut alice, -1).await;
+            rt.sleep(TICK * 20).await;
+            let mut over_token = token_admin(&rt, "t1", &c);
+            let made = over_token.create_delegation_token(3, None, Vec::new(), -1).await.unwrap();
+            assert_eq!(made.error_code, TOKEN_REQUEST_NOT_ALLOWED);
+            assert!(made.hmac.is_empty());
+            let for_bob = over_token.create_delegation_token(3, Some(("User", "bob")), Vec::new(), -1).await.unwrap();
+            assert_eq!(for_bob.error_code, TOKEN_REQUEST_NOT_ALLOWED);
+            assert_eq!(
+                over_token.describe_delegation_token(3, None).await.unwrap().error_code,
+                TOKEN_REQUEST_NOT_ALLOWED
+            );
+            assert_eq!(
+                over_token.renew_delegation_token(2, &c.hmac, 1).await.unwrap().error_code,
+                TOKEN_REQUEST_NOT_ALLOWED
+            );
+            assert_eq!(
+                over_token.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code,
+                TOKEN_REQUEST_NOT_ALLOWED
+            );
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), 1, "only the first token");
+            // And natively: a session signed in with the text cannot create tokens either (ADR 0133).
+            let native = native_token(&rt, "t2", std::str::from_utf8(&c.hmac).unwrap());
+            assert!(native.create_token("next", None, lotse_auth::token::Lifetime::Week).await.is_err());
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), 1);
+            // The refusals are audited as alice's, signed in with a token.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                let by_alice = |action: &str| {
+                    log.iter().any(|r| r.kind == "denied" && r.action == action && r.principal == "user:alice")
+                };
+                if by_alice("CreateToken") && by_alice("DescribeTokens") && by_alice("RevokeToken") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let denied = |action: &str| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.action == action
+                        && r.principal == "user:alice"
+                        && r.mechanism.as_deref() == Some("token")
+                })
+            };
+            assert!(denied("CreateToken"), "{log:?}");
+            // The renewal as the read it is, the expiry as the revoke of the token its HMAC names.
+            assert!(denied("DescribeTokens") && denied("RevokeToken"), "{log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_expired_or_revoked_token_cannot_sign_in() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let revoked = delegation_token(&mut bob, -1).await;
+            let longer = delegation_token(&mut bob, 30 * DAY_MS).await;
+            let expiring = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let wrong = token_refused(&rt, "w1", &longer.token_id, "not-the-hmac").await;
+            assert_eq!(wrong.0, SASL_AUTHENTICATION_FAILED);
+            let unknown = (1u64 << 63) | 12_345;
+            assert_eq!(
+                token_refused(&rt, "w2", &unknown.to_string(), &token_password(&longer.hmac)).await,
+                wrong,
+                "an unknown id fails as a wrong password does"
+            );
+            // A session of the token ends when it is revoked; a new one is refused as a wrong password is.
+            let (r, open) =
+                token_sign_in(&rt, "s1", ScramHash::Sha512, &revoked.token_id, &token_password(&revoked.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            root.revoke_token(revoked.token_id.parse().unwrap()).await.unwrap();
+            assert!(closed(&rt, &open).await, "the revoked token's connection closes");
+            assert_eq!(token_refused(&rt, "s2", &revoked.token_id, &token_password(&revoked.hmac)).await, wrong);
+            // Expired: a week on, the week's token fails alike, also for a session made before.
+            let (r, open) =
+                token_sign_in(&rt, "e1", ScramHash::Sha256, &expiring.token_id, &token_password(&expiring.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            assert!(closed(&rt, &open).await, "the expired token's connection closes");
+            assert_eq!(token_refused(&rt, "e2", &expiring.token_id, &token_password(&expiring.hmac)).await, wrong);
+            let (r, _) =
+                token_sign_in(&rt, "e3", ScramHash::Sha256, &expiring.token_id, &token_password(&expiring.hmac)).await;
+            assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED, "by either mechanism");
+            // The month's token still signs in.
+            let (r, _) =
+                token_sign_in(&rt, "l1", ScramHash::Sha512, &longer.token_id, &token_password(&longer.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            // Revoking the owner's sessions ends the token's too (ADR 0070).
+            root.revoke_sessions("bob", false).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            assert_eq!(
+                token_refused(&rt, "l2", &longer.token_id, &token_password(&longer.hmac)).await.0,
+                SASL_AUTHENTICATION_FAILED
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn renew_answers_the_current_expiry_and_extends_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            for version in [1, 2] {
+                let r = bob.renew_delegation_token(version, &c.hmac, 30 * DAY_MS).await.unwrap();
+                assert_eq!((r.error_code, r.expiry_timestamp_ms), (0, c.expiry_timestamp_ms), "v{version}");
+            }
+            let id: u64 = c.token_id.parse().unwrap();
+            let t = root.describe_tokens(Some("bob")).await.unwrap().into_iter().find(|t| t.id == id).unwrap();
+            assert_eq!(t.expires_at_ms as i64, c.expiry_timestamp_ms, "nothing was extended");
+            // Another HMAC, one that is not a token's text, and a native token's text are not found.
+            let mut other = c.hmac.to_vec();
+            let last = other.len() - 2;
+            other[last] = if other[last] == b'A' { b'B' } else { b'A' };
+            assert_eq!(bob.renew_delegation_token(2, &other, 1).await.unwrap().error_code, TOKEN_NOT_FOUND);
+            assert_eq!(bob.renew_delegation_token(2, b"garbage", 1).await.unwrap().error_code, TOKEN_NOT_FOUND);
+            let native = root.create_token("ci", Some("bob"), lotse_auth::token::Lifetime::Week).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let r = bob.renew_delegation_token(2, native.text.as_bytes(), 1).await.unwrap();
+            assert_eq!(r.error_code, TOKEN_NOT_FOUND, "a native token is not Kafka's");
+            // Another's token: a mismatch.
+            let mut carol = acl_admin(&rt, "k2", KAFKA_ADDR, "carol", "carol-pw");
+            assert_eq!(carol.renew_delegation_token(2, &c.hmac, 1).await.unwrap().error_code, TOKEN_OWNER_MISMATCH);
+            // Expired: a week on.
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            assert_eq!(bob.renew_delegation_token(2, &c.hmac, 1).await.unwrap().error_code, TOKEN_EXPIRED);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn expire_with_a_negative_period_revokes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let id: u64 = c.token_id.parse().unwrap();
+            // A period of 0 or more changes nothing.
+            for period in [0, 1_000, 30 * DAY_MS] {
+                let e = bob.expire_delegation_token(2, &c.hmac, period).await.unwrap();
+                assert_eq!((e.error_code, e.expiry_timestamp_ms), (0, c.expiry_timestamp_ms), "{period}");
+            }
+            // Carol may not; alice, a cluster admin, may.
+            let mut carol = acl_admin(&rt, "k2", KAFKA_ADDR, "carol", "carol-pw");
+            assert_eq!(carol.expire_delegation_token(1, &c.hmac, -1).await.unwrap().error_code, TOKEN_OWNER_MISMATCH);
+            assert!(root.describe_tokens(Some("bob")).await.unwrap().iter().any(|t| t.id == id), "still there");
+            let e = bob.expire_delegation_token(1, &c.hmac, -1).await.unwrap();
+            assert_eq!(e.error_code, 0);
+            assert!(e.expiry_timestamp_ms <= c.expiry_timestamp_ms && e.expiry_timestamp_ms >= c.issue_timestamp_ms);
+            assert!(!root.describe_tokens(Some("bob")).await.unwrap().iter().any(|t| t.id == id), "revoked");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(
+                token_refused(&rt, "s1", &c.token_id, &token_password(&c.hmac)).await.0,
+                SASL_AUTHENTICATION_FAILED
+            );
+            assert_eq!(bob.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, TOKEN_NOT_FOUND);
+            // A cluster admin expires anyone's.
+            let d = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let mut alice = acl_admin(&rt, "k3", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(alice.expire_delegation_token(2, &d.hmac, -1).await.unwrap().error_code, 0);
+            // Carol's mismatch is audited as a denied revoke.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.kind == "denied" && r.action == "RevokeToken" && r.principal == "user:carol") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(log.iter().any(|r| r.kind == "denied" && r.action == "RevokeToken" && r.principal == "user:carol"));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describing_others_tokens_needs_a_role() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut alice = acl_admin(&rt, "k1", KAFKA_ADDR, "alice", "alice-pw");
+            let mut bob = acl_admin(&rt, "k2", KAFKA_ADDR, "bob", "bob-pw");
+            let alices = delegation_token(&mut alice, -1).await;
+            // A cluster admin makes one for bob; bob makes one himself; a native token is not Kafka's.
+            let for_bob = alice.create_delegation_token(3, Some(("User", "bob")), Vec::new(), -1).await.unwrap();
+            assert_eq!((for_bob.error_code, for_bob.principal_name.as_str()), (0, "bob"));
+            assert_eq!(for_bob.token_requester_principal_name, "alice");
+            let bobs = delegation_token(&mut bob, -1).await;
+            root.create_token("native", Some("bob"), lotse_auth::token::Lifetime::Week).await.unwrap();
+            // Bob may not make one for carol: by role, and an ACL does not change that.
+            let refused = bob.create_delegation_token(3, Some(("User", "carol")), Vec::new(), -1).await.unwrap();
+            assert_eq!(refused.error_code, TOKEN_AUTHORIZATION_FAILED);
+            assert!(refused.hmac.is_empty());
+            let all = acl_creation_for_tokens();
+            assert_eq!(codes(&alice.create_acls(3, all).await.unwrap()), [0, 0]);
+            rt.sleep(TICK * 20).await;
+            let still = bob.create_delegation_token(3, Some(("User", "carol")), Vec::new(), -1).await.unwrap();
+            assert_eq!(still.error_code, TOKEN_AUTHORIZATION_FAILED, "an ACL never makes a token for another");
+            rt.sleep(TICK * 20).await;
+
+            let ids = |d: &lotse_kafka::messages::DescribeDelegationTokenResponse| {
+                assert_eq!(d.error_code, 0);
+                assert!(d.tokens.iter().all(|t| t.hmac.is_empty()), "no HMAC: the cluster keeps none");
+                let mut ids: Vec<String> = d.tokens.iter().map(|t| t.token_id.clone()).collect();
+                ids.sort();
+                ids
+            };
+            let sorted = |mut v: Vec<String>| {
+                v.sort();
+                v
+            };
+            let both_bobs = sorted(vec![for_bob.token_id.clone(), bobs.token_id.clone()]);
+            let every = sorted(vec![alices.token_id.clone(), for_bob.token_id.clone(), bobs.token_id.clone()]);
+            // Bob sees his own; even asking for alice's he sees none of hers.
+            assert_eq!(ids(&bob.describe_delegation_token(3, None).await.unwrap()), both_bobs);
+            assert!(ids(&bob.describe_delegation_token(1, Some(vec![("User", "alice")])).await.unwrap()).is_empty());
+            // A cluster admin sees every Kafka token, and filters by owner.
+            assert_eq!(ids(&alice.describe_delegation_token(3, None).await.unwrap()), every);
+            assert_eq!(ids(&alice.describe_delegation_token(2, Some(vec![("User", "bob")])).await.unwrap()), both_bobs);
+            assert!(ids(&alice.describe_delegation_token(3, Some(vec![("Group", "bob")])).await.unwrap()).is_empty());
+            assert!(ids(&alice.describe_delegation_token(3, Some(Vec::new())).await.unwrap()).is_empty());
+            let d = alice.describe_delegation_token(3, Some(vec![("User", "alice")])).await.unwrap();
+            let t = &d.tokens[0];
+            assert_eq!((t.principal_name.as_str(), t.token_requester_principal_name.as_str()), ("alice", "alice"));
+            assert_eq!(
+                (t.issue_timestamp, t.expiry_timestamp),
+                (alices.issue_timestamp_ms, alices.expiry_timestamp_ms)
+            );
+            // The refusal is audited.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.kind == "denied" && r.action == "CreateToken" && r.principal == "user:bob") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(log.iter().any(|r| r.kind == "denied" && r.action == "CreateToken" && r.principal == "user:bob"));
+            stop(node).await;
+        })
+    });
+}
+
+/// ACLs that allow bob everything on every delegation token and the cluster: they make no token for anyone.
+fn acl_creation_for_tokens() -> Vec<AclCreation> {
+    vec![
+        creation(k::DELEGATION_TOKEN, "*", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+        creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW),
+    ]
+}
+
+#[test]
+fn tokens_without_scram_credentials_sign_in_natively_only() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let native = root.create_token("ci", None, lotse_auth::token::Lifetime::Week).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let password = token_password(native.text.as_bytes());
+            for hash in [ScramHash::Sha512, ScramHash::Sha256] {
+                let (r, conn) = token_sign_in(&rt, "c1", hash, &native.id.to_string(), &password).await;
+                assert_eq!(r.error_code, SASL_AUTHENTICATION_FAILED, "{hash:?}");
+                assert!(closed(&rt, &conn).await);
+            }
+            let wrong = token_refused(&rt, "c2", &((1u64 << 63) | 1).to_string(), "x").await;
+            assert_eq!(token_refused(&rt, "c3", &native.id.to_string(), &password).await, wrong, "as a wrong password");
+            let signed = native_token(&rt, "c4", &native.text);
+            assert!(signed.describe_tokens(None).await.is_ok(), "LOTSE-TOKEN still signs in with it");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn no_token_secret_is_ever_stored_or_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let (r, _) = token_sign_in(&rt, "t1", ScramHash::Sha256, &c.token_id, &token_password(&c.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            let refused = token_refused(&rt, "t2", &c.token_id, "wrong").await;
+            assert_eq!(refused.0, SASL_AUTHENTICATION_FAILED);
+            let mut carol = acl_admin(&rt, "k2", KAFKA_ADDR, "carol", "carol-pw");
+            assert_eq!(carol.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, TOKEN_OWNER_MISMATCH);
+            assert_eq!(bob.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, 0);
+
+            let text = String::from_utf8(c.hmac.to_vec()).unwrap();
+            let token = lotse_auth::token::Token::parse(&text).unwrap();
+            let secret = token.secret.to_vec();
+            let forms: Vec<Vec<u8>> = {
+                use base64::Engine as _;
+                let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                let b64url = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                vec![
+                    secret.clone(),
+                    text.clone().into_bytes(),
+                    b64(text.as_bytes()).into_bytes(),
+                    b64url(&secret).into_bytes(),
+                    b64(&secret).into_bytes(),
+                    hex(&secret).into_bytes(),
+                    hex(text.as_bytes()).into_bytes(),
+                ]
+            };
+            // Nothing written to the node's disk, its metadata log and snapshots among it, holds the secret.
+            for (i, f) in forms.iter().enumerate() {
+                assert!(!rt.disk().holds(f), "form {i} of the secret is on disk");
+            }
+            // Nor the audit log: every record, whatever it is.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                let created = log.iter().any(|r| r.action == "create_token" && r.resource == "bob");
+                let revoked = log.iter().any(|r| r.action == "revoke_token" && r.resource == "bob");
+                let denied = log.iter().any(|r| r.kind == "denied" && r.principal == "user:carol");
+                if created && revoked && denied {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let created = log.iter().find(|r| r.action == "create_token" && r.resource == "bob").expect("audited");
+            assert!(created.after.contains("SCRAM-SHA-256"), "it names how it signs in: {}", created.after);
+            let all = format!("{log:?}");
+            for (i, f) in forms.iter().enumerate() {
+                let f = String::from_utf8_lossy(f);
+                assert!(!all.contains(f.as_ref()), "form {i} of the secret is in the audit log");
+            }
+            // Nor any listing.
+            let listed = format!("{:?}", root.describe_tokens(None).await.unwrap());
+            assert!(!listed.contains(&text));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn tokens_are_refused_with_35_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let nodes = cluster(&rt, |_| lotse_server::version::Versions {
+                release: "0.4.2".into(),
+                oldest: of(0, 3),
+                newest: of(0, 4),
+            })
+            .await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            for node in [leader, other] {
+                let addr = format!("n{node}:9092");
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &addr, "alice", "alice-pw");
+                let c = alice.create_delegation_token(3, None, Vec::new(), -1).await.unwrap();
+                assert_eq!(c.error_code, UNSUPPORTED_VERSION, "n{node}");
+                assert!(c.hmac.is_empty());
+                // Reads need no new format.
+                let d = alice.describe_delegation_token(3, None).await.unwrap();
+                assert_eq!((d.error_code, d.tokens.len()), (0, 0), "n{node}");
+            }
+            assert!(root.describe_tokens(None).await.unwrap().is_empty(), "nothing was written");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// Writes go to the metadata leader from any node (ADR 0152), and the token signs in on every node.
+#[test]
+fn delegation_tokens_work_from_any_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
+            let c = delegation_token(&mut alice, -1).await;
+            rt.sleep(TICK * 50).await;
+            for node in 1..=NODES {
+                let conn = rt.node(&format!("t{node}")).connect(&format!("n{node}:9092"), Link::Client).await.unwrap();
+                let r = testing::sign_in_as(&conn, ScramHash::Sha512, &c.token_id, &token_password(&c.hmac), "n", true)
+                    .await
+                    .unwrap();
+                assert_eq!(r.error_code, 0, "n{node}");
+            }
+            let mut renewed = None;
+            for _ in 0..100 {
+                let r = alice.renew_delegation_token(2, &c.hmac, 1).await.unwrap();
+                if r.error_code == 0 {
+                    renewed = Some(r.expiry_timestamp_ms);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(renewed, Some(c.expiry_timestamp_ms));
+            assert_eq!(alice.expire_delegation_token(2, &c.hmac, -1).await.unwrap().error_code, 0);
+            assert!(root.describe_tokens(None).await.unwrap().is_empty());
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn token_requests_are_refused_while_tokens_are_off() {
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+            let config = NodeConfig { auth: AuthConfig { tokens: false, ..config.auth }, ..config };
+            let node = Node::start(host, config, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            kafka_groups_on(&rt, &root).await;
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            assert_eq!(
+                alice.create_delegation_token(3, None, Vec::new(), -1).await.unwrap().error_code,
+                TOKEN_AUTH_DISABLED
+            );
+            assert_eq!(alice.describe_delegation_token(3, None).await.unwrap().error_code, TOKEN_AUTH_DISABLED);
+            assert_eq!(alice.renew_delegation_token(2, b"x", 1).await.unwrap().error_code, TOKEN_AUTH_DISABLED);
+            assert_eq!(alice.expire_delegation_token(2, b"x", -1).await.unwrap().error_code, TOKEN_AUTH_DISABLED);
+            stop(node).await;
+        })
+    });
+}
+
+/// Each create costs two derivations in the main loop: a node takes 32 at once and then 32 a second, and refuses the
+/// rest with `THROTTLING_QUOTA_EXCEEDED`, making nothing.
+#[test]
+fn token_creations_are_bounded_per_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let conn = kafka_as(&rt, "k", KAFKA_ADDR, "alice", "alice-pw").await;
+            let req = CreateDelegationTokenRequest { max_lifetime_ms: -1, ..Default::default() };
+            // Sent at once, in one round.
+            for i in 0..40 {
+                send(&conn, CreateDelegationTokenRequest::API_KEY, 3, 100 + i, 2, &req).await;
+            }
+            let mut codes = Vec::new();
+            for i in 0..40 {
+                let c: CreateDelegationTokenResponse = answer(&conn, 100 + i, 3, true).await;
+                codes.push(c.error_code);
+            }
+            let made = codes.iter().filter(|c| **c == 0).count();
+            assert!((32..40).contains(&made), "{codes:?}");
+            assert!(codes.iter().all(|c| *c == 0 || *c == 89), "{codes:?}");
+            assert_eq!(root.describe_tokens(None).await.unwrap().len(), made, "a refusal makes nothing");
+            // A second on, there is room again.
+            rt.sleep(Duration::from_secs(2)).await;
+            send(&conn, CreateDelegationTokenRequest::API_KEY, 3, 200, 2, &req).await;
+            let c: CreateDelegationTokenResponse = answer(&conn, 200, 3, true).await;
+            assert_eq!(c.error_code, 0);
+            stop(node).await;
+        })
+    });
+}
+
+/// The first two steps of a SCRAM-SHA-512 token sign-in on a new connection from `host`: the connection, the
+/// client in the middle of the exchange, and the salt the node's first answer named.
+async fn token_first_step(
+    rt: &SimRuntime,
+    host: &str,
+    token_id: &str,
+    password: &str,
+) -> (SimConn, lotse_auth::scram::ScramClient, String, Bytes) {
+    let conn = connect(rt, host).await;
+    let hs = SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into(), ..Default::default() };
+    send(&conn, 17, 1, 1, i16::MAX, &hs).await;
+    let hs: SaslHandshakeResponse = answer(&conn, 1, 1, false).await;
+    assert_eq!(hs.error_code, 0);
+    let mut client = lotse_auth::scram::ScramClient::new(ScramHash::Sha512, token_id, password, "fixed-client-nonce")
+        .with_token_auth();
+    let first = SaslAuthenticateRequest { auth_bytes: client.first().into(), ..Default::default() };
+    send(&conn, 36, 2, 2, 2, &first).await;
+    let first: SaslAuthenticateResponse = answer(&conn, 2, 2, true).await;
+    assert_eq!(first.error_code, 0, "the first step never refuses");
+    let text = String::from_utf8(first.auth_bytes.to_vec()).unwrap();
+    let salt = text.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt").to_string();
+    (conn, client, salt, first.auth_bytes)
+}
+
+/// An expired token gets the made-up salt of an unknown name, not its own: its credential is not looked up.
+#[test]
+fn an_expired_token_is_answered_as_an_unknown_name() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let password = token_password(&c.hmac);
+            let (_, _, live, _) = token_first_step(&rt, "f1", &c.token_id, &password).await;
+            // No user has the token's id as a name: a user login finds nothing and is made up a salt.
+            let made_up = made_up_salt(&rt, &c.token_id).await;
+            assert_ne!(live, made_up, "a live token's salt is its own");
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            let (_, _, expired, _) = token_first_step(&rt, "f2", &c.token_id, &password).await;
+            assert_eq!(expired, made_up, "an expired token's is made up, as an unknown name's");
+            stop(node).await;
+        })
+    });
+}
+
+/// A token that expires between SCRAM's two steps fails at the proof as a wrong password does.
+#[test]
+fn a_token_that_expires_during_the_exchange_fails() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let password = token_password(&c.hmac);
+            let (conn, mut client, _, first) = token_first_step(&rt, "f1", &c.token_id, &password).await;
+            rt.step_wall_clock(Duration::from_millis(7 * DAY_MS as u64));
+            let last =
+                SaslAuthenticateRequest { auth_bytes: client.respond(&first).unwrap().into(), ..Default::default() };
+            send(&conn, 36, 2, 3, 2, &last).await;
+            let last: SaslAuthenticateResponse = answer(&conn, 3, 2, true).await;
+            let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
+            assert_eq!((last.error_code, last.error_message, closed(&rt, &conn).await), wrong);
+            stop(node).await;
+        })
+    });
+}
+
+/// A SCRAM-SHA-512 sign-in on a native connection from `host` (port 9000), with `tokenauth=true` when `token`:
+/// the outcome and the salt of the node's first answer.
+async fn native_scram(
+    rt: &SimRuntime,
+    host: &str,
+    user: &str,
+    password: &str,
+    token: bool,
+) -> (lotse_proto::ErrorCode, String) {
+    use lotse_proto::{ErrorCode, Request, Response};
+    let conn = rt.node(host).connect("n1:9000", Link::Client).await.unwrap();
+    let call = |id: u32, req: Request| {
+        let conn = &conn;
+        async move {
+            conn.send(lotse_proto::encode_request(id, &req)).await.unwrap();
+            let frame = conn.recv().await.unwrap().expect("an answer");
+            lotse_proto::decode_response(frame, req.api_key()).unwrap().1
+        }
+    };
+    let hs = Request::SaslHandshake(lotse_proto::SaslHandshakeRequest { mechanism: "SCRAM-SHA-512".into() });
+    assert!(matches!(call(1, hs).await, Response::SaslHandshake(r) if r.error == ErrorCode::NONE));
+    let mut c = lotse_auth::scram::ScramClient::new(ScramHash::Sha512, user, password, "rawclientnonce");
+    if token {
+        c = c.with_token_auth();
+    }
+    let step = |b: Vec<u8>| Request::SaslAuthenticate(lotse_proto::SaslAuthenticateRequest { auth_bytes: b.into() });
+    let Response::SaslAuthenticate(first) = call(2, step(c.first())).await else { panic!("not an answer") };
+    assert_eq!(first.error, ErrorCode::NONE, "the first step never refuses");
+    let text = String::from_utf8(first.auth_bytes.to_vec()).unwrap();
+    let salt = text.split(',').find_map(|p| p.strip_prefix("s=")).expect("a salt").to_string();
+    let Response::SaslAuthenticate(last) = call(3, step(c.respond(&first.auth_bytes).unwrap())).await else {
+        panic!("not an answer")
+    };
+    (last.error, salt)
+}
+
+/// The made-up salt a SCRAM-SHA-512 first answer gives `name`, a name no user has, once the node holds the
+/// cluster's salt key (ADR 0163): asked as a user login, which looks the name up and finds nothing.
+async fn made_up_salt(rt: &SimRuntime, name: &str) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let computable = base64::engine::general_purpose::STANDARD
+        .encode(&sha2::Sha512::digest(format!("lotse unknown user {name}"))[..16]);
+    for attempt in 0..100 {
+        let (_, salt) = native_scram(rt, &format!("salt{attempt}"), name, "x", false).await;
+        if salt != computable {
+            return salt;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the node never keyed its made-up salt");
+}
+
+/// A native listener takes no token over SCRAM: `LOTSE-TOKEN` is its way.
+#[test]
+fn a_native_listener_signs_no_token_in_over_scram() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            rt.sleep(TICK * 20).await;
+            let (code, salt) = native_scram(&rt, "t1", &c.token_id, &token_password(&c.hmac), true).await;
+            assert_eq!(code, lotse_proto::ErrorCode::AUTHENTICATION_FAILED);
+            assert_eq!(salt, made_up_salt(&rt, &c.token_id).await, "not even the token's salt");
+            let native = native_token(&rt, "t2", std::str::from_utf8(&c.hmac).unwrap());
+            assert!(native.describe_tokens(None).await.is_ok(), "LOTSE-TOKEN takes its text");
+            stop(node).await;
+        })
+    });
+}
+
+/// User names are any string, so a user may be named as a token's id. Their password never signs anyone in as the
+/// token's owner: not as a token login on either listener, and a user login is that user.
+#[test]
+fn a_user_named_as_a_token_id_never_signs_in_as_its_owner() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let mut bob = acl_admin(&rt, "k", KAFKA_ADDR, "bob", "bob-pw");
+            let c = delegation_token(&mut bob, -1).await;
+            let made_up = made_up_salt(&rt, &c.token_id).await;
+            root.set_user_password(&c.token_id, "user-pw").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            // Native listener, token login with the user's password: refused, the user's credential not looked up.
+            let (code, salt) = native_scram(&rt, "n1c", &c.token_id, "user-pw", true).await;
+            assert_eq!(code, lotse_proto::ErrorCode::AUTHENTICATION_FAILED);
+            assert_eq!(salt, made_up, "a token login on a native listener looks nothing up");
+            // The same user's own login works there, as that user.
+            assert_eq!(native_scram(&rt, "n2c", &c.token_id, "user-pw", false).await.0, lotse_proto::ErrorCode::NONE);
+            // Kafka listener: a token login with the user's password fails as a wrong password does.
+            let wrong = token_refused(&rt, "w1", &c.token_id, "not-the-hmac").await;
+            assert_eq!(token_refused(&rt, "k1", &c.token_id, "user-pw").await, wrong);
+            // A user login with it signs in as the user named so, not as bob.
+            let conn = connect(&rt, "k2").await;
+            assert_eq!(scram(&conn, &c.token_id, "user-pw").await.error_code, 0);
+            // And the token's own login is bob's.
+            let (r, _) = token_sign_in(&rt, "k3", ScramHash::Sha512, &c.token_id, &token_password(&c.hmac)).await;
+            assert_eq!(r.error_code, 0);
+            let user = format!("user:{}", c.token_id);
+            let signed = |log: &[lotse_proto::AuditRecord], who: &str, how: &str, peer: &str| {
+                log.iter().any(|r| {
+                    r.kind == "sign_in"
+                        && r.principal == who
+                        && r.mechanism.as_deref() == Some(how)
+                        && r.peer.starts_with(peer)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if signed(&log, &user, "scram", "k2") && signed(&log, "user:bob", "token", "k3") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(signed(&log, &user, "scram", "k2"), "the user login is the user's: {log:?}");
+            assert!(signed(&log, "user:bob", "token", "k3"));
+            for host in ["n1c", "n2c", "k1", "k2"] {
+                assert!(!signed(&log, "user:bob", "token", host), "{host} signed in as bob");
+            }
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's leader and reassignment requests (ADR 0160): `ElectLeaders`, `AlterPartitionReassignments` and
+// `ListPartitionReassignments` on the native pins (ADR 0065) and placements (ADR 0115).
+
+use lotse_kafka::messages::{
+    AlterPartitionReassignmentsResponse, ElectLeadersResponse, ListPartitionReassignmentsResponse,
+};
+
+const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
+const REASSIGNMENT_IN_PROGRESS: i16 = 60;
+const ELECTION_NOT_NEEDED: i16 = 84;
+const NO_REASSIGNMENT_IN_PROGRESS: i16 = 85;
+const PREFERRED_LEADER_NOT_AVAILABLE: i16 = 80;
+
+/// Each partition of an election's answer: topic, partition, code.
+fn elected(e: &ElectLeadersResponse) -> Vec<(String, i32, i16)> {
+    e.replica_election_results
+        .iter()
+        .flat_map(|t| t.partition_result.iter().map(|p| (t.topic.clone(), p.partition_id, p.error_code)))
+        .collect()
+}
+
+/// Each partition of a reassignment's answer: topic, partition, code.
+fn reassigned(a: &AlterPartitionReassignmentsResponse) -> Vec<(String, i32, i16)> {
+    a.responses
+        .iter()
+        .flat_map(|t| t.partitions.iter().map(|p| (t.name.clone(), p.partition_index, p.error_code)))
+        .collect()
+}
+
+/// Each listed reassignment: topic, partition, replicas, adding, removing.
+type Ongoing = (String, i32, Vec<i32>, Vec<i32>, Vec<i32>);
+
+fn ongoing(l: &ListPartitionReassignmentsResponse) -> Vec<Ongoing> {
+    l.topics
+        .iter()
+        .flat_map(|t| {
+            t.partitions.iter().map(|p| {
+                (
+                    t.name.clone(),
+                    p.partition_index,
+                    p.replicas.clone(),
+                    p.adding_replicas.clone(),
+                    p.removing_replicas.clone(),
+                )
+            })
+        })
+        .collect()
+}
+
+fn part_row(topic: &str, partition: i32, code: i16) -> (String, i32, i16) {
+    (topic.to_string(), partition, code)
+}
+
+/// Partition `index` of `name` as the native `Metadata` of a node that knows it says: voters, pin, placed.
+async fn native_partition(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    name: &str,
+    index: usize,
+) -> (Vec<u32>, u32, bool) {
+    for _ in 0..300 {
+        let m = root.metadata(&[name]).await.unwrap();
+        if let Some(p) = m.resources.first().and_then(|r| r.partitions.get(index)) {
+            let mut voters = p.voters.clone();
+            voters.sort();
+            return (voters, p.pinned_leader, p.placed);
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} has partition {index}");
+}
+
+/// Waits until a voter of `voters` running leads group `g` and it is `leader`.
+async fn led_by(
+    rt: &SimRuntime,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    voters: &[NodeId],
+    g: u64,
+    leader: NodeId,
+) {
+    for _ in 0..1000 {
+        if leader_of(nodes, voters, g).map(|(l, _)| l) == Some(leader) {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("node {leader} leads group {g}: {:?}", leader_of(nodes, voters, g));
+}
+
+/// Places `name`'s partition 0 on `voters` natively, so the planner leaves it there, whether or not it was created
+/// there; asked again while an earlier move settles.
+async fn keep_on(rt: &SimRuntime, root: &Client<SimRuntime>, name: &str, voters: &[NodeId]) {
+    for _ in 0..300 {
+        if root.reassign_partition(name, 0, voters).await.is_ok() {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} is placed on {voters:?}");
+}
+
+/// Waits until the native `Metadata` shows `name`'s partition `index` pinned to `node` (0 for none).
+async fn pinned_to(rt: &SimRuntime, root: &Client<SimRuntime>, name: &str, index: usize, node: u32) {
+    for _ in 0..300 {
+        if native_partition(rt, root, name, index).await.1 == node {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} {index} is pinned to {node}");
+}
+
+#[test]
+fn partition_reassignment_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(43), Some((0, 2)), "ElectLeaders");
+    assert_eq!(range(45), Some((0, 1)), "AlterPartitionReassignments");
+    assert_eq!(range(46), Some((0, 0)), "ListPartitionReassignments");
+}
+
+/// The first replica Kafka's `Metadata` lists for partition `index` of `name`, asked on `conn`: the preferred leader
+/// (ADR 0160). `cid` the next correlation id.
+async fn first_replica(rt: &SimRuntime, conn: &SimConn, cid: &mut i32, name: &str, index: i32) -> NodeId {
+    for _ in 0..300 {
+        *cid += 1;
+        let m = metadata(conn, *cid, 12, Some(&[name]), false).await;
+        let p = m
+            .topics
+            .iter()
+            .find(|t| t.name.as_deref() == Some(name))
+            .and_then(|t| t.partitions.iter().find(|p| p.partition_index == index));
+        if let Some(first) = p.and_then(|p| p.replica_nodes.first()) {
+            return *first as NodeId;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} {index} has replicas");
+}
+
+/// The first replica Kafka's `Metadata` lists for partition 0 of `name`, asked on `conn`, once the replicas it lists
+/// are `voters`: a placement (`keep_on`) is taken before the partition has moved there, and while it moves the
+/// preferred leader of its voters of the moment is listed first.
+async fn first_replica_on(rt: &SimRuntime, conn: &SimConn, cid: &mut i32, name: &str, voters: &[NodeId]) -> NodeId {
+    let want: std::collections::BTreeSet<i32> = voters.iter().map(|v| *v as i32).collect();
+    for _ in 0..300 {
+        *cid += 1;
+        let m = metadata(conn, *cid, 12, Some(&[name]), false).await;
+        let p = m
+            .topics
+            .iter()
+            .find(|t| t.name.as_deref() == Some(name))
+            .and_then(|t| t.partitions.iter().find(|p| p.partition_index == 0));
+        if let Some(p) =
+            p.filter(|p| p.replica_nodes.iter().copied().collect::<std::collections::BTreeSet<i32>>() == want)
+        {
+            return p.replica_nodes[0] as NodeId;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} 0 is listed on {voters:?}");
+}
+
+/// Makes another voter than `name`'s preferred leader lead its partition 0, unpinned: pinned there, then unpinned,
+/// so the leader stays put until it hands back (a minute, ADR 0113). The preferred leader.
+#[allow(clippy::too_many_arguments)]
+async fn off_preferred(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    conn: &SimConn,
+    cid: &mut i32,
+    name: &str,
+    voters: &[NodeId],
+    g: u64,
+) -> NodeId {
+    pinned_to(rt, root, name, 0, 0).await;
+    let preferred = first_replica_on(rt, conn, cid, name, voters).await;
+    let other = *voters.iter().find(|v| **v != preferred).expect("another voter");
+    root.move_leader(name, 0, Some(other)).await.unwrap();
+    led_by(rt, nodes, voters, g, other).await;
+    root.move_leader(name, 0, None).await.unwrap();
+    pinned_to(rt, root, name, 0, 0).await;
+    assert_eq!(first_replica(rt, conn, cid, name, 0).await, preferred, "the same preferred leader, unpinned again");
+    assert_eq!(leader_of(nodes, voters, g).map(|(l, _)| l), Some(other), "still led by {other}");
+    preferred
+}
+
+#[test]
+fn a_preferred_election_pins_the_leader_to_the_preferred_voter() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "p", &[2, 3, 4]).await;
+            keep_on(&rt, &root, "p", &[2, 3, 4]).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let preferred = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "p", &[2, 3, 4], g).await;
+            // From a node that does not lead the metadata group: forwarded (ADR 0152).
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
+            let e = alice.elect_leaders(1, 0, Some(vec![("p", vec![0])])).await.unwrap();
+            assert_eq!((e.error_code, elected(&e)), (0, vec![part_row("p", 0, 0)]), "{e:?}");
+            // Its leader handed over to the preferred voter, the pin went once that voter led, so the partition is
+            // back in the automatic spreading, and Kafka still lists that voter first.
+            led_by(&rt, &nodes, &[2, 3, 4], g, preferred).await;
+            pinned_to(&rt, &root, "p", 0, 0).await;
+            assert_eq!(first_replica(&rt, &conn, &mut cid, "p", 0).await, preferred);
+            // The audit log shows the pin set to go and its release, both on the preferred voter.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.action == "release_pin") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let pin = log
+                .iter()
+                .find(|r| r.action == "pin_leader" && r.after.contains("\"releases\":true"))
+                .expect("the election's pin, set to go");
+            assert!(pin.after.contains(&format!("\"node\":{preferred}")), "{pin:?}");
+            let release = log.iter().find(|r| r.action == "release_pin").expect("its release");
+            assert!(release.after.contains(&format!("\"led_by\":{preferred}")), "{release:?}");
+            let e = alice.elect_leaders(1, 0, Some(vec![("p", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("p", 0, ELECTION_NOT_NEEDED)], "{e:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: a preferred election moves each partition to the voter ADR 0113 prefers for it, which spreads leaders
+/// over the nodes, never to the lowest node id.
+#[test]
+fn preferred_elections_spread_leaders_over_the_nodes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster_of(&rt, 3, |_| Default::default()).await;
+            let root = Client::new(
+                rt.node("admin"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new((1..=3).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.create_stream("s", 3, 3).await.unwrap();
+            for i in 0..3 {
+                for _ in 0..300 {
+                    if native_partition(&rt, &root, "s", i).await.0.len() == 3 {
+                        break;
+                    }
+                    rt.sleep(TICK * 10).await;
+                }
+            }
+            let conn = kafka_as(&rt, "m", "n1:9092", "alice", "alice-pw").await;
+            let mut cid = 10;
+            let mut firsts = Vec::new();
+            for i in 0..3 {
+                firsts.push(first_replica(&rt, &conn, &mut cid, "s", i).await);
+            }
+            let mut distinct = firsts.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert_eq!(distinct.len(), 3, "three partitions on three nodes prefer three nodes: {firsts:?}");
+
+            let mut alice = acl_admin(&rt, "k", "n1:9092", "alice", "alice-pw");
+            let e = alice.elect_leaders(2, 0, None).await.unwrap();
+            for (_, partition, code) in elected(&e) {
+                assert!(code == 0, "partition {partition}: {e:?}");
+            }
+            // Every partition ends up led by its own preferred voter: three leaders, one a node.
+            let mut leaders = Vec::new();
+            for _ in 0..1000 {
+                cid += 1;
+                let m = metadata(&conn, cid, 12, Some(&["s"]), false).await;
+                leaders = topic(&m, "s").partitions.iter().map(|p| p.leader_id as NodeId).collect();
+                if leaders == firsts {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(leaders, firsts, "each partition led by its preferred voter");
+            // And the elections' pins went once their voters led (ADR 0160).
+            for i in 0..3 {
+                pinned_to(&rt, &root, "s", i, 0).await;
+            }
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn an_election_for_the_current_leader_answers_84() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "e", &[2, 3, 4]).await;
+            keep_on(&rt, &root, "e", &[2, 3, 4]).await;
+            // A pin is the preferred leader (ADR 0113), so the one Kafka lists first.
+            root.move_leader("e", 0, Some(3)).await.unwrap();
+            led_by(&rt, &nodes, &[2, 3, 4], g, 3).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            assert_eq!(first_replica(&rt, &conn, &mut cid, "e", 0).await, 3);
+            for node in [leader, (1..=NODES).find(|n| *n != leader).unwrap()] {
+                let mut alice = acl_admin(&rt, &format!("k{node}"), &format!("n{node}:9092"), "alice", "alice-pw");
+                // Version 0 names no type: preferred.
+                for version in [0, 1, 2] {
+                    let e = alice.elect_leaders(version, 0, Some(vec![("e", vec![0])])).await.unwrap();
+                    assert_eq!(elected(&e), [part_row("e", 0, ELECTION_NOT_NEEDED)], "n{node} v{version}: {e:?}");
+                }
+            }
+            // Without a pin as well, while the preferred voter leads.
+            root.move_leader("e", 0, None).await.unwrap();
+            pinned_to(&rt, &root, "e", 0, 0).await;
+            let preferred = first_replica(&rt, &conn, &mut cid, "e", 0).await;
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            if leader_of(&nodes, &[2, 3, 4], g).map(|(l, _)| l) == Some(preferred) {
+                let e = alice.elect_leaders(2, 0, Some(vec![("e", vec![0])])).await.unwrap();
+                assert_eq!(elected(&e), [part_row("e", 0, ELECTION_NOT_NEEDED)], "{e:?}");
+                assert_eq!(native_partition(&rt, &root, "e", 0).await.1, 0, "nothing was pinned");
+            }
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn an_unclean_election_of_a_partition_with_a_leader_answers_84() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.create_stream("u", 2, 1).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            for version in [1, 2] {
+                let asked = vec![("u", vec![0, 1, 7]), ("nope", vec![0])];
+                let e = alice.elect_leaders(version, 1, Some(asked)).await.unwrap();
+                let expected = [
+                    // Kafka's controller: an unclean election of a partition with a leader is not needed.
+                    part_row("u", 0, ELECTION_NOT_NEEDED),
+                    part_row("u", 1, ELECTION_NOT_NEEDED),
+                    part_row("u", 7, UNKNOWN_TOPIC_OR_PARTITION),
+                    part_row("nope", 0, UNKNOWN_TOPIC_OR_PARTITION),
+                ];
+                assert_eq!((e.error_code, elected(&e)), (0, expected.to_vec()), "v{version}");
+            }
+            // An unknown type is refused per partition.
+            let e = alice.elect_leaders(2, 5, Some(vec![("u", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("u", 0, INVALID_REQUEST)]);
+            assert_eq!(native_partition(&rt, &root, "u", 0).await.1, 0, "nothing was pinned");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_null_topic_list_elects_for_every_partition_of_the_tenant() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let ga = placed_stream(&rt, &root, &nodes, "a", &[1, 2]).await;
+            let gb = placed_stream(&rt, &root, &nodes, "b", &[3, 4]).await;
+            keep_on(&rt, &root, "a", &[1, 2]).await;
+            keep_on(&rt, &root, "b", &[3, 4]).await;
+            // A stream of another tenant, which a listener of the default tenant never reaches.
+            root.create_tenant("other").await.unwrap();
+            let theirs = Client::new(
+                rt.node("admin-other"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    tenant: "other".into(),
+                    ..ClientConfig::new((1..=NODES).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            theirs.create_stream("o", 1, 2).await.unwrap();
+            keep_on(&rt, &theirs, "o", &[2, 3]).await;
+            let o_last: u32 = 3;
+            theirs.move_leader("o", 0, Some(u64::from(o_last))).await.unwrap();
+            // Each of the tenant's partitions led by another voter than its preferred one, unpinned.
+            let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let fa = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "a", &[1, 2], ga).await;
+            let fb = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "b", &[3, 4], gb).await;
+
+            let mut alice = acl_admin(&rt, "k", "n1:9092", "alice", "alice-pw");
+            // Named, the other tenant's stream is unknown here, and neither it nor its pin is touched.
+            let e = alice.elect_leaders(2, 0, Some(vec![("o", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("o", 0, UNKNOWN_TOPIC_OR_PARTITION)], "{e:?}");
+            let a = alice.alter_partition_reassignments(1, true, vec![("o", vec![(0, None)])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("o", 0, UNKNOWN_TOPIC_OR_PARTITION)], "{a:?}");
+            let l = alice.list_partition_reassignments(Some(vec![("o", vec![0])])).await.unwrap();
+            assert_eq!(ongoing(&l), Vec::<Ongoing>::new());
+            let e = alice.elect_leaders(2, 0, None).await.unwrap();
+            assert_eq!(elected(&e), [part_row("a", 0, 0), part_row("b", 0, 0)], "{e:?}");
+            // Each led by its preferred voter, the elections' pins then released (ADR 0160).
+            led_by(&rt, &nodes, &[1, 2], ga, fa).await;
+            led_by(&rt, &nodes, &[3, 4], gb, fb).await;
+            pinned_to(&rt, &root, "a", 0, 0).await;
+            pinned_to(&rt, &root, "b", 0, 0).await;
+            // The other tenant's operator pin and placement stay; its voters may still be moving to the placement.
+            let (_, pin, placed) = native_partition(&rt, &theirs, "o", 0).await;
+            assert_eq!((pin, placed), (o_last, true), "the other tenant's stays");
+            // With the preferred voters leading, no election is needed, and every partition is left out.
+            let mut e = alice.elect_leaders(2, 0, None).await.unwrap();
+            let none_needed = |e: &lotse_kafka::messages::ElectLeadersResponse| {
+                e.replica_election_results.iter().all(|t| t.partition_result.is_empty())
+            };
+            for _ in 0..100 {
+                if none_needed(&e) {
+                    break;
+                }
+                // The metadata leader may not have heard of the hand-over yet (ADR 0151).
+                rt.sleep(TICK * 10).await;
+                e = alice.elect_leaders(2, 0, None).await.unwrap();
+            }
+            assert_eq!((e.error_code, elected(&e)), (0, Vec::new()), "{e:?}");
+            // Every topic stays listed, with none of its partitions, as Kafka's controller answers.
+            let topics: Vec<&str> = e.replica_election_results.iter().map(|t| t.topic.as_str()).collect();
+            assert_eq!(topics, ["a", "b"], "{e:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_reassignment_places_the_partition_on_the_named_nodes_and_the_group_follows() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "r", &[1, 2, 3]).await;
+            // Released, so the planner owns it again before Kafka places it.
+            root.reassign_partition("r", 0, &[]).await.unwrap();
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let mut alice = acl_admin(&rt, "k", &format!("n{other}:9092"), "alice", "alice-pw");
+            // Two replicas where it has three: refused while the factor may not change.
+            let two = vec![("r", vec![(0, Some(vec![3, 4]))])];
+            let a = alice.alter_partition_reassignments(1, false, two).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("r", 0, INVALID_REPLICATION_FACTOR)], "{a:?}");
+            // Refused with REASSIGNMENT_IN_PROGRESS while the move that placed it settles: asked again.
+            let mut a = None;
+            for _ in 0..300 {
+                let to = vec![("r", vec![(0, Some(vec![4, 2, 3]))])];
+                let got = alice.alter_partition_reassignments(1, false, to).await.unwrap();
+                if reassigned(&got) != [part_row("r", 0, REASSIGNMENT_IN_PROGRESS)] {
+                    a = Some(got);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let a = a.expect("the earlier move settles");
+            assert_eq!((a.error_code, reassigned(&a)), (0, vec![part_row("r", 0, 0)]), "{a:?}");
+
+            // The planner carries it out: the group's voters, as Metadata names them, become the named nodes, and
+            // those nodes, and only they, host it.
+            let mut done = false;
+            for _ in 0..2000 {
+                let (voters, _, placed) = native_partition(&rt, &root, "r", 0).await;
+                let hosts: Vec<NodeId> =
+                    nodes.iter().filter(|(_, n)| n.handle().status(g).is_some()).map(|(id, _)| *id).collect();
+                let settled = alice.list_partition_reassignments(None).await.unwrap().topics.is_empty();
+                if voters == [2, 3, 4] && placed && hosts == [2, 3, 4] && settled {
+                    done = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(done, "r moved to 2, 3 and 4: {:?}", native_partition(&rt, &root, "r", 0).await);
+            let conn = kafka_as(&rt, "c", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            let m = metadata(&conn, 4, 12, Some(&["r"]), false).await;
+            let mut replicas = topic(&m, "r").partitions[0].replica_nodes.clone();
+            replicas.sort();
+            assert_eq!(replicas, [2, 3, 4], "Kafka sees the new replicas, its preferred leader first");
+            // Version 0 is read and answered too.
+            let a = alice.alter_partition_reassignments(0, true, vec![("r", vec![(0, Some(vec![2, 3, 4]))])]).await;
+            assert_eq!(reassigned(&a.unwrap()), [part_row("r", 0, 0)]);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn a_null_reassignment_cancels_and_answers_85_without_one() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.create_stream("c", 1, 1).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let cancel = || vec![("c", vec![(0, None)])];
+            let a = alice.alter_partition_reassignments(1, true, cancel()).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("c", 0, NO_REASSIGNMENT_IN_PROGRESS)], "{a:?}");
+            let a = alice.alter_partition_reassignments(1, true, vec![("c", vec![(0, Some(vec![1]))])]).await;
+            assert_eq!(reassigned(&a.unwrap()), [part_row("c", 0, 0)]);
+            assert_eq!(native_partition(&rt, &root, "c", 0).await, (vec![1], 0, true));
+            let a = alice.alter_partition_reassignments(1, true, cancel()).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("c", 0, 0)], "released");
+            assert_eq!(native_partition(&rt, &root, "c", 0).await, (vec![1], 0, false));
+            let a = alice.alter_partition_reassignments(0, true, cancel()).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("c", 0, NO_REASSIGNMENT_IN_PROGRESS)], "nothing left to release");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn unknown_broker_ids_answer_39_and_change_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.create_stream("x", 1, 1).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let partitions = vec![
+                (0, Some(vec![1, 9])),
+                (0, Some(vec![1, 1])),
+                (0, Some(Vec::new())),
+                (0, Some(vec![-1])),
+                (0, Some(vec![0])),
+                (3, Some(vec![1])),
+            ];
+            let a = alice.alter_partition_reassignments(
+                1,
+                true,
+                vec![("x", partitions), ("nope", vec![(0, Some(vec![1]))])],
+            );
+            let a = a.await.unwrap();
+            let expected = [
+                part_row("x", 0, INVALID_REPLICA_ASSIGNMENT),
+                part_row("x", 0, INVALID_REPLICA_ASSIGNMENT),
+                part_row("x", 0, INVALID_REPLICA_ASSIGNMENT),
+                part_row("x", 0, INVALID_REPLICA_ASSIGNMENT),
+                part_row("x", 0, INVALID_REPLICA_ASSIGNMENT),
+                part_row("x", 3, UNKNOWN_TOPIC_OR_PARTITION),
+                part_row("nope", 0, UNKNOWN_TOPIC_OR_PARTITION),
+            ];
+            assert_eq!((a.error_code, reassigned(&a)), (0, expected.to_vec()), "{a:?}");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(native_partition(&rt, &root, "x", 0).await, (vec![1], 0, false), "nothing changed");
+            // Placed, it stays placed: an empty list is refused, never taken as a release.
+            let a = alice.alter_partition_reassignments(1, true, vec![("x", vec![(0, Some(vec![1]))])]).await;
+            assert_eq!(reassigned(&a.unwrap()), [part_row("x", 0, 0)]);
+            let a = alice.alter_partition_reassignments(1, true, vec![("x", vec![(0, Some(Vec::new()))])]).await;
+            assert_eq!(reassigned(&a.unwrap()), [part_row("x", 0, INVALID_REPLICA_ASSIGNMENT)]);
+            rt.sleep(TICK * 20).await;
+            assert_eq!(native_partition(&rt, &root, "x", 0).await, (vec![1], 0, true), "still placed");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_shows_a_placement_in_flight_and_nothing_once_settled() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let mut others: Vec<NodeId> = (1..=NODES).filter(|n| *n != leader).collect();
+            // A node to add that is not the metadata leader, cut off so the move cannot finish.
+            let cut = others.pop().unwrap();
+            let from: Vec<NodeId> = (1..=NODES).filter(|n| *n != cut).collect();
+            placed_stream(&rt, &root, &nodes, "m", &from).await;
+            keep_on(&rt, &root, "m", &from).await;
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            let mut l = alice.list_partition_reassignments(None).await.unwrap();
+            for _ in 0..1000 {
+                if ongoing(&l).is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+                l = alice.list_partition_reassignments(None).await.unwrap();
+            }
+            assert_eq!((l.error_code, ongoing(&l)), (0, Vec::new()), "a settled placement is not in progress");
+            assert!(native_partition(&rt, &root, "m", 0).await.2, "placed");
+            // Pinned to a voter that is not the lowest: the preferred leader, which the listing names first.
+            root.move_leader("m", 0, Some(from[1])).await.unwrap();
+            pinned_to(&rt, &root, "m", 0, from[1] as u32).await;
+
+            rt.net().isolate(&format!("n{cut}"));
+            let to = vec![from[0] as i32, from[1] as i32, cut as i32];
+            let a = alice.alter_partition_reassignments(1, true, vec![("m", vec![(0, Some(to.clone()))])]).await;
+            assert_eq!(reassigned(&a.unwrap()), [part_row("m", 0, 0)]);
+            let mut sorted_to = to.clone();
+            sorted_to.sort();
+            let mut replicas = sorted_to.clone();
+            replicas.push(from[2] as i32);
+            let expected = ("m".to_string(), 0, replicas, vec![cut as i32], vec![from[2] as i32]);
+            // The target first, in an order of its own (the preferred leader first), then the voter to go.
+            let normal = |l: &ListPartitionReassignmentsResponse| -> Vec<Ongoing> {
+                ongoing(l)
+                    .into_iter()
+                    .map(|(t, p, mut replicas, adding, removing)| {
+                        replicas[..3].sort();
+                        (t, p, replicas, adding, removing)
+                    })
+                    .collect()
+            };
+            let l = alice.list_partition_reassignments(None).await.unwrap();
+            assert_eq!(normal(&l), std::slice::from_ref(&expected), "{l:?}");
+            assert_eq!(ongoing(&l)[0].2[0], from[1] as i32, "the preferred leader first: {l:?}");
+            let l = alice.list_partition_reassignments(Some(vec![("m", vec![0])])).await.unwrap();
+            assert_eq!(normal(&l), [expected], "asked for by name");
+            let l = alice.list_partition_reassignments(Some(vec![("m", vec![1]), ("nope", vec![0])])).await.unwrap();
+            assert_eq!(ongoing(&l), Vec::<Ongoing>::new(), "only what was asked for");
+            // A placement while it moves is refused.
+            let again = vec![("m", vec![(0, Some(to.clone()))])];
+            let a = alice.alter_partition_reassignments(1, true, again).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("m", 0, REASSIGNMENT_IN_PROGRESS)], "{a:?}");
+
+            rt.net().heal();
+            let mut settled = false;
+            for _ in 0..2000 {
+                if ongoing(&alice.list_partition_reassignments(None).await.unwrap()).is_empty() {
+                    settled = true;
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(settled, "the move settles once the node is back");
+            let (voters, _, placed) = native_partition(&rt, &root, "m", 0).await;
+            assert_eq!((voters, placed), (sorted_to.iter().map(|n| *n as u32).collect::<Vec<_>>(), true));
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn non_admins_get_31() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.create_stream("s", 1, 1).await.unwrap();
+            root.alter_role_bindings(
+                vec![
+                    user_binding("carol", role::TENANT_ADMIN, tenant),
+                    user_binding("dave", role::CLUSTER_VIEWER, tenant),
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            // An ACL never makes an admin: bob may do everything on the Cluster by ACL, and still may not.
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let all = creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:bob", k::ALL, k::ALLOW);
+            assert_eq!(codes(&alice.create_acls(3, vec![all]).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+            for (user, password) in [("bob", "bob-pw"), ("carol", "carol-pw"), ("dave", "dave-pw")] {
+                let mut them = acl_admin(&rt, user, KAFKA_ADDR, user, password);
+                let e = them.elect_leaders(2, 0, Some(vec![("s", vec![0]), ("nope", vec![0])])).await.unwrap();
+                let rows =
+                    [part_row("s", 0, CLUSTER_AUTHORIZATION_FAILED), part_row("nope", 0, CLUSTER_AUTHORIZATION_FAILED)];
+                assert_eq!((e.error_code, elected(&e)), (CLUSTER_AUTHORIZATION_FAILED, rows.to_vec()), "{user}");
+                let e = them.elect_leaders(2, 0, None).await.unwrap();
+                assert_eq!((e.error_code, elected(&e)), (CLUSTER_AUTHORIZATION_FAILED, Vec::new()), "{user}, all");
+                let a = them.alter_partition_reassignments(1, true, vec![("s", vec![(0, Some(vec![1])), (0, None)])]);
+                let a = a.await.unwrap();
+                let rows =
+                    [part_row("s", 0, CLUSTER_AUTHORIZATION_FAILED), part_row("s", 0, CLUSTER_AUTHORIZATION_FAILED)];
+                assert_eq!((a.error_code, reassigned(&a)), (CLUSTER_AUTHORIZATION_FAILED, rows.to_vec()), "{user}");
+                // Listing reads the cluster's placement, as DescribeNodes: a cluster viewer may, the others not.
+                let l = them.list_partition_reassignments(None).await.unwrap();
+                let code = if user == "dave" { 0 } else { CLUSTER_AUTHORIZATION_FAILED };
+                assert_eq!((l.error_code, ongoing(&l)), (code, Vec::new()), "{user} lists: {l:?}");
+                let named = them.list_partition_reassignments(Some(vec![("s", vec![0])])).await.unwrap();
+                assert_eq!(named.error_code, code, "{user} lists by name");
+            }
+            assert_eq!(native_partition(&rt, &root, "s", 0).await, (vec![1], 0, false), "nothing changed");
+
+            let has = |log: &[lotse_proto::AuditRecord], who: &str, action: &str| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == who && r.action == action && r.tenant == tenant)
+            };
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                ["user:bob", "user:carol", "user:dave"]
+                    .iter()
+                    .all(|who| has(log, who, "MoveLeader") && has(log, who, "ReassignPartition"))
+                    && has(log, "user:bob", "DescribeNodes")
+                    && has(log, "user:carol", "DescribeNodes")
+                    && !has(log, "user:dave", "DescribeNodes")
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "the refusals are recorded: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn below_0_5_only_the_metadata_leader_takes_an_election() {
+    use lotse_proto::cluster_version::of;
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let nodes = cluster(&rt, |_| old.clone()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let g = placed_stream(&rt, &root, &nodes, "v", &[2, 3]).await;
+            keep_on(&rt, &root, "v", &[2, 3]).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let preferred = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "v", &[2, 3], g).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            // No new format is written: the leader's own listener takes both, another node forwards nothing.
+            let mut far = acl_admin(&rt, "kf", &format!("n{other}:9092"), "alice", "alice-pw");
+            let e = far.elect_leaders(2, 0, Some(vec![("v", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("v", 0, LEADER_NOT_AVAILABLE)], "{e:?}");
+            let a = far.alter_partition_reassignments(1, true, vec![("v", vec![(0, None)])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("v", 0, LEADER_NOT_AVAILABLE)]);
+            let mut near = acl_admin(&rt, "kn", &format!("n{leader}:9092"), "alice", "alice-pw");
+            let e = near.elect_leaders(2, 0, Some(vec![("v", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("v", 0, 0)], "{e:?}");
+            pinned_to(&rt, &root, "v", 0, preferred as u32).await;
+            // With 0.4 in force the pin is written as 0.4 writes it: it stays once its voter leads (ADR 0160).
+            led_by(&rt, &nodes, &[2, 3], g, preferred).await;
+            rt.sleep(TICK * 300).await;
+            assert_eq!(native_partition(&rt, &root, "v", 0).await.1, preferred as u32, "still pinned at 0.4");
+            // And the record is 0.4's pin: nothing in the audit log marks it to go.
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if log.iter().any(|r| r.action == "pin_leader" && r.after.contains(&format!("\"node\":{preferred}"))) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let pins: Vec<_> = log.iter().filter(|r| r.action == "pin_leader").collect();
+            assert!(pins.iter().any(|r| r.after.contains(&format!("\"node\":{preferred}"))), "{pins:?}");
+            assert!(pins.iter().all(|r| !r.after.contains("releases")), "{pins:?}");
+            let a = near.alter_partition_reassignments(1, true, vec![("v", vec![(0, None)])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("v", 0, 0)], "{a:?}");
+            let mut placed = true;
+            for _ in 0..300 {
+                placed = native_partition(&rt, &root, "v", 0).await.2;
+                if !placed {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(!placed, "released");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: a preferred election is answered by what its pin does once it applied. A placement ahead of it in the
+/// log that moves the partition off its first voter leaves the pin without effect, and the election is refused,
+/// not answered success.
+#[test]
+fn an_election_behind_a_placement_that_moves_its_voter_off_answers_80() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_kafka::messages::alter_partition_reassignments_request::{
+                ReassignablePartition, ReassignableTopic,
+            };
+            use lotse_kafka::messages::elect_leaders_request::TopicPartitions;
+            use lotse_kafka::messages::{AlterPartitionReassignmentsRequest, ElectLeadersRequest};
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "z", &[1, 2]).await;
+            keep_on(&rt, &root, "z", &[1, 2]).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let addr = format!("n{leader}:9092");
+            let mut alice = acl_admin(&rt, "k", &addr, "alice", "alice-pw");
+            for _ in 0..1000 {
+                if ongoing(&alice.list_partition_reassignments(None).await.unwrap()).is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let conn = kafka_as(&rt, "a", &addr, "alice", "alice-pw").await;
+            let mut cid = 100;
+            // Led by the voter it does not prefer, so the election writes a pin.
+            off_preferred(&rt, &root, &nodes, &conn, &mut cid, "z", &[1, 2], g).await;
+            let place = AlterPartitionReassignmentsRequest {
+                topics: vec![ReassignableTopic {
+                    name: "z".into(),
+                    partitions: vec![ReassignablePartition {
+                        partition_index: 0,
+                        replicas: Some(vec![3, 4]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let elect = ElectLeadersRequest {
+                election_type: 0,
+                topic_partitions: Some(vec![TopicPartitions {
+                    topic: "z".into(),
+                    partitions: vec![0],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            // Both sent while the metadata leader hears no other node, so neither can commit: the election is
+            // judged before the placement applied, whatever round each request arrives in, and its pin to the
+            // first voter applies after the placement in the log. The cut is shorter than an election timeout, so
+            // the leader stays.
+            let others: Vec<String> = (1..=NODES).filter(|n| *n != leader).map(|n| format!("n{n}")).collect();
+            for other in &others {
+                rt.net().block(&format!("n{leader}"), other);
+            }
+            send(&conn, AlterPartitionReassignmentsRequest::API_KEY, 1, 7, 0, &place).await;
+            send(&conn, ElectLeadersRequest::API_KEY, 2, 8, 2, &elect).await;
+            rt.sleep(TICK * 3).await;
+            rt.net().heal();
+            let a: AlterPartitionReassignmentsResponse = answer(&conn, 7, 1, true).await;
+            let e: ElectLeadersResponse = answer(&conn, 8, 2, true).await;
+            assert_eq!(reassigned(&a), [part_row("z", 0, 0)], "{a:?}");
+            assert_eq!(elected(&e), [part_row("z", 0, PREFERRED_LEADER_NOT_AVAILABLE)], "{e:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: a placement is answered by what it did once it applied: a delete of the stream ahead of it in the log
+/// leaves it without effect, and it is answered as for an unknown partition, not success.
+#[test]
+fn a_placement_behind_a_delete_answers_3() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_kafka::messages::alter_partition_reassignments_request::{
+                ReassignablePartition, ReassignableTopic,
+            };
+            use lotse_kafka::messages::{AlterPartitionReassignmentsRequest, DeleteTopicsResponse};
+            // Several nodes, so the delete takes a round trip to commit and the placement is judged before it applied.
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            placed_stream(&rt, &root, &nodes, "d", &[1, 2]).await;
+            keep_on(&rt, &root, "d", &[1, 2]).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            for _ in 0..1000 {
+                if ongoing(&alice.list_partition_reassignments(None).await.unwrap()).is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let conn = kafka_as(&rt, "a", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let delete =
+                DeleteTopicsRequest { topic_names: vec!["d".into()], timeout_ms: 30_000, ..Default::default() };
+            let place = AlterPartitionReassignmentsRequest {
+                topics: vec![ReassignableTopic {
+                    name: "d".into(),
+                    partitions: vec![ReassignablePartition {
+                        partition_index: 0,
+                        replicas: Some(vec![3, 4]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            // Both sent before either is answered: the node judges both in one round, before the delete applied.
+            send(&conn, 20, 5, 6, 4, &delete).await;
+            send(&conn, AlterPartitionReassignmentsRequest::API_KEY, 1, 7, 0, &place).await;
+            let d: DeleteTopicsResponse = answer(&conn, 6, 5, true).await;
+            let a: AlterPartitionReassignmentsResponse = answer(&conn, 7, 1, true).await;
+            assert_eq!(d.responses[0].error_code, 0, "{d:?}");
+            assert_eq!(reassigned(&a), [part_row("d", 0, UNKNOWN_TOPIC_OR_PARTITION)], "{a:?}");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: a move the planner makes of a partition no one placed is no reassignment in progress.
+#[test]
+fn list_leaves_out_a_move_no_one_placed() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let cut = (1..=NODES).rev().find(|n| *n != leader).unwrap();
+            let from: Vec<NodeId> = (1..=NODES).filter(|n| *n != cut).collect();
+            placed_stream(&rt, &root, &nodes, "n", &from).await;
+            keep_on(&rt, &root, "n", &from).await;
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            for _ in 0..1000 {
+                if ongoing(&alice.list_partition_reassignments(None).await.unwrap()).is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            rt.net().isolate(&format!("n{cut}"));
+            let to = vec![from[0] as i32, from[1] as i32, cut as i32];
+            let a = alice.alter_partition_reassignments(1, true, vec![("n", vec![(0, Some(to))])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("n", 0, 0)]);
+            assert_eq!(ongoing(&alice.list_partition_reassignments(None).await.unwrap()).len(), 1, "in flight");
+            // Released while it moves: the move goes on, and it is the planner's now, not a reassignment.
+            let a = alice.alter_partition_reassignments(1, true, vec![("n", vec![(0, None)])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("n", 0, 0)]);
+            let l = alice.list_partition_reassignments(None).await.unwrap();
+            assert_eq!(ongoing(&l), Vec::<Ongoing>::new(), "{l:?}");
+            rt.net().heal();
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: a topic the principal may not see is unknown to it, whatever its role, and the attempt is audited.
+#[test]
+fn a_topic_hidden_by_a_deny_is_unknown_to_an_admin() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = acl_node(&rt).await;
+            root.create_stream("h", 1, 1).await.unwrap();
+            let mut alice = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let deny = creation(k::TOPIC, "h", k::LITERAL, "User:alice", k::DESCRIBE, k::DENY);
+            assert_eq!(codes(&alice.create_acls(3, vec![deny]).await.unwrap()), [0]);
+            rt.sleep(TICK * 20).await;
+            let e = alice.elect_leaders(2, 0, Some(vec![("h", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("h", 0, UNKNOWN_TOPIC_OR_PARTITION)], "{e:?}");
+            let a = alice.alter_partition_reassignments(1, true, vec![("h", vec![(0, Some(vec![1]))])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("h", 0, UNKNOWN_TOPIC_OR_PARTITION)], "{a:?}");
+            let e = alice.elect_leaders(2, 0, None).await.unwrap();
+            assert_eq!(elected(&e), Vec::new(), "not among every partition either");
+            let wanted = |log: &[lotse_proto::AuditRecord]| {
+                ["MoveLeader", "ReassignPartition"].iter().all(|action| {
+                    log.iter().any(|r| r.kind == "denied" && r.principal == "user:alice" && r.action == *action)
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if wanted(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(wanted(&log), "the attempts are recorded: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// ADR 0160: a cluster viewer reads the reassignments in progress, as it reads the cluster's nodes.
+#[test]
+fn a_cluster_viewer_lists_reassignments() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            root.alter_role_bindings(vec![user_binding("dave", role::CLUSTER_VIEWER, tenant)], Vec::new())
+                .await
+                .unwrap();
+            let leader = metadata_leader(&rt, &nodes).await;
+            let cut = (1..=NODES).rev().find(|n| *n != leader).unwrap();
+            let from: Vec<NodeId> = (1..=NODES).filter(|n| *n != cut).collect();
+            placed_stream(&rt, &root, &nodes, "w", &from).await;
+            keep_on(&rt, &root, "w", &from).await;
+            let addr = format!("n{leader}:9092");
+            let mut alice = acl_admin(&rt, "k", &addr, "alice", "alice-pw");
+            for _ in 0..1000 {
+                if ongoing(&alice.list_partition_reassignments(None).await.unwrap()).is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            rt.net().isolate(&format!("n{cut}"));
+            let to = vec![from[0] as i32, from[1] as i32, cut as i32];
+            let a = alice.alter_partition_reassignments(1, true, vec![("w", vec![(0, Some(to))])]).await.unwrap();
+            assert_eq!(reassigned(&a), [part_row("w", 0, 0)]);
+            let mut dave = acl_admin(&rt, "d", &addr, "dave", "dave-pw");
+            let l = dave.list_partition_reassignments(None).await.unwrap();
+            let listed: Vec<(String, i32)> = ongoing(&l).into_iter().map(|o| (o.0, o.1)).collect();
+            assert_eq!((l.error_code, listed), (0, vec![("w".to_string(), 0)]), "{l:?}");
+            rt.net().heal();
+            stop_all(nodes).await;
+        })
+    });
+}
+
+// Kafka's `DeleteRecords` (ADR 0161): a logical log start per partition, written as a log-start batch every replica
+// applies.
+
+use lotse_kafka::messages::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
+use lotse_kafka::messages::delete_records_response::DeleteRecordsPartitionResult;
+use lotse_kafka::messages::{DeleteRecordsRequest, DeleteRecordsResponse};
+
+/// Kafka's `DeleteRecords` at `version` of partition `partition` of `topic` below `offset`, on `conn`; the
+/// partition's answer.
+async fn delete_records(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    topic: &str,
+    partition: i32,
+    offset: i64,
+) -> DeleteRecordsPartitionResult {
+    let req = DeleteRecordsRequest {
+        topics: vec![DeleteRecordsTopic {
+            name: topic.into(),
+            partitions: vec![DeleteRecordsPartition { partition_index: partition, offset, ..Default::default() }],
+            ..Default::default()
+        }],
+        timeout_ms: 5_000,
+        ..Default::default()
+    };
+    send(conn, 21, version, correlation_id, 2, &req).await;
+    let r: DeleteRecordsResponse = answer(conn, correlation_id, version, version >= 2).await;
+    assert_eq!(r.topics.len(), 1, "{r:?}");
+    assert_eq!((r.topics[0].name.as_str(), r.topics[0].partitions.len()), (topic, 1), "{r:?}");
+    r.topics[0].partitions[0].clone()
+}
+
+/// `orders` (one partition) on one node at cluster version 0.5 with ten one-record batches `v0` to `v9` written
+/// at 1,000 to 1,009 ms, a native admin and a Kafka connection as alice; the offset of each record, one after the
+/// other (the leader's own first entry comes before them).
+async fn ten_orders(rt: &SimRuntime) -> (Node<SimRuntime>, Client<SimRuntime>, SimConn, Vec<i64>) {
+    let (node, root) = with_orders_at_0_5(rt).await;
+    let mut at = Vec::new();
+    for i in 0..10 {
+        let o = root.produce("orders", 0, native_batch(&[(1_000 + i, None, format!("v{i}").as_bytes())])).await;
+        at.push(o.unwrap() as i64);
+    }
+    assert!(at.windows(2).all(|w| w[1] == w[0] + 1), "one after the other: {at:?}");
+    let conn = kafka_as(rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+    (node, root, conn, at)
+}
+
+/// The earliest offset Kafka's `ListOffsets` answers for partition 0 of `topic`.
+async fn earliest(conn: &SimConn, correlation_id: i32, topic: &str) -> i64 {
+    let got = offsets(&list_offsets(conn, correlation_id, 7, &list_offsets_of(topic, -1, &[-2])).await);
+    assert_eq!(got[0].0, 0, "{got:?}");
+    got[0].1
+}
+
+#[test]
+fn delete_records_is_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(21), Some((0, 2)), "DeleteRecords");
+}
+
+#[test]
+fn delete_records_answers_the_new_low_watermark() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            // Every version, each further than the last.
+            for (i, version) in (0..=2).enumerate() {
+                let to = at[2 + 2 * i];
+                let d = delete_records(&conn, 10 + i as i32, version, "orders", 0, to).await;
+                assert_eq!((d.error_code, d.low_watermark), (0, to), "version {version}: {d:?}");
+            }
+            // Below the start: nothing written, the start answered, as Kafka's leader leaves a start that is
+            // further.
+            let d = delete_records(&conn, 20, 2, "orders", 0, at[3]).await;
+            assert_eq!((d.error_code, d.low_watermark), (0, at[6]), "{d:?}");
+            // The native client says the same.
+            assert_eq!(root.delete_records("orders", 0, Some(at[1] as u64)).await.unwrap(), at[6] as u64);
+            assert_eq!(root.delete_records("orders", 0, Some(at[7] as u64)).await.unwrap(), at[7] as u64);
+            // A partition the topic lacks, a topic that is not there.
+            assert_eq!(delete_records(&conn, 21, 2, "orders", 1, at[8]).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            assert_eq!(delete_records(&conn, 22, 2, "missing", 0, at[8]).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            // An offset below −1.
+            let d = delete_records(&conn, 23, 2, "orders", 0, -2).await;
+            assert_eq!((d.error_code, d.low_watermark), (OFFSET_OUT_OF_RANGE, -1));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_fetch_below_the_log_start_answers_1() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            assert_eq!(delete_records(&conn, 10, 2, "orders", 0, at[4]).await.error_code, 0);
+            let below = fetched(&kafka_fetch(&conn, 11, 12, &fetch_of("orders", 0, at[3], 1 << 20)).await).clone();
+            assert_eq!((below.error_code, below.log_start_offset), (OFFSET_OUT_OF_RANGE, at[4]), "{below:?}");
+            let from = fetched(&kafka_fetch(&conn, 12, 12, &fetch_of("orders", 0, at[4], 1 << 20)).await).clone();
+            // The log-start batch takes an offset of its own after v9: an empty batch to a Kafka consumer.
+            assert_eq!(
+                (from.error_code, from.log_start_offset, from.high_watermark),
+                (0, at[4], at[9] + 2),
+                "{from:?}"
+            );
+            let batches = kafka_batches(from.records.as_deref().unwrap_or_default());
+            assert_eq!(batches.first().map(|b| b.base_offset), Some(at[4]), "the records from the start on");
+            // A native reader too.
+            match root.fetch("orders", 0, 0, Duration::ZERO).await {
+                Err(lotse_client::ClientError::OffsetOutOfRange { log_start, .. }) => {
+                    assert_eq!(log_start, at[4] as u64)
+                }
+                other => panic!("a native fetch below the start: {other:?}"),
+            }
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_offsets_earliest_is_the_log_start() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            assert_eq!(earliest(&conn, 10, "orders").await, 0);
+            assert_eq!(delete_records(&conn, 11, 2, "orders", 0, at[5]).await.error_code, 0);
+            assert_eq!(earliest(&conn, 12, "orders").await, at[5]);
+            assert_eq!(root.list_offset("orders", 0, lotse_client::OffsetAt::Earliest).await.unwrap(), at[5] as u64);
+            // A time below the start finds the first record at or after it that is still there.
+            let got = offsets(&list_offsets(&conn, 13, 7, &list_offsets_of("orders", -1, &[1_000, -3])).await);
+            assert_eq!((got[0].0, got[0].1, got[0].2), (0, at[5], 1_005), "{got:?}");
+            assert_eq!((got[1].0, got[1].1), (0, at[9]), "the newest timestamp is still there: {got:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_delete_beyond_the_high_watermark_answers_1_and_deletes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            let group = *node.handle().statuses().keys().filter(|g| **g > AUDIT).max().expect("the stream's group");
+            let before = node.handle().status(group).unwrap();
+            let beyond = at[9] + 2;
+            let d = delete_records(&conn, 10, 2, "orders", 0, beyond).await;
+            assert_eq!((d.error_code, d.low_watermark), (OFFSET_OUT_OF_RANGE, -1), "{d:?}");
+            rt.sleep(TICK * 20).await;
+            let after = node.handle().status(group).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            assert_eq!(earliest(&conn, 11, "orders").await, 0);
+            let refused = root.delete_records("orders", 0, Some(beyond as u64)).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::OFFSET_OUT_OF_RANGE, .. })
+                ),
+                "{refused:?}"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_minus_one_deletes_everything_readable() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root, conn, at) = ten_orders(&rt).await;
+            let end = at[9] + 1;
+            let d = delete_records(&conn, 10, 2, "orders", 0, -1).await;
+            assert_eq!((d.error_code, d.low_watermark), (0, end), "{d:?}");
+            assert_eq!(earliest(&conn, 11, "orders").await, end);
+            let from = fetched(&kafka_fetch(&conn, 12, 12, &fetch_of("orders", 0, end, 1 << 20)).await).clone();
+            assert_eq!((from.error_code, from.log_start_offset), (0, end), "{from:?}");
+            // What is left is the log-start batch itself, which holds no record for a consumer.
+            let left = kafka_batches(from.records.as_deref().unwrap_or_default());
+            assert!(left.iter().all(|b| b.records.is_empty()), "nothing left to read: {left:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_compacted_streams_log_start_is_honoured() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream_with("both", 1, 1, &[("cleanup.policy", "compact,delete")]).await.unwrap();
+            root.create_stream_with("keys", 1, 1, &[("cleanup.policy", "compact")]).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut at = Vec::new();
+            for name in ["both", "keys"] {
+                for i in 0..6 {
+                    let key = format!("k{}", i % 2);
+                    let b = native_batch(&[(1_000 + i, Some(key.as_bytes()), format!("{name}{i}").as_bytes())]);
+                    let o = root.produce(name, 0, b).await.unwrap() as i64;
+                    if name == "both" {
+                        at.push(o);
+                    }
+                }
+            }
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // compact,delete deletes by offset too; compact alone keeps by key, as Kafka refuses it.
+            assert_eq!(delete_records(&conn, 10, 2, "both", 0, at[3]).await.error_code, 0);
+            let d = delete_records(&conn, 11, 2, "keys", 0, 1).await;
+            assert_eq!((d.error_code, d.low_watermark), (POLICY_VIOLATION, -1), "{d:?}");
+            assert_eq!(earliest(&conn, 12, "keys").await, 0);
+            let below = fetched(&kafka_fetch(&conn, 13, 12, &fetch_of("both", 0, at[2], 1 << 20)).await).clone();
+            assert_eq!((below.error_code, below.log_start_offset), (OFFSET_OUT_OF_RANGE, at[3]));
+            let from = fetched(&kafka_fetch(&conn, 14, 12, &fetch_of("both", 0, at[3], 1 << 20)).await).clone();
+            let values: Vec<String> = kafka_batches(from.records.as_deref().unwrap_or_default())
+                .iter()
+                .flat_map(|b| b.records.iter().map(|r| String::from_utf8(r.value.clone().unwrap()).unwrap()))
+                .collect();
+            assert_eq!(values, ["both3", "both4", "both5"]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn read_committed_fetches_are_unchanged_by_a_log_start() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let t1 = p.produce("orders", 0, &[Bytes::from_static(b"t1")]).await.unwrap();
+            p.commit().await.unwrap();
+            p.produce("orders", 0, &[Bytes::from_static(b"t2")]).await.unwrap();
+            p.abort().await.unwrap();
+            let b = plain.produce("orders", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            let mut reader = kafka_client(&rt, "c2");
+            let whole = reader.fetch_committed_raw("orders", 0, t1).await.unwrap();
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, 0).await.unwrap()), ["a", "t1", "b"]);
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(delete_records(&conn, 10, 2, "orders", 0, t1).await.error_code, 0);
+            // From the start on: the same records and aborted transactions as before the delete, the bounds one
+            // further for the log-start batch.
+            let after = reader.fetch_committed_raw("orders", 0, t1).await.unwrap();
+            assert_eq!(kafka_values(&reader.fetch_committed("orders", 0, t1).await.unwrap()), ["t1", "b"]);
+            assert_eq!(
+                (after.last_stable_offset, after.high_watermark, after.aborted_transactions.clone()),
+                (whole.last_stable_offset + 1, whole.high_watermark + 1, whole.aborted_transactions.clone())
+            );
+            assert_eq!(after.log_start_offset, t1);
+            assert!(after.high_watermark > b);
+            stop(node).await;
+        })
+    });
+}
+
+/// Kafka's `UnifiedLog.updateFirstUnstableOffset` raises the first unstable offset to the log start: a delete up to
+/// the high watermark behind an open transaction leaves the last stable offset at the new start, not below it, and
+/// every reader says so alike.
+#[test]
+fn the_last_stable_offset_never_falls_below_the_log_start() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let open = p.produce("orders", 0, &[Bytes::from_static(b"open")]).await.unwrap();
+            plain.produce("orders", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            let mut reader = kafka_client(&rt, "c2");
+            let before = reader.fetch_committed_raw("orders", 0, 0).await.unwrap();
+            assert_eq!(before.last_stable_offset, open, "the open transaction holds it back");
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            let d = delete_records(&conn, 10, 2, "orders", 0, -1).await;
+            assert_eq!(d.error_code, 0, "{d:?}");
+            let start = d.low_watermark;
+            assert!(start > open, "{d:?}");
+            let after = reader.fetch_committed_raw("orders", 0, start).await.unwrap();
+            assert_eq!((after.log_start_offset, after.last_stable_offset), (start, start), "{after:?}");
+            // ListOffsets read_committed agrees, Kafka's and the native one.
+            let mut req = list_offsets_of("orders", -1, &[-1, -2]);
+            req.isolation_level = 1;
+            let got = offsets(&list_offsets(&conn, 11, 7, &req).await);
+            assert_eq!((got[0].0, got[0].1, got[1].0, got[1].1), (0, start, 0, start), "{got:?}");
+            let latest = root.list_offset("orders", 0, lotse_client::OffsetAt::Latest).await.unwrap();
+            assert_eq!(latest, start as u64);
+            // The commit lets it go on once its marker is written.
+            p.commit().await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let done = reader.fetch_committed_raw("orders", 0, start).await.unwrap();
+            assert!(done.last_stable_offset > start, "{done:?}");
+            assert_eq!(done.last_stable_offset, done.high_watermark, "{done:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_records_is_refused_with_35_while_0_4_is_in_force() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            for i in 0..4 {
+                root.produce("orders", 0, native_batch(&[(1_000 + i, None, b"v")])).await.unwrap();
+            }
+            let group = *node.handle().statuses().keys().filter(|g| **g > AUDIT).max().expect("the stream's group");
+            let before = node.handle().status(group).unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for version in 0..=2 {
+                let d = delete_records(&conn, 10 + i32::from(version), version, "orders", 0, 2).await;
+                assert_eq!((d.error_code, d.low_watermark), (UNSUPPORTED_VERSION, -1), "version {version}");
+            }
+            let native = root.delete_records("orders", 0, Some(2)).await;
+            assert!(
+                matches!(
+                    native,
+                    Err(lotse_client::ClientError::Broker { code: lotse_proto::ErrorCode::UNSUPPORTED_VERSION, .. })
+                ),
+                "{native:?}"
+            );
+            rt.sleep(TICK * 20).await;
+            let after = node.handle().status(group).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            assert_eq!(earliest(&conn, 20, "orders").await, 0);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_consumer_group_below_the_log_start_goes_on_from_it() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let mut at = Vec::new();
+            for i in 0..10 {
+                let b = native_batch(&[(1_000 + i, None, format!("v{i}").as_bytes())]);
+                at.push(root.produce("orders", 0, b).await.unwrap());
+                if i == 2 {
+                    break;
+                }
+            }
+            let cfg = lotse_client::GroupConfig { auto_commit: false, ..Default::default() };
+            let mut member = root.join_group("g", &["orders"], cfg.clone()).await.unwrap();
+            let mut read = Vec::new();
+            for _ in 0..100 {
+                read.extend(member.poll(TICK * 10).await.unwrap().into_iter().map(|r| r.record.offset));
+                if read.len() == 3 {
+                    break;
+                }
+            }
+            assert_eq!(read, at);
+            member.commit().await.unwrap();
+            member.close().await;
+            for i in 3..10 {
+                let b = native_batch(&[(1_000 + i, None, format!("v{i}").as_bytes())]);
+                at.push(root.produce("orders", 0, b).await.unwrap());
+            }
+            // The committed position, after v2, is now below the start.
+            assert_eq!(root.delete_records("orders", 0, Some(at[6])).await.unwrap(), at[6]);
+            let mut member = root.join_group("g", &["orders"], cfg).await.unwrap();
+            let mut read = Vec::new();
+            for _ in 0..100 {
+                read.extend(member.poll(TICK * 10).await.unwrap().into_iter().map(|r| r.record.offset));
+                if read.len() >= 4 {
+                    break;
+                }
+            }
+            assert_eq!(read, at[6..], "it goes on from the start (ADR 0046)");
+            member.close().await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn without_delete_rights_the_answer_is_29() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, _alice, at) = ten_orders(&rt).await;
+            audit_on(&rt, &root).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            // bob may write and read, which grants no delete; carol may do nothing here.
+            let roles = vec![user_binding("bob", role::PRODUCER, tenant), user_binding("bob", role::CONSUMER, tenant)];
+            root.alter_role_bindings(roles, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let d = delete_records(&bob, 10, 2, "orders", 0, at[5]).await;
+            assert_eq!((d.error_code, d.low_watermark), (TOPIC_AUTHORIZATION_FAILED, -1), "{d:?}");
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let d = delete_records(&carol, 11, 2, "orders", 0, at[5]).await;
+            assert_eq!(
+                d.error_code, TOPIC_AUTHORIZATION_FAILED,
+                "a topic carol may not describe is 29 to her (ADR 0165)"
+            );
+            let alice = kafka_as(&rt, "a1", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(earliest(&alice, 12, "orders").await, 0, "nothing was deleted");
+            let denied = |log: &[lotse_proto::AuditRecord]| {
+                log.iter().any(|r| {
+                    r.kind == "denied"
+                        && r.principal == "user:bob"
+                        && r.action == "DeleteRecords"
+                        && r.resource == "orders"
+                        && r.peer.starts_with("b1")
+                })
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if denied(&log) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(denied(&log), "bob's refusal is in the audit log: {log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_delete_is_in_the_audit_log_with_the_start_before_and_after() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            audit_on(&rt, &root).await;
+            assert_eq!(delete_records(&conn, 10, 2, "orders", 0, at[4]).await.error_code, 0);
+            // Nothing written: nothing to record.
+            assert_eq!(delete_records(&conn, 11, 2, "orders", 0, at[2]).await.error_code, 0);
+            assert_eq!(root.delete_records("orders", 0, Some(at[6] as u64)).await.unwrap(), at[6] as u64);
+            let deletes = |log: &[lotse_proto::AuditRecord]| -> Vec<(String, String, String, String, String)> {
+                log.iter()
+                    .filter(|r| r.kind == "change" && r.action == "DeleteRecords")
+                    .map(|r| {
+                        let peer = r.peer.split(':').next().unwrap_or_default().to_string();
+                        (r.principal.clone(), r.tenant.clone(), r.resource.clone(), r.after.clone(), peer)
+                    })
+                    .collect()
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if deletes(&log).len() >= 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let tenant = lotse_server::DEFAULT_TENANT.to_string();
+            let after = |o: i64| format!("{{\"log_start\":{o},\"partition\":0}}");
+            assert_eq!(
+                deletes(&log),
+                [
+                    ("user:alice".into(), tenant.clone(), "orders".into(), after(at[4]), "c1".into()),
+                    ("user:alice".into(), tenant, "orders".into(), after(at[6]), "admin".into()),
+                ],
+                "{log:?}"
+            );
+            let first = log.iter().find(|r| r.action == "DeleteRecords").unwrap();
+            assert_eq!(first.before, "{\"log_start\":0,\"partition\":0}");
+            assert_eq!(first.mechanism.as_deref(), Some("scram"));
+            stop(node).await;
+        })
+    });
+}
+
+/// A delete covered only by a log-start batch its leader holds but has not committed is not acknowledged: that
+/// batch may never commit (ADR 0161). The leader is cut off from its followers, takes a delete it cannot commit,
+/// then a delete below it; neither is answered as written, and once a new leader has the partition the start is
+/// where it was.
+#[test]
+fn a_delete_below_an_uncommitted_start_is_not_acknowledged() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "cut", &voters).await;
+            let mut at = Vec::new();
+            for i in 0..6 {
+                at.push(root.produce("cut", 0, native_batch(&[(1_000 + i, None, b"v")])).await.unwrap() as i64);
+            }
+            let mut leader = None;
+            for _ in 0..300 {
+                leader = leader_of(&nodes, &voters, g).map(|(l, _)| l);
+                if leader.is_some() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let leader = leader.expect("the partition has a leader");
+            let conn = kafka_as(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let before = earliest(&conn, 5, "cut").await;
+            // Cut off from every other node, it still leads for an election timeout.
+            for other in (1..=NODES).filter(|n| *n != leader) {
+                rt.net().block(&format!("n{leader}"), &format!("n{other}"));
+            }
+            let req = |offset: i64| DeleteRecordsRequest {
+                topics: vec![DeleteRecordsTopic {
+                    name: "cut".into(),
+                    partitions: vec![DeleteRecordsPartition { partition_index: 0, offset, ..Default::default() }],
+                    ..Default::default()
+                }],
+                timeout_ms: 500,
+                ..Default::default()
+            };
+            send(&conn, 21, 2, 10, 2, &req(at[4])).await;
+            send(&conn, 21, 2, 11, 2, &req(at[2])).await;
+            let first: DeleteRecordsResponse = answer(&conn, 10, 2, true).await;
+            let second: DeleteRecordsResponse = answer(&conn, 11, 2, true).await;
+            for (name, r) in [("the cut-off delete", &first), ("the delete below it", &second)] {
+                let p = &r.topics[0].partitions[0];
+                assert_ne!(p.error_code, 0, "{name} was acknowledged: {r:?}");
+            }
+            rt.net().heal();
+            // Another voter leads, the uncommitted batches are gone, and the start is where it was.
+            let mut start = None;
+            for _ in 0..600 {
+                if let Some((l, _)) = leader_of(&nodes, &voters, g)
+                    && l != leader
+                    && let Ok(s) = root.list_offset("cut", 0, lotse_client::OffsetAt::Earliest).await
+                {
+                    start = Some(s as i64);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(start, Some(before), "the start fell back to where it was");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+// Kafka's describe requests: producers, transactions, log dirs and topic partitions, and the ones a client sends
+// without asking for anything Lotse keeps.
+
+use lotse_kafka::messages::describe_log_dirs_request::DescribableLogDirTopic;
+use lotse_kafka::messages::describe_producers_request::TopicRequest as ProducersTopic;
+use lotse_kafka::messages::describe_producers_response::PartitionResponse as ProducersPartition;
+use lotse_kafka::messages::describe_topic_partitions_request::{
+    Cursor as DescribeCursor, TopicRequest as DescribeTopicRequest,
+};
+use lotse_kafka::messages::describe_transactions_response::TransactionState as DescribedTxn;
+use lotse_kafka::messages::{
+    DescribeLogDirsRequest, DescribeLogDirsResponse, DescribeProducersRequest, DescribeProducersResponse,
+    DescribeTopicPartitionsRequest, DescribeTopicPartitionsResponse, DescribeTransactionsRequest,
+    DescribeTransactionsResponse, GetTelemetrySubscriptionsRequest, GetTelemetrySubscriptionsResponse,
+    ListConfigResourcesRequest, ListConfigResourcesResponse, ListTransactionsRequest, ListTransactionsResponse,
+    PushTelemetryRequest, PushTelemetryResponse,
+};
+
+const TRANSACTIONAL_ID_NOT_FOUND: i16 = 105;
+const INVALID_REGULAR_EXPRESSION: i16 = 128;
+
+/// Kafka's `DescribeProducers` of partition `partition` of `topic` on `conn`; the partition's answer.
+async fn describe_producers(conn: &SimConn, correlation_id: i32, topic: &str, partition: i32) -> ProducersPartition {
+    let req = DescribeProducersRequest {
+        topics: vec![ProducersTopic { name: topic.into(), partition_indexes: vec![partition], ..Default::default() }],
+        ..Default::default()
+    };
+    send(conn, 61, 0, correlation_id, 0, &req).await;
+    let r: DescribeProducersResponse = answer(conn, correlation_id, 0, true).await;
+    assert_eq!(r.topics.len(), 1, "{r:?}");
+    assert_eq!((r.topics[0].name.as_str(), r.topics[0].partitions.len()), (topic, 1), "{r:?}");
+    r.topics[0].partitions[0].clone()
+}
+
+/// Kafka's `DescribeTransactions` of `ids` on `conn`.
+async fn describe_txns(conn: &SimConn, correlation_id: i32, ids: &[&str]) -> Vec<DescribedTxn> {
+    let req = DescribeTransactionsRequest {
+        transactional_ids: ids.iter().map(|i| i.to_string()).collect(),
+        ..Default::default()
+    };
+    send(conn, 65, 0, correlation_id, 0, &req).await;
+    let r: DescribeTransactionsResponse = answer(conn, correlation_id, 0, true).await;
+    assert_eq!(r.transaction_states.len(), ids.len(), "{r:?}");
+    r.transaction_states
+}
+
+/// Kafka's `ListTransactions` at `version` on `conn`.
+async fn list_txns(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    req: &ListTransactionsRequest,
+) -> ListTransactionsResponse {
+    send(conn, 66, version, correlation_id, 0, req).await;
+    answer(conn, correlation_id, version, true).await
+}
+
+/// The ids and states of a listing, by id.
+fn listed(r: &ListTransactionsResponse) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> =
+        r.transaction_states.iter().map(|t| (t.transactional_id.clone(), t.transaction_state.clone())).collect();
+    out.sort();
+    out
+}
+
+/// Kafka's `DescribeLogDirs` at `version` on `conn`, of `topics` (all for `None`).
+async fn log_dirs(
+    conn: &SimConn,
+    correlation_id: i32,
+    version: i16,
+    topics: Option<Vec<(&str, Vec<i32>)>>,
+) -> DescribeLogDirsResponse {
+    let req = DescribeLogDirsRequest {
+        topics: topics.map(|t| {
+            t.into_iter()
+                .map(|(topic, partitions)| DescribableLogDirTopic {
+                    topic: topic.into(),
+                    partitions,
+                    ..Default::default()
+                })
+                .collect()
+        }),
+        ..Default::default()
+    };
+    send(conn, 35, version, correlation_id, 2, &req).await;
+    answer(conn, correlation_id, version, version >= 2).await
+}
+
+/// Each topic and partition of a `DescribeLogDirs` answer's one directory with its size.
+fn dir_sizes(r: &DescribeLogDirsResponse) -> Vec<(String, i32, i64)> {
+    assert_eq!(r.results.len(), 1, "one directory: {r:?}");
+    assert_eq!((r.results[0].error_code, r.results[0].log_dir.as_str()), (0, "/lotse"), "{r:?}");
+    r.results[0]
+        .topics
+        .iter()
+        .flat_map(|t| t.partitions.iter().map(move |p| (t.name.clone(), p.partition_index, p.partition_size)))
+        .collect()
+}
+
+/// Kafka's `DescribeTopicPartitions` of `topics` (all for none) with `limit` and `cursor` on `conn`.
+async fn topic_partitions(
+    conn: &SimConn,
+    correlation_id: i32,
+    topics: &[&str],
+    limit: i32,
+    cursor: Option<(&str, i32)>,
+) -> DescribeTopicPartitionsResponse {
+    let req = DescribeTopicPartitionsRequest {
+        topics: topics.iter().map(|t| DescribeTopicRequest { name: t.to_string(), ..Default::default() }).collect(),
+        response_partition_limit: limit,
+        cursor: cursor.map(|(t, p)| DescribeCursor { topic_name: t.into(), partition_index: p, ..Default::default() }),
+        ..Default::default()
+    };
+    send(conn, 75, 0, correlation_id, 0, &req).await;
+    answer(conn, correlation_id, 0, true).await
+}
+
+/// Each topic of a `DescribeTopicPartitions` answer with its code and partitions, and the next cursor.
+type Page = (Vec<(String, i16, Vec<i32>)>, Option<(String, i32)>);
+
+fn page(r: &DescribeTopicPartitionsResponse) -> Page {
+    let topics = r
+        .topics
+        .iter()
+        .map(|t| {
+            (t.name.clone().unwrap_or_default(), t.error_code, t.partitions.iter().map(|p| p.partition_index).collect())
+        })
+        .collect();
+    (topics, r.next_cursor.as_ref().map(|c| (c.topic_name.clone(), c.partition_index)))
+}
+
+fn page_of(topics: &[(&str, i16, &[i32])], next: Option<(&str, i32)>) -> Page {
+    (topics.iter().map(|(n, c, p)| (n.to_string(), *c, p.to_vec())).collect(), next.map(|(t, p)| (t.to_string(), p)))
+}
+
+#[test]
+fn describe_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(61), Some((0, 0)), "DescribeProducers");
+    assert_eq!(range(65), Some((0, 0)), "DescribeTransactions");
+    assert_eq!(range(66), Some((0, 2)), "ListTransactions");
+    assert_eq!(range(35), Some((1, 5)), "DescribeLogDirs");
+    assert_eq!(range(75), Some((0, 0)), "DescribeTopicPartitions");
+    assert_eq!(range(74), Some((0, 1)), "ListConfigResources");
+}
+
+#[test]
+fn unanswered_requests_are_not_in_api_versions() {
+    let table = lotse_kafka::frame::api_versions_table();
+    // WriteTxnMarkers, AlterReplicaLogDirs, DescribeQuorum, UpdateFeatures, UnregisterBroker, and the share and
+    // streams groups with the share state requests (76 to 94).
+    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(76..=94).collect();
+    for key in unanswered {
+        assert!(table.iter().all(|a| a.api_key != key), "API key {key} is not answered, so not offered");
+    }
+    // GetTelemetrySubscriptions and PushTelemetry are answered when sent, but not offered: Lotse keeps no client
+    // metrics, as a Kafka broker without a client-telemetry reporter (telemetry_requests_are_answered_and_store_nothing).
+    for key in [71, 72] {
+        assert!(table.iter().all(|a| a.api_key != key), "API key {key} is answered but not offered");
+    }
+    // Asked anyway, it ends the connection, as Kafka's broker does.
+    lotse_sim::check_few_seeds(1, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            send_raw(&conn, 55, 0, 1, true, &[0, 0]).await;
+            assert!(closed(&rt, &conn).await, "DescribeQuorum closes the connection");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_producers_lists_the_active_producer_with_its_open_transaction() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a"), Bytes::from_static(b"b")]).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx", 1).await;
+            let first = p.produce("orders", 0, &[Bytes::from_static(b"t1")]).await.unwrap();
+            let (txn_id, txn_epoch) = p.producer();
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let d = describe_producers(&conn, 10, "orders", 0).await;
+            assert_eq!(d.error_code, 0, "{d:?}");
+            assert_eq!(d.active_producers.len(), 2, "{d:?}");
+            let txn = d.active_producers.iter().find(|s| s.producer_id == txn_id).expect("the transactional producer");
+            assert_eq!(
+                (txn.producer_epoch, txn.last_sequence, txn.current_txn_start_offset, txn.coordinator_epoch),
+                (i32::from(txn_epoch), 0, first, -1),
+                "{txn:?}"
+            );
+            assert!(txn.last_timestamp > 0, "{txn:?}");
+            let idem = d.active_producers.iter().find(|s| s.producer_id != txn_id).unwrap();
+            assert_eq!((idem.last_sequence, idem.current_txn_start_offset), (1, -1), "two records: 0 and 1");
+            // Committed: no transaction open, and the marker's coordinator epoch.
+            p.commit().await.unwrap();
+            let mut done = None;
+            for i in 0..100 {
+                let d = describe_producers(&conn, 20 + i, "orders", 0).await;
+                let txn = d.active_producers.iter().find(|s| s.producer_id == txn_id).cloned().unwrap();
+                if txn.current_txn_start_offset == -1 {
+                    done = Some(txn);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let txn = done.expect("the transaction closes");
+            assert!(txn.coordinator_epoch >= 0, "{txn:?}");
+            // A partition the topic lacks and a topic that is not there.
+            assert_eq!(describe_producers(&conn, 200, "orders", 1).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            assert_eq!(describe_producers(&conn, 201, "missing", 0).await.error_code, UNKNOWN_TOPIC_OR_PARTITION);
+            stop(node).await;
+        })
+    });
+}
+
+/// A topic of a `DescribeProducers` answer: each partition's index, code and number of producers.
+type ProducersRow = (String, Vec<(i32, i16, usize)>);
+
+#[test]
+fn describe_producers_answers_each_partition_once_however_often_it_is_named() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("pay", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut plain = kafka_client(&rt, "c1");
+            plain.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let conn = kafka_as(&rt, "c2", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Partition 0 of orders 50,000 times in one entry, orders again with 0 and 9, and pay twice.
+            let topic = |name: &str, partition_indexes: Vec<i32>| ProducersTopic {
+                name: name.into(),
+                partition_indexes,
+                ..Default::default()
+            };
+            let req = DescribeProducersRequest {
+                topics: vec![
+                    topic("orders", vec![0; 50_000]),
+                    topic("pay", vec![1, 1]),
+                    topic("orders", vec![9, 0]),
+                    topic("pay", vec![1]),
+                ],
+                ..Default::default()
+            };
+            send(&conn, 61, 0, 10, 0, &req).await;
+            let r: DescribeProducersResponse = answer(&conn, 10, 0, true).await;
+            let got: Vec<ProducersRow> = r
+                .topics
+                .iter()
+                .map(|t| {
+                    let parts = t
+                        .partitions
+                        .iter()
+                        .map(|p| (p.partition_index, p.error_code, p.active_producers.len()))
+                        .collect();
+                    (t.name.clone(), parts)
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("orders".to_string(), vec![(0, 0, 1), (9, UNKNOWN_TOPIC_OR_PARTITION, 0)]),
+                    ("pay".to_string(), vec![(1, 0, 0)]),
+                ]
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_topic_the_principal_may_not_read_is_29_in_describe_producers() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            let tenant = lotse_server::DEFAULT_TENANT;
+            // bob sees the topic but may not read it; carol may do nothing here.
+            root.alter_role_bindings(vec![user_binding("bob", role::VIEWER, tenant)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let d = describe_producers(&bob, 10, "orders", 0).await;
+            assert_eq!((d.error_code, d.active_producers.len()), (TOPIC_AUTHORIZATION_FAILED, 0), "{d:?}");
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let d = describe_producers(&carol, 11, "orders", 0).await;
+            assert_eq!(
+                d.error_code, TOPIC_AUTHORIZATION_FAILED,
+                "a topic carol may not describe is 29 to her (ADR 0165)"
+            );
+            assert!(denied_in_audit(&rt, &root, "user:bob", "Fetch", "orders").await, "bob's refusal is audited");
+            stop(node).await;
+        })
+    });
+}
+
+/// A stream `name` on nodes 1 to 3 of four, the leader of its partition, a node that follows it and node 4, which
+/// does not host it.
+async fn on_three_of_four(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    nodes: &BTreeMap<NodeId, Node<SimRuntime>>,
+    name: &str,
+) -> (NodeId, NodeId) {
+    let voters = [1, 2, 3];
+    let g = placed_stream(rt, root, nodes, name, &voters).await;
+    keep_on(rt, root, name, &voters).await;
+    for _ in 0..600 {
+        if let Some((leader, _)) = leader_of(nodes, &voters, g) {
+            let follower = voters.into_iter().find(|v| *v != leader).unwrap();
+            return (leader, follower);
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("{name} has a leader");
+}
+
+#[test]
+fn describe_producers_on_a_follower_answers_6() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let (leader, follower) = on_three_of_four(&rt, &root, &nodes, "w").await;
+            root.produce("w", 0, native_batch(&[(1_000, None, b"v")])).await.unwrap();
+            let mut answered = None;
+            for i in 0..100 {
+                let conn = kafka_as(&rt, &format!("l{i}"), &format!("n{leader}:9092"), "alice", "alice-pw").await;
+                let d = describe_producers(&conn, 1, "w", 0).await;
+                if d.error_code == 0 {
+                    answered = Some(d);
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(answered.is_some_and(|d| !d.active_producers.is_empty()), "the leader answers");
+            for (n, what) in [(follower, "a follower"), (4, "a node without the partition")] {
+                let conn = kafka_as(&rt, &format!("f{n}"), &format!("n{n}:9092"), "alice", "alice-pw").await;
+                let d = describe_producers(&conn, 2, "w", 0).await;
+                assert_eq!((d.error_code, d.active_producers.len()), (NOT_LEADER_OR_FOLLOWER, 0), "{what}: {d:?}");
+            }
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn describe_transactions_shows_an_ongoing_transaction_with_its_partitions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            root.create_stream("tx-out", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let before = rt.unix_time().as_millis() as u64;
+            let mut p = txn_producer(&rt, "p1", "tx-1", 1).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            p.produce("tx-out", 1, &[Bytes::from_static(b"b")]).await.unwrap();
+            let (producer_id, producer_epoch) = p.producer();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let t = describe_txns(&conn, 10, &["tx-1"]).await.remove(0);
+            assert_eq!(
+                (t.error_code, t.transactional_id.as_str(), t.transaction_state.as_str(), t.transaction_timeout_ms),
+                (0, "tx-1", "Ongoing", 60_000),
+                "{t:?}"
+            );
+            assert_eq!((t.producer_id, t.producer_epoch), (producer_id, producer_epoch));
+            let topics: Vec<(String, Vec<i32>)> =
+                t.topics.iter().map(|x| (x.topic.clone(), x.partitions.clone())).collect();
+            assert_eq!(topics, [("orders".to_string(), vec![0]), ("tx-out".to_string(), vec![1])]);
+            let start = u64::try_from(t.transaction_start_time_ms).expect("a start time");
+            assert!(before <= start && start <= rt.unix_time().as_millis() as u64, "{before} <= {start}");
+            // bob may see transactional ids and topics starting with `tx-` only: orders is left out.
+            let viewer = RoleBindingData {
+                prefix: "tx-".into(),
+                ..user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![viewer], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let t = describe_txns(&bob, 11, &["tx-1"]).await.remove(0);
+            let topics: Vec<&str> = t.topics.iter().map(|x| x.topic.as_str()).collect();
+            assert_eq!((t.error_code, topics), (0, vec!["tx-out"]), "{t:?}");
+            // Committed: its state, and no start time.
+            p.commit().await.unwrap();
+            let mut t = describe_txns(&conn, 12, &["tx-1"]).await.remove(0);
+            for i in 0..100 {
+                if t.transaction_state != "PrepareCommit" {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+                t = describe_txns(&conn, 13 + i, &["tx-1"]).await.remove(0);
+            }
+            assert_eq!((t.transaction_state.as_str(), t.transaction_start_time_ms), ("CompleteCommit", -1), "{t:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_unknown_transactional_id_answers_105() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            let mut p = txn_producer(&rt, "p1", "tx-1", 1).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let codes: Vec<i16> =
+                describe_txns(&conn, 10, &["nope", "tx-1", ""]).await.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TRANSACTIONAL_ID_NOT_FOUND, 0, TRANSACTIONAL_ID_NOT_FOUND]);
+            // carol may not describe it: 53, audited, whether it is there or not.
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let codes: Vec<i16> =
+                describe_txns(&carol, 11, &["tx-1", "nope"]).await.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TRANSACTIONAL_ID_AUTHORIZATION_FAILED; 2]);
+            assert!(denied_in_audit(&rt, &root, "user:carol", "FindCoordinator", "tx-1").await, "audited");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_transactions_filters_by_state_and_hides_ids_the_principal_may_not_describe() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let mut a = txn_producer(&rt, "p1", "tx-a", 1).await;
+            a.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut b = txn_producer(&rt, "p2", "tx-b", 1).await;
+            b.produce("orders", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            b.commit().await.unwrap();
+            let mut o = txn_producer(&rt, "p3", "other", 1).await;
+            o.produce("orders", 0, &[Bytes::from_static(b"o")]).await.unwrap();
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Its markers written.
+            for i in 0..100 {
+                if describe_txns(&conn, 100 + i, &["tx-b"]).await[0].transaction_state == "CompleteCommit" {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let all = ListTransactionsRequest::default();
+            let row = |id: &str, state: &str| (id.to_string(), state.to_string());
+            let l = list_txns(&conn, 10, 0, &all).await;
+            assert_eq!(l.error_code, 0);
+            assert_eq!(listed(&l), [row("other", "Ongoing"), row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]);
+            let ongoing = ListTransactionsRequest { state_filters: vec!["Ongoing".into()], ..Default::default() };
+            assert_eq!(
+                listed(&list_txns(&conn, 11, 0, &ongoing).await),
+                [row("other", "Ongoing"), row("tx-a", "Ongoing")]
+            );
+            let bogus = ListTransactionsRequest { state_filters: vec!["Bogus".into()], ..Default::default() };
+            let l = list_txns(&conn, 12, 0, &bogus).await;
+            assert_eq!((l.error_code, listed(&l), l.unknown_state_filters), (0, vec![], vec!["Bogus".to_string()]));
+            let by_producer =
+                ListTransactionsRequest { producer_id_filters: vec![a.producer().0], ..Default::default() };
+            assert_eq!(listed(&list_txns(&conn, 13, 0, &by_producer).await), [row("tx-a", "Ongoing")]);
+            // Version 1: running longer than the duration. Only an ongoing transaction has a start here; every other
+            // has −1, which Kafka's coordinator counts as running since then, so a duration always keeps it.
+            rt.sleep(TICK * 10).await;
+            let long = ListTransactionsRequest { duration_filter: 3_600_000, ..Default::default() };
+            assert_eq!(listed(&list_txns(&conn, 14, 1, &long).await), [row("tx-b", "CompleteCommit")]);
+            let any = ListTransactionsRequest { duration_filter: 0, ..Default::default() };
+            assert_eq!(
+                listed(&list_txns(&conn, 15, 1, &any).await),
+                [row("other", "Ongoing"), row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]
+            );
+            // Version 2: a pattern the whole id matches; one that does not compile is 128.
+            let pattern =
+                ListTransactionsRequest { transactional_id_pattern: Some("tx-.".into()), ..Default::default() };
+            assert_eq!(
+                listed(&list_txns(&conn, 16, 2, &pattern).await),
+                [row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]
+            );
+            let bad = ListTransactionsRequest { transactional_id_pattern: Some("(".into()), ..Default::default() };
+            assert_eq!(list_txns(&conn, 17, 2, &bad).await.error_code, INVALID_REGULAR_EXPRESSION);
+            // bob may describe ids starting with `tx-` only; carol none.
+            let viewer = RoleBindingData {
+                prefix: "tx-".into(),
+                ..user_binding("bob", role::VIEWER, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![viewer], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "b1", KAFKA_ADDR, "bob", "bob-pw").await;
+            assert_eq!(
+                listed(&list_txns(&bob, 20, 0, &all).await),
+                [row("tx-a", "Ongoing"), row("tx-b", "CompleteCommit")]
+            );
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let l = list_txns(&carol, 21, 0, &all).await;
+            assert_eq!((l.error_code, listed(&l)), (0, vec![]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn only_the_coordinators_leader_describes_and_lists_transactions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            root.create_stream("orders", 1, 3).await.unwrap();
+            let mut p = txn_producer(&rt, "p1", "tx-1", NODES).await;
+            p.produce("orders", 0, &[Bytes::from_static(b"a")]).await.unwrap();
+            let mut leader = None;
+            for _ in 0..600 {
+                leader = leader_of(&nodes, &[1, 2, 3, 4], 2).map(|(l, _)| l);
+                if leader.is_some() {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let leader = leader.expect("the coordinator group has a leader");
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let conn = kafka_as(&rt, "o", &format!("n{other}:9092"), "alice", "alice-pw").await;
+            let t = describe_txns(&conn, 1, &["tx-1"]).await.remove(0);
+            assert_eq!(t.error_code, NOT_COORDINATOR, "{t:?}");
+            let l = list_txns(&conn, 2, 0, &ListTransactionsRequest::default()).await;
+            assert_eq!((l.error_code, listed(&l)), (0, vec![]), "a broker lists only what it coordinates");
+            // An admin client asks every broker and the coordinator answers.
+            let mut admin = acl_admin(&rt, "a", &format!("n{other}:9092"), "alice", "alice-pw");
+            assert_eq!(admin.describe_transaction("tx-1").await.unwrap().transaction_state, "Ongoing");
+            let all = admin.list_transactions(0, ListTransactionsRequest::default()).await.unwrap();
+            let ids: Vec<&str> = all.iter().map(|t| t.transactional_id.as_str()).collect();
+            assert_eq!(ids, ["tx-1"]);
+            stop_all(nodes).await;
+        })
+    });
+}
+
+#[test]
+fn describe_log_dirs_reports_each_partitions_size_on_this_node() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn, at) = ten_orders(&rt).await;
+            root.create_stream("pay", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let size_of = |m: &lotse_proto::DescribeMetricsResponse, rid: u64, p: u32| {
+                m.partitions.iter().find(|x| x.resource_id == rid && x.partition == p).map(|x| x.size_bytes as i64)
+            };
+            let ids = root.metadata(&["orders", "pay"]).await.unwrap();
+            let rid = |name: &str| ids.resources.iter().find(|r| r.name == name).unwrap().resource_id;
+            let metrics = root.node_metrics().await.unwrap().remove(0).1.unwrap();
+            let expected: Vec<(String, i32, i64)> = vec![
+                ("orders".into(), 0, size_of(&metrics, rid("orders"), 0).unwrap()),
+                ("pay".into(), 0, size_of(&metrics, rid("pay"), 0).unwrap()),
+                ("pay".into(), 1, size_of(&metrics, rid("pay"), 1).unwrap()),
+            ];
+            assert!(expected[0].2 > 0, "{expected:?}");
+            for version in 1..=5 {
+                let r = log_dirs(&conn, 10 + i32::from(version), version, None).await;
+                assert_eq!((r.error_code, dir_sizes(&r)), (0, expected.clone()), "version {version}");
+            }
+            // Those asked for only; a partition or topic that is not there is left out.
+            let r = log_dirs(&conn, 20, 4, Some(vec![("pay", vec![1, 7]), ("missing", vec![0])])).await;
+            assert_eq!(dir_sizes(&r), [expected[2].clone()]);
+            // Deleting records moves the start, not the bytes on disk.
+            assert_eq!(delete_records(&conn, 21, 2, "orders", 0, at[5]).await.error_code, 0);
+            let r = log_dirs(&conn, 22, 4, Some(vec![("orders", vec![0])])).await;
+            assert!(dir_sizes(&r)[0].2 >= expected[0].2, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_log_dirs_needs_describe_on_the_cluster_and_shows_only_what_the_principal_sees() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            root.create_stream("pay", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            let r = log_dirs(&carol, 10, 4, None).await;
+            assert_eq!((r.error_code, r.results.len()), (CLUSTER_AUTHORIZATION_FAILED, 0), "{r:?}");
+            // Below version 3 the answer has no code of its own: no directories.
+            assert_eq!(log_dirs(&carol, 11, 2, None).await.results.len(), 0);
+            assert!(denied_in_audit(&rt, &root, "user:carol", "DescribeLogDirs", "kafka-cluster:Describe").await);
+            // With an ACL to describe the cluster and to see `pay`, carol sees the directory and `pay` alone.
+            let mut alice = acl_admin(&rt, "a", KAFKA_ADDR, "alice", "alice-pw");
+            let acls = vec![
+                creation(k::CLUSTER, "kafka-cluster", k::LITERAL, "User:carol", k::DESCRIBE, k::ALLOW),
+                creation(k::TOPIC, "pay", k::LITERAL, "User:carol", k::DESCRIBE, k::ALLOW),
+            ];
+            assert!(alice.create_acls(3, acls).await.unwrap().results.iter().all(|r| r.error_code == 0));
+            rt.sleep(TICK * 20).await;
+            let r = log_dirs(&carol, 12, 4, None).await;
+            let names: Vec<String> = dir_sizes(&r).into_iter().map(|(n, _, _)| n).collect();
+            assert_eq!((r.error_code, names), (0, vec!["pay".to_string()]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_topic_partitions_pages_with_the_cursor() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            for (name, partitions) in [("a", 3), ("b", 2), ("c", 1)] {
+                root.create_stream(name, partitions, 1).await.unwrap();
+            }
+            rt.sleep(TICK * 30).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // Every topic, two partitions a page.
+            let p1 = topic_partitions(&conn, 10, &[], 2, None).await;
+            assert_eq!(page(&p1), page_of(&[("a", 0, &[0, 1])], Some(("a", 2))));
+            let p2 = topic_partitions(&conn, 11, &[], 2, Some(("a", 2))).await;
+            assert_eq!(page(&p2), page_of(&[("a", 0, &[2]), ("b", 0, &[0])], Some(("b", 1))));
+            let p3 = topic_partitions(&conn, 12, &[], 2, Some(("b", 1))).await;
+            assert_eq!(page(&p3), page_of(&[("b", 0, &[1]), ("c", 0, &[0])], None));
+            // A page that ends with a topic points at the next topic's first partition.
+            let p = topic_partitions(&conn, 13, &[], 3, None).await;
+            assert_eq!(page(&p), page_of(&[("a", 0, &[0, 1, 2])], Some(("b", 0))));
+            // Topics asked for, by name; one that is not there is unknown and takes no room.
+            let p = topic_partitions(&conn, 14, &["c", "missing", "a"], 10, None).await;
+            assert_eq!(
+                page(&p),
+                page_of(&[("a", 0, &[0, 1, 2]), ("c", 0, &[0]), ("missing", UNKNOWN_TOPIC_OR_PARTITION, &[])], None)
+            );
+            // The partitions as Metadata describes them.
+            let part = &p.topics[0].partitions[0];
+            assert_eq!((part.leader_id, part.replica_nodes.clone(), part.isr_nodes.clone()), (1, vec![1], vec![1]));
+            assert!(part.leader_epoch > 0, "{part:?}");
+            let resource_id = root.metadata(&["a"]).await.unwrap().resources[0].resource_id;
+            assert_eq!(p.topics[0].topic_id, topic_id_of(resource_id));
+            // A cursor on a topic not asked for, or a negative partition, is refused for every topic.
+            let p = topic_partitions(&conn, 15, &["a", "b"], 10, Some(("c", 0))).await;
+            assert_eq!(page(&p), page_of(&[("a", INVALID_REQUEST, &[]), ("b", INVALID_REQUEST, &[])], None));
+            let p = topic_partitions(&conn, 16, &["a"], 10, Some(("a", -1))).await;
+            assert_eq!(page(&p), page_of(&[("a", INVALID_REQUEST, &[])], None));
+            // carol sees no topic: a listing is empty, a topic asked for unknown.
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            assert_eq!(page(&topic_partitions(&carol, 17, &[], 10, None).await), page_of(&[], None));
+            let p = topic_partitions(&carol, 18, &["a"], 10, None).await;
+            assert_eq!(page(&p), page_of(&[("a", UNKNOWN_TOPIC_OR_PARTITION, &[])], None));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn telemetry_requests_are_answered_and_store_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            send(&conn, 71, 0, 10, 0, &GetTelemetrySubscriptionsRequest::default()).await;
+            let s: GetTelemetrySubscriptionsResponse = answer(&conn, 10, 0, true).await;
+            assert_eq!(s.error_code, 0);
+            assert_ne!(s.client_instance_id, [0; 16], "a new instance id");
+            assert_eq!(s.client_instance_id[6] >> 4, 4, "a UUID of version 4");
+            assert_eq!((s.push_interval_ms, s.requested_metrics.len()), (300_000, 0), "{s:?}");
+            let again =
+                GetTelemetrySubscriptionsRequest { client_instance_id: s.client_instance_id, ..Default::default() };
+            send(&conn, 71, 0, 11, 0, &again).await;
+            let t: GetTelemetrySubscriptionsResponse = answer(&conn, 11, 0, true).await;
+            assert_eq!(t.client_instance_id, s.client_instance_id, "its own id kept");
+            let before: Vec<(u64, u64)> =
+                [1, 2, AUDIT].iter().map(|g| (*g, node.handle().status(*g).unwrap().commit)).collect();
+            let push = PushTelemetryRequest {
+                client_instance_id: s.client_instance_id,
+                subscription_id: s.subscription_id,
+                metrics: Bytes::from_static(b"some metrics"),
+                ..Default::default()
+            };
+            send(&conn, 72, 0, 12, 0, &push).await;
+            let p: PushTelemetryResponse = answer(&conn, 12, 0, true).await;
+            assert_eq!(p.error_code, 0);
+            rt.sleep(TICK * 20).await;
+            let after: Vec<(u64, u64)> =
+                [1, 2, AUDIT].iter().map(|g| (*g, node.handle().status(*g).unwrap().commit)).collect();
+            assert_eq!(before, after, "nothing written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_config_resources_lists_the_topics_the_principal_may_see() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            audit_on(&rt, &root).await;
+            root.create_stream("pay", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let list = |types: Vec<i8>| ListConfigResourcesRequest { resource_types: types, ..Default::default() };
+            let names = |r: &ListConfigResourcesResponse| -> Vec<(String, i8)> {
+                r.config_resources.iter().map(|c| (c.resource_name.clone(), c.resource_type)).collect()
+            };
+            let topics = vec![("orders".to_string(), 2i8), ("pay".to_string(), 2)];
+            send(&conn, 74, 1, 10, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 10, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, topics.clone()));
+            send(&conn, 74, 1, 11, 0, &list(vec![2])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 11, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, topics));
+            // Groups and brokers: none Lotse answers configs of; version 0 asks for client metrics only.
+            send(&conn, 74, 1, 12, 0, &list(vec![4, 32])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 12, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, vec![]));
+            send(&conn, 74, 0, 13, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 13, 0, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, vec![]));
+            send(&conn, 74, 1, 14, 0, &list(vec![99])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 14, 1, true).await;
+            assert_eq!(r.error_code, UNSUPPORTED_VERSION);
+            // carol may not describe the cluster's configs.
+            let carol = kafka_as(&rt, "k1", KAFKA_ADDR, "carol", "carol-pw").await;
+            send(&carol, 74, 1, 15, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&carol, 15, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (CLUSTER_AUTHORIZATION_FAILED, vec![]));
+            assert!(
+                denied_in_audit(&rt, &root, "user:carol", "ListConfigResources", "kafka-cluster:DescribeConfigs").await
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_answers_stay_within_the_listeners_tenant() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let listeners = vec![listener("payments"), KafkaListener { port: Some(9093), ..listener("billing") }];
+            let node = node_with(&rt, listeners).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", "payments");
+            root.create_tenant("payments").await.unwrap();
+            root.create_tenant("billing").await.unwrap();
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            native(&rt, "admin", "alice", "alice-pw", "billing").create_stream("invoices", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let producer = |host: &'static str, addr: &'static str, id: &'static str| {
+                let rt = rt.clone();
+                async move {
+                    let mut config = testing::Config::new(vec![addr.to_string()], "alice", "alice-pw");
+                    config.retry_for = Duration::from_secs(10);
+                    let client = testing::Client::connect(rt.node(host), config);
+                    testing::TxnProducer::init(client, id, 60_000, testing::TxnVersion::V1).await.expect("initialised")
+                }
+            };
+            let mut p = producer("p1", "n1:9092", "tx-p").await;
+            p.produce("orders", 0, &[Bytes::from_static(b"p")]).await.unwrap();
+            let mut b = producer("p2", "n1:9093", "tx-b").await;
+            b.produce("invoices", 0, &[Bytes::from_static(b"b")]).await.unwrap();
+            let billing = kafka_as(&rt, "c1", "n1:9093", "alice", "alice-pw").await;
+            let l = list_txns(&billing, 10, 0, &ListTransactionsRequest::default()).await;
+            assert_eq!(listed(&l), [("tx-b".to_string(), "Ongoing".to_string())]);
+            let codes: Vec<i16> =
+                describe_txns(&billing, 11, &["tx-p", "tx-b"]).await.iter().map(|t| t.error_code).collect();
+            assert_eq!(codes, [TRANSACTIONAL_ID_NOT_FOUND, 0], "payments' id is not billing's");
+            let d = describe_producers(&billing, 12, "orders", 0).await;
+            assert_eq!(d.error_code, UNKNOWN_TOPIC_OR_PARTITION, "payments' topic is unknown here");
+            let names: Vec<String> =
+                dir_sizes(&log_dirs(&billing, 13, 4, None).await).into_iter().map(|t| t.0).collect();
+            assert_eq!(names, ["invoices"]);
+            assert_eq!(
+                page(&topic_partitions(&billing, 14, &[], 10, None).await),
+                page_of(&[("invoices", 0, &[0])], None)
+            );
+            send(&billing, 74, 1, 15, 0, &ListConfigResourcesRequest::default()).await;
+            let r: ListConfigResourcesResponse = answer(&billing, 15, 1, true).await;
+            let listed: Vec<&str> = r.config_resources.iter().map(|c| c.resource_name.as_str()).collect();
+            assert_eq!(listed, ["invoices"]);
+            stop(node).await;
+        })
+    });
+}
+
+/// ADR 0160: an operator's pin (native `MoveLeader`) stays once its voter leads; only an election's pin goes.
+#[test]
+fn an_operators_pin_is_never_released() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let g = placed_stream(&rt, &root, &nodes, "o", &[2, 3]).await;
+            keep_on(&rt, &root, "o", &[2, 3]).await;
+            let to = leader_of(&nodes, &[2, 3], g).map_or(2, |(l, _)| if l == 2 { 3 } else { 2 });
+            root.move_leader("o", 0, Some(to)).await.unwrap();
+            led_by(&rt, &nodes, &[2, 3], g, to).await;
+            // Many membership passes later the pin holds.
+            rt.sleep(TICK * 500).await;
+            assert_eq!(native_partition(&rt, &root, "o", 0).await.1, to as u32, "an operator's pin stays");
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: an election's pin whose voter cannot take over stays as it is, also across a change of the metadata
+/// leader, and goes once the voter leads: the new metadata leader releases it from the state it applied.
+#[test]
+fn an_elections_pin_waits_for_its_voter_across_a_metadata_leader_change() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            // Five nodes, so the metadata group keeps a quorum with the preferred voter cut off and its leader gone.
+            let nodes = cluster_of(&rt, 5, |_| Default::default()).await;
+            let root = Client::new(
+                rt.node("admin"),
+                ClientConfig {
+                    retry_for: Duration::from_secs(10),
+                    credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                    ..ClientConfig::new((1..=5).map(|i| format!("n{i}:9000")).collect())
+                },
+            );
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            // The partition lives on three nodes other than the metadata leader.
+            let voters: Vec<NodeId> = (1..=5).filter(|n| *n != leader).take(3).collect();
+            let g = placed_stream(&rt, &root, &nodes, "w", &voters).await;
+            keep_on(&rt, &root, "w", &voters).await;
+            let conn = kafka_as(&rt, "m", &format!("n{leader}:9092"), "alice", "alice-pw").await;
+            let mut cid = 10;
+            let preferred = off_preferred(&rt, &root, &nodes, &conn, &mut cid, "w", &voters, g).await;
+            // The preferred voter cut off: the election pins it, and it cannot take over.
+            rt.net().isolate(&format!("n{preferred}"));
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            let e = alice.elect_leaders(1, 0, Some(vec![("w", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("w", 0, 0)], "{e:?}");
+            pinned_to(&rt, &root, "w", 0, preferred as u32).await;
+            // The metadata leader stops; another takes over, and the pin stays while its voter is away.
+            let mut nodes = nodes;
+            let gone = nodes.remove(&leader).expect("the metadata leader");
+            gone.handle().stop();
+            gone.join().await.unwrap();
+            rt.sleep(TICK * 300).await;
+            assert_eq!(native_partition(&rt, &root, "w", 0).await.1, preferred as u32, "waits for its voter");
+            assert_ne!(leader_of(&nodes, &voters, g).map(|(l, _)| l), Some(preferred));
+            // Back: it takes over, and the new metadata leader releases the pin.
+            rt.net().reconnect(&format!("n{preferred}"));
+            led_by(&rt, &nodes, &voters, g, preferred).await;
+            pinned_to(&rt, &root, "w", 0, 0).await;
+            stop_all(nodes).await;
+        })
+    });
+}
+
+/// ADR 0160: an election on a partition an operator pinned to a voter that does not lead yet writes nothing: the
+/// operator's pin is not turned into an election's, and it is never released once its voter leads.
+#[test]
+fn an_election_leaves_an_operators_pin_as_it_is() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let voters = [2, 3, 4];
+            let g = placed_stream(&rt, &root, &nodes, "q", &voters).await;
+            keep_on(&rt, &root, "q", &voters).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let led = leader_of(&nodes, &voters, g).map(|(l, _)| l);
+            // A voter that leads neither the partition nor the metadata group, cut off so it cannot take over.
+            let to = *voters.iter().find(|v| Some(**v) != led && **v != leader).expect("a third voter");
+            rt.net().isolate(&format!("n{to}"));
+            root.move_leader("q", 0, Some(to)).await.unwrap();
+            pinned_to(&rt, &root, "q", 0, to as u32).await;
+            let mut alice = acl_admin(&rt, "k", &format!("n{leader}:9092"), "alice", "alice-pw");
+            let e = alice.elect_leaders(1, 0, Some(vec![("q", vec![0])])).await.unwrap();
+            assert_eq!(elected(&e), [part_row("q", 0, 0)], "the hand-over under way: {e:?}");
+            // Back: it leads, and the operator's pin stays through many passes.
+            rt.net().reconnect(&format!("n{to}"));
+            led_by(&rt, &nodes, &voters, g, to).await;
+            rt.sleep(TICK * 500).await;
+            assert_eq!(native_partition(&rt, &root, "q", 0).await.1, to as u32, "an operator's pin stays");
+            stop_all(nodes).await;
+        })
+    });
 }

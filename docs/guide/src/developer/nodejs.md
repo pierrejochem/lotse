@@ -160,9 +160,10 @@ const client = new LotseClient({
 
 ## Compressed batches
 
-zstd and lz4 are read and written without a package to install. Set `attributes.compression` on a `BatchBuilder`; nothing compresses by default.
+zstd, lz4, gzip and snappy are read and written without a package to install ([ADR 0162](https://github.com/pierrejochem/lotse/blob/main/docs/adr/0162-gzip-and-snappy-in-the-sdks.md)). Set `attributes.compression` on a `BatchBuilder`; nothing compresses by default.
 
-- lz4 is implemented in the SDK and works on every supported Node.js.
+- lz4 and snappy are implemented in the SDK and work on every supported Node.js.
+- gzip is `node:zlib`'s, on every supported Node.js.
 - zstd is `node:zlib`'s, which has it from Node.js 22.15 and 23.8, and in 24. On Node.js 20 and earlier 22 versions, reading or building a zstd batch rejects with `RecordFormatError` of kind `UNSUPPORTED_COMPRESSION`. Give the SDK a codec of your own with `registerCodec(Compression.ZSTD, { compress, decompress })` to read zstd there.
 - A decompressed block may hold at most 16 MiB.
 
@@ -171,4 +172,4 @@ zstd and lz4 are read and written without a package to install. Set `attributes.
 - Promises and async iterators replace `CompletableFuture` and blocking calls; there is no blocking form.
 - `AbortSignal` replaces thread interruption. A call given up after it was sent rejects with `UnknownOutcomeError` where the outcome may be unknown.
 - Values of 64 bits are `bigint`.
-- The SDK has no runtime dependencies at all: lz4 is its own, zstd is Node's. Java needs two optional libraries.
+- The SDK has no runtime dependencies at all: lz4 and snappy are its own, zstd and gzip are Node's. Java needs three optional libraries for zstd, lz4 and snappy.

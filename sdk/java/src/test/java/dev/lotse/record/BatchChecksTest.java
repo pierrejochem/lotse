@@ -99,7 +99,7 @@ class BatchChecksTest {
     @Test
     void attributesAreValidated() {
         byte[] b = sample();
-        Batch.putU16(b, 25, 3); // compression 3
+        Batch.putU16(b, 25, 5); // compression 5
         assertEquals(Kind.MALFORMED, parseFails(sum(b)));
         b = sample();
         Batch.putU16(b, 25, 7 << 5); // kind 7

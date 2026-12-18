@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const NAMES: [&str; 31] = [
+const NAMES: [&str; 35] = [
     "cluster_overview",
     "list_resources",
     "describe_stream",
@@ -14,6 +14,7 @@ const NAMES: [&str; 31] = [
     "describe_quotas",
     "describe_limits",
     "describe_audit",
+    "describe_acls",
     "read_stream",
     "produce",
     "publish",
@@ -28,11 +29,14 @@ const NAMES: [&str; 31] = [
     "set_quota",
     "set_rate",
     "set_connection_limit",
+    "create_acl",
     "delete_resource",
     "purge_queue",
     "requeue_dead_letters",
     "delete_consumer_group",
     "delete_consumer_group_offsets",
+    "delete_acls",
+    "delete_records",
     "list_tokens",
 ];
 
@@ -58,6 +62,7 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
         "describe_quotas",
         "describe_limits",
         "describe_audit",
+        "describe_acls",
         "read_stream",
         "list_offsets",
         "list_tokens",
@@ -68,6 +73,8 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
         "requeue_dead_letters",
         "delete_consumer_group",
         "delete_consumer_group_offsets",
+        "delete_acls",
+        "delete_records",
         "alter_configs",
     ];
     for s in &specs {

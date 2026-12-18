@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lotse_auth::roles::{Role as AccessRole, RoleBinding, Subject, Who};
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_proto::{
     AdminResponse, AlterConfigsRequest, AlterRoleBindingsRequest, AlterUserRequest, BindRequest, ConfigEntry,
     CreatePartitionsRequest, CreateQueueRequest, CreateResponse, CreateStreamRequest, CreateTenantRequest,
@@ -156,8 +156,42 @@ pub(crate) enum AdminThen {
     /// first.
     Turn { node: lotse_raft::NodeId },
     /// An access token (ADR 0133): its id is the record's index, and the
-    /// answer carries it with the expiry.
-    Token { id: u64, expires_at_ms: u64 },
+    /// answer carries it with the expiry. A Kafka delegation token (ADR
+    /// 0159) names its own id and the hash it was made with: it holds only
+    /// if the state keeps that token once the record applied, as a token
+    /// that held the id already leaves the record without effect.
+    Token { id: u64, expires_at_ms: u64, kept: Option<[u8; 32]> },
+    /// Kafka ACLs removed (ADR 0156): the answer names, per filter, the
+    /// entries it matched when the record was proposed.
+    AclsDeleted { results: Vec<Vec<lotse_proto::AclBinding>> },
+    /// Kafka ACLs added (ADR 0156), which hold only if the tenant holds
+    /// them once the record applied: a tenant deleted meanwhile, or other
+    /// creates that took it to its cap first, leave the record without
+    /// effect.
+    AclsAdded { tenant: String, acls: Vec<lotse_auth::acl::Acl> },
+    /// A user's SCRAM credentials of the mechanisms named set (`Some`) or
+    /// removed (`None`), the others kept (ADR 0157). It holds only if the
+    /// user holds exactly that once the record applied: a write ahead of it
+    /// in the log can leave it without effect (SCRAM-SHA-256's is never
+    /// held alone), and it is then refused, not answered success.
+    ScramAltered { user: String, set: Vec<(ScramHash, Option<ScramCredential>)> },
+    /// A rate's directions named set (`Some`) or removed (`None`), the other
+    /// kept (ADR 0158). It holds only if the rate is so once the record
+    /// applied ([`super::limits::rate_held`]), and is then refused, not
+    /// answered success.
+    RateAltered {
+        tenant: String,
+        subject: Option<lotse_auth::roles::Subject>,
+        directions: u8,
+        in_bps: Option<u64>,
+        out_bps: Option<u64>,
+    },
+    /// A partition's leader pinned to `node` for Kafka's preferred election
+    /// (ADR 0160). It holds only if the pin is to `node` and `node` is still
+    /// one of the group's voters once the record applied: a placement ahead
+    /// of it can move the partition off `node`, which leaves the pin without
+    /// effect, and it is then refused, not answered success.
+    Pinned { group: GroupId, node: lotse_raft::NodeId },
 }
 
 impl AdminThen {
@@ -170,9 +204,14 @@ impl AdminThen {
             | AdminThen::Altered { .. }
             | AdminThen::AlteredQueue { .. }
             | AdminThen::Turn { .. }
+            | AdminThen::AclsAdded { .. }
+            | AdminThen::ScramAltered { .. }
+            | AdminThen::RateAltered { .. }
+            | AdminThen::Pinned { .. }
             | AdminThen::Changed => admin_response(code, None, h),
             AdminThen::Renewed { chain, not_after_ms, .. } => renewed_response(code, None, h, chain, *not_after_ms),
-            AdminThen::Token { id, expires_at_ms } => super::tokens::created(code, None, h, *id, *expires_at_ms),
+            AdminThen::Token { id, expires_at_ms, .. } => super::tokens::created(code, None, h, *id, *expires_at_ms),
+            AdminThen::AclsDeleted { results } => super::acls::deleted(code, None, h, results),
         }
     }
 }
@@ -579,7 +618,9 @@ impl Clients {
                         AdminThen::Created { name, tenant, id: metadata::resource_id(last) }
                     }
                     // A token's id is the index its record applies at.
-                    AdminThen::Token { expires_at_ms, .. } => AdminThen::Token { id: last, expires_at_ms },
+                    AdminThen::Token { expires_at_ms, kept: None, .. } => {
+                        AdminThen::Token { id: last, expires_at_ms, kept: None }
+                    }
                     t => t,
                 };
                 self.admin_writes.push(AdminWrite { reply, deadline: now + WRITE_TIMEOUT, last, term, then });
@@ -1072,7 +1113,8 @@ impl Clients {
         self.propose_admin(replica, view.now, &change, (outbox, id), then);
     }
 
-    /// Sets or removes a user's SCRAM credential.
+    /// Sets or removes a user's SCRAM credentials: SHA-512's, and SHA-256's
+    /// beside it, which is kept only from cluster version 0.5 (ADR 0157).
     pub(super) fn alter_user<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -1081,20 +1123,35 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let credential = req.credential.map(|c| ScramCredential {
+        let stored = |c: lotse_proto::ScramCredentialData| ScramCredential {
             iterations: c.iterations,
             salt: c.salt.to_vec(),
             stored_key: c.stored_key.to_vec(),
             server_key: c.server_key.to_vec(),
-        });
+        };
+        if let Some(code) = req.mechanisms {
+            return self.alter_one_mechanism(
+                outbox,
+                id,
+                req.user,
+                code,
+                req.credential,
+                req.credential_256,
+                view,
+                groups,
+            );
+        }
+        let credential = req.credential.map(stored);
+        let credential_256 = req.credential_256.map(|c| stored(*c));
+        let (min, max) = (lotse_auth::scram::MIN_ITERATIONS, lotse_auth::scram::MAX_ITERATIONS);
         let refused = if req.user.is_empty() || req.user.len() > MAX_USER_NAME {
             Some(format!("a user name has 1 to {MAX_USER_NAME} bytes"))
-        } else if credential.as_ref().is_some_and(|c| !c.is_valid()) {
-            Some(format!(
-                "a SCRAM-SHA-512 credential has a salt, 64-byte keys and {} to {} iterations",
-                lotse_auth::scram::MIN_ITERATIONS,
-                lotse_auth::scram::MAX_ITERATIONS
-            ))
+        } else if credential.as_ref().is_some_and(|c| !c.is_valid(ScramHash::Sha512)) {
+            Some(format!("a SCRAM-SHA-512 credential has a salt, 64-byte keys and {min} to {max} iterations"))
+        } else if credential_256.as_ref().is_some_and(|c| !c.is_valid(ScramHash::Sha256)) {
+            Some(format!("a SCRAM-SHA-256 credential has a salt, 32-byte keys and {min} to {max} iterations"))
+        } else if credential.is_none() && credential_256.is_some() {
+            Some("a SCRAM-SHA-256 credential comes with a SCRAM-SHA-512 one".into())
         } else if view.admin.configured_users.contains_key(&req.user) {
             Some("the user is in the node configuration; change it there".into())
         } else {
@@ -1107,8 +1164,133 @@ impl Clients {
             Ok(r) => r,
             Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
         };
-        let change = Change::SetUser { user: req.user, credential };
+        // A new format (ADR 0127): before 0.5 the SHA-256 credential is
+        // dropped, and the user signs in with SHA-512 alone until the
+        // password is set again.
+        let credential_256 = credential_256.filter(|_| replica.metadata().writes(crate::version::KAFKA_SINCE));
+        let change = Change::SetUser { user: req.user, credential, credential_256 };
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
+    }
+
+    /// Sets or removes a user's SCRAM credentials of the mechanisms named
+    /// (`AlterUser` tag 1, ADR 0157), as Kafka's `AlterUserScramCredentials`
+    /// asks: from cluster version 0.5. Refused here, from the applied state,
+    /// with what Kafka's client is told: removing what the user does not
+    /// have is `UNKNOWN_RESOURCE`, and SCRAM-SHA-256's alone, which cannot be
+    /// held, `INVALID_REQUEST`. One mechanism's change keeps the other as it
+    /// is when it applies ([`Change::AlterScram`]); both are one `SetUser`.
+    /// The answer is decided once it applied ([`AdminThen::ScramAltered`]).
+    #[allow(clippy::too_many_arguments)]
+    fn alter_one_mechanism<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        user: String,
+        code: u8,
+        credential: Option<lotse_proto::ScramCredentialData>,
+        credential_256: Option<Box<lotse_proto::ScramCredentialData>>,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let refuse = |code: ErrorCode, why: &str| admin_response(code, Some(why), None);
+        let stored = |c: lotse_proto::ScramCredentialData| ScramCredential {
+            iterations: c.iterations,
+            salt: c.salt.to_vec(),
+            stored_key: c.stored_key.to_vec(),
+            server_key: c.server_key.to_vec(),
+        };
+        let (min, max) = (lotse_auth::scram::MIN_ITERATIONS, lotse_auth::scram::MAX_ITERATIONS);
+        // Which mechanisms: 1 SCRAM-SHA-256, 2 SCRAM-SHA-512 (Kafka's
+        // numbers), 3 both; each set from its field, or removed when absent.
+        let (sha512, sha256) = match (code, credential, credential_256) {
+            (2, c, None) => (Some(c.map(stored)), None),
+            (1, None, c) => (None, Some(c.map(|c| stored(*c)))),
+            (3, c512, c256) if c512.is_some() == c256.is_some() => {
+                (Some(c512.map(stored)), Some(c256.map(|c| stored(*c))))
+            }
+            (1..=3, _, _) => {
+                let why = "a credential only for each mechanism named, and both or neither of two";
+                return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, why));
+            }
+            _ => return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, "an unknown SCRAM mechanism")),
+        };
+        let parts: Vec<(ScramHash, &Option<ScramCredential>)> =
+            [(ScramHash::Sha512, &sha512), (ScramHash::Sha256, &sha256)]
+                .into_iter()
+                .filter_map(|(hash, c)| c.as_ref().map(|c| (hash, c)))
+                .collect();
+        let invalid = parts.iter().find(|(hash, c)| c.as_ref().is_some_and(|c| !c.is_valid(*hash)));
+        let refused = if user.is_empty() || user.len() > MAX_USER_NAME {
+            Some(format!("a user name has 1 to {MAX_USER_NAME} bytes"))
+        } else if let Some((hash, _)) = invalid {
+            let len = hash.key_len();
+            Some(format!("a {} credential has a salt, {len}-byte keys and {min} to {max} iterations", hash.mechanism()))
+        } else if view.admin.configured_users.contains_key(&user) {
+            Some("the user is in the node configuration; change it there".into())
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST, &why));
+        }
+        let replica = match Self::metadata_leader(view, groups) {
+            Ok(r) => r,
+            Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
+        };
+        // A new format (ADR 0127): nothing is written before 0.5.
+        if !replica.metadata().writes(crate::version::KAFKA_SINCE) {
+            let why = format!(
+                "changing one SCRAM mechanism needs cluster version {}; raise it with `lotse upgrade finalize`",
+                crate::version::display(crate::version::KAFKA_SINCE)
+            );
+            return outbox.push(id, &refuse(ErrorCode::UNSUPPORTED_VERSION, &why));
+        }
+        let held = replica.metadata().users.get(&user);
+        let has = |hash: ScramHash| held.is_some_and(|u| u.get(hash).is_some());
+        let refused = match (&sha512, &sha256) {
+            // Both set, or both removed.
+            (Some(Some(_)), Some(Some(_))) => None,
+            (Some(None), Some(None)) if !has(ScramHash::Sha512) || !has(ScramHash::Sha256) => Some((
+                ErrorCode::UNKNOWN_RESOURCE,
+                "the user does not have both a SCRAM-SHA-512 and a SCRAM-SHA-256 credential to delete",
+            )),
+            (None, Some(Some(_))) if !has(ScramHash::Sha512) => Some((
+                ErrorCode::INVALID_REQUEST,
+                "the user has no SCRAM-SHA-512 credential; set it first, as SCRAM-SHA-256 is held only beside it",
+            )),
+            (Some(None), None) if !has(ScramHash::Sha512) => {
+                Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-512 credential to delete"))
+            }
+            (None, Some(None)) if !has(ScramHash::Sha256) => {
+                Some((ErrorCode::UNKNOWN_RESOURCE, "the user has no SCRAM-SHA-256 credential to delete"))
+            }
+            (Some(None), None) if has(ScramHash::Sha256) => Some((
+                ErrorCode::INVALID_REQUEST,
+                "the user keeps a SCRAM-SHA-256 credential, which is held only beside SCRAM-SHA-512's; delete it \
+                 first",
+            )),
+            _ => None,
+        };
+        if let Some((code, why)) = refused {
+            return outbox.push(id, &refuse(code, why));
+        }
+        let set: Vec<(ScramHash, Option<ScramCredential>)> = [(ScramHash::Sha512, sha512), (ScramHash::Sha256, sha256)]
+            .into_iter()
+            .filter_map(|(hash, c)| c.map(|c| (hash, c)))
+            .collect();
+        // Both mechanisms at once replace everything the user holds, which
+        // one `SetUser` does without reading what is there; one mechanism
+        // keeps the other as it is when the change applies.
+        let change = match &set[..] {
+            [(_, c512), (_, c256)] => {
+                Change::SetUser { user: user.clone(), credential: c512.clone(), credential_256: c256.clone() }
+            }
+            [(hash, credential)] => {
+                Change::AlterScram { user: user.clone(), hash: *hash, credential: credential.clone() }
+            }
+            _ => unreachable!("one or two mechanisms"),
+        };
+        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::ScramAltered { user, set });
     }
 
     /// Lists the users with a credential: configured and runtime ones.
@@ -1116,6 +1298,7 @@ impl Clients {
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
+        req: lotse_proto::DescribeUsersRequest,
         at_least: Option<u64>,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
@@ -1133,14 +1316,27 @@ impl Clients {
             iterations: c.iterations,
             source,
         };
-        let mut users: BTreeMap<&String, UserEntry> =
-            replica.metadata().users.iter().map(|(n, c)| (n, entry(n, c, config_source::DYNAMIC))).collect();
+        let mut users: BTreeMap<&String, Vec<UserEntry>> = replica
+            .metadata()
+            .users
+            .iter()
+            .map(|(n, c)| {
+                let mut entries = vec![entry(n, &c.sha512, config_source::DYNAMIC)];
+                // SCRAM-SHA-256's too, only when asked (ADR 0157): a client
+                // that does not know the tag reads one entry per user.
+                if let Some(c256) = c.sha256.as_ref().filter(|_| req.each_mechanism) {
+                    let mechanism = ScramHash::Sha256.mechanism().into();
+                    entries.push(UserEntry { mechanism, ..entry(n, c256, config_source::DYNAMIC) });
+                }
+                (n, entries)
+            })
+            .collect();
         // Configured users win, as when logging in.
         for (n, c) in view.admin.configured_users {
-            users.insert(n, entry(n, c, config_source::STATIC));
+            users.insert(n, vec![entry(n, c, config_source::STATIC)]);
         }
-        let resp =
-            DescribeUsersResponse { error: ErrorCode::NONE, leader_hint: None, users: users.into_values().collect() };
+        let users = users.into_values().flatten().collect();
+        let resp = DescribeUsersResponse { error: ErrorCode::NONE, leader_hint: None, users };
         outbox.push(id, &Response::DescribeUsers(resp));
     }
 
@@ -1634,10 +1830,49 @@ impl Clients {
                             let why = "a later renewal of the same certificate replaced this one; renew again";
                             renewed_response(ErrorCode::INVALID_REQUEST, Some(why), None, &[], 0)
                         }
+                        AdminThen::Token { id, kept: Some(hash), .. }
+                            if !state.tokens.get(id).is_some_and(|t| t.hash == *hash) =>
+                        {
+                            let why = "a token with this id came first; ask again for a new one";
+                            super::tokens::created(ErrorCode::INVALID_REQUEST, Some(why), None, 0, 0)
+                        }
                         AdminThen::Turn { node } if !state.turn.is_some_and(|t| t.node == *node) => {
                             let why = super::upgrade::turn_refused(state, *node)
                                 .unwrap_or_else(|| "another claim came first".into());
                             admin_response(ErrorCode::TURN_UNAVAILABLE, Some(&why), None)
+                        }
+                        AdminThen::AclsAdded { tenant, acls }
+                            if !acls.iter().all(|a| state.acls_of(tenant).acls.contains(a)) =>
+                        {
+                            let why = super::acls::not_kept(tenant);
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)
+                        }
+                        AdminThen::ScramAltered { user, set }
+                            if !set
+                                .iter()
+                                .all(|(hash, c)| state.users.get(user).and_then(|u| u.get(*hash)) == c.as_ref()) =>
+                        {
+                            let why = "the change did nothing when it applied: a change of the user ahead of it \
+                                       left SCRAM-SHA-256's alone or replaced it; look at the user and send it again";
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(why), None)
+                        }
+                        AdminThen::RateAltered { tenant, subject, directions, in_bps, out_bps }
+                            if !super::limits::rate_held(state, tenant, subject, *directions, *in_bps, *out_bps) =>
+                        {
+                            let why = "the change did nothing when it applied: a change ahead of it deleted the \
+                                       tenant, set the rate as a cluster admin or filled the tenant's rates; look at \
+                                       the rate and send it again";
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(why), None)
+                        }
+                        AdminThen::Pinned { group, node }
+                            if state.pins.get(group) != Some(node)
+                                || !state.voters_of(*group).unwrap_or_default().contains(node) =>
+                        {
+                            let why = format!(
+                                "the pin did nothing when it applied: a change ahead of it moved the partition off \
+                                 node {node} or pinned it elsewhere; look at the partition and elect again"
+                            );
+                            admin_response(ErrorCode::INVALID_REQUEST, Some(&why), None)
                         }
                         AdminThen::Deleted { resource_id } if state.queues.contains_key(resource_id) => {
                             let why = "a queue dead-letters into it; change that setting first";

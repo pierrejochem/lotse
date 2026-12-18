@@ -140,6 +140,6 @@ async fn is_empty<R: Runtime, S: StateMachine>(replica: &Replica<R, S>) -> Resul
             let unapplied = end > applied;
             Ok(!unapplied && q.unsettled_in(q.floor(), applied) == 0 && q.owed().next().is_none())
         }
-        None => Ok(by_time(replica.log(), i64::MIN, end).await?.is_none()),
+        None => Ok(by_time(replica.log(), replica.log_start(), i64::MIN, end).await?.is_none()),
     }
 }

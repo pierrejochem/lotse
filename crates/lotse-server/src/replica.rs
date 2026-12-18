@@ -287,10 +287,17 @@ impl PartitionState {
         if let Some(a) = &mut self.audit {
             a.apply(batch).map_err(Error::Corrupt)?;
         }
-        if let Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::Metadata, payload))) =
-            lotse_record::control(batch)
-        {
-            self.metadata.apply(last, &payload).map_err(Error::Corrupt)?;
+        match lotse_record::control(batch) {
+            Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::Metadata, payload))) => {
+                self.metadata.apply(last, &payload).map_err(Error::Corrupt)?;
+            }
+            // Every replica raises its start as it applies the batch, so a
+            // new leader and a replica replaying its log agree (ADR 0161).
+            Ok(Some(lotse_record::Control::Internal(lotse_record::InternalControl::LogStart, _))) => {
+                let offset = lotse_record::log_start(batch).map_err(|e| Error::Corrupt(e.to_string()))?;
+                self.txns.raise_log_start(offset.expect("a log-start batch"));
+            }
+            _ => {}
         }
         self.coordinator.applied(last, batch).map_err(Error::Corrupt)
     }
@@ -506,7 +513,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             // earlier: the log starts at the snapshot again.
             log.trim_before(snap_index).await?;
         }
-        state.txns.forget_aborted_before(log.start_offset());
+        state.txns.forget_aborted_before(log.start_offset().max(state.txns.log_start()));
         let mut runs =
             if snapshot.is_some() { TermRuns::with_snapshot(snap_index, snap_term) } else { TermRuns::new() };
         let mut configs = Vec::new();
@@ -677,6 +684,32 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.log
     }
 
+    /// The first offset a reader may ask for (ADR 0161): the log's physical
+    /// start, or the logical start a `DeleteRecords` moved it to, whichever
+    /// is higher, counting a log-start batch this replica holds but has not
+    /// applied yet: a new leader applies what an earlier one wrote only
+    /// once an entry of its own term commits, and must not serve records an
+    /// acknowledged delete removed meanwhile. Retention drops whole segments
+    /// below the applied start later ([`Replica::retention`]), so the two
+    /// differ until then. Every reader (fetch, `ListOffsets`, the offsets by
+    /// time) starts here, never at the physical start alone.
+    pub fn log_start(&self) -> u64 {
+        self.applied_log_start().max(self.state.txns.unapplied_log_start())
+    }
+
+    /// The physical start or the applied logical start, whichever is
+    /// higher: what retention may cut below, and the start a delete is
+    /// acknowledged by, as it can no longer fall back.
+    pub(crate) fn applied_log_start(&self) -> u64 {
+        self.log.start_offset().max(self.state.txns.log_start())
+    }
+
+    /// The logical log start alone, as the replica applied it.
+    #[cfg(test)]
+    pub(crate) fn logical_log_start(&self) -> u64 {
+        self.state.txns.log_start()
+    }
+
     /// Kafka's `OffsetForLeaderEpoch` with the term as the epoch: the
     /// largest term at most `term` that the log holds, and the offset after
     /// its last entry (for the last term, the log's end). Below every term
@@ -699,7 +732,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         if let Some(found) = runs.last_term_at_most(term) {
             return Ok(Some(found));
         }
-        let start = self.log.start_offset();
+        let start = self.log_start();
         // The runs know every index after the snapshot; below it, the log.
         let limit = runs.snapshot_index().min(self.log.next_offset());
         if runs.last_index() <= start && limit <= start {
@@ -729,7 +762,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// `o` is Raft index `o + 1`: the core knows it after its snapshot, the
     /// log's batch header below it.
     pub(crate) async fn start_term(&self) -> Result<Option<u64>, Error> {
-        let start = self.log.start_offset();
+        let start = self.log_start();
         if start >= self.log.next_offset() {
             return Ok(None);
         }
@@ -743,8 +776,19 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// for read_committed the last stable offset below it. `Fetch` and
     /// `ListOffsets` bound what they answer by it.
     pub(crate) fn readable_end(&self, committed: bool) -> u64 {
+        if committed { self.last_stable_offset() } else { self.raft.commit() }
+    }
+
+    /// The last stable offset readers see: below the first open
+    /// transaction and the commit index, but never below the log start
+    /// (ADR 0161). A delete up to the high watermark may pass an open
+    /// transaction's first offset; what it deleted is decided for every
+    /// reader, as Kafka's `UnifiedLog.updateFirstUnstableOffset` raises
+    /// the first unstable offset to the log start. Above the log start the
+    /// open transaction still holds it back.
+    pub(crate) fn last_stable_offset(&self) -> u64 {
         let hw = self.raft.commit();
-        if committed { self.txns().last_stable_offset(self.applied).min(hw) } else { hw }
+        self.state.txns.last_stable_offset(self.applied).max(self.log_start()).min(hw)
     }
 
     /// The batch that holds `offset`, which the log holds.
@@ -960,6 +1004,11 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         self.propose_internal(batch).ok()
     }
 
+    /// The partition's idempotent producers, as applied.
+    pub(crate) fn producers(&self) -> &ProducerState {
+        &self.state.producers
+    }
+
     /// The partition's transaction state, as applied.
     pub(crate) fn txns(&self) -> &TxnState {
         &self.state.txns
@@ -1032,7 +1081,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             let d = self.state.restore(&data)?;
             self.sm.restore(&d).map_err(Error::Corrupt)?;
             self.log.reset(meta.index).await?;
-            self.state.txns.forget_aborted_before(self.log.start_offset());
+            self.state.txns.forget_aborted_before(self.applied_log_start());
             self.applied = meta.index;
             let file = SnapshotFile::latest(&meta, data.len() as u64);
             self.snapshot = Some((meta, file));
@@ -1225,7 +1274,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             Retention::Stream { ms, bytes, .. } => {
                 let segs: Vec<lotse_log::SegmentInfo> = self.log.segments().collect();
                 let (old, _active) = segs.split_at(segs.len().saturating_sub(1));
-                let mut point = self.log.start_offset();
+                // Below the logical start nothing is read any more (ADR
+                // 0161): whole segments there go at the next boundary. Only
+                // as applied: an unapplied batch may yet be truncated.
+                let mut point = self.applied_log_start();
                 if let Some(ms) = ms {
                     let horizon = i64::try_from(now_ms.saturating_sub(ms)).unwrap_or(i64::MAX);
                     for s in old.iter().take_while(|s| s.max_timestamp < horizon) {
@@ -1318,7 +1370,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             snapshots::remove(&self.disk, &self.dir, &f.name).await?;
         }
         self.log.trim_before(cut).await?;
-        self.state.txns.forget_aborted_before(self.log.start_offset());
+        self.state.txns.forget_aborted_before(self.applied_log_start());
         Ok(Some(cut))
     }
 
@@ -1328,7 +1380,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// or, on a queue, its leader stamped it. Control batches and the
     /// broker's own queue state are passed over.
     pub async fn look_at_oldest(&mut self) -> Result<(), Error> {
-        let start = self.log.start_offset();
+        let start = self.log_start();
         let end = self.log.next_offset();
         let first_segment_bytes = self.log.segments().next().map_or(0, |s| s.bytes);
         let at = OldestAt { start, first_segment_bytes, end: None };

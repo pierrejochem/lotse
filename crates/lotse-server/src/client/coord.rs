@@ -30,7 +30,7 @@ use lotse_proto::{
 };
 use lotse_rt::{Instant, Runtime};
 
-use super::{Clients, ClusterView, Outbox, hint, ids, outcome, write_applied};
+use super::{Clients, ClusterView, Outbox, Version, hint, ids, outcome, write_applied};
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::Unwritten;
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
@@ -287,6 +287,7 @@ pub(crate) fn init_step(current: Option<&TxnMeta>, busy: bool, timeout_ms: u32, 
         decisions,
         prev_producer_id: 0,
         last_epoch: None,
+        offset_groups: None,
     };
     let Some(m) = current else {
         return InitStep::Write { meta: fresh(0, 0), producer_id: None, epoch: 0 };
@@ -490,22 +491,22 @@ impl Clients {
         Ok((g, replica))
     }
 
-    /// Proposes a record setting `txn_id` to `meta`, answered by `then`; `at` is the round's time and whether cluster
-    /// version 0.5 is in force by this node's metadata view (`writes_kafka`). Only for a meta that fits a batch: a
+    /// Proposes a record setting `txn_id` to `meta`, answered by `then`; `at` is the round's time and cluster version
+    /// 0.5 as this node's metadata view has it ([`Version`]). Only for a meta that fits a batch: a
     /// fresh one, or one written before with fixed-size fields changed or its partitions and offsets dropped. The two
     /// requests that grow a meta, `AddPartitionsToTxn` and `AddOffsetsToTxn`, make its record themselves
     /// ([`txn_record`]). A record that cannot be made is answered as one that could not be written, never a panic.
     fn write<R: Runtime, S: StateMachine>(
         &mut self,
         replica: &mut Replica<R, S>,
-        at: (Instant, bool),
+        at: (Instant, Version),
         txn_id: &str,
         meta: &TxnMeta,
         reply: Option<(Arc<Outbox>, u32)>,
         then: Then,
     ) {
-        let (now, writes_kafka) = at;
-        match txn_record(replica, txn_id, meta, writes_kafka) {
+        let (now, version) = at;
+        match txn_record(replica, txn_id, meta, version) {
             Ok(record) => self.propose_record(replica, now, record, Busy::Txn(txn_id.into()), reply, then),
             Err(why) => {
                 tracing::debug!(txn_id, ?why, "a coordinator record that cannot be written");
@@ -568,14 +569,14 @@ impl Clients {
         let fail = |error, leader_hint| {
             Response::InitProducer(InitProducerResponse { error, producer_id: 0, producer_epoch: 0, leader_hint })
         };
-        let writes_kafka = super::groups::writes_kafka(view, groups);
+        let version = super::groups::kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, h)) => return outbox.push(id, &fail(code, h)),
         };
         let busy = self.busy.contains(&Busy::Txn(txn_id.clone()));
         let current = replica.coordinator().get(&txn_id).cloned();
-        let at = (view.now, writes_kafka);
+        let at = (view.now, version);
         match init_step(current.as_ref(), busy, req.txn_timeout_ms, kafka.as_ref()) {
             InitStep::Write { meta, producer_id, epoch } => {
                 self.write(replica, at, &txn_id, &meta, Some((outbox, id)), Then::Init { producer_id, epoch })
@@ -588,6 +589,8 @@ impl Clients {
         }
     }
 
+    /// `AddPartitionsToTxn`, natively or as a Kafka client's (`kafka`), which also starts recording the groups
+    /// `AddOffsetsToTxn` adds in a transaction it opens ([`offset_groups_after`]).
     pub(super) fn add_partitions<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -595,6 +598,7 @@ impl Clients {
         req: AddPartitionsToTxnRequest,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
+        kafka: bool,
     ) {
         let mut resp = AddPartitionsToTxnResponse {
             resources: req
@@ -628,7 +632,7 @@ impl Clients {
         if unknown {
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         }
-        let writes_kafka = super::groups::writes_kafka(view, groups);
+        let version = super::groups::kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => {
@@ -652,10 +656,11 @@ impl Clients {
             return outbox.push(id, &Response::AddPartitionsToTxn(resp));
         }
         let offsets = if m.phase == Phase::Ongoing { m.offsets.clone() } else { Default::default() };
+        let offset_groups = offset_groups_after(&m, kafka, version);
         // A new transaction: the last decision's flag stays with it.
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, offset_groups, ..m };
         // Added up over the transaction, its partitions may outgrow a batch: refused, the transaction unchanged.
-        let record = match txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+        let record = match txn_record(replica, &req.txn_id, &meta, version) {
             Ok(record) => record,
             Err(why) => {
                 all(&mut resp, unwritten(why));
@@ -679,7 +684,7 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let writes_kafka = super::groups::writes_kafka(view, groups);
+        let version = super::groups::kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((error, leader_hint)) => {
@@ -709,8 +714,9 @@ impl Clients {
         let mut partitions = if ongoing { m.partitions.clone() } else { BTreeSet::new() };
         partitions.insert(partition);
         let offsets = if ongoing { m.offsets.clone() } else { Default::default() };
-        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, ..m };
-        let record = match txn_record(replica, &req.txn_id, &meta, writes_kafka) {
+        let offset_groups = offset_groups_after(&m, true, version);
+        let meta = TxnMeta { phase: Phase::Ongoing, partitions, offsets, same_epoch: false, offset_groups, ..m };
+        let record = match txn_record(replica, &req.txn_id, &meta, version) {
             Ok(record) => record,
             Err(why) => return outbox.push(id, &refuse(unwritten(why))),
         };
@@ -735,7 +741,7 @@ impl Clients {
         let answer = |error, producer_id, producer_epoch| {
             Response::EndTxn(EndTxnResponse { error, producer_id, producer_epoch })
         };
-        let writes_kafka = super::groups::writes_kafka(view, groups);
+        let version = super::groups::kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((code, _)) => return outbox.push(id, &answer(code, 0, 0)),
@@ -776,7 +782,7 @@ impl Clients {
                 let phase = if req.commit { Phase::PrepareCommit } else { Phase::PrepareAbort };
                 let meta = TxnMeta { epoch, phase, same_epoch: false, ..m };
                 let then = Then::End { producer_id: Some(meta.producer_id), epoch };
-                self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
+                self.write(replica, (view.now, version), &req.txn_id, &meta, Some((outbox, id)), then);
             }
             Phase::PrepareCommit | Phase::PrepareAbort => outbox.push(id, &answer(ErrorCode::INVALID_TXN_STATE, 0, 0)),
         }
@@ -784,7 +790,7 @@ impl Clients {
 
     /// A Kafka client's `EndTxn`: transaction version 1 by [`end_step_v1`], version 2 by [`end_step_v2`]; both refused
     /// with `UNSUPPORTED_VERSION` while cluster version 0.4 is in force, as every Kafka transaction request is (ADR
-    /// 0155). A `NONE` answered without a record names the current producer id and epoch, which `EndTxn` version 5
+    /// 0155), and with `COORDINATOR_NOT_AVAILABLE` while this node's metadata view may be behind (ADR 0164). A `NONE` answered without a record names the current producer id and epoch, which `EndTxn` version 5
     /// carries.
     fn end_txn_kafka<R: Runtime, S: StateMachine>(
         &mut self,
@@ -798,9 +804,11 @@ impl Clients {
         let answer = |error, (producer_id, producer_epoch)| {
             Response::EndTxn(EndTxnResponse { error, producer_id, producer_epoch })
         };
-        let writes_kafka = super::groups::writes_kafka(view, groups);
-        if !writes_kafka {
-            return outbox.push(id, &answer(ErrorCode::UNSUPPORTED_VERSION, (0, 0)));
+        let version = super::groups::kafka_version(view, groups);
+        // A node that cannot tell whether 0.5 is in force asks the client to retry (ADR 0164): natively
+        // `COORDINATOR_NOT_AVAILABLE`, which `txn_code` makes Kafka's `COORDINATOR_LOAD_IN_PROGRESS`.
+        if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
+            return outbox.push(id, &answer(code, (0, 0)));
         }
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
@@ -814,7 +822,7 @@ impl Clients {
             EndStep::Write(meta) => {
                 let producer_id = (meta.producer_id != 0).then_some(meta.producer_id);
                 let then = Then::End { producer_id, epoch: meta.epoch };
-                self.write(replica, (view.now, writes_kafka), &req.txn_id, &meta, Some((outbox, id)), then);
+                self.write(replica, (view.now, version), &req.txn_id, &meta, Some((outbox, id)), then);
             }
             EndStep::Answer(code) if code == ErrorCode::NONE => outbox.push(id, &answer(code, held)),
             EndStep::Answer(code) => outbox.push(id, &answer(code, (0, 0))),
@@ -882,7 +890,7 @@ impl Clients {
             outbox.push_applied(id, &resp, &write_applied(group, replica, written));
         }
 
-        let writes_kafka = super::groups::writes_kafka(view, groups);
+        let version = super::groups::kafka_version(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else {
             // Not coordinating (any more): stop the jobs, forget the timers.
             for (_, (_, cancel)) in std::mem::take(&mut self.jobs) {
@@ -948,14 +956,14 @@ impl Clients {
             }
         }
         for (txn_id, m) in completions {
-            self.complete(replica, view.now, &txn_id, m, writes_kafka);
+            self.complete(replica, view.now, &txn_id, m, version);
         }
         for (txn_id, m) in timed_out {
             // Abort with a higher epoch: the producer is fenced everywhere the
             // markers land.
             let meta = TxnMeta { epoch: m.epoch.saturating_add(1), phase: Phase::PrepareAbort, same_epoch: false, ..m };
             self.ongoing_since.remove(&txn_id);
-            self.write(replica, (view.now, writes_kafka), &txn_id, &meta, None, Then::Nothing);
+            self.write(replica, (view.now, version), &txn_id, &meta, None, Then::Nothing);
         }
         if view.now >= self.next_forget && !self.busy.contains(&Busy::Forget) {
             self.next_forget = view.now + FORGET_EVERY;
@@ -1007,13 +1015,13 @@ impl Clients {
         if self.jobs.get(txn_id).is_some_and(|(t, _)| *t == term) {
             self.jobs.remove(txn_id);
         }
-        let writes_kafka = super::groups::writes_kafka(view, groups);
+        let version = super::groups::kafka_version(view, groups);
         let Ok((_, replica)) = Self::coordinator(view, groups) else { return };
         if replica.raft_ref().term() != term || self.busy.contains(&Busy::Txn(txn_id.into())) {
             return;
         }
         let Some(m) = replica.coordinator().get(txn_id).cloned() else { return };
-        self.complete(replica, view.now, txn_id, m, writes_kafka);
+        self.complete(replica, view.now, txn_id, m, version);
     }
 
     /// Writes the completion of a decided transaction whose markers are all
@@ -1024,15 +1032,30 @@ impl Clients {
         now: Instant,
         txn_id: &str,
         m: TxnMeta,
-        writes_kafka: bool,
+        version: Version,
     ) {
         let phase = match m.phase {
             Phase::PrepareCommit => Phase::CompleteCommit,
             Phase::PrepareAbort => Phase::CompleteAbort,
             _ => return,
         };
-        let meta = TxnMeta { phase, partitions: BTreeSet::new(), offsets: Default::default(), ..m };
-        self.write(replica, (now, writes_kafka), txn_id, &meta, None, Then::Nothing);
+        // As Kafka's completion empties the transaction's partitions, the groups' offsets partitions among them.
+        let offset_groups = m.offset_groups.as_ref().map(|_| BTreeSet::new());
+        let meta = TxnMeta { phase, partitions: BTreeSet::new(), offsets: Default::default(), offset_groups, ..m };
+        self.write(replica, (now, version), txn_id, &meta, None, Then::Nothing);
+    }
+}
+
+/// The groups a transaction records as added by `AddOffsetsToTxn` ([`TxnMeta::offset_groups`]) once a request makes
+/// `m` ongoing: an ongoing transaction's own; for one the request opens, none yet if `kafka`, a Kafka client's
+/// request, and the record may take the form of cluster version 0.5 (`version` in force, or the id already written in
+/// it, [`txn_record`]), else `None`, which records nothing and takes any group, as before (ADR 0155). So a native
+/// transaction keeps its native record, and no record's form depends on a version this node cannot tell (ADR 0164).
+pub(super) fn offset_groups_after(m: &TxnMeta, kafka: bool, version: Version) -> Option<BTreeSet<String>> {
+    if m.phase == Phase::Ongoing {
+        m.offset_groups.clone()
+    } else {
+        (kafka && (version.in_force() || m.has_kafka_fields())).then(BTreeSet::new)
     }
 }
 
@@ -1057,10 +1080,12 @@ pub(crate) fn verdict(meta: Option<&TxnMeta>, busy: bool, req: &VerifyTxnRequest
     ErrorCode::NONE
 }
 
-/// The record setting `txn_id` to `meta` in the coordinator group led by `replica`. `writes_kafka` is whether this
-/// node's metadata view has cluster version 0.5 in force; a meta whose applied state already holds Kafka's fields was
-/// written under 0.5, which never goes back, so its record may take that form too even while the view lags behind
-/// (ADR 0155). Without that, a coordinator whose metadata replica is behind its coordinator replica could not write
+/// The record setting `txn_id` to `meta` in the coordinator group led by `replica`. `version` is cluster version 0.5
+/// as this node's metadata view has it; a meta whose applied state already holds Kafka's fields was written under
+/// 0.5, which never goes back, so its record may take that form too even while the view lags behind (ADR 0155). A
+/// meta without Kafka's fields takes the older form whatever the version, so its form never depends on a view that
+/// may be behind; one with them, not written so before, is refused while 0.5 is not known to be in force, retriably
+/// ([`unwritten`]), as ADR 0164 asks. Without that, a coordinator whose metadata replica is behind its coordinator replica could not write
 /// the next state of such a transactional id at all.
 ///
 /// It is also where the previous producer id moves on, as Kafka's `prepareTransitionTo` writes the current id as
@@ -1075,7 +1100,7 @@ pub(super) fn txn_record<R: Runtime, S: StateMachine>(
     replica: &Replica<R, S>,
     txn_id: &str,
     meta: &TxnMeta,
-    writes_kafka: bool,
+    version: Version,
 ) -> Result<bytes::Bytes, Unwritten> {
     let written_kafka = replica.coordinator().get(txn_id).is_some_and(TxnMeta::has_kafka_fields);
     let completes = matches!(meta.phase, Phase::CompleteCommit | Phase::CompleteAbort);
@@ -1084,7 +1109,7 @@ pub(super) fn txn_record<R: Runtime, S: StateMachine>(
     } else {
         meta
     };
-    crate::coordinator::record(txn_id, meta, writes_kafka || written_kafka)
+    crate::coordinator::record(txn_id, meta, version.in_force() || written_kafka)
 }
 
 /// The native refusal of a coordinator record that cannot be made: one longer than a batch may be is

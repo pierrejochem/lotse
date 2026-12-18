@@ -279,9 +279,20 @@ pub fn requests() -> Vec<Request> {
                 stored_key: Bytes::from(vec![1u8; 64]),
                 server_key: Bytes::from(vec![2u8; 64]),
             }),
+            // The SHA-256 credential's tag is left out of the golden vectors
+            // (ADR 0157): `lotse-proto`'s tests cover it, and each SDK's
+            // tests check it against the bytes `encode_request` writes.
+            credential_256: None,
+            // Tag 1 too (ADR 0157), which only nodes send.
+            mechanisms: None,
         }),
-        Request::AlterUser(AlterUserRequest { user: "bob".into(), credential: None }),
-        Request::DescribeUsers(DescribeUsersRequest),
+        Request::AlterUser(AlterUserRequest {
+            user: "bob".into(),
+            credential: None,
+            credential_256: None,
+            mechanisms: None,
+        }),
+        Request::DescribeUsers(DescribeUsersRequest::default()),
         Request::CreateTenant(CreateTenantRequest { name: "shop".into() }),
         Request::DeleteTenant(DeleteTenantRequest { name: "shop".into() }),
         Request::DescribeTenants(DescribeTenantsRequest),
@@ -404,6 +415,7 @@ pub fn requests() -> Vec<Request> {
             owner: "alice".into(),
             lifetime: 2,
             secret_hash: Bytes::from(vec![0xab; 32]),
+            kafka: None,
         }),
         Request::DescribeTokens(DescribeTokensRequest { owner: None }),
         Request::DescribeTokens(DescribeTokensRequest { owner: Some("alice".into()) }),
@@ -417,12 +429,14 @@ pub fn requests() -> Vec<Request> {
             subject: None,
             in_bps: Some(1 << 20),
             out_bps: None,
+            directions: None,
         }),
         Request::AlterRate(AlterRateRequest {
             tenant: "shop".into(),
             subject: Some(SubjectRef { group: true, name: "ops".into() }),
             in_bps: Some(1_000),
             out_bps: Some(2_000),
+            directions: None,
         }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest { subject: None, max: Some(100) }),
         Request::AlterConnectionLimit(AlterConnectionLimitRequest {
@@ -615,8 +629,7 @@ pub fn requests() -> Vec<Request> {
             request: Bytes::new(),
             kafka_topic: None,
         }),
-        // Group admin (ADR 0154); left out of the client vectors until the
-        // SDKs speak them.
+        // Group admin (ADR 0154).
         Request::DeleteGroups(DeleteGroupsRequest { group_ids: vec!["pipe".into()], tenant: DEFAULT_TENANT.into() }),
         Request::DeleteGroups(DeleteGroupsRequest {
             group_ids: vec!["pipe".into(), "old".into()],
@@ -627,7 +640,66 @@ pub fn requests() -> Vec<Request> {
             tenant: "shop".into(),
             resources: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
         }),
+        // Kafka ACLs (ADR 0156).
+        Request::CreateAcls(CreateAclsRequest { tenant: "shop".into(), acls: vec![sample_acl(), sample_deny()] }),
+        Request::DescribeAcls(DescribeAclsRequest { tenant: "shop".into(), filter: AclFilter::default() }),
+        Request::DescribeAcls(DescribeAclsRequest {
+            tenant: "shop".into(),
+            filter: AclFilter {
+                resource_type: 2,
+                resource_name: Some("orders".into()),
+                pattern: acl_code::MATCH,
+                principal: None,
+                host: None,
+                operation: acl_code::ANY,
+                permission: 3,
+            },
+        }),
+        Request::DeleteAcls(DeleteAclsRequest {
+            tenant: "shop".into(),
+            filters: vec![
+                AclFilter { principal: Some("User:alice".into()), ..AclFilter::default() },
+                AclFilter::default(),
+            ],
+        }),
+        // DeleteRecords (ADR 0161).
+        Request::DeleteRecords(DeleteRecordsRequest {
+            resources: vec![DeleteRecordsResource {
+                resource_id: 7,
+                partitions: vec![
+                    DeleteRecordsPartition { partition: 0, offset: 120 },
+                    DeleteRecordsPartition { partition: 2, offset: delete_records::HIGH_WATERMARK },
+                ],
+            }],
+            timeout_ms: 30_000,
+        }),
     ]
+}
+
+/// A Kafka ACL entry: alice may read the topic `orders`.
+fn sample_acl() -> AclBinding {
+    AclBinding {
+        resource_type: 2,
+        resource_name: "orders".into(),
+        pattern: 3,
+        principal: "User:alice".into(),
+        host: "*".into(),
+        operation: 3,
+        permission: 3,
+    }
+}
+
+/// A Kafka ACL entry: the group ops may not write to topics starting with `pay`, from one host.
+fn sample_deny() -> AclBinding {
+    AclBinding {
+        resource_type: 2,
+        resource_name: "pay".into(),
+        pattern: 4,
+        principal: "Group:ops".into(),
+        host: "10.0.0.7".into(),
+        operation: 4,
+        permission: 2,
+    }
 }
 
 /// One response of every shape, with the API key it answers.
@@ -1639,8 +1711,7 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
             }),
         ),
         (ApiKey::FORWARD, Response::Refused { code: ErrorCode::UNAUTHORIZED, message: "only nodes".into() }),
-        // Group admin (ADR 0154); left out of the client vectors until the
-        // SDKs speak them.
+        // Group admin (ADR 0154).
         (
             ApiKey::DELETE_GROUPS,
             Response::DeleteGroups(DeleteGroupsResponse {
@@ -1667,6 +1738,69 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
         (
             ApiKey::DELETE_OFFSETS,
             Response::DeleteOffsets(DeleteOffsetsResponse { error: ErrorCode::GROUP_NOT_FOUND, resources: vec![] }),
+        ),
+        // Kafka ACLs (ADR 0156).
+        (
+            ApiKey::CREATE_ACLS,
+            Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                acls: vec![sample_acl(), sample_deny()],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_ACLS,
+            Response::DescribeAcls(DescribeAclsResponse {
+                error: ErrorCode::NOT_LEADER,
+                error_msg: None,
+                leader_hint: Some(LeaderHint { leader: 2, term: 5 }),
+                acls: vec![],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                results: vec![vec![sample_acl()], vec![sample_deny()]],
+            }),
+        ),
+        (
+            ApiKey::DELETE_ACLS,
+            Response::DeleteAcls(DeleteAclsResponse {
+                error: ErrorCode::UNSUPPORTED_VERSION,
+                error_msg: Some("ACLs need cluster version 0.5".into()),
+                leader_hint: None,
+                results: vec![],
+            }),
+        ),
+        (
+            ApiKey::DELETE_RECORDS,
+            Response::DeleteRecords(DeleteRecordsResponse {
+                resources: vec![DeleteRecordsResourceResponse {
+                    resource_id: 7,
+                    partitions: vec![
+                        DeleteRecordsPartitionResponse {
+                            partition: 0,
+                            error: ErrorCode::NONE,
+                            low_watermark: 120,
+                            leader_hint: None,
+                        },
+                        DeleteRecordsPartitionResponse {
+                            partition: 2,
+                            error: ErrorCode::NOT_LEADER,
+                            low_watermark: 0,
+                            leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                        },
+                    ],
+                }],
+            }),
         ),
     ]
 }

@@ -11,4 +11,10 @@ public enum Compression
 
     /// <summary>One LZ4 frame (the frame format, not the bare block).</summary>
     Lz4 = 2,
+
+    /// <summary>One gzip stream (ADR 0162). Needs no package: <c>System.IO.Compression</c> has it.</summary>
+    Gzip = 3,
+
+    /// <summary>Snappy (ADR 0162): one raw block, or Kafka's xerial framing when read.</summary>
+    Snappy = 4,
 }

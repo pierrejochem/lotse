@@ -1,6 +1,7 @@
 //! Who one connection acts as, and how it gets there: a certificate, SASL
 //! SCRAM-SHA-512, SASL OAUTHBEARER or an access token (`LOTSE-TOKEN`, ADR
-//! 0133), and authenticating again before the session ends.
+//! 0133), on a Kafka listener SCRAM-SHA-256 and, over TLS, PLAIN too (ADR
+//! 0157), and authenticating again before the session ends.
 //!
 //! All of this runs in the connection's own task. The main loop only ever
 //! sees requests together with the principal they act as.
@@ -9,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::oauth;
-use lotse_auth::scram::{self, ScramServer};
+use lotse_auth::scram::{self, ScramHash, ScramServer};
 use lotse_auth::token::{self, Token};
+use lotse_auth::{oauth, plain};
 use lotse_proto::{
     ErrorCode, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
     session_mechanism,
@@ -25,13 +26,40 @@ enum Sasl {
     Idle,
     /// `SaslHandshake` chose a mechanism; its first message comes next.
     Chosen(&'static str),
-    /// SCRAM's first round is done.
-    Scram(Box<ScramServer>),
+    /// SCRAM's first round is done, with the mechanism built on this hash;
+    /// `true` for a Kafka client signing in with a delegation token (the
+    /// extension `tokenauth=true`, ADR 0159).
+    Scram(Box<ScramServer>, ScramHash, bool),
+}
+
+fn is_scram(mechanism: &str) -> bool {
+    ScramHash::from_mechanism(mechanism).is_some()
+}
+
+/// The audit log's name of a SCRAM login: `token` for a Kafka delegation
+/// token's (ADR 0159), as for a token's native sign-in, else the mechanism's.
+fn login_audit_name(hash: ScramHash, token: bool) -> &'static str {
+    if token { "token" } else { scram_audit_name(hash) }
+}
+
+/// The audit log's name of a SCRAM mechanism: `scram` for SHA-512, as
+/// before ADR 0157.
+fn scram_audit_name(hash: ScramHash) -> &'static str {
+    match hash {
+        ScramHash::Sha512 => "scram",
+        ScramHash::Sha256 => "scram-sha-256",
+    }
 }
 
 /// One connection's authentication.
 pub(crate) struct Session<R> {
     auth: Arc<Auth<R>>,
+    /// The connection came through a Kafka listener: it offers what Kafka
+    /// clients speak, SCRAM-SHA-256 among it (ADR 0157).
+    kafka: bool,
+    /// The connection speaks TLS: only then is PLAIN, which sends the
+    /// password itself, offered or taken (ADR 0157).
+    tls: bool,
     principal: Option<Principal>,
     /// The certificate the connection showed, if a cluster admin may revoke
     /// it (ADR 0090).
@@ -72,14 +100,22 @@ pub(crate) struct Session<R> {
     /// when the connection came (ADR 0148): its first request is refused
     /// with `CONNECTION_LIMIT` and the connection closes.
     over_limit: bool,
-    /// The name a SCRAM sign-in tried, for the audit log's record of a
-    /// refusal (ADR 0149).
+    /// The earliest a signed-in connection may authenticate again with
+    /// PLAIN: half its session after it signed in (ADR 0157).
+    reauth_after: Option<Instant>,
+    /// The name a SCRAM or PLAIN sign-in tried, for the audit log's record
+    /// of a refusal (ADR 0149).
     tried: Option<String>,
 }
 
 /// What every failed token sign-in says, whatever the reason, so a guesser
 /// learns nothing (ADR 0133).
 const TOKEN_FAILED: &str = "authentication failed";
+
+/// What every failed PLAIN sign-in says, for a wrong password, an unknown
+/// user and a malformed message alike, so the answer does not say whether
+/// the user exists (ADR 0157).
+const PLAIN_FAILED: &str = "authentication failed";
 
 impl<R> Drop for Session<R> {
     fn drop(&mut self) {
@@ -95,13 +131,16 @@ pub(crate) struct Step {
 }
 
 impl<R: Clock + Http + Rng + Clone> Session<R> {
-    /// A session for a connection whose other end proved `identity`.
+    /// A session for a connection whose other end proved `identity`;
+    /// `kafka` for one through a Kafka listener, `tls` for one over TLS.
     pub(crate) fn new(
         auth: Arc<Auth<R>>,
         identity: Option<PeerIdentity>,
         cert: Option<CertInfo>,
         peer: String,
         now_ms: u64,
+        kafka: bool,
+        tls: bool,
     ) -> Session<R> {
         // Node certificates are revoked in the CRL file only (ADR 0090).
         let cert = cert.filter(|_| !matches!(identity, Some(PeerIdentity::Node(_))));
@@ -122,6 +161,8 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         };
         let mut session = Session {
             auth,
+            kafka,
+            tls,
             principal,
             cert,
             cert_name,
@@ -138,6 +179,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             token_id: None,
             token_ends: None,
             over_limit: false,
+            reauth_after: None,
             tried: None,
         };
         // A certificate names its principal at once: counted before this
@@ -181,8 +223,11 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         let (principal, mechanism) = match sasl {
             Some(bytes) => {
                 let (tried, mechanism) = match &self.sasl {
-                    Sasl::Chosen(m) if *m == scram::MECHANISM => (crate::audit::scram_name(bytes), Some("scram")),
-                    Sasl::Scram(_) => (self.tried.clone(), Some("scram")),
+                    Sasl::Chosen(m) if is_scram(m) => {
+                        (crate::audit::scram_name(bytes), ScramHash::from_mechanism(m).map(scram_audit_name))
+                    }
+                    Sasl::Scram(_, hash, token) => (self.tried.clone(), Some(login_audit_name(*hash, *token))),
+                    Sasl::Chosen(m) if *m == plain::MECHANISM => (plain_name(bytes), Some("plain")),
                     Sasl::Chosen(m) if *m == token::MECHANISM => (None, Some("token")),
                     Sasl::Chosen(_) => (None, Some("oauth")),
                     Sasl::Idle => (None, None),
@@ -297,9 +342,13 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     }
 
     pub(crate) fn handshake(&mut self, req: &SaslHandshakeRequest) -> SaslHandshakeResponse {
-        let mechanisms = self.auth.cfg.mechanisms();
+        let mechanisms = self.auth.cfg.mechanisms_for(self.kafka, self.tls);
         let chosen = match req.mechanism.as_str() {
             scram::MECHANISM if self.auth.cfg.scram => Some(scram::MECHANISM),
+            // Kafka clients' alone (ADR 0157): a native listener never takes it.
+            scram::MECHANISM_256 if self.auth.cfg.scram && self.kafka => Some(scram::MECHANISM_256),
+            // The password itself travels: over TLS on a Kafka listener only (ADR 0157).
+            plain::MECHANISM if self.auth.cfg.offers_plain(self.kafka, self.tls) => Some(plain::MECHANISM),
             oauth::MECHANISM if self.auth.cfg.oidc.is_some() => Some(oauth::MECHANISM),
             token::MECHANISM if self.auth.cfg.tokens => Some(token::MECHANISM),
             _ => None,
@@ -320,11 +369,15 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     /// connection in or is refused (ADR 0149).
     pub(crate) async fn authenticate(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
         let mechanism = match &self.sasl {
-            Sasl::Chosen(m) if *m == scram::MECHANISM => {
+            Sasl::Chosen(m) if is_scram(m) => {
                 self.tried = crate::audit::scram_name(&req.auth_bytes);
-                Some("scram")
+                ScramHash::from_mechanism(m).map(scram_audit_name)
             }
-            Sasl::Scram(_) => Some("scram"),
+            Sasl::Scram(_, hash, token) => Some(login_audit_name(*hash, *token)),
+            Sasl::Chosen(m) if *m == plain::MECHANISM => {
+                self.tried = plain_name(&req.auth_bytes);
+                Some("plain")
+            }
             Sasl::Chosen(m) if *m == token::MECHANISM => Some("token"),
             Sasl::Chosen(_) => Some("oauth"),
             Sasl::Idle => None,
@@ -357,25 +410,60 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
     async fn authenticate_once(&mut self, rt: &R, req: &SaslAuthenticateRequest) -> Step {
         match std::mem::replace(&mut self.sasl, Sasl::Idle) {
             Sasl::Idle => failed("SaslHandshake comes first"),
-            Sasl::Chosen(scram::MECHANISM) => {
-                let mut server = ScramServer::new();
+            Sasl::Chosen(m) if is_scram(m) => {
+                let hash = ScramHash::from_mechanism(m).expect("a SCRAM mechanism");
+                // The user's credential of this exchange's hash: a user
+                // without one, as one whose password was set before 0.5 has
+                // none for SHA-256, fails at the proof as a wrong password does (ADR 0157).
+                // A user without one gets a made-up salt, keyed under the
+                // cluster's salt key once it has one (ADR 0163).
+                let mut server = ScramServer::new(hash).with_salt_key(self.auth.salt_key());
                 let auth = self.auth.clone();
-                match server.first(&req.auth_bytes, |u| auth.credential(u), &nonce(rt)) {
+                // A Kafka client with a delegation token (ADR 0159) names
+                // the token's id and proves its text: only on a Kafka
+                // listener, and a token that is unknown, expired, revoked or
+                // not made for Kafka has no credential, so it fails at the
+                // proof as a wrong password does, along the same path.
+                let (kafka, now_ms) = (self.kafka, unix_ms(rt));
+                let mut token = false;
+                let lookup = |u: &str, t: bool| {
+                    token = t;
+                    match t {
+                        true if kafka => auth.token_credential(u, hash, now_ms),
+                        true => None,
+                        false => auth.credential(u, hash),
+                    }
+                };
+                match server.first_with_token(&req.auth_bytes, lookup, &nonce(rt)) {
                     Ok(first) => {
-                        self.sasl = Sasl::Scram(Box::new(server));
+                        self.sasl = Sasl::Scram(Box::new(server), hash, token);
                         Step { response: answer(ErrorCode::NONE, None, first.into(), 0), close: false }
                     }
                     Err(_) => failed("authentication failed"),
                 }
             }
-            Sasl::Scram(mut server) => match server.last(&req.auth_bytes) {
+            Sasl::Scram(mut server, _, true) => {
+                let step = match server.last(&req.auth_bytes) {
+                    Ok((name, last)) => self.with_scram_token(rt, &name, last.into()),
+                    Err(_) => failed("authentication failed"),
+                };
+                if step.response.error != ErrorCode::CONNECTION_LIMIT {
+                    self.auth.token_sign_ins.count(!step.close);
+                }
+                step
+            }
+            Sasl::Scram(mut server, hash, false) => match server.last(&req.auth_bytes) {
                 Ok((name, last)) => {
                     let since = unix_ms(rt);
-                    let how = session_mechanism::SCRAM_SHA_512;
+                    let how = match hash {
+                        ScramHash::Sha512 => session_mechanism::SCRAM_SHA_512,
+                        ScramHash::Sha256 => session_mechanism::SCRAM_SHA_256,
+                    };
                     self.established(rt, how, name, Vec::new(), None, since, last.into(), None)
                 }
                 Err(_) => failed("authentication failed"),
             },
+            Sasl::Chosen(plain::MECHANISM) => self.with_plain(rt, &req.auth_bytes).await,
             Sasl::Chosen(token::MECHANISM) => {
                 let step = self.with_token(rt, &req.auth_bytes);
                 // A connection-limit refusal is counted as a refusal, not
@@ -403,6 +491,48 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
                 }
             }
         }
+    }
+
+    /// Signs in with SASL PLAIN (ADR 0157): the password checked against
+    /// the user's SCRAM-SHA-512 credential, one PBKDF2 derivation of up to
+    /// `plain::MAX_ITERATIONS` an attempt, an unknown user's against a
+    /// stand-in at the usual count. The node runs it, where SCRAM leaves the
+    /// derivation to the client, so the node's budget gives each attempt a
+    /// turn (`Auth::plain_turn`) and a connection re-authenticates only
+    /// after half its session.
+    async fn with_plain(&mut self, rt: &R, bytes: &[u8]) -> Step {
+        // The handshake chose PLAIN only on a Kafka listener over TLS, so no
+        // test reaches this: defence in depth, as it is what keeps a
+        // password off a connection without TLS.
+        if !self.auth.cfg.offers_plain(self.kafka, self.tls) {
+            return failed(PLAIN_FAILED);
+        }
+        let Some(message) = plain::Message::parse(bytes) else { return failed(PLAIN_FAILED) };
+        // As Kafka's PlainSaslServer: a session acts only as the user who
+        // signed in. Checked before the password, so its own message says
+        // nothing about the password or the user.
+        let Some(user) = message.authorized() else {
+            return failed("authentication failed: the authorization id must be empty or name the user");
+        };
+        // Kafka clients re-authenticate near the session's end: earlier, a
+        // connection would only be looping derivations. Refused before any
+        // work and whoever the user is.
+        if self.reauth_after.is_some_and(|t| rt.now() < t) {
+            return failed(PLAIN_FAILED);
+        }
+        // The node's budget, taken before the user is looked up, so a wait
+        // or a refusal says nothing about the user.
+        match self.auth.plain_turn(rt.now()) {
+            None => return failed(PLAIN_FAILED),
+            Some(wait) if !wait.is_zero() => rt.sleep(wait).await,
+            Some(_) => {}
+        }
+        if !plain::verify(self.auth.credential(user, ScramHash::Sha512), &message.password) {
+            return failed(PLAIN_FAILED);
+        }
+        let since = unix_ms(rt);
+        let name = user.to_owned();
+        self.established(rt, session_mechanism::PLAIN, name, Vec::new(), None, since, Bytes::new(), None)
     }
 
     /// Signs in with an access token's text (ADR 0133): the session acts
@@ -436,6 +566,38 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
             return failed(TOKEN_FAILED);
         }
         self.token_ends = Some(rt.now() + left);
+        step
+    }
+
+    /// A Kafka client proved a delegation token's text over SCRAM (ADR
+    /// 0159), naming the token's id: the session acts as the token's owner
+    /// as one signed in with the text natively does ([`Session::with_token`]),
+    /// as long as the token lives. Looked up again: the token may have gone
+    /// or expired since the first message; then it fails as a wrong password
+    /// does.
+    fn with_scram_token(&mut self, rt: &R, name: &str, last: Bytes) -> Step {
+        // Only a Kafka listener looks a token login up; here as well, so a
+        // proof checked against anything else never becomes a token's
+        // session, whatever the first step found.
+        if !self.kafka {
+            return failed("authentication failed");
+        }
+        let now_ms = unix_ms(rt);
+        let found = crate::auth::token_id(name).and_then(|id| {
+            let stored = self.auth.token(id)?;
+            (self.auth.cfg.tokens && stored.expires_at_ms > now_ms && stored.scram.is_some()).then_some((id, stored))
+        });
+        let Some((id, stored)) = found else { return failed("authentication failed") };
+        let left = Duration::from_millis(stored.expires_at_ms - now_ms);
+        let how = session_mechanism::TOKEN;
+        let step =
+            self.established(rt, how, stored.owner, Vec::new(), Some(left), stored.created_at_ms, last, Some(id));
+        if step.close && step.response.error != ErrorCode::CONNECTION_LIMIT {
+            return failed("authentication failed");
+        }
+        if !step.close {
+            self.token_ends = Some(rt.now() + left);
+        }
         step
     }
 
@@ -490,6 +652,7 @@ impl<R: Clock + Http + Rng + Clone> Session<R> {
         self.expires_ms = unix_ms(rt).saturating_add(ms);
         self.token_id = token_id;
         self.token_ends = None;
+        self.reauth_after = Some(rt.now() + lifetime / 2);
         self.auth.sessions.update(self.slot, self.open());
         Step { response: answer(ErrorCode::NONE, None, bytes, ms), close: false }
     }
@@ -506,6 +669,15 @@ fn answer(error: ErrorCode, why: Option<&str>, auth_bytes: Bytes, ms: u64) -> Sa
 
 fn failed(why: &str) -> Step {
     Step { response: answer(ErrorCode::AUTHENTICATION_FAILED, Some(why), Bytes::new(), 0), close: true }
+}
+
+/// The user a PLAIN message (`authzid NUL user NUL password`) tries, for a
+/// refused sign-in's record: never the password.
+fn plain_name(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut parts = text.split('\0');
+    parts.next()?;
+    parts.next().filter(|u| !u.is_empty()).map(str::to_owned)
 }
 
 /// A fresh server nonce: 24 secret bytes, hex.

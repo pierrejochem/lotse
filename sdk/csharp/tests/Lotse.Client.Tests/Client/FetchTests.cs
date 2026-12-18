@@ -814,6 +814,7 @@ public sealed class FetchTests : IDisposable
             Vector("transactional"), // producer 17, offset 200
             Vector("raft-noop"),
             Vector("raft-config"),
+            Vector("log-start"), // a log start after DeleteRecords (ADR 0161)
             Vector("control-commit")); // producer 17
         Fetched committed = Fetched(records);
         Assert.Single(committed.CommittedBatches());

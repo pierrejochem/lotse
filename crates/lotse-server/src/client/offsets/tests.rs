@@ -44,7 +44,7 @@ fn the_largest_timestamp_is_found_within_one_index_interval() {
     Sim::new(80).run(|rt| async move {
         let (log, peak) = log(&rt).await;
         let end = log.next_offset();
-        let (found, read) = max_time_scan(&log, end).await.unwrap();
+        let (found, read) = max_time_scan(&log, log.start_offset(), end).await.unwrap();
         assert_eq!(found, Some((peak + 1, 50_000, 1)), "the record that carries it");
         let batch_len = batch(0, &[0]).len();
         assert!(
@@ -60,8 +60,8 @@ fn a_largest_timestamp_past_the_reader_s_end_is_none() {
     Sim::new(81).run(|rt| async move {
         let (log, peak) = log(&rt).await;
         // Kafka answers only below what the reader may fetch.
-        assert_eq!(max_time_scan(&log, peak).await.unwrap().0, None);
-        assert_eq!(max_time_scan(&log, peak + 1).await.unwrap().0.map(|f| f.0), Some(peak + 1));
+        assert_eq!(max_time_scan(&log, log.start_offset(), peak).await.unwrap().0, None);
+        assert_eq!(max_time_scan(&log, log.start_offset(), peak + 1).await.unwrap().0.map(|f| f.0), Some(peak + 1));
     });
 }
 
@@ -78,13 +78,41 @@ fn a_time_finds_its_record_where_the_native_answer_finds_its_batch() {
         log.append(batch(c, &[2_000])).await.unwrap();
         let end = log.next_offset();
         // The native answer: the batch, with its newest timestamp (ADR 0059).
-        assert_eq!(by_time(&log, 1_003, end).await.unwrap(), Some((a, 1_010)));
+        assert_eq!(by_time(&log, log.start_offset(), 1_003, end).await.unwrap(), Some((a, 1_010)));
         // Kafka's: the record (ADR 0150), with its batch's term.
-        assert_eq!(record_by_time(&log, 1_003, end).await.unwrap(), Some((a + 1, 1_005, 1)));
-        assert_eq!(record_by_time(&log, 1_000, end).await.unwrap(), Some((a, 1_000, 1)));
-        assert_eq!(record_by_time(&log, 2_700, end).await.unwrap(), Some((b + 1, 3_000, 1)));
-        assert_eq!(record_by_time(&log, 3_001, end).await.unwrap(), None);
+        assert_eq!(record_by_time(&log, log.start_offset(), 1_003, end).await.unwrap(), Some((a + 1, 1_005, 1)));
+        assert_eq!(record_by_time(&log, log.start_offset(), 1_000, end).await.unwrap(), Some((a, 1_000, 1)));
+        assert_eq!(record_by_time(&log, log.start_offset(), 2_700, end).await.unwrap(), Some((b + 1, 3_000, 1)));
+        assert_eq!(record_by_time(&log, log.start_offset(), 3_001, end).await.unwrap(), None);
         // Only below the reader's end.
-        assert_eq!(record_by_time(&log, 2_700, b).await.unwrap(), None);
+        assert_eq!(record_by_time(&log, log.start_offset(), 2_700, b).await.unwrap(), None);
+    });
+}
+
+#[test]
+fn a_time_below_a_logical_start_finds_nothing_there() {
+    Sim::new(83).run(|rt| async move {
+        let config = LogConfig { segment_bytes: 16 * 1024, index_interval_bytes: INTERVAL };
+        let mut log = Log::open(rt.clone(), "start", config).await.unwrap();
+        let a = log.next_offset();
+        log.append(batch(a, &[1_000, 1_005, 1_010])).await.unwrap();
+        let b = log.next_offset();
+        log.append(batch(b, &[2_500, 3_000])).await.unwrap();
+        let end = log.next_offset();
+        // A logical start inside the first batch (ADR 0161): its first two
+        // records are gone for readers.
+        let start = a + 2;
+        assert_eq!(record_by_time(&log, start, 0, end).await.unwrap(), Some((a + 2, 1_010, 1)));
+        assert_eq!(by_time(&log, start, 1_003, end).await.unwrap(), Some((start, 1_010)), "named by the start");
+        // Past the start's batch, the second batch.
+        let start = b + 1;
+        assert_eq!(record_by_time(&log, start, 0, end).await.unwrap(), Some((b + 1, 3_000, 1)));
+        assert_eq!(by_time(&log, start, 2_600, end).await.unwrap(), Some((start, 3_000)));
+        assert_eq!(by_time(&log, start, 3_001, end).await.unwrap(), None);
+        // The newest timestamp of all lies below the start: none, as no
+        // reader can fetch it.
+        let peak = b + 1;
+        assert_eq!(max_time_scan(&log, peak + 1, end).await.unwrap().0, None);
+        assert_eq!(max_time_scan(&log, peak, end).await.unwrap().0.map(|f| f.0), Some(peak));
     });
 }

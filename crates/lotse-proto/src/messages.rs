@@ -3372,8 +3372,8 @@ impl SaslAuthenticateResponse {
     }
 }
 
-/// A user's SCRAM-SHA-512 credential as the broker keeps it: never the
-/// password.
+/// A user's SCRAM credential as the broker keeps it, SHA-512's or
+/// SHA-256's: never the password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScramCredentialData {
     /// PBKDF2 iterations, at least 4096.
@@ -3386,14 +3386,52 @@ pub struct ScramCredentialData {
     pub server_key: Bytes,
 }
 
-/// Sets or removes a user's SCRAM credential (admin). Answered with
+impl ScramCredentialData {
+    fn put(&self, w: &mut Writer) {
+        w.u32(self.iterations);
+        w.bytes(&self.salt);
+        w.bytes(&self.stored_key);
+        w.bytes(&self.server_key);
+    }
+    fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        Ok(ScramCredentialData {
+            iterations: r.u32()?,
+            salt: r.bytes()?,
+            stored_key: r.bytes()?,
+            server_key: r.bytes()?,
+        })
+    }
+}
+
+/// `AlterUserRequest` tag: the SCRAM-SHA-256 credential (ADR 0157).
+const TAG_CREDENTIAL_256: u64 = 0;
+/// `AlterUserRequest` tag: change one mechanism's credential only (ADR 0157).
+const TAG_MECHANISMS: u64 = 1;
+
+/// Sets or removes a user's SCRAM credentials (admin). Answered with
 /// [`AdminResponse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterUserRequest {
     /// The user name.
     pub user: String,
-    /// The new credential; `None` removes the user's.
+    /// The new SCRAM-SHA-512 credential; `None` removes the user's
+    /// credentials.
     pub credential: Option<ScramCredentialData>,
+    /// Tag 0: the new SCRAM-SHA-256 credential beside it, with its own salt,
+    /// for Kafka clients (ADR 0157). Only with `credential`; a node stores
+    /// it from cluster version 0.5, and drops it before. Boxed: every
+    /// request is as large as the largest.
+    pub credential_256: Option<Box<ScramCredentialData>>,
+    /// Tag 1: change only the credentials of these SCRAM mechanisms, by
+    /// Kafka's numbers added (1 SCRAM-SHA-256, 2 SCRAM-SHA-512, 3 both),
+    /// and keep the other as it is (ADR 0157): each set from `credential`
+    /// (SHA-512) or `credential_256` (SHA-256), or removed when that is
+    /// absent; a field of a mechanism not named must be absent, and with
+    /// both named both fields are present or neither. Send it only while
+    /// cluster version 0.5 is in force: a node takes it from then, and a
+    /// node of an earlier release does not know the tag and would read the
+    /// request as removing the user. Only a node sends it, for Kafka.
+    pub mechanisms: Option<u8>,
 }
 
 impl AlterUserRequest {
@@ -3402,43 +3440,69 @@ impl AlterUserRequest {
         match &self.credential {
             Some(c) => {
                 w.u8(1);
-                w.u32(c.iterations);
-                w.bytes(&c.salt);
-                w.bytes(&c.stored_key);
-                w.bytes(&c.server_key);
+                c.put(w);
             }
             None => w.u8(0),
         }
-        w.no_tags();
+        let mut tags = Vec::new();
+        if let Some(c) = &self.credential_256 {
+            let mut v = Writer::new();
+            c.put(&mut v);
+            tags.push((TAG_CREDENTIAL_256, v.finish()));
+        }
+        if let Some(m) = self.mechanisms {
+            let mut v = Writer::new();
+            v.u8(m);
+            tags.push((TAG_MECHANISMS, v.finish()));
+        }
+        w.tags(&tags);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let user = r.string()?;
         let credential = match r.u8()? {
             0 => None,
-            1 => Some(ScramCredentialData {
-                iterations: r.u32()?,
-                salt: r.bytes()?,
-                stored_key: r.bytes()?,
-                server_key: r.bytes()?,
-            }),
+            1 => Some(ScramCredentialData::get(r)?),
             _ => return Err(DecodeError::Malformed("credential flag is neither 0 nor 1")),
         };
-        r.tags()?;
-        Ok(AlterUserRequest { user, credential })
+        let (mut credential_256, mut mechanisms) = (None, None);
+        for (tag, value) in r.tags()? {
+            if tag == TAG_CREDENTIAL_256 {
+                let mut v = Reader::new(value);
+                credential_256 = Some(Box::new(ScramCredentialData::get(&mut v)?));
+                v.finish()?;
+            } else if tag == TAG_MECHANISMS {
+                let mut v = Reader::new(value);
+                mechanisms = Some(v.u8()?);
+                v.finish()?;
+            }
+        }
+        Ok(AlterUserRequest { user, credential, credential_256, mechanisms })
     }
 }
 
+/// `DescribeUsersRequest` tag: an entry per mechanism (ADR 0157).
+const TAG_EACH_MECHANISM: u64 = 0;
+
 /// Lists the users with a SCRAM credential (admin).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DescribeUsersRequest;
+pub struct DescribeUsersRequest {
+    /// Tag 0: an entry for each mechanism a user has a credential of,
+    /// `SCRAM-SHA-256` beside `SCRAM-SHA-512` (ADR 0157); without it, one
+    /// entry per user, SCRAM-SHA-512's, as before.
+    pub each_mechanism: bool,
+}
 
 impl DescribeUsersRequest {
     pub(crate) fn put(&self, w: &mut Writer) {
-        w.no_tags();
+        if self.each_mechanism {
+            w.tags(&[(TAG_EACH_MECHANISM, Bytes::new())]);
+        } else {
+            w.no_tags();
+        }
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        r.tags()?;
-        Ok(DescribeUsersRequest)
+        let each_mechanism = r.tags()?.iter().any(|(tag, _)| *tag == TAG_EACH_MECHANISM);
+        Ok(DescribeUsersRequest { each_mechanism })
     }
 }
 
@@ -3447,7 +3511,8 @@ impl DescribeUsersRequest {
 pub struct UserEntry {
     /// The user name.
     pub name: String,
-    /// `SCRAM-SHA-512`.
+    /// `SCRAM-SHA-512`, or `SCRAM-SHA-256` for an entry of its own when
+    /// [`DescribeUsersRequest::each_mechanism`] asked for one.
     pub mechanism: String,
     /// The credential's iterations.
     pub iterations: u32,
@@ -4851,6 +4916,10 @@ pub mod session_mechanism {
     /// An access token (`lotse_auth::token`); the entry names it in
     /// `token_id`.
     pub const TOKEN: u8 = 4;
+    /// SASL SCRAM-SHA-256, on a Kafka listener only (ADR 0157).
+    pub const SCRAM_SHA_256: u8 = 5;
+    /// SASL PLAIN, on a Kafka listener over TLS only (ADR 0157).
+    pub const PLAIN: u8 = 6;
 }
 
 /// One open client session on a node.
@@ -5236,6 +5305,31 @@ pub struct CreateTokenRequest {
     /// SHA-256 of the secret (32 bytes); the server checks the length, the
     /// codec does not.
     pub secret_hash: Bytes,
+    /// Tag 0: a Kafka delegation token (ADR 0159): the id the node that drew
+    /// the secret chose for it and the token's SCRAM credentials, derived
+    /// from its text. Sent only by a node, only while cluster version 0.5
+    /// is in force; a node of an earlier release does not know the tag. A
+    /// client's own request with it is refused with `INVALID_REQUEST`.
+    /// Boxed: every request is as large as the largest.
+    pub kafka: Option<Box<KafkaTokenData>>,
+}
+
+/// [`CreateTokenRequest`]'s tag of a Kafka delegation token.
+const TAG_KAFKA_TOKEN: u64 = 0;
+
+/// What a Kafka delegation token adds to an access token (ADR 0159): an id
+/// chosen before the record is written, because its SCRAM password, the
+/// token's text, names the id, and the SCRAM credentials of that password.
+/// Never the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaTokenData {
+    /// The token's id, at least 2^63, so it never meets an id a record's
+    /// index gives.
+    pub id: u64,
+    /// The SCRAM-SHA-256 credential.
+    pub sha256: ScramCredentialData,
+    /// The SCRAM-SHA-512 credential.
+    pub sha512: ScramCredentialData,
 }
 
 impl CreateTokenRequest {
@@ -5244,13 +5338,29 @@ impl CreateTokenRequest {
         w.string(&self.owner);
         w.u8(self.lifetime);
         w.bytes(&self.secret_hash);
-        w.no_tags();
+        let mut tags = Vec::new();
+        if let Some(k) = &self.kafka {
+            let mut v = Writer::new();
+            v.u64(k.id);
+            k.sha256.put(&mut v);
+            k.sha512.put(&mut v);
+            tags.push((TAG_KAFKA_TOKEN, v.finish()));
+        }
+        w.tags(&tags);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        let req =
-            CreateTokenRequest { name: r.string()?, owner: r.string()?, lifetime: r.u8()?, secret_hash: r.bytes()? };
-        r.tags()?;
-        Ok(req)
+        let (name, owner, lifetime, secret_hash) = (r.string()?, r.string()?, r.u8()?, r.bytes()?);
+        let mut kafka = None;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_KAFKA_TOKEN {
+                let mut v = Reader::new(value);
+                let id = v.u64()?;
+                let (sha256, sha512) = (ScramCredentialData::get(&mut v)?, ScramCredentialData::get(&mut v)?);
+                v.finish()?;
+                kafka = Some(Box::new(KafkaTokenData { id, sha256, sha512 }));
+            }
+        }
+        Ok(CreateTokenRequest { name, owner, lifetime, secret_hash, kafka })
     }
 }
 
@@ -5550,7 +5660,19 @@ pub struct AlterRateRequest {
     /// Fetched and delivered bytes per second; absent for no limit. Both
     /// absent removes the rate.
     pub out_bps: Option<u64>,
+    /// Tag 0: change only these directions, added (1 in, 2 out, 3 both),
+    /// and keep the other as it is when the change applies (ADR 0158): each
+    /// set from `in_bps` or `out_bps`, or removed when that is absent; a
+    /// direction not named must be absent. Without it both are set, as
+    /// before. Send it only while cluster version 0.5 is in force: a node
+    /// takes it from then, and a node of an earlier release does not know
+    /// the tag and would read the request as removing the other direction.
+    /// Only a node sends it, for Kafka.
+    pub directions: Option<u8>,
 }
+
+/// `AlterRateRequest` tag: the directions it changes (ADR 0158).
+const TAG_DIRECTIONS: u64 = 0;
 
 impl AlterRateRequest {
     pub(crate) fn put(&self, w: &mut Writer) {
@@ -5558,16 +5680,30 @@ impl AlterRateRequest {
         put_opt_subject(w, self.subject.as_ref());
         put_opt_u64(w, self.in_bps);
         put_opt_u64(w, self.out_bps);
-        w.no_tags();
+        match self.directions {
+            Some(d) => {
+                let mut v = Writer::new();
+                v.u8(d);
+                w.tags(&[(TAG_DIRECTIONS, v.finish())]);
+            }
+            None => w.no_tags(),
+        }
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        let req = AlterRateRequest {
+        let mut req = AlterRateRequest {
             tenant: r.string()?,
             subject: get_opt_subject(r)?,
             in_bps: get_opt_u64(r)?,
             out_bps: get_opt_u64(r)?,
+            directions: None,
         };
-        r.tags()?;
+        for (tag, value) in r.tags()? {
+            if tag == TAG_DIRECTIONS {
+                let mut v = Reader::new(value);
+                req.directions = Some(v.u8()?);
+                v.finish()?;
+            }
+        }
         Ok(req)
     }
 }
@@ -6013,5 +6149,394 @@ impl ListOffsetsResponse {
         })?;
         r.tags()?;
         Ok(ListOffsetsResponse { resources })
+    }
+}
+
+/// The codes of a Kafka ACL's fields as the ACL requests carry them (ADR
+/// 0156): Kafka's own numbers for resource types, pattern types, operations
+/// and permissions, with Kafka's two filter values.
+pub mod acl_code {
+    /// In a filter: any value of the field.
+    pub const ANY: u8 = 1;
+    /// In a filter's pattern type: every literal, `*` or prefixed entry
+    /// that covers the filter's resource name (Kafka's `MATCH`).
+    pub const MATCH: u8 = 2;
+}
+
+/// One Kafka ACL entry (ADR 0156), each field as Kafka numbers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclBinding {
+    /// Topic 2, Group 3, Cluster 4, TransactionalId 5, DelegationToken 6.
+    pub resource_type: u8,
+    /// The resource's name, a prefix, or `*`.
+    pub resource_name: String,
+    /// Literal 3 or Prefixed 4.
+    pub pattern: u8,
+    /// `User:<name>`, `User:*` or `Group:<name>`.
+    pub principal: String,
+    /// An address, or `*`.
+    pub host: String,
+    /// All 2, Read 3, Write 4, Create 5, Delete 6, Alter 7, Describe 8,
+    /// ClusterAction 9, DescribeConfigs 10, AlterConfigs 11,
+    /// IdempotentWrite 12, CreateTokens 13, DescribeTokens 14.
+    pub operation: u8,
+    /// Deny 2 or Allow 3.
+    pub permission: u8,
+}
+
+fn put_acl(w: &mut Writer, a: &AclBinding) {
+    w.u8(a.resource_type);
+    w.string(&a.resource_name);
+    w.u8(a.pattern);
+    w.string(&a.principal);
+    w.string(&a.host);
+    w.u8(a.operation);
+    w.u8(a.permission);
+    w.no_tags();
+}
+
+fn get_acl(r: &mut Reader) -> Result<AclBinding, DecodeError> {
+    let a = AclBinding {
+        resource_type: r.u8()?,
+        resource_name: r.string()?,
+        pattern: r.u8()?,
+        principal: r.string()?,
+        host: r.string()?,
+        operation: r.u8()?,
+        permission: r.u8()?,
+    };
+    r.tags()?;
+    Ok(a)
+}
+
+/// type, name, pattern, principal, host, operation, permission, no tags.
+const ACL_MIN: usize = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+fn put_acls(w: &mut Writer, acls: &[AclBinding]) {
+    w.array(acls, put_acl);
+}
+
+fn get_acls(r: &mut Reader) -> Result<Vec<AclBinding>, DecodeError> {
+    r.array(ACL_MIN, get_acl)
+}
+
+/// Which ACLs a describe or delete asks for (ADR 0156): [`acl_code::ANY`]
+/// or an absent string matches every value of a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclFilter {
+    /// A resource type, or [`acl_code::ANY`].
+    pub resource_type: u8,
+    /// The resource name exactly (with [`acl_code::MATCH`], the name an
+    /// entry must cover); absent for any.
+    pub resource_name: Option<String>,
+    /// A pattern type, [`acl_code::ANY`] or [`acl_code::MATCH`].
+    pub pattern: u8,
+    /// The principal exactly; absent for any.
+    pub principal: Option<String>,
+    /// The host exactly; absent for any.
+    pub host: Option<String>,
+    /// An operation, or [`acl_code::ANY`].
+    pub operation: u8,
+    /// A permission, or [`acl_code::ANY`].
+    pub permission: u8,
+}
+
+impl Default for AclFilter {
+    fn default() -> Self {
+        AclFilter {
+            resource_type: acl_code::ANY,
+            resource_name: None,
+            pattern: acl_code::ANY,
+            principal: None,
+            host: None,
+            operation: acl_code::ANY,
+            permission: acl_code::ANY,
+        }
+    }
+}
+
+fn put_acl_filter(w: &mut Writer, f: &AclFilter) {
+    w.u8(f.resource_type);
+    w.opt_string(f.resource_name.as_deref());
+    w.u8(f.pattern);
+    w.opt_string(f.principal.as_deref());
+    w.opt_string(f.host.as_deref());
+    w.u8(f.operation);
+    w.u8(f.permission);
+    w.no_tags();
+}
+
+fn get_acl_filter(r: &mut Reader) -> Result<AclFilter, DecodeError> {
+    let f = AclFilter {
+        resource_type: r.u8()?,
+        resource_name: r.opt_string()?,
+        pattern: r.u8()?,
+        principal: r.opt_string()?,
+        host: r.opt_string()?,
+        operation: r.u8()?,
+        permission: r.u8()?,
+    };
+    r.tags()?;
+    Ok(f)
+}
+
+/// `CreateAcls` (ADR 0156): adds Kafka ACLs to a tenant, all in one
+/// metadata change; an entry already there stays as it is. Needs a tenant
+/// admin role of the whole tenant or a cluster admin's, whatever ACLs hold;
+/// from cluster version 0.5. Answered with [`AdminResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateAclsRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// The entries.
+    pub acls: Vec<AclBinding>,
+}
+
+impl CreateAclsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        put_acls(w, &self.acls);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = CreateAclsRequest { tenant: r.string()?, acls: get_acls(r)? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// `DescribeAcls` (ADR 0156): a tenant's Kafka ACLs a filter matches. Needs
+/// the same role as [`CreateAclsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeAclsRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// Which entries.
+    pub filter: AclFilter,
+}
+
+impl DescribeAclsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        put_acl_filter(w, &self.filter);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let req = DescribeAclsRequest { tenant: r.string()?, filter: get_acl_filter(r)? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// Answer to [`DescribeAclsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DescribeAclsResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// Why, for a refusal.
+    pub error_msg: Option<String>,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// The entries, in a fixed order.
+    pub acls: Vec<AclBinding>,
+}
+
+impl DescribeAclsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.opt_string(self.error_msg.as_deref());
+        put_acls(w, &self.acls);
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, error_msg, acls) = (ErrorCode(r.u16()?), r.opt_string()?, get_acls(r)?);
+        Ok(DescribeAclsResponse { error, error_msg, leader_hint: get_hint(r)?, acls })
+    }
+}
+
+/// `DeleteAcls` (ADR 0156): removes a tenant's Kafka ACLs that any of the
+/// filters matches, all in one metadata change. Needs the same role as
+/// [`CreateAclsRequest`]; from cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteAclsRequest {
+    /// The tenant.
+    pub tenant: String,
+    /// The filters.
+    pub filters: Vec<AclFilter>,
+}
+
+impl DeleteAclsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.tenant);
+        w.array(&self.filters, put_acl_filter);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        // type, name?, pattern, principal?, host?, operation, permission, no tags.
+        let req =
+            DeleteAclsRequest { tenant: r.string()?, filters: r.array(1 + 2 + 1 + 2 + 2 + 1 + 1 + 1, get_acl_filter)? };
+        r.tags()?;
+        Ok(req)
+    }
+}
+
+/// Answer to [`DeleteAclsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeleteAclsResponse {
+    /// Outcome.
+    pub error: ErrorCode,
+    /// Why, for a refusal.
+    pub error_msg: Option<String>,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// Per filter, in the request's order, the entries it matched, which are
+    /// gone; an entry two filters match is named for each.
+    pub results: Vec<Vec<AclBinding>>,
+}
+
+impl DeleteAclsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.opt_string(self.error_msg.as_deref());
+        w.array(&self.results, |w, acls| put_acls(w, acls));
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, error_msg) = (ErrorCode(r.u16()?), r.opt_string()?);
+        let results = r.array(1, get_acls)?;
+        Ok(DeleteAclsResponse { error, error_msg, leader_hint: get_hint(r)?, results })
+    }
+}
+
+/// What [`DeleteRecordsPartition::offset`] may ask for besides an offset.
+pub mod delete_records {
+    /// Everything committed: the partition's high watermark, as Kafka's
+    /// `DeleteRecords` reads −1.
+    pub const HIGH_WATERMARK: i64 = -1;
+}
+
+/// Moves stream partitions' log starts forward (ADR 0161): records below
+/// the new start are no longer read and go with whole segments later.
+/// Served by each partition's leader, which writes one log-start batch
+/// and answers once it applied it; from cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsRequest {
+    /// The partitions, per stream.
+    pub resources: Vec<DeleteRecordsResource>,
+    /// How long the leader waits for its batch to apply.
+    pub timeout_ms: u32,
+}
+
+/// The partitions of one stream whose records to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResource {
+    /// The stream.
+    pub resource_id: u64,
+    /// Its partitions.
+    pub partitions: Vec<DeleteRecordsPartition>,
+}
+
+/// One partition and where its log is to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteRecordsPartition {
+    /// Partition number.
+    pub partition: u32,
+    /// The offset the log is to start at, at most the high watermark, or
+    /// [`delete_records::HIGH_WATERMARK`].
+    pub offset: i64,
+}
+
+impl DeleteRecordsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.resources, |w, res| {
+            w.u64(res.resource_id);
+            w.array(&res.partitions, |w, p| {
+                w.u32(p.partition);
+                w.i64(p.offset);
+                w.no_tags();
+            });
+            w.no_tags();
+        });
+        w.u32(self.timeout_ms);
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let resources = r.array(10, |r| {
+            let resource_id = r.u64()?;
+            let partitions = r.array(13, |r| {
+                let p = DeleteRecordsPartition { partition: r.u32()?, offset: r.i64()? };
+                r.tags()?;
+                Ok(p)
+            })?;
+            r.tags()?;
+            Ok(DeleteRecordsResource { resource_id, partitions })
+        })?;
+        let timeout_ms = r.u32()?;
+        r.tags()?;
+        Ok(DeleteRecordsRequest { resources, timeout_ms })
+    }
+}
+
+/// The answer for one partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteRecordsPartitionResponse {
+    /// Partition number.
+    pub partition: u32,
+    /// Outcome: [`ErrorCode::OFFSET_OUT_OF_RANGE`] for an offset above the
+    /// high watermark, nothing written.
+    pub error: ErrorCode,
+    /// The partition's log start once the batch applied (Kafka's low
+    /// watermark); 0 with an error.
+    pub low_watermark: u64,
+    /// The leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+}
+
+/// The answers for one stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResourceResponse {
+    /// The stream.
+    pub resource_id: u64,
+    /// Its partitions, in the order asked.
+    pub partitions: Vec<DeleteRecordsPartitionResponse>,
+}
+
+/// Answer to [`DeleteRecordsRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecordsResponse {
+    /// Per stream, in the order asked.
+    pub resources: Vec<DeleteRecordsResourceResponse>,
+}
+
+impl DeleteRecordsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.resources, |w, res| {
+            w.u64(res.resource_id);
+            w.array(&res.partitions, |w, p| {
+                w.u32(p.partition);
+                w.u16(p.error.0);
+                w.u64(p.low_watermark);
+                put_hint(w, p.leader_hint);
+            });
+            w.no_tags();
+        });
+        w.no_tags();
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let resources = r.array(10, |r| {
+            let resource_id = r.u64()?;
+            let partitions = r.array(15, |r| {
+                Ok(DeleteRecordsPartitionResponse {
+                    partition: r.u32()?,
+                    error: ErrorCode(r.u16()?),
+                    low_watermark: r.u64()?,
+                    leader_hint: get_hint(r)?,
+                })
+            })?;
+            r.tags()?;
+            Ok(DeleteRecordsResourceResponse { resource_id, partitions })
+        })?;
+        r.tags()?;
+        Ok(DeleteRecordsResponse { resources })
     }
 }

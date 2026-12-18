@@ -49,7 +49,7 @@ pub(crate) fn alter_quota_change(
     if req.prefix.is_empty() && !admin {
         return Err((ErrorCode::UNAUTHORIZED, format!("{who} may not set a tenant's own limit; a cluster admin does")));
     }
-    if !admin && !access.may(who, Operation::Admin, &req.tenant, &req.prefix) {
+    if !admin && !access.role_allows(who, Operation::Admin, &req.tenant, &req.prefix) {
         let why = format!("{who} may not set a limit on {:?} in tenant {:?}", req.prefix, req.tenant);
         return Err((ErrorCode::UNAUTHORIZED, why));
     }

@@ -7,6 +7,7 @@
 
 #![warn(missing_docs)]
 
+pub mod acls;
 pub mod api;
 pub mod assets;
 pub mod auth;
@@ -96,6 +97,7 @@ pub fn router(state: AppState) -> Router {
         .route("/clusters/{cluster}/users/{name}/credential", put(api::set_credential))
         .route("/clusters/{cluster}/users/{name}", delete(api::delete_user))
         .route("/clusters/{cluster}/bindings", get(api::bindings).post(api::add_binding).delete(api::remove_binding))
+        .route("/clusters/{cluster}/acls", get(api::acls).post(api::create_acl).delete(api::delete_acl))
         .route("/clusters/{cluster}/sessions/revoke", post(api::revoke_sessions))
         .route("/clusters/{cluster}/tokens", get(api::tokens).post(api::create_token))
         .route("/clusters/{cluster}/audit", get(api::audit))

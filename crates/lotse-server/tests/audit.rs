@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
 use lotse_proto::cluster_version::of;
@@ -99,7 +99,7 @@ async fn start(rt: &SimRuntime, cfg: impl Fn(NodeId) -> NodeConfig) -> Vec<Node<
 /// A cluster that requires SCRAM, with the configured admin `admin`.
 async fn secure_cluster(rt: &SimRuntime) -> Vec<Node<SimRuntime>> {
     let mut users = BTreeMap::new();
-    users.insert("admin".to_string(), ScramCredential::new("admin-pw", b"configured-salt", 4096));
+    users.insert("admin".to_string(), ScramCredential::new(ScramHash::Sha512, "admin-pw", b"configured-salt", 4096));
     let auth = lotse_server::AuthConfig {
         required: true,
         scram: true,
@@ -748,7 +748,10 @@ fn a_conditional_delete_is_made_by_who_asked() {
         Sim::new(seed).run(|rt| async move {
             let mut users = BTreeMap::new();
             for u in ["alice", "bob"] {
-                users.insert(u.to_string(), ScramCredential::new(&format!("{u}-pw"), b"configured-salt", 4096));
+                users.insert(
+                    u.to_string(),
+                    ScramCredential::new(ScramHash::Sha512, &format!("{u}-pw"), b"configured-salt", 4096),
+                );
             }
             let auth = lotse_server::AuthConfig {
                 required: true,
@@ -853,7 +856,10 @@ fn audit_records_every_change_once_under_faults() {
         Sim::new(seed).run(|rt| async move {
             let mut users = BTreeMap::new();
             for u in ["alice", "bob"] {
-                users.insert(u.to_string(), ScramCredential::new(&format!("{u}-pw"), b"configured-salt", 4096));
+                users.insert(
+                    u.to_string(),
+                    ScramCredential::new(ScramHash::Sha512, &format!("{u}-pw"), b"configured-salt", 4096),
+                );
             }
             let auth = lotse_server::AuthConfig {
                 required: true,

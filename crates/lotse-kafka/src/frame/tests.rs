@@ -66,7 +66,7 @@ fn request_header_v2_for_flexible_versions() {
 
 #[test]
 fn every_present_api_decodes_at_its_lowest_and_highest_version() {
-    let cases: [(i16, (i16, i16), Body); 20] = [
+    let cases: [(i16, (i16, i16), Body); 29] = [
         (0, (3, 13), |v| body_of(&ProduceRequest::default(), v)),
         (1, (4, 18), |v| body_of(&FetchRequest::default(), v)),
         (2, (1, 11), |v| body_of(&crate::messages::ListOffsetsRequest::default(), v)),
@@ -87,6 +87,15 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
         (32, (1, 4), |v| body_of(&crate::messages::DescribeConfigsRequest::default(), v)),
         (33, (0, 2), |v| body_of(&crate::messages::AlterConfigsRequest::default(), v)),
         (44, (0, 1), |v| body_of(&crate::messages::IncrementalAlterConfigsRequest::default(), v)),
+        (29, (1, 3), |v| body_of(&crate::messages::DescribeAclsRequest::default(), v)),
+        (30, (1, 3), |v| body_of(&crate::messages::CreateAclsRequest::default(), v)),
+        (31, (1, 3), |v| body_of(&crate::messages::DeleteAclsRequest::default(), v)),
+        (48, (0, 1), |v| body_of(&crate::messages::DescribeClientQuotasRequest::default(), v)),
+        (49, (0, 1), |v| body_of(&crate::messages::AlterClientQuotasRequest::default(), v)),
+        (43, (0, 2), |v| body_of(&crate::messages::ElectLeadersRequest::default(), v)),
+        (45, (0, 1), |v| body_of(&crate::messages::AlterPartitionReassignmentsRequest::default(), v)),
+        (46, (0, 0), |v| body_of(&crate::messages::ListPartitionReassignmentsRequest::default(), v)),
+        (21, (0, 2), |v| body_of(&crate::messages::DeleteRecordsRequest::default(), v)),
     ];
     for (key, (lowest, highest), body) in cases {
         for version in [lowest, highest] {
@@ -106,6 +115,9 @@ fn every_present_api_decodes_at_its_lowest_and_highest_version() {
                 37 | 33 => version >= 2,
                 32 => version >= 4,
                 44 => version >= 1,
+                29..=31 => version >= 2,
+                48 | 49 => version >= 1,
+                43 | 21 => version >= 2,
                 _ => true,
             };
             let bytes = frame(key, version, 1, Some("c"), flexible, &body(version));
@@ -173,9 +185,9 @@ fn an_unknown_api_key_or_version_is_unsupported() {
             (_, other) => panic!("key {key} v{version}: {other:?}"),
         }
     }
-    // Known to Kafka and generated, but not answered yet: also unsupported, never decoded.
-    let describe_acls = frame(29, 3, 5, None, true, b"");
-    assert!(matches!(decode_request(describe_acls).unwrap(), Decoded::Unsupported(_)));
+    // Known to Kafka and generated, but not answered: also unsupported, never decoded.
+    let describe_quorum = frame(55, 0, 5, None, true, b"");
+    assert!(matches!(decode_request(describe_quorum).unwrap(), Decoded::Unsupported(_)));
     // Fetch before version 4, which Kafka 4 dropped.
     let old_fetch = frame(1, 3, 5, None, false, b"");
     assert!(matches!(decode_request(old_fetch).unwrap(), Decoded::Unsupported(_)));
@@ -218,12 +230,37 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(42), Some((0, 3)), "DeleteGroups");
     assert_eq!(range(47), Some((0, 0)), "OffsetDelete");
     assert_eq!(range(69), Some((0, 1)), "ConsumerGroupDescribe");
+    assert_eq!(range(29), Some((1, 3)), "DescribeAcls");
+    assert_eq!(range(30), Some((1, 3)), "CreateAcls");
+    assert_eq!(range(31), Some((1, 3)), "DeleteAcls");
+    assert_eq!(range(50), Some((0, 0)), "DescribeUserScramCredentials");
+    assert_eq!(range(51), Some((0, 0)), "AlterUserScramCredentials");
+    assert_eq!(range(48), Some((0, 1)), "DescribeClientQuotas");
+    assert_eq!(range(49), Some((0, 1)), "AlterClientQuotas");
+    assert_eq!(range(38), Some((1, 3)), "CreateDelegationToken");
+    assert_eq!(range(39), Some((1, 2)), "RenewDelegationToken");
+    assert_eq!(range(40), Some((1, 2)), "ExpireDelegationToken");
+    assert_eq!(range(41), Some((1, 3)), "DescribeDelegationToken");
+    assert_eq!(range(43), Some((0, 2)), "ElectLeaders");
+    assert_eq!(range(45), Some((0, 1)), "AlterPartitionReassignments");
+    assert_eq!(range(46), Some((0, 0)), "ListPartitionReassignments");
+    assert_eq!(range(21), Some((0, 2)), "DeleteRecords");
+    assert_eq!(range(61), Some((0, 0)), "DescribeProducers");
+    assert_eq!(range(65), Some((0, 0)), "DescribeTransactions");
+    assert_eq!(range(66), Some((0, 2)), "ListTransactions");
+    assert_eq!(range(35), Some((1, 5)), "DescribeLogDirs");
+    assert_eq!(range(75), Some((0, 0)), "DescribeTopicPartitions");
+    // Answered, not advertised.
+    assert_eq!(range(71), None, "GetTelemetrySubscriptions");
+    assert_eq!(range(72), None, "PushTelemetry");
+    assert!(matches!(decode_request(frame(71, 0, 5, None, true, &[0; 17])).unwrap(), Decoded::Request(..)));
+    assert_eq!(range(74), Some((0, 1)), "ListConfigResources");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
         [
-            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 32, 33, 36, 37, 42,
-            44, 47, 60, 68, 69
+            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32,
+            33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 60, 61, 65, 66, 68, 69, 74, 75
         ],
         "only what is answered, in key order"
     );

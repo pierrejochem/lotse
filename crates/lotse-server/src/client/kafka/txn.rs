@@ -5,7 +5,8 @@
 //! Every request checks the transactional id itself, as `KafkaApis` does, since `FindCoordinator` asks only for
 //! `DESCRIBE` on it (ADR 0154): `WRITE`, which the producer role grants with the binding's prefix (ADR 0062), a
 //! refusal audited as denied in the listener's tenant. While cluster version 0.4 is in force every one is refused
-//! with `UNSUPPORTED_VERSION` and nothing is written, as group requests are. On any node but the coordinator group's
+//! with `UNSUPPORTED_VERSION` and nothing is written, as group requests are, and while this node's metadata view may be
+//! behind with `COORDINATOR_LOAD_IN_PROGRESS`, which clients retry (ADR 0164). On any node but the coordinator group's
 //! leader a request is `NOT_COORDINATOR`, on the leader before it applied an entry of its term
 //! `COORDINATOR_LOAD_IN_PROGRESS`.
 //!
@@ -42,11 +43,11 @@ use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::groups::{MAX_METADATA_BYTES, Named, group_refusal, known_of, resolve};
-use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error};
+use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, unseen_code};
 use crate::client::coord::{Busy, EndStep, KafkaInit, KafkaTxn, TxnRefusal, end_step_v1, end_step_v2, txn_refusal};
 use crate::client::groups::KafkaCommitter;
 use crate::client::{Clients, ClusterView, Outbox};
-use crate::coordinator::Phase;
+use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::Tp;
 use crate::replica::{Replica, StateMachine};
 use crate::throttle::millis;
@@ -321,7 +322,7 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
     let ctx = TxnCtx::Init(at.header.clone());
     let refuse = |error_code, denied| Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied };
     let request = Request::InitProducer(native);
-    if at.view.access.check(at.principal, &request).is_err() {
+    if at.view.access.check(at.principal, at.host, &request).is_err() {
         return refuse(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![request]);
     }
     let expected = match (r.producer_id, r.producer_epoch) {
@@ -338,8 +339,8 @@ pub(super) fn init_producer_id_txn<R: Runtime, S: StateMachine>(
     if !(1..=MAX_TIMEOUT_MS).contains(&r.transaction_timeout_ms) {
         return refuse(code::INVALID_TRANSACTION_TIMEOUT, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, Vec::new());
     }
     let txn = KafkaTxn { api_key: at.header.api_key, version: at.header.api_version };
     let call = KafkaTxnCall {
@@ -406,7 +407,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
         Plan { side: Vec::new(), then: Then::Answer(ctx.refused(error_code)), denied }
     };
     let txn_probe = native(&txn_id, (0, 0), Vec::new());
-    if at.view.access.check(at.principal, &txn_probe).is_err() {
+    if at.view.access.check(at.principal, at.host, &txn_probe).is_err() {
         return refuse_all(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![txn_probe]);
     }
     // What the principal may see of the topics: one it may not is unknown to it (ADR 0039).
@@ -415,7 +416,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
         &MetadataRequest { names: if names.is_empty() { vec![String::new()] } else { names.into_iter().collect() } },
         at.view,
         at.groups,
-        at.principal,
+        (at.principal, at.host),
     );
     let mut denied = Vec::new();
     let mut failed = false;
@@ -429,7 +430,7 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
             Some(x) => {
                 let probe =
                     native(&txn_id, (0, 0), vec![TxnResource { resource_id: x.resource_id, partitions: Vec::new() }]);
-                match at.view.access.check(at.principal, &probe) {
+                match at.view.access.check(at.principal, at.host, &probe) {
                     Ok(()) => (x.resource_id, None),
                     Err(_) => {
                         denied.push(probe);
@@ -437,7 +438,17 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
                     }
                 }
             }
-            None => (0, Some(code::UNKNOWN_TOPIC_OR_PARTITION)),
+            None => (
+                0,
+                Some(unseen_code(
+                    at.view.access,
+                    at.principal,
+                    at.host,
+                    &tenant,
+                    name,
+                    code::UNKNOWN_TOPIC_OR_PARTITION,
+                )),
+            ),
         };
         let count = res.map_or(0, |x| x.partitions.len());
         let codes: Vec<(i32, Option<i16>)> = partitions
@@ -462,8 +473,8 @@ pub(super) fn add_partitions_to_txn<R: Runtime, S: StateMachine>(
     if txn_id.is_empty() || txn_id.contains('\0') {
         return refuse_all(code::INVALID_REQUEST, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse_all(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse_all(code, Vec::new());
     }
     let (producer_id, epoch) = match producer_of(r.v3_and_below_producer_id, r.v3_and_below_producer_epoch) {
         Ok(p) => p,
@@ -515,14 +526,14 @@ pub(super) fn end_txn<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>, r:
         })
     };
     let probe = native((0, 0));
-    if at.view.access.check(at.principal, &probe).is_err() {
+    if at.view.access.check(at.principal, at.host, &probe).is_err() {
         return refuse(code::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, vec![probe]);
     }
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
         return refuse(code::INVALID_REQUEST, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, Vec::new());
     }
     let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,
@@ -554,7 +565,7 @@ fn writes_txn_id<R: Runtime, S: StateMachine>(at: &Translating<'_, R, S>, txn_id
         producer_epoch: 0,
         commit: false,
     });
-    at.view.access.check(at.principal, &probe).is_ok()
+    at.view.access.check(at.principal, at.host, &probe).is_ok()
 }
 
 /// `AddOffsetsToTxn`, versions 0 to 4, checked in `KafkaApis`' order: `WRITE` on the transactional id
@@ -593,8 +604,8 @@ pub(super) fn add_offsets_to_txn<R: Runtime, S: StateMachine>(
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
         return refuse(code::INVALID_REQUEST, Vec::new());
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, Vec::new());
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, Vec::new());
     }
     let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,
@@ -703,8 +714,8 @@ pub(super) fn txn_offset_commit<R: Runtime, S: StateMachine>(
     if r.transactional_id.is_empty() || r.transactional_id.contains('\0') {
         return refuse(code::INVALID_REQUEST, denied);
     }
-    if !crate::client::groups::writes_kafka(at.view, at.groups) {
-        return refuse(code::UNSUPPORTED_VERSION, denied);
+    if let Some(code) = at.coordinator_too_early() {
+        return refuse(code, denied);
     }
     let (producer_id, epoch) = match producer_of(r.producer_id, r.producer_epoch) {
         Ok(p) => p,
@@ -735,6 +746,16 @@ pub(super) fn txn_offset_commit<R: Runtime, S: StateMachine>(
     Plan { side: Vec::new(), then: Then::Txn(Box::new(call)), denied }
 }
 
+/// Whether the transaction whose applied state is `meta` holds `group`'s offsets, as Kafka's transaction holds the
+/// group's offsets partition: it is ongoing and `AddOffsetsToTxn` added the group, or it records no groups
+/// ([`TxnMeta::offset_groups`] `None`: a record of version 2 or 3, or a transaction opened natively or before cluster
+/// version 0.5), which holds any group while it is ongoing, as before (ADR 0155).
+pub(in crate::client) fn holds_offsets_of(meta: Option<&TxnMeta>, group: &str) -> bool {
+    meta.is_some_and(|m| {
+        m.phase == Phase::Ongoing && m.offset_groups.as_ref().is_none_or(|added| added.contains(group))
+    })
+}
+
 /// Kafka's refusal when this node cannot coordinate: `NOT_COORDINATOR` on any node but the coordinator group's
 /// leader, `COORDINATOR_LOAD_IN_PROGRESS` on the leader before it applied an entry of its term.
 pub(in crate::client) fn not_coordinating<R: Runtime, S: StateMachine>(
@@ -750,26 +771,34 @@ pub(in crate::client) fn not_coordinating<R: Runtime, S: StateMachine>(
 }
 
 impl Clients {
-    /// What a Kafka `AddOffsetsToTxn` or `TxnOffsetCommit` (`committer`) for the transaction `req` names comes to
-    /// once the producer id and epoch passed, `ongoing` while the transaction is: `Some(NONE)` for an
-    /// `AddOffsetsToTxn` of an ongoing transaction, which Kafka answers without a write; for a `TxnOffsetCommit` the
-    /// group's check ([`Clients::kafka_commit_check`] as a transactional commit). `None`: write. A `TxnOffsetCommit`
-    /// below version 5 (not `tv2`) is taken only while the transaction is ongoing, else `INVALID_TXN_STATE`, as
-    /// Kafka's version-1 verification takes it only once `AddOffsetsToTxn` added the offsets partition: a late copy
-    /// of a finished transaction's commit at the same epoch must not open a new transaction holding its stale offsets
-    /// (ADR 0155). From version 5 (transaction version 2) it adds them itself.
+    /// What a Kafka `AddOffsetsToTxn` or `TxnOffsetCommit` (`committer`) for the transaction `req` names, whose
+    /// applied state is `meta`, comes to once the producer id and epoch passed: `Some(NONE)` for an `AddOffsetsToTxn`
+    /// of an ongoing transaction that holds the group already, which Kafka answers without a write; for a
+    /// `TxnOffsetCommit` the group's check ([`Clients::kafka_commit_check`] as a transactional commit). `None`: write.
+    ///
+    /// A `TxnOffsetCommit` below version 5 (`txn` not of transaction version 2) is taken only while the transaction
+    /// is ongoing and holds the group, as Kafka's version-1 verification (`AddPartitionsToTxnManager`) takes it only
+    /// once `AddOffsetsToTxn` added the group's offsets partition: a late copy of an earlier transaction's commit at
+    /// the same epoch must neither open a transaction holding its stale offsets nor join one that did not ask to
+    /// commit that group's offsets (ADR 0155). A transaction that records no groups ([`TxnMeta::offset_groups`]
+    /// `None`) holds any group while it is ongoing, as before. Refused with Kafka's codes for the request's version:
+    /// `TRANSACTION_ABORTABLE` at version 4 (`GENERIC_ERROR_SUPPORTED`) and `INVALID_TXN_STATE` below it, which
+    /// Kafka sends older clients in its place (`DEFAULT_ERROR`). From version 5 (transaction version 2) it adds the
+    /// group itself.
+    #[allow(clippy::too_many_arguments)]
     fn kafka_offsets_check<R: Runtime, S: StateMachine>(
         &mut self,
         req: &lotse_proto::AddOffsetsToTxnRequest,
         committer: Option<&KafkaCommitter>,
-        ongoing: bool,
-        tv2: bool,
+        meta: Option<&TxnMeta>,
+        txn: KafkaTxn,
         view: &ClusterView<'_>,
         groups: &BTreeMap<GroupId, Replica<R, S>>,
     ) -> Option<i16> {
-        let Some(by) = committer else { return ongoing.then_some(code::NONE) };
-        if !tv2 && !ongoing {
-            return Some(code::INVALID_TXN_STATE);
+        let holds = holds_offsets_of(meta, &req.group_id);
+        let Some(by) = committer else { return holds.then_some(code::NONE) };
+        if !txn.tv2() && !holds {
+            return Some(if txn.version >= 4 { code::TRANSACTION_ABORTABLE } else { code::INVALID_TXN_STATE });
         }
         // The classic groups of this term, which the check reads.
         if let Err(error_code) = self.classic_ready(view, groups) {
@@ -853,16 +882,16 @@ impl Clients {
                     return outbox.kafka_fulfil(id, ctx.refused(refusal_code(r, txn.api_key, txn.version)));
                 }
                 if let Request::AddOffsetsToTxn(req) = &request {
-                    let ongoing = state.get(&req.txn_id).is_some_and(|m| m.phase == Phase::Ongoing);
+                    let meta = state.get(&req.txn_id).cloned();
                     if let Some(error_code) =
-                        self.kafka_offsets_check(req, committer.as_ref(), ongoing, txn.tv2(), view, groups)
+                        self.kafka_offsets_check(req, committer.as_ref(), meta.as_ref(), txn, view, groups)
                     {
                         return outbox.kafka_fulfil(id, ctx.refused(error_code));
                     }
                 }
                 outbox.expect(id, KafkaCtx::Txn(ctx));
                 match request {
-                    Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups),
+                    Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups, true),
                     Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, Some(txn)),
                     Request::AddOffsetsToTxn(req) => self.add_offsets_to_txn(outbox, id, req, view, groups, true),
                     _ => unreachable!("matched above"),

@@ -385,6 +385,16 @@ describe("admin calls against scripted brokers", () => {
     assert.deepEqual(Buffer.from(c.storedKey), Buffer.from(expected.storedKey));
     assert.deepEqual(Buffer.from(c.serverKey), Buffer.from(expected.serverKey));
     assert.equal(JSON.stringify([...c.salt, ...c.storedKey, ...c.serverKey]).includes("s3cret"), false);
+    // SCRAM-SHA-256's beside it, for Kafka clients (ADR 0157), with a salt of its own, as lotse-client sends both.
+    const c256 = sent?.credential256;
+    assert.ok(c256 !== undefined, "the SCRAM-SHA-256 credential is sent");
+    assert.equal(c256.salt.length, 16);
+    assert.notDeepEqual(Buffer.from(c256.salt), Buffer.from(c.salt), "a salt of its own");
+    assert.equal(c256.storedKey.length, 32);
+    assert.equal(c256.serverKey.length, 32);
+    const expected256 = ScramCredential.ofSha256("s3cret", c256.salt, c256.iterations);
+    assert.deepEqual(Buffer.from(c256.storedKey), Buffer.from(expected256.storedKey));
+    assert.deepEqual(Buffer.from(c256.serverKey), Buffer.from(expected256.serverKey));
     for (const request of b.requests()) {
       assert.ok(!Buffer.from(JSON.stringify(request, (_k, v) => (typeof v === "bigint" ? String(v) : v))).includes("s3cret"));
     }
@@ -688,6 +698,8 @@ describe("admin calls against scripted brokers", () => {
       client.moveLeader("s", 0, null),
       client.createPartitions("s", 2),
       client.nodeMetrics(),
+      client.deleteGroups(["g"]),
+      client.deleteOffsets("g", [{ stream: "s", partition: 0 }]),
     ];
     for (const c of calls) {
       await assert.rejects(c, ClientClosedError);

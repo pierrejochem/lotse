@@ -23,14 +23,20 @@
 //! every group with its kind and members' details, then classic groups (ADR
 //! 0154); version 4 begins with [`SNAPSHOT_MARK`] and [`SNAPSHOT_TXN_KAFKA`]
 //! and is version 3's layout with every transaction in the fields of
-//! transaction record version 3 (ADR 0155). Versions 3 and 4 are written
-//! only when the state holds what records of cluster version 0.5 made, so
-//! never before 0.5 is in force; all three are read.
+//! transaction record version 3 (ADR 0155); version 5 begins with
+//! [`SNAPSHOT_MARK`] and [`SNAPSHOT_TXN_GROUPS`] and is version 4's layout
+//! with every transaction in the fields of transaction record version 4.
+//! Versions 3 to 5 are written only when the state holds what records of
+//! cluster version 0.5 made, so never before 0.5 is in force; all four are
+//! read.
 //!
-//! A transaction record has two versions: 2, the native fields, and 3
+//! A transaction record has three versions: 2, the native fields; 3
 //! ([`VERSION_KAFKA`]), which adds the fields Kafka's transactions need
-//! ([`TxnMeta::has_kafka_fields`]). A meta with none of them is written as
-//! version 2, so a node of cluster version 0.4 reads it.
+//! ([`TxnMeta::has_kafka_fields`]); and 4 ([`VERSION_GROUPS`]), which adds
+//! the groups whose offsets the transaction may take
+//! ([`TxnMeta::offset_groups`]). A meta with none of them is written as
+//! version 2, so a node of cluster version 0.4 reads it, and one without
+//! recorded groups as version 3, as before.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +48,8 @@ use crate::groups::{Committed, GroupsState, OffsetKey, get_offset, put_offset};
 const VERSION: u8 = 2;
 /// A transaction record with the fields of Kafka's transactions (ADR 0155).
 const VERSION_KAFKA: u8 = 3;
+/// A transaction record that also names the groups `AddOffsetsToTxn` added (ADR 0155).
+const VERSION_GROUPS: u8 = 4;
 
 /// Where a snapshot of version 2 begins with its count of transactional
 /// ids, a snapshot of version 3 begins with this, which no such count can
@@ -52,6 +60,9 @@ const SNAPSHOT_KAFKA: u8 = 3;
 /// The snapshot version after [`SNAPSHOT_MARK`] whose transactions carry
 /// Kafka's fields (ADR 0155).
 const SNAPSHOT_TXN_KAFKA: u8 = 4;
+/// The snapshot version after [`SNAPSHOT_MARK`] whose transactions carry
+/// the groups `AddOffsetsToTxn` added (ADR 0155).
+const SNAPSHOT_TXN_GROUPS: u8 = 5;
 
 /// Where a transaction is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,16 +135,45 @@ pub(crate) struct TxnMeta {
     pub(crate) prev_producer_id: u64,
     /// The epoch before the last `InitProducerId` bump, for a retried KIP-360 `InitProducerId`.
     pub(crate) last_epoch: Option<u16>,
+    /// The consumer groups whose offsets this transaction may take from a Kafka `TxnOffsetCommit` below version 5:
+    /// those a Kafka `AddOffsetsToTxn` added, as Kafka's version-1 verification takes such a commit only once the
+    /// transaction holds the group's offsets partition (ADR 0155). `None` for a transaction that records no groups:
+    /// one opened natively, or before cluster version 0.5, or read from a record of version 2 or 3, which takes any
+    /// group while it is ongoing, as before.
+    pub(crate) offset_groups: Option<BTreeSet<String>>,
+}
+
+/// Which fields a transaction is written with: the native ones, Kafka's too (record version 3), or also the groups
+/// (record version 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    Native,
+    Kafka,
+    Groups,
 }
 
 impl TxnMeta {
-    /// Whether any field only Kafka's transactions set is not at its default, so the record needs version 3.
+    /// Whether any field only Kafka's transactions set is not at its default, so the record needs version 3 or 4.
     pub(crate) fn has_kafka_fields(&self) -> bool {
-        self.same_epoch || self.decisions != 0 || self.prev_producer_id != 0 || self.last_epoch.is_some()
+        self.same_epoch
+            || self.decisions != 0
+            || self.prev_producer_id != 0
+            || self.last_epoch.is_some()
+            || self.offset_groups.is_some()
+    }
+
+    fn form(&self) -> Form {
+        if self.offset_groups.is_some() {
+            Form::Groups
+        } else if self.has_kafka_fields() {
+            Form::Kafka
+        } else {
+            Form::Native
+        }
     }
 }
 
-fn put_meta(b: &mut BytesMut, txn_id: &str, m: &TxnMeta, kafka: bool) {
+fn put_meta(b: &mut BytesMut, txn_id: &str, m: &TxnMeta, form: Form) {
     b.put_u16_le(txn_id.len() as u16);
     b.put_slice(txn_id.as_bytes());
     b.put_u64_le(m.producer_id);
@@ -151,7 +191,7 @@ fn put_meta(b: &mut BytesMut, txn_id: &str, m: &TxnMeta, kafka: bool) {
         b.put_slice(g.as_bytes());
         put_offset(b, (*r, *p), c);
     }
-    if kafka {
+    if form >= Form::Kafka {
         b.put_u8(u8::from(m.same_epoch));
         b.put_u64_le(m.decisions);
         b.put_u64_le(m.prev_producer_id);
@@ -163,10 +203,24 @@ fn put_meta(b: &mut BytesMut, txn_id: &str, m: &TxnMeta, kafka: bool) {
             None => b.put_u8(0),
         }
     }
+    if form == Form::Groups {
+        match &m.offset_groups {
+            Some(groups) => {
+                b.put_u8(1);
+                b.put_u32_le(groups.len() as u32);
+                for g in groups {
+                    b.put_u16_le(g.len() as u16);
+                    b.put_slice(g.as_bytes());
+                }
+            }
+            None => b.put_u8(0),
+        }
+    }
 }
 
-/// Reads one transaction; `kafka` when it has record version 3's fields after the offsets.
-fn get_meta(b: &mut &[u8], kafka: bool) -> Result<(String, TxnMeta), String> {
+/// Reads one transaction in `form`: record version 3's fields after the offsets from [`Form::Kafka`], then version
+/// 4's groups for [`Form::Groups`].
+fn get_meta(b: &mut &[u8], form: Form) -> Result<(String, TxnMeta), String> {
     let short = || "transaction record is truncated".to_string();
     if b.remaining() < 2 {
         return Err(short());
@@ -203,7 +257,7 @@ fn get_meta(b: &mut &[u8], kafka: bool) -> Result<(String, TxnMeta), String> {
         offsets.insert((g, r, p), c);
     }
     let (mut same_epoch, mut decisions, mut prev_producer_id, mut last_epoch) = (false, 0, 0, None);
-    if kafka {
+    if form >= Form::Kafka {
         if b.remaining() < 18 {
             return Err(short());
         }
@@ -224,6 +278,34 @@ fn get_meta(b: &mut &[u8], kafka: bool) -> Result<(String, TxnMeta), String> {
             _ => return Err("transaction record has an unknown flag".into()),
         };
     }
+    let mut offset_groups = None;
+    if form == Form::Groups {
+        if b.remaining() < 1 {
+            return Err(short());
+        }
+        offset_groups = match b.get_u8() {
+            0 => None,
+            1 => {
+                if b.remaining() < 4 {
+                    return Err(short());
+                }
+                let mut groups = BTreeSet::new();
+                for _ in 0..b.get_u32_le() {
+                    if b.remaining() < 2 {
+                        return Err(short());
+                    }
+                    let n = usize::from(b.get_u16_le());
+                    if b.remaining() < n {
+                        return Err(short());
+                    }
+                    groups.insert(String::from_utf8(b[..n].to_vec()).map_err(|_| "group id is not UTF-8".to_string())?);
+                    b.advance(n);
+                }
+                Some(groups)
+            }
+            _ => return Err("transaction record has an unknown flag".into()),
+        };
+    }
     Ok((
         txn_id,
         TxnMeta {
@@ -237,23 +319,28 @@ fn get_meta(b: &mut &[u8], kafka: bool) -> Result<(String, TxnMeta), String> {
             decisions,
             prev_producer_id,
             last_epoch,
+            offset_groups,
         },
     ))
 }
 
-/// The record that sets `txn_id` to `meta`, as an internal control batch: version 3 when `meta` has Kafka's fields,
-/// version 2 otherwise. [`Unwritten::TooLarge`](crate::groups::Unwritten) when it would be longer than a batch, which
+/// The record that sets `txn_id` to `meta`, as an internal control batch: version 4 when `meta` records the groups
+/// `AddOffsetsToTxn` added, version 3 when it has Kafka's other fields, version 2 otherwise. [`Unwritten::TooLarge`](crate::groups::Unwritten) when it would be longer than a batch, which
 /// a transaction's partitions and offsets, added up over its requests, can make it, and
 /// [`Unwritten::BeforeKafka`](crate::groups::Unwritten) for a meta with Kafka's fields unless `writes_kafka` (cluster
 /// version 0.5 in force): nothing may write what a node of 0.4 cannot read.
 pub(crate) fn record(txn_id: &str, meta: &TxnMeta, writes_kafka: bool) -> Result<Bytes, crate::groups::Unwritten> {
-    let kafka = meta.has_kafka_fields();
-    if kafka && !writes_kafka {
+    let form = meta.form();
+    if form != Form::Native && !writes_kafka {
         return Err(crate::groups::Unwritten::BeforeKafka);
     }
     let mut b = BytesMut::new();
-    b.put_u8(if kafka { VERSION_KAFKA } else { VERSION });
-    put_meta(&mut b, txn_id, meta, kafka);
+    b.put_u8(match form {
+        Form::Native => VERSION,
+        Form::Kafka => VERSION_KAFKA,
+        Form::Groups => VERSION_GROUPS,
+    });
+    put_meta(&mut b, txn_id, meta, form);
     lotse_record::internal_control_batch(InternalControl::TxnState, &b).map_err(|_| crate::groups::Unwritten::TooLarge)
 }
 
@@ -346,11 +433,13 @@ impl CoordinatorState {
             _ => return Ok(()),
         };
         let mut b = &payload[..];
-        let version = if b.remaining() < 1 { 0 } else { b.get_u8() };
-        if version != VERSION && version != VERSION_KAFKA {
-            return Err("transaction record has an unknown version".into());
-        }
-        let (txn_id, mut meta) = get_meta(&mut b, version == VERSION_KAFKA)?;
+        let form = match if b.remaining() < 1 { 0 } else { b.get_u8() } {
+            VERSION => Form::Native,
+            VERSION_KAFKA => Form::Kafka,
+            VERSION_GROUPS => Form::Groups,
+            _ => return Err("transaction record has an unknown version".into()),
+        };
+        let (txn_id, mut meta) = get_meta(&mut b, form)?;
         if meta.producer_id == 0 {
             meta.producer_id = last;
         }
@@ -387,15 +476,19 @@ impl CoordinatorState {
     /// The applied state, for a snapshot.
     pub(crate) fn encode(&self) -> Bytes {
         let mut b = BytesMut::new();
-        let txn_kafka = self.txns.values().any(TxnMeta::has_kafka_fields);
-        let kafka = txn_kafka || self.groups.needs_kafka_form();
+        let txn_form = self.txns.values().map(TxnMeta::form).max().unwrap_or(Form::Native);
+        let kafka = txn_form != Form::Native || self.groups.needs_kafka_form();
         if kafka {
             b.put_u32_le(SNAPSHOT_MARK);
-            b.put_u8(if txn_kafka { SNAPSHOT_TXN_KAFKA } else { SNAPSHOT_KAFKA });
+            b.put_u8(match txn_form {
+                Form::Native => SNAPSHOT_KAFKA,
+                Form::Kafka => SNAPSHOT_TXN_KAFKA,
+                Form::Groups => SNAPSHOT_TXN_GROUPS,
+            });
         }
         b.put_u32_le(self.txns.len() as u32);
         for (id, m) in &self.txns {
-            put_meta(&mut b, id, m, txn_kafka);
+            put_meta(&mut b, id, m, txn_form);
         }
         if kafka {
             self.groups.encode_kafka(&mut b);
@@ -415,12 +508,13 @@ impl CoordinatorState {
             return Err(short());
         }
         let kafka = b[..4] == SNAPSHOT_MARK.to_le_bytes();
-        let mut txn_kafka = false;
+        let mut txn_form = Form::Native;
         if kafka {
             b.advance(4);
             match if b.remaining() < 1 { 0 } else { b.get_u8() } {
                 SNAPSHOT_KAFKA => {}
-                SNAPSHOT_TXN_KAFKA => txn_kafka = true,
+                SNAPSHOT_TXN_KAFKA => txn_form = Form::Kafka,
+                SNAPSHOT_TXN_GROUPS => txn_form = Form::Groups,
                 _ => return Err("coordinator state has an unknown version".into()),
             }
             if b.remaining() < 4 {
@@ -429,7 +523,7 @@ impl CoordinatorState {
         }
         let mut txns = BTreeMap::new();
         for _ in 0..b.get_u32_le() {
-            let (id, m) = get_meta(&mut b, txn_kafka)?;
+            let (id, m) = get_meta(&mut b, txn_form)?;
             txns.insert(id, m);
         }
         let groups = if kafka {
@@ -467,6 +561,7 @@ mod tests {
             decisions: 0,
             prev_producer_id: 0,
             last_epoch: None,
+            offset_groups: None,
         }
     }
 
@@ -658,7 +753,7 @@ mod tests {
         // A version 2 snapshot written by hand, as 0.4 wrote it.
         let mut b = BytesMut::new();
         b.put_u32_le(1);
-        put_meta(&mut b, "payments", &s.txns["payments"], false);
+        put_meta(&mut b, "payments", &s.txns["payments"], Form::Native);
         s.groups.encode(&mut b);
         s.groups.encode_instances(&mut b);
         let mut old = CoordinatorState::default();
@@ -724,7 +819,7 @@ mod tests {
         let m = TxnMeta { partitions: [(7, 0)].into(), ..plain() };
         let mut b = BytesMut::new();
         b.put_u8(VERSION);
-        put_meta(&mut b, "payments", &m, false);
+        put_meta(&mut b, "payments", &m, Form::Native);
         let batch = lotse_record::internal_control_batch(InternalControl::TxnState, &b).unwrap();
         let mut s = CoordinatorState::default();
         s.applied(9, &Batch::parse(&batch).unwrap().0).unwrap();
@@ -785,8 +880,77 @@ mod tests {
         assert_eq!(back, v3);
         assert!(back.txns.values().all(|m| !m.has_kafka_fields()), "version 3 reads with defaults");
         let mut unknown = bytes.to_vec();
-        unknown[4] = 5;
+        unknown[4] = 6;
         assert!(CoordinatorState::default().restore(&unknown).is_err());
+    }
+
+    /// A meta that records the groups `AddOffsetsToTxn` added.
+    fn groups_meta() -> TxnMeta {
+        TxnMeta { offset_groups: Some(["readers".to_string(), "others".to_string()].into()), ..kafka_meta() }
+    }
+
+    #[test]
+    fn txn_record_version_4_round_trips_the_groups() {
+        for m in [groups_meta(), TxnMeta { offset_groups: Some(BTreeSet::new()), ..plain() }] {
+            assert!(m.has_kafka_fields(), "recorded groups, even none, are a field of 0.5");
+            let r = record("payments", &m, true).unwrap();
+            assert_eq!(payload_version(&r), VERSION_GROUPS);
+            let mut s = CoordinatorState::default();
+            s.applied(30, &Batch::parse(&r).unwrap().0).unwrap();
+            assert_eq!(s.get("payments"), Some(&m));
+        }
+        // Without recorded groups the record is version 3 or 2, as before.
+        assert_eq!(payload_version(&record("t", &kafka_meta(), true).unwrap()), VERSION_KAFKA);
+        assert_eq!(payload_version(&record("t", &plain(), true).unwrap()), VERSION);
+    }
+
+    #[test]
+    fn txn_record_version_4_is_not_written_while_0_4_is_in_force() {
+        let none = TxnMeta { offset_groups: Some(BTreeSet::new()), ..plain() };
+        assert_eq!(record("t", &none, false), Err(crate::groups::Unwritten::BeforeKafka));
+        assert_eq!(record("t", &groups_meta(), false), Err(crate::groups::Unwritten::BeforeKafka));
+    }
+
+    #[test]
+    fn txn_record_version_4_that_is_cut_or_flagged_wrongly_is_an_error() {
+        let r = record("t", &groups_meta(), true).unwrap();
+        let Ok(Some(Control::Internal(InternalControl::TxnState, payload))) =
+            lotse_record::control(&Batch::parse(&r).unwrap().0)
+        else {
+            panic!("a transaction record")
+        };
+        for cut in 1..payload.len() {
+            let batch = lotse_record::internal_control_batch(InternalControl::TxnState, &payload[..cut]).unwrap();
+            assert!(CoordinatorState::default().applied(1, &Batch::parse(&batch).unwrap().0).is_err(), "cut at {cut}");
+        }
+        // The flag before the groups: 0 none, 1 some, anything else an error.
+        let flag_at = payload.len() - (4 + 2 + "others".len() + 2 + "readers".len()) - 1;
+        assert_eq!(payload[flag_at], 1);
+        let mut wrong = payload.to_vec();
+        wrong[flag_at] = 2;
+        let batch = lotse_record::internal_control_batch(InternalControl::TxnState, &wrong).unwrap();
+        assert!(CoordinatorState::default().applied(1, &Batch::parse(&batch).unwrap().0).is_err());
+    }
+
+    #[test]
+    fn coordinator_snapshot_version_5_round_trips_the_groups() {
+        let mut s = native_state();
+        s.txns.insert("kafka".into(), kafka_meta());
+        s.txns.insert("groups".into(), groups_meta());
+        let bytes = s.encode();
+        assert_eq!(bytes[..5], [0xff, 0xff, 0xff, 0xff, SNAPSHOT_TXN_GROUPS], "version 5");
+        let mut back = CoordinatorState::default();
+        back.restore(&bytes).unwrap();
+        assert_eq!(back, s, "a transaction without recorded groups reads back without them");
+        for cut in 0..bytes.len() {
+            assert!(CoordinatorState::default().restore(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut longer = bytes.to_vec();
+        longer.push(0);
+        assert!(CoordinatorState::default().restore(&longer).is_err(), "trailing bytes");
+        // Without recorded groups, version 4 as before.
+        s.txns.remove("groups");
+        assert_eq!(s.encode()[4], SNAPSHOT_TXN_KAFKA);
     }
 
     #[test]

@@ -993,6 +993,99 @@ public final class LotseClient implements AutoCloseable {
         return new GroupConsumer(this, group, List.of(), pattern, config);
     }
 
+    /**
+     * Deletes consumer groups that have no members, each with its committed offsets (ADR 0154), whatever their kind:
+     * native, classic Kafka or KIP-848. Each group's outcome, in the order given: {@link ErrorCode#NONE} once deleted,
+     * {@link ErrorCode#GROUP_NOT_EMPTY} while it has members, {@link ErrorCode#GROUP_NOT_FOUND} for a group with
+     * neither members nor offsets. A group whose outcome is retriable (a change on its way, a coordinator moving) is
+     * asked for again until the retry time runs out; after an attempt whose answer was lost, a group deleted by it
+     * reads {@code GROUP_NOT_FOUND}. Needs the consumer role on every group and cluster version 0.5.
+     */
+    public List<Messages.DeleteGroupResult> deleteGroups(List<String> groups) {
+        checkOpen();
+        Map<String, ErrorCode> done = new HashMap<>();
+        retrying(() -> {
+            List<String> pending = groups.stream().filter(g -> !done.containsKey(g)).toList();
+            if (pending.isEmpty()) {
+                return null;
+            }
+            Response resp = callCoordinator(pending.get(0), new Request.DeleteGroups(pending, cfg.tenant()));
+            if (!(resp instanceof Response.DeleteGroups r)) {
+                throw Attempt.retry("unexpected response to DeleteGroups: " + resp);
+            }
+            ErrorCode retry = null;
+            for (Messages.DeleteGroupResult g : r.results()) {
+                if (g.error().retriable()) {
+                    retry = g.error();
+                } else {
+                    done.put(g.groupId(), g.error());
+                }
+            }
+            if (retry != null) {
+                forgetCoordinator();
+                throw Attempt.refused(retry, "deleting a group: " + retry);
+            }
+            return null;
+        });
+        List<Messages.DeleteGroupResult> out = new ArrayList<>();
+        for (String g : groups) {
+            out.add(new Messages.DeleteGroupResult(g, done.getOrDefault(g, ErrorCode.NONE)));
+        }
+        return out;
+    }
+
+    /**
+     * Deletes group {@code group}'s committed offsets of {@code partitions} (ADR 0154): only of streams no member of
+     * the group subscribes to. Each partition's outcome, in the order given: {@link ErrorCode#NONE} once deleted (also
+     * when nothing was committed), {@link ErrorCode#GROUP_SUBSCRIBED_TO_TOPIC} for a stream a member subscribes to.
+     * Needs the consumer role on the group and on each stream, and cluster version 0.5.
+     *
+     * @throws ClientException.UnknownStream a stream does not exist
+     * @throws ClientException.Broker the group's refusal, {@link ErrorCode#GROUP_NOT_FOUND} for a group with neither
+     *     members nor offsets
+     */
+    public List<OffsetDeletion> deleteOffsets(String group, List<StreamPartition> partitions) {
+        checkOpen();
+        Map<Long, List<Long>> by = new TreeMap<>(Long::compareUnsigned);
+        List<Long> ids = new ArrayList<>();
+        for (StreamPartition p : partitions) {
+            long id = resourceId(p.stream());
+            by.computeIfAbsent(id, k -> new ArrayList<>()).add((long) p.partition());
+            ids.add(id);
+        }
+        List<Messages.TxnResource> resources = new ArrayList<>();
+        by.forEach((id, ps) -> resources.add(new Messages.TxnResource(id, ps)));
+        Request req = new Request.DeleteOffsets(group, resources, cfg.tenant());
+        Response.DeleteOffsets r = retrying(() -> {
+            Response resp = callCoordinator(group, req);
+            if (!(resp instanceof Response.DeleteOffsets d)) {
+                throw Attempt.retry("unexpected response to DeleteOffsets: " + resp);
+            }
+            if (d.error().isOk()) {
+                return d;
+            }
+            if (d.error().retriable()) {
+                forgetCoordinator();
+                throw Attempt.refused(d.error(), "deleting offsets: " + d.error());
+            }
+            throw Attempt.fail(new ClientException.Broker(d.error(), null));
+        });
+        List<OffsetDeletion> out = new ArrayList<>();
+        for (int i = 0; i < partitions.size(); i++) {
+            StreamPartition p = partitions.get(i);
+            long id = ids.get(i);
+            ErrorCode code = r.resources().stream()
+                    .filter(res -> res.resourceId() == id)
+                    .flatMap(res -> res.partitions().stream())
+                    .filter(x -> x.partition() == p.partition())
+                    .map(Messages.TxnPartitionResult::error)
+                    .findFirst()
+                    .orElse(ErrorCode.NONE);
+            out.add(new OffsetDeletion(p.stream(), p.partition(), code));
+        }
+        return out;
+    }
+
     /** The id of a stream this client has looked up, or {@code null}. */
     Long streamId(String stream) {
         synchronized (state) {
@@ -1631,12 +1724,15 @@ public final class LotseClient implements AutoCloseable {
     }
 
     /**
-     * Sets {@code user}'s SCRAM-SHA-512 password, creating the user if needed. Only a salted credential leaves the
-     * client; the password does not.
+     * Sets {@code user}'s password, creating the user if needed: SCRAM-SHA-512's credential and, beside it,
+     * SCRAM-SHA-256's for Kafka clients (ADR 0157; a node keeps it from cluster version 0.5), as {@code lotse-client}
+     * sets both. Only salted credentials leave the client (a fresh 16-byte salt for each); the password does not.
      */
     public void setUserPassword(String user, String password) {
         checkOpen();
-        adminChange(ScramCredential.forPassword(password, new SecureRandom()).alterUser(user));
+        SecureRandom random = new SecureRandom();
+        adminChange(ScramCredential.forPassword(password, random)
+                .alterUser(user, ScramCredential.forPasswordSha256(password, random)));
     }
 
     /**

@@ -85,6 +85,18 @@ export const ApiKey = {
   DESCRIBE_LIMITS: 73,
   /** Audit events from an offset on, filtered, with a cursor; on the audit group's leader (ADR 0149). */
   DESCRIBE_AUDIT: 74,
+  /** Deletes consumer groups without members, each with its committed offsets, on the coordinator (ADR 0154). */
+  DELETE_GROUPS: 77,
+  /** Deletes a group's committed offsets of partitions of streams no member reads (ADR 0154). */
+  DELETE_OFFSETS: 78,
+  /** Adds Kafka ACLs to a tenant (ADR 0156). */
+  CREATE_ACLS: 79,
+  /** A tenant's Kafka ACLs that a filter matches (ADR 0156). */
+  DESCRIBE_ACLS: 80,
+  /** Removes a tenant's Kafka ACLs that any of the filters matches (ADR 0156). */
+  DELETE_ACLS: 81,
+  /** Moves stream partitions' log starts forward, on each partition's leader (ADR 0161). */
+  DELETE_RECORDS: 82,
   WRITE_TXN_MARKERS: 1000,
 } as const;
 
@@ -157,6 +169,12 @@ export const IMPLEMENTED_KEYS: readonly number[] = [
   ApiKey.ALTER_CONNECTION_LIMIT,
   ApiKey.DESCRIBE_LIMITS,
   ApiKey.DESCRIBE_AUDIT,
+  ApiKey.DELETE_GROUPS,
+  ApiKey.DELETE_OFFSETS,
+  ApiKey.CREATE_ACLS,
+  ApiKey.DESCRIBE_ACLS,
+  ApiKey.DELETE_ACLS,
+  ApiKey.DELETE_RECORDS,
   ApiKey.PUBLISH,
 ];
 

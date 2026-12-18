@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use lotse_auth::oauth::{self, Jwks, OidcSettings, TokenError, Verified};
 use lotse_auth::roles::Subject;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_raft::NodeId;
 use lotse_rt::{CertInfo, Clock, Http, Instant};
 
-use crate::metadata::{CertKey, RevokedCert, SeenCert, StoredToken};
+use crate::metadata::{CertKey, RevokedCert, SeenCert, StoredToken, UserCredentials};
 use crate::signal::Signal;
 
 /// How long a session lasts at most before the client must authenticate
@@ -40,7 +40,8 @@ pub struct AuthConfig {
     /// A client certificate names its principal.
     pub mtls: bool,
     /// SASL SCRAM-SHA-512 with credentials from the metadata group and
-    /// [`AuthConfig::users`].
+    /// [`AuthConfig::users`], and on Kafka listeners SCRAM-SHA-256 with the
+    /// metadata group's (ADR 0157).
     pub scram: bool,
     /// SASL OAUTHBEARER with tokens from this issuer.
     pub oidc: Option<OidcConfig>,
@@ -50,8 +51,9 @@ pub struct AuthConfig {
     /// Sessions end after this at the latest (and a token's at its expiry):
     /// a removed user or revoked token is cut off by then.
     pub max_session: Duration,
-    /// SCRAM users from the node configuration; they cannot be changed at
-    /// runtime and win over runtime users of the same name.
+    /// SCRAM users from the node configuration, with their SCRAM-SHA-512
+    /// credential; they cannot be changed at runtime and win over runtime
+    /// users of the same name. They have no SCRAM-SHA-256 credential.
     pub users: BTreeMap<String, ScramCredential>,
     /// Principals that are cluster admins from the start (by certificate,
     /// SCRAM user or token): who creates the first tenants and bindings.
@@ -139,11 +141,27 @@ impl AuthConfig {
         }
     }
 
-    /// The SASL mechanisms enabled, in the order offered.
+    /// The SASL mechanisms enabled on a native listener, in the order
+    /// offered.
     pub fn mechanisms(&self) -> Vec<String> {
+        self.mechanisms_for(false, false)
+    }
+
+    /// The SASL mechanisms enabled on a Kafka listener (`kafka`) or a native
+    /// one, in the order offered: SCRAM-SHA-256 only on a Kafka listener,
+    /// PLAIN only there and only on a connection over TLS (`tls`), as it
+    /// carries the password itself (ADR 0157). The Kafka listener names only
+    /// those Kafka clients speak.
+    pub(crate) fn mechanisms_for(&self, kafka: bool, tls: bool) -> Vec<String> {
         let mut m = Vec::new();
         if self.scram {
             m.push(lotse_auth::scram::MECHANISM.to_owned());
+            if kafka {
+                m.push(lotse_auth::scram::MECHANISM_256.to_owned());
+            }
+            if self.offers_plain(kafka, tls) {
+                m.push(lotse_auth::plain::MECHANISM.to_owned());
+            }
         }
         if self.oidc.is_some() {
             m.push(oauth::MECHANISM.to_owned());
@@ -152,6 +170,15 @@ impl AuthConfig {
             m.push(lotse_auth::token::MECHANISM.to_owned());
         }
         m
+    }
+}
+
+impl AuthConfig {
+    /// Whether SASL PLAIN is offered and taken: with SCRAM, whose SHA-512
+    /// credential it is checked against, on a Kafka listener, over TLS
+    /// (ADR 0157).
+    pub(crate) fn offers_plain(&self, kafka: bool, tls: bool) -> bool {
+        self.scram && kafka && tls
     }
 }
 
@@ -221,11 +248,71 @@ impl std::fmt::Display for Principal {
     }
 }
 
+/// PLAIN derivations a node starts at once before the rest wait their turn
+/// (ADR 0157).
+const PLAIN_BURST: u32 = 32;
+/// PLAIN derivations a node starts a second after its burst: at 16,384
+/// iterations, PLAIN's cap, a derivation takes about 9 ms on one core, so
+/// this bounds PLAIN to about a third of a core (ADR 0157).
+const PLAIN_PER_SECOND: u32 = 32;
+/// Longest an attempt waits for its turn; one that would wait longer is
+/// refused at once as a wrong password is (ADR 0157).
+const PLAIN_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// The node-wide budget of SASL PLAIN derivations (ADR 0157), a generic
+/// cell rate: [`PLAIN_BURST`] at once, then one every 1/[`PLAIN_PER_SECOND`]
+/// s, each attempt given its turn in order of asking. Unlike SCRAM, PLAIN
+/// makes the node run PBKDF2, and the limit on new connections per address
+/// (ADR 0148) bounds neither many addresses nor one connection's
+/// re-authentications.
+#[derive(Debug, Default)]
+pub(crate) struct PlainBudget {
+    /// When the turn after the last one given would start with no burst
+    /// left; `None` before the first.
+    next: Option<Instant>,
+}
+
+impl PlainBudget {
+    /// A turn at `now` only if it needs no wait: `true` books it, `false`
+    /// books nothing, so a refused request does not push later ones back
+    /// (ADR 0159).
+    pub(crate) fn take_at_once(&mut self, now: Instant) -> bool {
+        let interval = Duration::from_secs(1) / PLAIN_PER_SECOND;
+        let tolerance = interval * (PLAIN_BURST - 1);
+        let next = self.next.map_or(now, |n| n.max(now));
+        if !next.saturating_duration_since(now + tolerance).is_zero() {
+            return false;
+        }
+        self.next = Some(next + interval);
+        true
+    }
+
+    /// The turn of an attempt asking at `now`: how long it waits, or `None`
+    /// when that would be longer than [`PLAIN_MAX_WAIT`], which takes no
+    /// turn.
+    pub(crate) fn reserve(&mut self, now: Instant) -> Option<Duration> {
+        let interval = Duration::from_secs(1) / PLAIN_PER_SECOND;
+        let tolerance = interval * (PLAIN_BURST - 1);
+        let next = self.next.map_or(now, |n| n.max(now));
+        let wait = next.saturating_duration_since(now + tolerance);
+        if wait > PLAIN_MAX_WAIT {
+            return None;
+        }
+        self.next = Some(next + interval);
+        Some(wait)
+    }
+}
+
 /// What every connection task of a node shares.
 pub(crate) struct Auth<R> {
     pub(crate) cfg: AuthConfig,
+    /// The node's budget of PLAIN derivations (ADR 0157).
+    plain_budget: Mutex<PlainBudget>,
     /// Runtime SCRAM users, as the metadata group last applied them.
-    users: Mutex<BTreeMap<String, ScramCredential>>,
+    users: Mutex<BTreeMap<String, UserCredentials>>,
+    /// The key SCRAM's made-up salts are keyed under, once the metadata
+    /// group applied one (ADR 0163).
+    salt_key: Mutex<Option<lotse_auth::scram::SaltKey>>,
     /// Revoked sessions as the metadata group last applied them (ADR
     /// 0070), and the signal set when they change, which connections wait
     /// on.
@@ -367,7 +454,9 @@ impl<R: Clock + Http + Clone> Auth<R> {
         let tenants = Self::configured_tenants(&cfg);
         Arc::new(Auth {
             cfg,
+            plain_budget: Mutex::new(PlainBudget::default()),
             users: Mutex::new(BTreeMap::new()),
+            salt_key: Mutex::new(None),
             revocations: Mutex::new((BTreeMap::new(), Signal::default())),
             certs: Mutex::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
@@ -465,8 +554,37 @@ impl<R: Clock + Http + Clone> Auth<R> {
         self.tokens.lock().expect("tokens lock").get(&id).cloned()
     }
 
+    /// The SCRAM credential of `hash` a Kafka client signs in with as
+    /// delegation token `name` (ADR 0159), `name` the token's id in decimal
+    /// as Lotse wrote it: only while tokens sign in, the metadata group as
+    /// last applied holds the token, it has not expired at `now_ms` and it
+    /// was made for Kafka. Anything else is no credential, and the exchange
+    /// fails at the proof as a wrong password does.
+    pub(crate) fn token_credential(&self, name: &str, hash: ScramHash, now_ms: u64) -> Option<ScramCredential> {
+        if !self.cfg.tokens {
+            return None;
+        }
+        let id = token_id(name)?;
+        let tokens = self.tokens.lock().expect("tokens lock");
+        let t = tokens.get(&id).filter(|t| t.expires_at_ms > now_ms)?;
+        t.scram.as_ref().map(|s| s.get(hash).clone())
+    }
+
+    /// Publishes the made-up salt key the metadata group applied
+    /// (ADR 0163).
+    pub(crate) fn set_salt_key(&self, key: Option<lotse_auth::scram::SaltKey>) {
+        *self.salt_key.lock().expect("salt key lock") = key;
+    }
+
+    /// The key a SCRAM exchange makes up a salt under: the metadata group's,
+    /// as last applied; until it holds one, none, and the salt is the
+    /// unkeyed one nodes of the release before answer too (ADR 0163).
+    pub(crate) fn salt_key(&self) -> Option<lotse_auth::scram::SaltKey> {
+        *self.salt_key.lock().expect("salt key lock")
+    }
+
     /// Publishes the runtime users the metadata group applied.
-    pub(crate) fn set_users(&self, users: &BTreeMap<String, ScramCredential>) {
+    pub(crate) fn set_users(&self, users: &BTreeMap<String, UserCredentials>) {
         let mut u = self.users.lock().expect("users lock");
         if *u != *users {
             u.clone_from(users);
@@ -540,9 +658,23 @@ impl<R: Clock + Http + Clone> Auth<R> {
         later(Subject::User(name.clone())) || groups.iter().any(|g| later(Subject::Group(g.clone())))
     }
 
-    /// The credential of `user`: configured first, then runtime.
-    pub(crate) fn credential(&self, user: &str) -> Option<ScramCredential> {
-        self.cfg.users.get(user).cloned().or_else(|| self.users.lock().expect("users lock").get(user).cloned())
+    /// The credential of `user` for the SCRAM mechanism built on `hash`:
+    /// configured first, then runtime. A configured user has SHA-512's
+    /// alone, and a runtime user SHA-256's only for a password set from
+    /// cluster version 0.5 (ADR 0157); without one the exchange fails at
+    /// the proof as a wrong password does.
+    pub(crate) fn credential(&self, user: &str, hash: ScramHash) -> Option<ScramCredential> {
+        if let Some(c) = self.cfg.users.get(user) {
+            return (hash == ScramHash::Sha512).then(|| c.clone());
+        }
+        self.users.lock().expect("users lock").get(user).and_then(|u| u.get(hash).cloned())
+    }
+
+    /// A turn for one PLAIN derivation asked for at `now`: how long to wait
+    /// for it, or `None` when the node's budget is spent for longer than an
+    /// attempt waits (ADR 0157).
+    pub(crate) fn plain_turn(&self, now: Instant) -> Option<Duration> {
+        self.plain_budget.lock().expect("plain budget lock").reserve(now)
     }
 
     /// Checks a bearer token.
@@ -599,3 +731,11 @@ impl<R: Clock + Http> Oidc<R> {
 
 #[cfg(test)]
 mod tests;
+
+/// The token id a Kafka client names as its SCRAM user (ADR 0159): the
+/// decimal digits Lotse wrote it with and nothing else, so one id has one
+/// name (no sign, no leading zero).
+pub(crate) fn token_id(name: &str) -> Option<u64> {
+    let id: u64 = name.parse().ok()?;
+    (id.to_string() == name).then_some(id)
+}

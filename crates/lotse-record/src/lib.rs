@@ -163,8 +163,12 @@ impl Compression {
     }
 
     /// Decompresses a record block, refusing one that decodes to more than
-    /// [`MAX_RECORDS_LEN`] bytes before it gets there.
-    fn decompress(self, block: &[u8]) -> Result<Bytes, Error> {
+    /// [`MAX_RECORDS_LEN`] bytes before it gets there. With `strict`, a gzip
+    /// block must end with its one member: bytes after the first member's
+    /// trailer (a second member, or anything else) are refused, as a produce
+    /// must (ADR 0162). Without it they are ignored, as they always were, so
+    /// a batch stored before the check stays readable.
+    fn decompress(self, block: &[u8], strict: bool) -> Result<Bytes, Error> {
         use std::io::Read as _;
         let limit = MAX_RECORDS_LEN as u64 + 1;
         let mut out = Vec::new();
@@ -174,7 +178,16 @@ impl Compression {
                 zstd::stream::read::Decoder::new(block).and_then(|d| d.take(limit).read_to_end(&mut out))
             }
             Compression::Lz4 => lz4_flex::frame::FrameDecoder::new(block).take(limit).read_to_end(&mut out),
-            Compression::Gzip => flate2::read::GzDecoder::new(block).take(limit).read_to_end(&mut out),
+            Compression::Gzip => {
+                // The bufread decoder consumes exactly the member, trailer
+                // included, so what is left of `block` is what follows it.
+                let mut decoder = flate2::bufread::GzDecoder::new(block);
+                let read = (&mut decoder).take(limit).read_to_end(&mut out);
+                if read.is_ok() && strict && out.len() <= MAX_RECORDS_LEN && !decoder.into_inner().is_empty() {
+                    return Err(Error::Malformed("bytes after the gzip member"));
+                }
+                read
+            }
             Compression::Snappy => return snappy_decompress(block),
         };
         read.map_err(|e| Error::Codec(self, e.to_string()))?;
@@ -729,13 +742,19 @@ impl Batch {
     /// The record block, decompressed if the batch is compressed. Keys,
     /// values and headers of [`Batch::records`] point into it.
     pub fn record_block(&self) -> Result<Bytes, Error> {
+        self.block(false)
+    }
+
+    /// The record block; `strict` as in [`Compression::decompress`], which
+    /// only [`Batch::validate_records`] asks for.
+    fn block(&self, strict: bool) -> Result<Bytes, Error> {
         if self.is_compacted() && self.record_count() == 0 {
             // Compaction writes an emptied batch's block plain, as nothing.
             return Ok(Bytes::new());
         }
         match self.attributes.compression {
             Compression::None => Ok(self.bytes.slice(HEADER_LEN..)),
-            codec => codec.decompress(&self.bytes[HEADER_LEN..]),
+            codec => codec.decompress(&self.bytes[HEADER_LEN..], strict),
         }
     }
 
@@ -743,10 +762,12 @@ impl Batch {
     /// counts, as a leader must before it writes a produced batch: a
     /// compressed block is decoded (what does not decode never reaches the
     /// log), a plain one is walked by record lengths alone, which is all the
-    /// count needs, so it is not decoded twice.
+    /// count needs, so it is not decoded twice. A gzip block must be one
+    /// member with nothing after it (ADR 0162): readers in the SDKs read
+    /// every member or refuse what follows, so such a block would stop them.
     pub fn validate_records(&self) -> Result<(), Error> {
         if self.attributes.compression != Compression::None {
-            return self.records().map(drop);
+            return self.records_in(self.block(true)?).map(drop);
         }
         let mut rest = &self.bytes[HEADER_LEN..];
         for _ in 0..self.record_count() {
@@ -763,7 +784,11 @@ impl Batch {
 
     /// Decodes the records, decompressing the block first if need be.
     pub fn records(&self) -> Result<Vec<Record>, Error> {
-        let block = self.record_block()?;
+        self.records_in(self.record_block()?)
+    }
+
+    /// Decodes the records of `block`, this batch's record block.
+    fn records_in(&self, block: Bytes) -> Result<Vec<Record>, Error> {
         let base_offset = self.base_offset();
         let base_ts = self.base_timestamp();
         let mut rest = &block[..];
@@ -967,6 +992,12 @@ pub enum InternalControl {
     /// The stable generation of one classic Kafka consumer group (ADR
     /// 0154), written only from cluster version 0.5.
     ClassicGroup,
+    /// A stream partition's logical log start (ADR 0161): the value is the
+    /// offset, a little-endian `u64`, below which readers see nothing.
+    /// Written by a partition's leader for `DeleteRecords`, only from
+    /// cluster version 0.5; every replica raises its start when it applies
+    /// one.
+    LogStart,
 }
 
 /// Builds an internal control batch carrying `payload`.
@@ -991,6 +1022,7 @@ pub fn internal_control_batch(kind: InternalControl, payload: &[u8]) -> Result<B
         InternalControl::Forget => 9,
         InternalControl::ExpireProducers => 10,
         InternalControl::ClassicGroup => 11,
+        InternalControl::LogStart => 12,
     };
     let mut key = [0u8; 4]; // version u16 | type u16
     key[2..].copy_from_slice(&ty.to_le_bytes());
@@ -1435,6 +1467,25 @@ pub fn dead_letter_origin(record: &Record) -> Result<Origin, Error> {
     })
 }
 
+/// Builds the control batch that moves a stream partition's logical log
+/// start to `offset` (ADR 0161).
+pub fn log_start_batch(offset: u64) -> Result<Bytes, Error> {
+    internal_control_batch(InternalControl::LogStart, &offset.to_le_bytes())
+}
+
+/// The logical log start a batch moves its partition to, if it is a
+/// log-start batch ([`log_start_batch`]); a malformed one is an error.
+pub fn log_start(batch: &Batch) -> Result<Option<u64>, Error> {
+    match control(batch)? {
+        Some(Control::Internal(InternalControl::LogStart, value)) => {
+            let raw: [u8; 8] =
+                value[..].try_into().map_err(|_| Error::Malformed("log start value has the wrong size"))?;
+            Ok(Some(u64::from_le_bytes(raw)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Joins the records of `items` (one-record batches from
 /// [`dead_letter_item`]) into one dead-letter batch stamped with `timestamp`,
 /// the time the leader of the receiving queue appends it.
@@ -1497,6 +1548,7 @@ pub fn control(batch: &Batch) -> Result<Option<Control>, Error> {
         9 => Control::Internal(InternalControl::Forget, value),
         10 => Control::Internal(InternalControl::ExpireProducers, value),
         11 => Control::Internal(InternalControl::ClassicGroup, value),
+        12 => Control::Internal(InternalControl::LogStart, value),
         _ => return Err(Error::Malformed("unknown control type")),
     }))
 }

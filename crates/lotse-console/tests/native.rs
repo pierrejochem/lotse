@@ -601,3 +601,213 @@ async fn the_console_shows_a_real_cluster() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// One node that requires authentication, with SCRAM users `admin` (a
+/// cluster admin), `ta` (tenant admin of `shop`) and `carl` (a consumer in
+/// `shop`), at cluster version 0.5, which ACLs need (ADR 0156). Returns the
+/// node, a client as `admin` and a console per user.
+struct AclSetup {
+    _node: Node<TokioRuntime>,
+    admin: Client<TokioRuntime>,
+    native: Arc<NativeCluster>,
+}
+
+impl AclSetup {
+    async fn start(name: &str) -> AclSetup {
+        use lotse_auth::scram::{ScramCredential, ScramHash};
+        use lotse_client::Credentials;
+        use lotse_proto::{RoleBindingData, role, subject_kind};
+        log();
+        let root = std::env::temp_dir().join(format!("lotse-console-acls-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ca = lotse_rt_tokio::dev_certs::DevCa::new();
+        let peer = format!("127.0.0.1:{}", free_port());
+        let client_addr = format!("127.0.0.1:{}", free_port());
+        let users = ["admin", "ta", "carl"]
+            .into_iter()
+            .map(|u| {
+                let salt = format!("salt-for-{u}");
+                (u.to_string(), ScramCredential::new(ScramHash::Sha512, &format!("{u}-pw"), salt.as_bytes(), 4096))
+            })
+            .collect();
+        let auth = lotse_server::AuthConfig {
+            required: true,
+            mtls: true,
+            scram: true,
+            tokens: true,
+            max_session: Duration::from_secs(60),
+            users,
+            admins: vec!["admin".into()],
+            tenants: Vec::new(),
+            resource_tenants: Default::default(),
+            oidc: None,
+            client_cas: Default::default(),
+            renewal: Default::default(),
+        };
+        let cfg = NodeConfig {
+            id: 1,
+            listen: peer.clone(),
+            peers: [(1, peer)].into(),
+            groups: vec![1, 2],
+            tick: Duration::from_millis(10),
+            election_timeout: lotse_server::DEFAULT_ELECTION_TIMEOUT,
+            heartbeat_interval: lotse_server::DEFAULT_HEARTBEAT_INTERVAL,
+            pre_vote: true,
+            log: LogConfig::default(),
+            client_listen: Some(client_addr.clone()),
+            client_addrs: [(1, client_addr.clone())].into(),
+            zones: Default::default(),
+            streams: Vec::new(),
+            queues: Vec::new(),
+            exchanges: Vec::new(),
+            group_session_timeout: lotse_server::DEFAULT_GROUP_SESSION_TIMEOUT,
+            group_heartbeat_interval: lotse_server::DEFAULT_GROUP_HEARTBEAT_INTERVAL,
+            metadata: Some(1),
+            coordinator: Some(2),
+            max_producers: lotse_server::DEFAULT_MAX_PRODUCERS,
+            producer_expiration: lotse_server::DEFAULT_PRODUCER_EXPIRATION,
+            leader_settle: lotse_server::DEFAULT_LEADER_SETTLE,
+            follower_max_lag: lotse_server::DEFAULT_FOLLOWER_MAX_LAG,
+            disk_free_limit: lotse_server::FreeLimit::OFF,
+            disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
+            quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
+            connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
+            max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+            kafka: None,
+            audit: lotse_server::AuditConfig::default(),
+            versions: Default::default(),
+            retention: lotse_server::RetentionConfig::keep(),
+            join: false,
+            auth,
+        };
+        let rt = TokioRuntime::new(root.join("node-1")).with_tls(ca.node_tls(1, &["127.0.0.1"]).unwrap());
+        std::fs::create_dir_all(rt.root()).unwrap();
+        let node = Node::start(rt, cfg, |_| Nothing).await.unwrap();
+        let bootstrap = vec![client_addr];
+        let admin = Client::new(
+            TokioRuntime::new(&root).with_tls(ca.client_tls(None).unwrap()),
+            ClientConfig {
+                retry_for: Duration::from_secs(10),
+                credentials: Some(Credentials::Scram { user: "admin".into(), password: "admin-pw".into() }),
+                ..ClientConfig::new(bootstrap.clone())
+            },
+        );
+        let at_0_5 = lotse_proto::cluster_version::of(0, 5);
+        let mut up = false;
+        for _ in 0..300 {
+            if admin.describe_upgrade().await.ok().and_then(|d| d.cluster_version).is_some_and(|v| v >= at_0_5) {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(up, "the cluster never took cluster version 0.5");
+        admin.create_tenant("shop").await.unwrap();
+        let bind = |who: &str, role| RoleBindingData {
+            subject_kind: subject_kind::USER,
+            subject: who.into(),
+            role,
+            tenant: "shop".into(),
+            prefix: String::new(),
+        };
+        admin
+            .alter_role_bindings(vec![bind("ta", role::TENANT_ADMIN), bind("carl", role::CONSUMER)], vec![])
+            .await
+            .unwrap();
+        let rt = TokioRuntime::new(&root).with_tls(ca.client_tls(None).unwrap());
+        let native = Arc::new(NativeCluster::with_runtime("local", bootstrap, rt));
+        AclSetup { _node: node, admin, native }
+    }
+
+    /// The console for `user`, signed in with their password.
+    fn console(&self, user: &str) -> axum::Router {
+        let auth = AuthConfig::Dev { user: user.into(), password: Some(format!("{user}-pw")) };
+        let store = Arc::new(MetricsStore::new(Duration::from_secs(3600), Duration::from_secs(10)));
+        let clusters: Vec<Arc<dyn Cluster>> = vec![self.native.clone()];
+        router(AppState::new(clusters, auth, store, Duration::from_secs(1)))
+    }
+
+    /// `shop`'s ACLs as the cluster admin's own client reads them, past the
+    /// console.
+    async fn held(&self) -> Vec<lotse_auth::acl::Acl> {
+        self.admin.describe_acls("shop", lotse_auth::acl::AclFilter::default()).await.unwrap()
+    }
+}
+
+const ACLS: &str = "/api/v1/clusters/local/acls";
+
+fn acl_row(name: &str, principal: &str, operation: &str, permission: &str) -> Value {
+    json!({"resource_type": "topic", "resource_name": name, "pattern": "literal",
+           "principal": principal, "host": "*", "operation": operation, "permission": permission})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acls_are_listed_created_and_deleted_as_the_signed_in_user() {
+    let s = AclSetup::start("crud").await;
+    let ta = s.console("ta");
+    let read = acl_row("orders", "User:alice", "read", "allow");
+    let write = acl_row("orders", "User:alice", "write", "allow");
+    let deny = acl_row("orders", "User:alice", "read", "deny");
+    for row in [&read, &write, &deny] {
+        let (st, v) = call(&ta, "POST", ACLS, Some(json!({"tenant": "shop", "acl": row}))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = call(&ta, "GET", &format!("{ACLS}?tenant=shop"), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let listed = v["acls"].as_array().unwrap();
+    assert_eq!(listed.len(), 3, "{v}");
+    for row in [&read, &write, &deny] {
+        assert!(listed.contains(row), "{row} in {v}");
+    }
+
+    // A delete takes the one row and nothing that shares its principal,
+    // resource or operation.
+    let (st, v) = call(&ta, "DELETE", ACLS, Some(json!({"tenant": "shop", "acl": read}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("allow read on topic orders for User:alice"), "{v}");
+    let left: Vec<Value> =
+        s.held().await.iter().map(|a| serde_json::to_value(lotse_console::acls::row(a)).unwrap()).collect();
+    assert_eq!(left.len(), 2, "only the row asked for went: {left:?}");
+    assert!(left.contains(&write) && left.contains(&deny), "{left:?}");
+    let (st, v) = call(&ta, "DELETE", ACLS, Some(json!({"tenant": "shop", "acl": read}))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "deleted already: {v}");
+
+    // The cluster's own refusal reaches the user.
+    let (st, v) =
+        call(&ta, "POST", ACLS, Some(json!({"tenant": "shop", "acl": acl_row("orders", "Group:*", "read", "allow")})))
+            .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().starts_with("The cluster refused the ACL"), "{v}");
+    assert_eq!(s.held().await.len(), 2, "nothing written");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumer_sees_no_acls_tab_data() {
+    let s = AclSetup::start("consumer").await;
+    let (ta, carl) = (s.console("ta"), s.console("carl"));
+    let kept = acl_row("orders", "User:alice", "read", "allow");
+    let (st, v) = call(&ta, "POST", ACLS, Some(json!({"tenant": "shop", "acl": kept}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, v) = call(&carl, "GET", &format!("{ACLS}?tenant=shop"), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert!(v.get("acls").is_none(), "{v}");
+    // Not even with an ACL that allows everything on the tenant's cluster:
+    // only a role makes an ACL admin.
+    let all = json!({"resource_type": "cluster", "resource_name": "kafka-cluster", "pattern": "literal",
+                     "principal": "User:carl", "host": "*", "operation": "all", "permission": "allow"});
+    let (st, v) = call(&ta, "POST", ACLS, Some(json!({"tenant": "shop", "acl": all}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) =
+        call(&carl, "POST", ACLS, Some(json!({"tenant": "shop", "acl": acl_row("x", "User:carl", "all", "allow")})))
+            .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    let (st, v) = call(&carl, "DELETE", ACLS, Some(json!({"tenant": "shop", "acl": kept}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    let held = s.held().await;
+    assert_eq!(held.len(), 2, "nothing written or deleted by carl: {held:?}");
+    assert!(held.iter().any(|a| a.resource_name == "orders"), "{held:?}");
+    // A tenant admin of shop manages shop's alone.
+    let (st, v) = call(&ta, "GET", &format!("{ACLS}?tenant=default"), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+}

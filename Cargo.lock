@@ -1283,6 +1283,7 @@ dependencies = [
  "lotse-auth",
  "lotse-record",
  "lotse-route",
+ "snap",
  "thiserror",
 ]
 

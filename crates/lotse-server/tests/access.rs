@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lotse_auth::scram::ScramCredential;
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_auth::testing::TestIssuer;
 use lotse_client::{Client, ClientConfig, ClientError, Credentials};
 use lotse_log::LogConfig;
@@ -53,8 +53,10 @@ fn batch(value: &str) -> Bytes {
 
 fn config(id: NodeId) -> NodeConfig {
     let peers: BTreeMap<NodeId, String> = (1..=3).map(|i| (i, format!("n{i}:7000"))).collect();
-    let users =
-        USERS.iter().map(|u| (u.to_string(), ScramCredential::new(&format!("{u}-pw"), u.as_bytes(), 4096))).collect();
+    let users = USERS
+        .iter()
+        .map(|u| (u.to_string(), ScramCredential::new(ScramHash::Sha512, &format!("{u}-pw"), u.as_bytes(), 4096)))
+        .collect();
     NodeConfig {
         id,
         listen: peers[&id].clone(),
@@ -1203,6 +1205,330 @@ fn forward_runs_as_the_named_principal() {
                 n.handle().stop();
                 n.join().await.unwrap();
             }
+        });
+    });
+}
+
+// Kafka ACLs in the metadata group (ADR 0156): managed by tenant and cluster admins only, per tenant.
+
+use lotse_auth::acl::{Acl, AclFilter, AclOperation, PatternType, Permission, ResourceType};
+
+fn topic_acl(name: &str, principal: &str, op: AclOperation) -> Acl {
+    Acl {
+        resource_type: ResourceType::Topic,
+        resource_name: name.into(),
+        pattern: PatternType::Literal,
+        principal: principal.into(),
+        host: "*".into(),
+        operation: op,
+        permission: Permission::Allow,
+    }
+}
+
+/// Waits until the cluster runs at version 0.5, where ACLs are written.
+async fn at_0_5(rt: &SimRuntime, root: &Client<SimRuntime>) {
+    for _ in 0..300 {
+        let v = root.describe_upgrade().await.ok().and_then(|d| d.cluster_version);
+        if v.is_some_and(|v| v >= lotse_proto::cluster_version::of(0, 5)) {
+            return;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("the cluster reaches version 0.5");
+}
+
+/// Tenants `shop` and `lab`; in `shop` a tenant admin `ta`, one under a prefix (`nobody`), a producer, a consumer
+/// and a viewer; in `lab` a tenant admin `mon`.
+async fn acl_tenants(rt: &SimRuntime, root: &Client<SimRuntime>) {
+    at_0_5(rt, root).await;
+    root.create_tenant("shop").await.unwrap();
+    root.create_tenant("lab").await.unwrap();
+    let user = |n, tenant| binding(subject_kind::USER, n, 0, tenant, "");
+    let add = vec![
+        RoleBindingData { role: role::TENANT_ADMIN, ..user("ta", "shop") },
+        RoleBindingData { role: role::TENANT_ADMIN, prefix: "orders".into(), ..user("nobody", "shop") },
+        RoleBindingData { role: role::PRODUCER, ..user("p", "shop") },
+        RoleBindingData { role: role::CONSUMER, ..user("c", "shop") },
+        RoleBindingData { role: role::VIEWER, ..user("v", "shop") },
+        RoleBindingData { role: role::TENANT_ADMIN, ..user("mon", "lab") },
+    ];
+    root.alter_role_bindings(add, Vec::new()).await.unwrap();
+    settle(rt).await;
+}
+
+async fn stop(nodes: Vec<Node<SimRuntime>>) {
+    for n in nodes {
+        n.handle().stop();
+        n.join().await.unwrap();
+    }
+}
+
+#[test]
+fn only_admins_manage_acls() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            let a = topic_acl("orders", "User:alice", AclOperation::Read);
+            // A cluster admin manages any tenant's ACLs.
+            root.create_acls("shop", vec![a.clone()]).await.expect("a cluster admin");
+            root.create_acls("lab", vec![a.clone()]).await.expect("in any tenant");
+            // The tenant admin of the whole tenant manages its ACLs.
+            let ta = as_user(&rt, "ta", "shop");
+            let b = topic_acl("payments", "User:bob", AclOperation::Write);
+            ta.create_acls("shop", vec![b.clone()]).await.expect("the tenant's admin");
+            assert_eq!(ta.describe_acls("shop", AclFilter::default()).await.unwrap(), vec![a.clone(), b.clone()]);
+            // Nobody else: not the roles that use the tenant, not an admin under a prefix, not another tenant's admin.
+            for user in ["p", "c", "v", "nobody", "mon"] {
+                let them = as_user(&rt, user, "shop");
+                assert!(refused(them.create_acls("shop", vec![b.clone()]).await), "{user} creates");
+                assert!(refused(them.describe_acls("shop", AclFilter::default()).await), "{user} describes");
+                assert!(refused(them.delete_acls("shop", vec![AclFilter::default()]).await), "{user} deletes");
+            }
+            // The tenant admin of lab manages lab's.
+            let mon = as_user(&rt, "mon", "lab");
+            assert_eq!(mon.delete_acls("lab", vec![AclFilter::default()]).await.unwrap(), vec![vec![a.clone()]]);
+            // And ta not lab's.
+            assert!(refused(ta.create_acls("lab", vec![b.clone()]).await), "not another tenant's");
+            // A tenant that does not exist has none to manage.
+            let none = root.create_acls("nowhere", vec![a.clone()]).await;
+            assert!(matches!(none, Err(ClientError::Broker { code: ErrorCode::UNKNOWN_RESOURCE, .. })), "{none:?}");
+            // An entry that could never match is refused, not stored.
+            let dead = Acl { principal: "Group:*".into(), ..a.clone() };
+            let refused_dead = root.create_acls("shop", vec![dead]).await;
+            assert!(
+                matches!(refused_dead, Err(ClientError::Broker { code: ErrorCode::INVALID_REQUEST, .. })),
+                "{refused_dead:?}"
+            );
+            assert_eq!(root.describe_acls("shop", AclFilter::default()).await.unwrap(), vec![a, b]);
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn an_acl_all_on_the_cluster_does_not_make_an_admin() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            let cluster_all = Acl {
+                resource_type: ResourceType::Cluster,
+                resource_name: lotse_auth::acl::CLUSTER_NAME.into(),
+                ..topic_acl("", "User:c", AclOperation::All)
+            };
+            let topics_all = topic_acl("*", "User:c", AclOperation::All);
+            root.create_acls("shop", vec![cluster_all, topics_all]).await.unwrap();
+            settle(&rt).await;
+            let c = as_user(&rt, "c", "shop");
+            let mine = topic_acl("orders", "User:c", AclOperation::Write);
+            assert!(refused(c.create_acls("shop", vec![mine]).await), "creating ACLs needs a role");
+            assert!(refused(c.describe_acls("shop", AclFilter::default()).await), "describing them too");
+            assert!(refused(c.delete_acls("shop", vec![AclFilter::default()]).await), "deleting them too");
+            let grant =
+                vec![RoleBindingData { role: role::TENANT_ADMIN, ..binding(subject_kind::USER, "c", 0, "shop", "") }];
+            assert!(refused(c.alter_role_bindings(grant, Vec::new()).await), "binding roles too");
+            assert_eq!(root.describe_acls("shop", AclFilter::default()).await.unwrap().len(), 2, "nothing changed");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn describe_acls_shows_only_the_requested_tenant() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            let in_shop = topic_acl("orders", "User:alice", AclOperation::Read);
+            let in_lab = topic_acl("orders", "User:alice", AclOperation::Write);
+            root.create_acls("shop", vec![in_shop.clone()]).await.unwrap();
+            root.create_acls("lab", vec![in_lab.clone()]).await.unwrap();
+            assert_eq!(root.describe_acls("shop", AclFilter::default()).await.unwrap(), vec![in_shop.clone()]);
+            assert_eq!(root.describe_acls("lab", AclFilter::default()).await.unwrap(), vec![in_lab.clone()]);
+            let ta = as_user(&rt, "ta", "shop");
+            assert_eq!(ta.describe_acls("shop", AclFilter::default()).await.unwrap(), vec![in_shop.clone()]);
+            // A filter narrows within the tenant, never beyond it.
+            let writes = AclFilter { operation: Some(AclOperation::Write), ..AclFilter::default() };
+            assert!(ta.describe_acls("shop", writes.clone()).await.unwrap().is_empty());
+            assert_eq!(root.describe_acls("lab", writes).await.unwrap(), vec![in_lab]);
+            let covering = AclFilter { resource_name: Some("orders".into()), matching: true, ..AclFilter::default() };
+            assert_eq!(ta.describe_acls("shop", covering).await.unwrap(), vec![in_shop]);
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn a_delete_returns_what_it_removed_per_filter() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            let a = topic_acl("orders", "User:alice", AclOperation::Read);
+            let b = topic_acl("orders", "User:bob", AclOperation::Write);
+            let c = Acl { pattern: PatternType::Prefixed, ..topic_acl("ord", "User:alice", AclOperation::Describe) };
+            let d = topic_acl("payments", "User:carol", AclOperation::Read);
+            root.create_acls("shop", vec![a.clone(), b.clone(), c.clone(), d.clone()]).await.unwrap();
+            root.create_acls("lab", vec![a.clone()]).await.unwrap();
+            let ta = as_user(&rt, "ta", "shop");
+            let filters = vec![
+                AclFilter { principal: Some("User:alice".into()), ..AclFilter::default() },
+                AclFilter { operation: Some(AclOperation::Write), ..AclFilter::default() },
+                AclFilter { principal: Some("User:nobody".into()), ..AclFilter::default() },
+                // An entry two filters match is named for each.
+                AclFilter {
+                    resource_name: Some("orders".into()),
+                    pattern: Some(PatternType::Literal),
+                    ..AclFilter::default()
+                },
+            ];
+            let removed = ta.delete_acls("shop", filters).await.unwrap();
+            // In the fixed order of entries: by resource name, so the prefix `ord` first.
+            assert_eq!(removed, vec![vec![c, a.clone()], vec![b.clone()], vec![], vec![a.clone(), b]]);
+            assert_eq!(ta.describe_acls("shop", AclFilter::default()).await.unwrap(), vec![d]);
+            assert_eq!(root.describe_acls("lab", AclFilter::default()).await.unwrap(), vec![a], "lab keeps its own");
+            // Deleting again finds nothing.
+            let again = ta
+                .delete_acls("shop", vec![AclFilter { principal: Some("User:alice".into()), ..AclFilter::default() }]);
+            assert_eq!(again.await.unwrap(), vec![Vec::<Acl>::new()]);
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn acl_changes_are_audited_with_the_principal() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = audited_cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            let ta = as_user(&rt, "ta", "shop");
+            let a = topic_acl("orders", "User:alice", AclOperation::Read);
+            ta.create_acls("shop", vec![a.clone()]).await.unwrap();
+            ta.delete_acls("shop", vec![AclFilter::default()]).await.unwrap();
+            let v = as_user(&rt, "v", "shop");
+            assert!(refused(v.create_acls("shop", vec![a]).await));
+            let log = audit_until(&rt, &root, |log| {
+                log.iter().any(|r| r.kind == "change" && r.action == "add_acls")
+                    && log.iter().any(|r| r.kind == "change" && r.action == "remove_acls")
+                    && log.iter().any(|r| r.kind == "denied" && r.action == "CreateAcls")
+            })
+            .await;
+            for action in ["add_acls", "remove_acls"] {
+                let r = log.iter().find(|r| r.kind == "change" && r.action == action).unwrap();
+                assert_eq!((r.principal.as_str(), r.tenant.as_str()), ("user:ta", "shop"), "{r:?}");
+                assert!(r.after.contains("User:alice"), "the entries are named: {r:?}");
+            }
+            let denied = log.iter().find(|r| r.kind == "denied" && r.action == "CreateAcls").unwrap();
+            assert_eq!((denied.principal.as_str(), denied.tenant.as_str()), ("user:v", "shop"), "{denied:?}");
+            stop(nodes).await;
+        });
+    });
+}
+
+// Roles and ACLs in one check (ADR 0156): a role or an ACL allows, an ACL deny refuses.
+
+fn deny_acl(name: &str, principal: &str, op: AclOperation) -> Acl {
+    Acl { permission: Permission::Deny, ..topic_acl(name, principal, op) }
+}
+
+/// Streams `orders` and `payments` in `shop`, made by its tenant admin, and a record in each.
+async fn shop_streams(rt: &SimRuntime) {
+    let ta = as_user(rt, "ta", "shop");
+    for s in ["orders", "payments"] {
+        ta.create_stream(s, 1, 3).await.unwrap();
+    }
+    settle(rt).await;
+    let p = as_user(rt, "p", "shop");
+    for s in ["orders", "payments"] {
+        p.produce(s, 0, batch("x")).await.unwrap();
+    }
+}
+
+#[test]
+fn an_acl_allow_grants_what_no_role_does() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            shop_streams(&rt).await;
+            // `mon` administers lab and has no role in shop.
+            let mon = as_user(&rt, "mon", "shop");
+            assert!(kept_out(mon.fetch("payments", 0, 0, TICK).await), "no role, no ACL");
+            root.create_acls("shop", vec![topic_acl("payments", "User:mon", AclOperation::Read)]).await.unwrap();
+            settle(&rt).await;
+            mon.fetch("payments", 0, 0, TICK).await.expect("the ACL allows reading");
+            let seen: Vec<String> = mon.metadata(&[]).await.unwrap().resources.into_iter().map(|r| r.name).collect();
+            assert_eq!(seen, vec!["payments".to_string()], "and seeing, which Read implies; nothing else");
+            assert!(kept_out(mon.produce("payments", 0, batch("y")).await), "not writing");
+            assert!(kept_out(mon.fetch("orders", 0, 0, TICK).await), "nor another topic");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn an_acl_deny_refuses_what_a_role_allows() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            shop_streams(&rt).await;
+            let c = as_user(&rt, "c", "shop");
+            c.fetch("orders", 0, 0, TICK).await.expect("the consumer role reads");
+            let deny = vec![
+                deny_acl("orders", "User:c", AclOperation::Read),
+                deny_acl("orders", "User:*", AclOperation::Write),
+            ];
+            root.create_acls("shop", deny).await.unwrap();
+            settle(&rt).await;
+            assert!(refused(c.fetch("orders", 0, 0, TICK).await), "the deny beats the role");
+            c.fetch("payments", 0, 0, TICK).await.expect("other topics still allowed");
+            // A deny for User:* holds for a cluster admin too: Lotse has no super users.
+            assert!(refused(root.produce("orders", 0, batch("y")).await), "the cluster admin is refused too");
+            root.produce("payments", 0, batch("y")).await.expect("elsewhere it writes");
+            // And administration stays the roles': the admin lifts the deny.
+            let all = AclFilter { permission: Some(Permission::Deny), ..AclFilter::default() };
+            assert_eq!(root.delete_acls("shop", vec![all]).await.unwrap()[0].len(), 2);
+            settle(&rt).await;
+            c.fetch("orders", 0, 0, TICK).await.expect("the role allows again");
+            root.produce("orders", 0, batch("z")).await.expect("so does the admin's");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn a_refused_request_is_audited_as_a_denial_naming_the_acl() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = audited_cluster(&rt).await;
+            let root = as_user(&rt, "root", "shop");
+            acl_tenants(&rt, &root).await;
+            shop_streams(&rt).await;
+            // A deny from the consumer's own host only: its client connects from `c-c`.
+            let deny = Acl { host: "c-c".into(), ..deny_acl("orders", "User:c", AclOperation::Read) };
+            root.create_acls("shop", vec![deny]).await.unwrap();
+            settle(&rt).await;
+            let c = as_user(&rt, "c", "shop");
+            assert!(refused(c.fetch("orders", 0, 0, TICK).await));
+            let log = audit_until(&rt, &root, |log| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:c" && r.resource == "orders")
+            })
+            .await;
+            let denied = log.iter().find(|r| r.kind == "denied" && r.principal == "user:c").unwrap();
+            assert_eq!(denied.tenant, "shop", "{denied:?}");
+            assert!(denied.before.contains("User:c") && denied.before.contains("\"host\":\"c-c\""), "{denied:?}");
+            assert!(denied.before.contains("Deny") && denied.before.contains("Read"), "{denied:?}");
+            stop(nodes).await;
         });
     });
 }

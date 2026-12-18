@@ -2,11 +2,15 @@ import zlib from "node:zlib";
 import { Compression, compressionName } from "./attributes.js";
 import { RecordFormatError } from "./errors.js";
 import { compressFrame, decompressFrame } from "./lz4.js";
+import { compressSnappy, decompressSnappy } from "./snappy.js";
 
 /**
- * zstd and lz4 record blocks (ADR 0058, ADR 0083, ADR 0085).
+ * zstd, lz4, gzip and snappy record blocks (ADR 0058, ADR 0083, ADR 0085, ADR 0162).
  *
  * - **lz4** is written out in `lz4.ts`: always available.
+ * - **snappy** is written out in `snappy.ts`: always available. A raw block or Kafka's xerial framing is read, a raw
+ *   block is written.
+ * - **gzip** comes from `node:zlib`: always available. One gzip stream is written, as Kafka's clients write it.
  * - **zstd** comes from `node:zlib` (`zstdCompressSync`, Node.js 22.15, 23.8 and 24 and later). It is looked up at
  *   every call, so a Node.js without it fails with `UNSUPPORTED_COMPRESSION` and says what to do, never with a
  *   `TypeError`. Anything else can be plugged in with `registerCodec`.
@@ -54,7 +58,7 @@ export function codecAvailable(which: Compression): boolean {
   if (which === Compression.NONE || registered.has(which)) {
     return true;
   }
-  if (which === Compression.LZ4) {
+  if (which === Compression.LZ4 || which === Compression.GZIP || which === Compression.SNAPPY) {
     return true;
   }
   const z = zstdZlib();
@@ -68,6 +72,23 @@ function unsupported(codec: Compression): RecordFormatError {
     `compression codec ${name}: this Node.js (${process.version}) has no zstd in node:zlib, so @pierrejochem/lotse-client cannot read or write ` +
       "a zstd frame; use Node.js 22.15, 23.8 or later (24 is tested), or give the SDK a zstd of your own with registerCodec(Compression.ZSTD, ...)",
   );
+}
+
+/**
+ * A gzip block is one member with nothing after it, as the broker takes it (ADR 0162). `gunzipSync` reads a second
+ * member on and drops a stray byte, so the block's last four bytes, the member's decoded length (ISIZE), must equal what
+ * came out: a second member, bytes after the first or a stream cut short fail that.
+ */
+function oneGzipMember(block: Uint8Array, out: Uint8Array): Uint8Array {
+  if (out.length > MAX_RECORDS_LEN) {
+    return out; // refused as too large by the caller
+  }
+  const n = block.length;
+  const isize = n < 18 ? -1 : ((block[n - 4] as number) | ((block[n - 3] as number) << 8) | ((block[n - 2] as number) << 16) | ((block[n - 1] as number) << 24)) >>> 0;
+  if (isize !== out.length) {
+    throw RecordFormatError.malformed("gzip block is not one member with nothing after it");
+  }
+  return out;
 }
 
 function isTooLarge(e: unknown): boolean {
@@ -84,6 +105,13 @@ export function decompress(codec: Compression, block: Uint8Array): Uint8Array {
     }
     if (codec === Compression.LZ4) {
       return decompressFrame(block, MAX_RECORDS_LEN);
+    }
+    if (codec === Compression.SNAPPY) {
+      return decompressSnappy(block, MAX_RECORDS_LEN);
+    }
+    if (codec === Compression.GZIP) {
+      // Stops one byte past the limit with ERR_BUFFER_TOO_LARGE, as zstd does.
+      return oneGzipMember(block, zlib.gunzipSync(block, { maxOutputLength: maxOutput }));
     }
     if (!codecAvailable(codec)) {
       throw unsupported(codec);
@@ -102,7 +130,10 @@ export function decompress(codec: Compression, block: Uint8Array): Uint8Array {
   }
 }
 
-/** The compressed form of a record block: zstd at level 3, or LZ4 as a frame of independent 64 KiB blocks. */
+/**
+ * The compressed form of a record block: zstd at level 3, LZ4 as a frame of independent 64 KiB blocks, one gzip
+ * stream at zlib's default level, or one raw snappy block.
+ */
 export function compress(codec: Compression, block: Uint8Array): Uint8Array {
   const custom = registered.get(codec);
   if (custom !== undefined) {
@@ -110,6 +141,12 @@ export function compress(codec: Compression, block: Uint8Array): Uint8Array {
   }
   if (codec === Compression.LZ4) {
     return compressFrame(block);
+  }
+  if (codec === Compression.SNAPPY) {
+    return compressSnappy(block);
+  }
+  if (codec === Compression.GZIP) {
+    return zlib.gzipSync(block);
   }
   if (!codecAvailable(codec)) {
     throw unsupported(codec);

@@ -409,6 +409,116 @@ public static class Messages
 
     internal static List<TxnResourceResult> GetTxnResults(Reader r) => r.Array(10, TxnResourceResult.Read);
 
+    // ---- Kafka ACLs (ADR 0156) ----
+
+    /// <summary>The codes an <see cref="AclFilter"/> takes besides a value.</summary>
+    public static class AclCode
+    {
+        /// <summary>Any value of the field.</summary>
+        public const byte Any = 1;
+
+        /// <summary>In a filter's pattern type: every literal, <c>*</c> or prefixed entry that covers its resource name.</summary>
+        public const byte Match = 2;
+    }
+
+    /// <summary>One Kafka ACL entry, each field as Kafka numbers it (ADR 0156).</summary>
+    /// <param name="ResourceType">Topic 2, Group 3, Cluster 4, TransactionalId 5, DelegationToken 6.</param>
+    /// <param name="ResourceName">The resource's name, a prefix, or <c>*</c>.</param>
+    /// <param name="Pattern">Literal 3 or Prefixed 4.</param>
+    /// <param name="Principal"><c>User:&lt;name&gt;</c>, <c>User:*</c> or <c>Group:&lt;name&gt;</c>.</param>
+    /// <param name="Host">An address, or <c>*</c>.</param>
+    /// <param name="Operation">All 2, Read 3, Write 4, Create 5, Delete 6, Alter 7, Describe 8, ClusterAction 9,
+    /// DescribeConfigs 10, AlterConfigs 11, IdempotentWrite 12, CreateTokens 13, DescribeTokens 14.</param>
+    /// <param name="Permission">Deny 2 or Allow 3.</param>
+    public sealed record AclBinding(
+        byte ResourceType, string ResourceName, byte Pattern, string Principal, string Host, byte Operation, byte Permission)
+    {
+        /// <summary>type, name, pattern, principal, host, operation, permission, no tags.</summary>
+        internal const int MinSize = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+        internal static void Write(Writer w, AclBinding a)
+        {
+            w.U8(a.ResourceType).String(a.ResourceName).U8(a.Pattern).String(a.Principal).String(a.Host);
+            w.U8(a.Operation).U8(a.Permission).NoTags();
+        }
+
+        internal static AclBinding Read(Reader r)
+        {
+            var a = new AclBinding(r.U8(), r.String(), r.U8(), r.String(), r.String(), r.U8(), r.U8());
+            r.Tags();
+            return a;
+        }
+    }
+
+    internal static void PutAcls(Writer w, IReadOnlyList<AclBinding> acls) => w.Array(acls, AclBinding.Write);
+
+    internal static List<AclBinding> GetAcls(Reader r) => r.Array(AclBinding.MinSize, AclBinding.Read);
+
+    /// <summary>
+    /// Which ACLs a describe or delete asks for (ADR 0156): <see cref="AclCode.Any"/> or a <c>null</c> string matches
+    /// every value of a field.
+    /// </summary>
+    /// <param name="ResourceType">A resource type, or <see cref="AclCode.Any"/>.</param>
+    /// <param name="ResourceName">The name exactly (with <see cref="AclCode.Match"/>, the name an entry must cover), or <c>null</c>.</param>
+    /// <param name="Pattern">A pattern type, <see cref="AclCode.Any"/> or <see cref="AclCode.Match"/>.</param>
+    /// <param name="Principal">The principal exactly, or <c>null</c>.</param>
+    /// <param name="Host">The host exactly, or <c>null</c>.</param>
+    /// <param name="Operation">An operation, or <see cref="AclCode.Any"/>.</param>
+    /// <param name="Permission">A permission, or <see cref="AclCode.Any"/>.</param>
+    public sealed record AclFilter(
+        byte ResourceType, string? ResourceName, byte Pattern, string? Principal, string? Host, byte Operation, byte Permission)
+    {
+        /// <summary>A filter that matches every entry.</summary>
+        public static readonly AclFilter All =
+            new(AclCode.Any, null, AclCode.Any, null, null, AclCode.Any, AclCode.Any);
+
+        /// <summary>type, name?, pattern, principal?, host?, operation, permission, no tags.</summary>
+        internal const int MinSize = 1 + 2 + 1 + 2 + 2 + 1 + 1 + 1;
+
+        internal static void Write(Writer w, AclFilter f)
+        {
+            w.U8(f.ResourceType).OptString(f.ResourceName).U8(f.Pattern).OptString(f.Principal).OptString(f.Host);
+            w.U8(f.Operation).U8(f.Permission).NoTags();
+        }
+
+        internal static AclFilter Read(Reader r)
+        {
+            var f = new AclFilter(r.U8(), r.OptString(), r.U8(), r.OptString(), r.OptString(), r.U8(), r.U8());
+            r.Tags();
+            return f;
+        }
+    }
+
+    // ---- group admin (ADR 0154) and DeleteRecords (ADR 0161) ----
+
+    /// <summary>One group's outcome of a <c>DeleteGroups</c>.</summary>
+    /// <param name="GroupId">The group, as the request named it.</param>
+    /// <param name="Error"><see cref="ErrorCode.None"/> once deleted; <see cref="ErrorCode.GroupNotEmpty"/> while it has
+    /// members, <see cref="ErrorCode.GroupNotFound"/> with neither members nor committed offsets.</param>
+    public sealed record DeleteGroupResult(string GroupId, ErrorCode Error);
+
+    /// <summary>One partition of a <c>DeleteRecords</c> and where its log is to start.</summary>
+    /// <param name="Partition">Partition number.</param>
+    /// <param name="Offset">The offset the log is to start at, at most the high watermark, or -1 for the high watermark.</param>
+    public sealed record DeleteRecordsPartition(uint Partition, long Offset);
+
+    /// <summary>The partitions of one stream whose records to delete.</summary>
+    /// <param name="ResourceId">The stream.</param>
+    /// <param name="Partitions">Its partitions.</param>
+    public sealed record DeleteRecordsResource(ulong ResourceId, IReadOnlyList<DeleteRecordsPartition> Partitions);
+
+    /// <summary>One partition's outcome of a <c>DeleteRecords</c>.</summary>
+    /// <param name="Partition">Partition number.</param>
+    /// <param name="Error">The outcome: <see cref="ErrorCode.OffsetOutOfRange"/> for an offset above the high watermark.</param>
+    /// <param name="LowWatermark">The partition's log start once the batch applied; 0 with an error.</param>
+    /// <param name="LeaderHint">The leader, with <see cref="ErrorCode.NotLeader"/>, or <c>null</c>.</param>
+    public sealed record DeleteRecordsPartitionResult(uint Partition, ErrorCode Error, ulong LowWatermark, LeaderHint? LeaderHint);
+
+    /// <summary>The outcomes for one stream of a <c>DeleteRecords</c>.</summary>
+    /// <param name="ResourceId">The stream.</param>
+    /// <param name="Partitions">Its partitions, in the order asked.</param>
+    public sealed record DeleteRecordsResult(ulong ResourceId, IReadOnlyList<DeleteRecordsPartitionResult> Partitions);
+
     // ---- metadata ----
 
     /// <summary>A broker node.</summary>

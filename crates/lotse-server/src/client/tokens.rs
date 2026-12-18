@@ -19,18 +19,20 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_auth::token::Lifetime;
 use lotse_proto::{
-    CreateTokenRequest, CreateTokenResponse, DescribeTokensRequest, DescribeTokensResponse, ErrorCode, LeaderHint,
-    Response, RevokeTokenRequest, TokenEntry, session_mechanism,
+    CreateTokenRequest, CreateTokenResponse, DescribeTokensRequest, DescribeTokensResponse, ErrorCode, KafkaTokenData,
+    LeaderHint, Response, RevokeTokenRequest, TokenEntry, session_mechanism,
 };
 use lotse_rt::Runtime;
 
 use super::admin::{AdminThen, admin_response};
 use super::{Clients, ClusterView, Outbox};
 use crate::auth::Principal;
-use crate::metadata::{Change, MetadataState};
+use crate::metadata::{Change, KAFKA_TOKEN_IDS, MetadataState, TokenScram};
 use crate::replica::{Replica, StateMachine};
+use crate::version::KAFKA_SINCE;
 use crate::wire::GroupId;
 
 type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
@@ -64,7 +66,7 @@ pub(super) fn created(
 
 /// The owner a token `who` asks for gets: the one named, or `who` itself
 /// when none is. Only a cluster admin names someone else.
-fn owner_for(view: &ClusterView<'_>, who: &Principal, named: &str) -> Result<String, (ErrorCode, String)> {
+pub(super) fn owner_for(view: &ClusterView<'_>, who: &Principal, named: &str) -> Result<String, (ErrorCode, String)> {
     let me = match who {
         Principal::User { name, .. } => Some(name.as_str()),
         _ => None,
@@ -85,13 +87,49 @@ fn owner_for(view: &ClusterView<'_>, who: &Principal, named: &str) -> Result<Str
 }
 
 /// Whether `who` sees every token, not only their own.
-fn sees_all(view: &ClusterView<'_>, who: &Principal) -> bool {
+pub(super) fn sees_all(view: &ClusterView<'_>, who: &Principal) -> bool {
     view.access.cluster_admin(who) || view.access.sees_cluster(who)
 }
 
 /// Whether `who` owns a token of `owner`.
-fn owns(who: &Principal, owner: &str) -> bool {
+pub(super) fn owns(who: &Principal, owner: &str) -> bool {
     matches!(who, Principal::User { name, .. } if name == owner)
+}
+
+/// A Kafka delegation token's id and SCRAM credentials (ADR 0159), checked
+/// against the leader's applied state: written only from cluster version
+/// 0.5, an id at or above [`KAFKA_TOKEN_IDS`] that no token holds, and
+/// credentials well-formed for their mechanisms.
+fn kafka_token(state: &MetadataState, k: KafkaTokenData) -> Result<(u64, TokenScram), (ErrorCode, String)> {
+    if !state.writes(KAFKA_SINCE) {
+        let why = format!(
+            "Kafka delegation tokens need cluster version {}; raise it with `lotse upgrade finalize`",
+            crate::version::display(KAFKA_SINCE)
+        );
+        return Err((ErrorCode::UNSUPPORTED_VERSION, why));
+    }
+    if k.id < KAFKA_TOKEN_IDS {
+        return Err((ErrorCode::INVALID_REQUEST, "a Kafka delegation token's id is at least 2^63".into()));
+    }
+    if state.tokens.contains_key(&k.id) {
+        return Err((ErrorCode::INVALID_REQUEST, "a token holds this id; ask again for a new one".into()));
+    }
+    let credential = |c: lotse_proto::ScramCredentialData, hash: ScramHash| {
+        let c = ScramCredential {
+            iterations: c.iterations,
+            salt: c.salt.to_vec(),
+            stored_key: c.stored_key.to_vec(),
+            server_key: c.server_key.to_vec(),
+        };
+        c.is_valid(hash).then_some(c).ok_or_else(|| {
+            (ErrorCode::INVALID_REQUEST, format!("the token's {} credential is not well-formed", hash.mechanism()))
+        })
+    };
+    let scram = TokenScram {
+        sha256: credential(k.sha256, ScramHash::Sha256)?,
+        sha512: credential(k.sha512, ScramHash::Sha512)?,
+    };
+    Ok((k.id, scram))
 }
 
 /// Whether the cluster version allows the token records (ADR 0127).
@@ -101,19 +139,27 @@ fn allowed(state: &MetadataState) -> bool {
 
 impl Clients {
     /// `CreateToken`: checks the request and the owner, then proposes the
-    /// token; answered with its id once applied. `session` is who asks and
-    /// how they signed in.
+    /// token; answered with its id once applied. `session` is who asks, how
+    /// they signed in, and whether a node translated the request from a
+    /// Kafka client's (only then may it carry tag 0, ADR 0159).
     pub(super) fn create_token<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
         req: CreateTokenRequest,
-        session: (&Principal, u8),
+        session: (&Principal, u8, bool),
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let (who, mechanism) = session;
+        let (who, mechanism, translated) = session;
         let refuse = |code: ErrorCode, why: &str| outbox.push(id, &created(code, Some(why), None, 0, 0));
+        // A Kafka delegation token's id and credentials come only from a
+        // node that drew its secret (ADR 0159): from a client they could be
+        // anything, not derived from the token's text, and no budget would
+        // bound them. Refused before anything else is judged.
+        if req.kafka.is_some() && !translated {
+            return refuse(ErrorCode::INVALID_REQUEST, "only a node sends a Kafka delegation token's credentials");
+        }
         if mechanism == session_mechanism::TOKEN {
             return refuse(ErrorCode::UNAUTHORIZED, "a session signed in with a token cannot create tokens");
         }
@@ -145,18 +191,29 @@ impl Clients {
         if let Err(why) = state.token_room(&owner, view.unix_ms) {
             return refuse(ErrorCode::INVALID_REQUEST, &why);
         }
+        let kafka = match req.kafka.map(|k| kafka_token(state, *k)) {
+            None => None,
+            Some(Ok(k)) => Some(k),
+            Some(Err((code, why))) => return refuse(code, &why),
+        };
         let created_at_ms = view.unix_ms;
         let expires_at_ms = created_at_ms.saturating_add(lifetime.millis());
+        let (token_id, kept) = match &kafka {
+            Some((token_id, _)) => (*token_id, Some(hash)),
+            None => (0, None),
+        };
         let change = Change::CreateToken {
-            id: 0,
+            id: token_id,
             name: req.name,
             owner,
             hash,
             created_at_ms,
             expires_at_ms,
             created_by: who.to_string(),
+            scram: kafka.map(|(_, scram)| Box::new(scram)),
         };
-        self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Token { id: 0, expires_at_ms });
+        let then = AdminThen::Token { id: token_id, expires_at_ms, kept };
+        self.propose_admin(replica, view.now, &change, (outbox, id), then);
     }
 
     /// `DescribeTokens`: the live tokens `who` may see, never a hash.
@@ -227,3 +284,6 @@ impl Clients {
         self.propose_admin(replica, view.now, &change, (outbox, id), AdminThen::Changed);
     }
 }
+
+#[cfg(test)]
+mod tests;

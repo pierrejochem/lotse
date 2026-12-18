@@ -1738,6 +1738,219 @@ public sealed interface Request {
     }
 
     /**
+     * {@code DeleteGroups} (77): deletes consumer groups that have no members, each with its committed offsets
+     * (ADR 0154). Needs the consumer role on every group and cluster version 0.5. Answered with
+     * {@link Response.DeleteGroups}.
+     *
+     * @param groupIds the groups
+     * @param tenant the tenant the group ids live in (sent as a tag, absent for {@code default})
+     */
+    record DeleteGroups(List<String> groupIds, String tenant) implements Request {
+        /** Creates the request. */
+        public DeleteGroups {
+            groupIds = List.copyOf(groupIds);
+            tenant = Messages.tenantOrDefault(tenant);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DELETE_GROUPS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.array(groupIds, Writer::string);
+            Messages.putTenant(w, tenant);
+        }
+
+        static DeleteGroups read(Reader r) {
+            List<String> groupIds = r.array(2, Reader::string);
+            return new DeleteGroups(groupIds, Messages.getTenant(r));
+        }
+    }
+
+    /**
+     * {@code DeleteOffsets} (78): deletes a group's committed offsets of some partitions, only of streams no member of
+     * the group subscribes to (ADR 0154). Needs the consumer role on the group and each stream, and cluster version
+     * 0.5. Answered with {@link Response.DeleteOffsets}.
+     *
+     * @param groupId the group
+     * @param resources the partitions, per stream
+     * @param tenant the tenant the group id lives in (sent as a tag, absent for {@code default})
+     */
+    record DeleteOffsets(String groupId, List<TxnResource> resources, String tenant) implements Request {
+        /** Creates the request. */
+        public DeleteOffsets {
+            Objects.requireNonNull(groupId);
+            resources = List.copyOf(resources);
+            tenant = Messages.tenantOrDefault(tenant);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DELETE_OFFSETS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(groupId);
+            Messages.putTxnResources(w, resources);
+            Messages.putTenant(w, tenant);
+        }
+
+        static DeleteOffsets read(Reader r) {
+            String groupId = r.string();
+            List<TxnResource> resources = Messages.getTxnResources(r);
+            return new DeleteOffsets(groupId, resources, Messages.getTenant(r));
+        }
+    }
+
+    /**
+     * {@code CreateAcls} (79): adds Kafka ACLs to a tenant, all in one change (ADR 0156). Needs an admin role of the
+     * whole tenant or a cluster admin's, and cluster version 0.5. Answered with {@link Response.Admin}.
+     *
+     * @param tenant the tenant
+     * @param acls the entries
+     */
+    record CreateAcls(String tenant, List<AclBinding> acls) implements Request {
+        /** Creates the request. */
+        public CreateAcls {
+            Objects.requireNonNull(tenant);
+            acls = List.copyOf(acls);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.CREATE_ACLS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(tenant);
+            Messages.putAcls(w, acls);
+            w.noTags();
+        }
+
+        static CreateAcls read(Reader r) {
+            CreateAcls x = new CreateAcls(r.string(), Messages.getAcls(r));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code DescribeAcls} (80): a tenant's Kafka ACLs that a filter matches (ADR 0156). Needs the same role as
+     * {@link CreateAcls}. Answered with {@link Response.DescribeAcls}.
+     *
+     * @param tenant the tenant
+     * @param filter which entries
+     */
+    record DescribeAcls(String tenant, AclFilter filter) implements Request {
+        /** Creates the request. */
+        public DescribeAcls {
+            Objects.requireNonNull(tenant);
+            Objects.requireNonNull(filter);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DESCRIBE_ACLS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(tenant);
+            AclFilter.write(w, filter);
+            w.noTags();
+        }
+
+        static DescribeAcls read(Reader r) {
+            DescribeAcls x = new DescribeAcls(r.string(), AclFilter.read(r));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code DeleteAcls} (81): removes a tenant's Kafka ACLs that any of the filters matches, all in one change (ADR
+     * 0156). Needs the same role and cluster version as {@link CreateAcls}. Answered with {@link Response.DeleteAcls}.
+     *
+     * @param tenant the tenant
+     * @param filters the filters
+     */
+    record DeleteAcls(String tenant, List<AclFilter> filters) implements Request {
+        /** Creates the request. */
+        public DeleteAcls {
+            Objects.requireNonNull(tenant);
+            filters = List.copyOf(filters);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DELETE_ACLS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(tenant);
+            w.array(filters, AclFilter::write);
+            w.noTags();
+        }
+
+        static DeleteAcls read(Reader r) {
+            DeleteAcls x = new DeleteAcls(r.string(), r.array(AclFilter.MIN, AclFilter::read));
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
+     * {@code DeleteRecords} (82): moves stream partitions' log starts forward (ADR 0161), each on its partition's
+     * leader, which answers once its log-start batch applied. Needs the tenant admin role (or a Kafka ACL
+     * {@code Delete} on the stream) and cluster version 0.5. Answered with {@link Response.DeleteRecords}.
+     *
+     * @param resources the partitions, per stream
+     * @param timeoutMs how long the leader waits for its batch to apply, a {@code u32}
+     */
+    record DeleteRecords(List<DeleteRecordsResource> resources, long timeoutMs) implements Request {
+        /** Creates the request. */
+        public DeleteRecords {
+            resources = List.copyOf(resources);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DELETE_RECORDS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.array(resources, (w1, res) -> {
+                w1.u64(res.resourceId());
+                w1.array(res.partitions(), (w2, p) -> w2.u32(p.partition()).i64(p.offset()).noTags());
+                w1.noTags();
+            });
+            w.u32(timeoutMs).noTags();
+        }
+
+        static DeleteRecords read(Reader r) {
+            List<DeleteRecordsResource> resources = r.array(10, r1 -> {
+                long resourceId = r1.u64();
+                List<DeleteRecordsPartition> partitions = r1.array(13, r2 -> {
+                    DeleteRecordsPartition p = new DeleteRecordsPartition(r2.u32(), r2.i64());
+                    r2.tags();
+                    return p;
+                });
+                r1.tags();
+                return new DeleteRecordsResource(resourceId, partitions);
+            });
+            DeleteRecords x = new DeleteRecords(resources, r.u32());
+            r.tags();
+            return x;
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): the storage limits and usage the asker may see (ADR 0147). Answered with
      * {@link Response.DescribeQuotas}.
      *
@@ -2042,9 +2255,26 @@ public sealed interface Request {
      * Sets or removes a user's SCRAM credential (admin).
      *
      * @param user the user name
-     * @param credential the new credential; {@code null} removes the user's
+     * @param credential the new SCRAM-SHA-512 credential; {@code null} removes the user's credentials
+     * @param credential256 tag 0: a SCRAM-SHA-256 credential beside it, with its own salt, for Kafka clients (ADR
+     *     0157); only with {@code credential}, {@code null} for none. A node keeps it from cluster version 0.5 and
+     *     drops it before; without it, a SCRAM-SHA-256 credential the user had goes
      */
-    record AlterUser(String user, ScramCredentialData credential) implements Request {
+    record AlterUser(String user, ScramCredentialData credential, ScramCredentialData credential256)
+            implements Request {
+        /** Tag 0: the SCRAM-SHA-256 credential (ADR 0157). */
+        static final long TAG_CREDENTIAL_256 = 0;
+
+        /**
+         * Sets {@code credential} alone, or with {@code null} removes the user's credentials.
+         *
+         * @param user the user name
+         * @param credential the new SCRAM-SHA-512 credential; {@code null} removes the user's credentials
+         */
+        public AlterUser(String user, ScramCredentialData credential) {
+            this(user, credential, null);
+        }
+
         @Override
         public ApiKey apiKey() {
             return ApiKey.ALTER_USER;
@@ -2056,10 +2286,24 @@ public sealed interface Request {
             if (credential == null) {
                 w.u8(0);
             } else {
-                w.u8(1).u32(credential.iterations());
-                w.bytes(credential.salt()).bytes(credential.storedKey()).bytes(credential.serverKey());
+                w.u8(1);
+                writeCredential(w, credential);
             }
-            w.noTags();
+            if (credential256 == null) {
+                w.noTags();
+            } else {
+                Writer v = new Writer();
+                writeCredential(v, credential256);
+                w.tags(List.of(new Tag(TAG_CREDENTIAL_256, ByteString.copyOf(v.toByteArray()))));
+            }
+        }
+
+        private static void writeCredential(Writer w, ScramCredentialData c) {
+            w.u32(c.iterations()).bytes(c.salt()).bytes(c.storedKey()).bytes(c.serverKey());
+        }
+
+        private static ScramCredentialData readCredential(Reader r) {
+            return new ScramCredentialData(r.u32(), r.bytes(), r.bytes(), r.bytes());
         }
 
         static AlterUser read(Reader r) {
@@ -2067,12 +2311,19 @@ public sealed interface Request {
             ScramCredentialData credential;
             switch (r.u8()) {
                 case 0 -> credential = null;
-                case 1 -> credential = new ScramCredentialData(r.u32(), r.bytes(), r.bytes(), r.bytes());
+                case 1 -> credential = readCredential(r);
                 default -> throw new DecodeException(
                         DecodeException.Kind.MALFORMED, "malformed frame: credential flag is neither 0 nor 1");
             }
-            r.tags();
-            return new AlterUser(user, credential);
+            ScramCredentialData credential256 = null;
+            for (Tag t : r.tags()) {
+                if (t.tag() == TAG_CREDENTIAL_256) {
+                    Reader v = new Reader(t.value().toByteArray());
+                    credential256 = readCredential(v);
+                    v.finish();
+                }
+            }
+            return new AlterUser(user, credential, credential256);
         }
     }
 
