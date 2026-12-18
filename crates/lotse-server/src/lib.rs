@@ -28,6 +28,7 @@ pub mod ops;
 mod producers;
 mod quota;
 mod replica;
+mod share;
 mod signal;
 mod throttle;
 mod txns;

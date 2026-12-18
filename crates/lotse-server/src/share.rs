@@ -1,0 +1,154 @@
+//! Kafka share groups (KIP-932): the state of a share group on one
+//! partition.
+//!
+//! A [`SharePartition`] lives in the memory of the data partition's leader.
+//! It hands out records to members (acquiring them under a lock with a
+//! deadline), counts their deliveries and keeps what was acknowledged,
+//! released or archived. Only its [`Settled`] state is ever written down, so
+//! a failover or restart loses every acquisition and the records come out
+//! again: delivery is at least once, as in Kafka.
+//!
+//! Everything here is free of I/O; time arrives as milliseconds from the
+//! caller's clock.
+
+// The partition leader drives this from a later change; until then only the
+// tests do, and not all of it.
+#![allow(dead_code)]
+
+mod partition;
+
+#[allow(unused_imports)] // until the partition leader uses it
+pub(crate) use partition::SharePartition;
+
+/// A share group's settings that bear on one partition, Kafka 4.4.0's group
+/// configs of the same meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShareConfig {
+    /// `share.record.lock.duration.ms`: how long an acquired record stays
+    /// with its member before it is available again.
+    pub(crate) lock_duration_ms: u32,
+    /// `share.delivery.count.limit`: deliveries after which a record that
+    /// comes back is archived instead of delivered again.
+    pub(crate) delivery_limit: u16,
+    /// `share.partition.max.record.locks`: the most offsets in flight, from
+    /// the start offset to the end offset.
+    pub(crate) max_record_locks: u32,
+    /// `share.isolation.level`.
+    pub(crate) isolation: Isolation,
+    /// The dead-letter topic, if the group has one.
+    pub(crate) dlq: Option<DlqConfig>,
+}
+
+impl Default for ShareConfig {
+    /// Kafka 4.4.0's defaults.
+    fn default() -> Self {
+        ShareConfig {
+            lock_duration_ms: 30_000,
+            delivery_limit: 5,
+            max_record_locks: 2_000,
+            isolation: Isolation::ReadUncommitted,
+            dlq: None,
+        }
+    }
+}
+
+/// A share group's dead-letter topic: `errors.deadletterqueue.topic.name`
+/// and `errors.deadletterqueue.copy.record.enable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DlqConfig {
+    /// The topic records go to once they are archived for good.
+    pub(crate) topic: String,
+    /// Whether the record itself is copied, not only its coordinates.
+    pub(crate) copy_record: bool,
+}
+
+/// `share.isolation.level`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Isolation {
+    /// Every record up to the high watermark.
+    #[default]
+    ReadUncommitted,
+    /// Only below the last stable offset, without aborted transactions.
+    ReadCommitted,
+}
+
+/// The state of an offset in flight, Kafka's `RecordState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchState {
+    /// May be acquired.
+    Available,
+    /// Held by a member under a lock; never written down.
+    Acquired,
+    /// Accepted by a member: done.
+    Acknowledged,
+    /// Rejected or delivered too often: done.
+    Archived,
+    /// On its way to the dead-letter topic, then archived.
+    Archiving,
+}
+
+impl BatchState {
+    /// Whether nothing more happens to the offset: the start offset may pass it.
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, BatchState::Acknowledged | BatchState::Archived)
+    }
+}
+
+/// What is written down of a share partition: Kafka's share-group state as
+/// its persister keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settled {
+    /// The share-partition start offset (SPSO): everything below it is done.
+    pub(crate) start_offset: i64,
+    /// The state epoch, raised when the state is reset.
+    pub(crate) state_epoch: i32,
+    /// Offsets at or above the start in a settled state, in order, not
+    /// overlapping; offsets not named are not known to have been delivered.
+    pub(crate) batches: Vec<StateBatch>,
+}
+
+/// A run of offsets in one settled state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateBatch {
+    /// Its first offset.
+    pub(crate) first: i64,
+    /// Its last offset, inclusive.
+    pub(crate) last: i64,
+    /// How often its records were delivered.
+    pub(crate) delivery_count: u16,
+    /// Available, acknowledged, archived or archiving; never acquired.
+    pub(crate) state: BatchState,
+}
+
+/// A batch the log returned to a fetch: its first and last offsets, inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Range {
+    /// The batch's first (base) offset.
+    pub(crate) first: i64,
+    /// The batch's last offset.
+    pub(crate) last: i64,
+}
+
+/// Records handed to a member, Kafka's `AcquiredRecords`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Acquired {
+    /// The first offset acquired.
+    pub(crate) first: i64,
+    /// The last offset acquired, inclusive.
+    pub(crate) last: i64,
+    /// The delivery count of these records, this delivery included.
+    pub(crate) delivery_count: u16,
+}
+
+/// How strictly a fetch's record count holds, Kafka's `ShareAcquireMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AcquireMode {
+    /// The count may be exceeded to hand out whole log batches (0).
+    #[default]
+    BatchOptimized,
+    /// Never more records than asked for (1).
+    RecordLimit,
+}
+
+#[cfg(test)]
+mod tests;
