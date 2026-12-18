@@ -14,7 +14,11 @@ Part 5 is three plans, in this order, each with its own pull request and testabl
 
 The state of a share group on a partition (which offsets are acquired, acknowledged, released or rejected, with their delivery counts and acquisition locks) is held in memory by the partition's leader and written as records to the coordinator group, which keeps it in its snapshots. No data is copied, a failover keeps every acquisition (as the queue checkouts of ADR 0109 do), and the format is written only from cluster version 0.5.
 
-Left to the 5a design: how acquisition lock timeouts and the delivery limit map onto Lotse's ack timeout and `max.deliveries`; how a share group relates to the consumer-group kinds of ADR 0154; the record formats and snapshot section; ACLs (`READ` on the group and topics); `ShareFetch` sessions; the simulation and its oracle (no record acknowledged twice, none lost, delivery counts bounded) under faults; MCP tools; the console.
+## Share-group limits (decided for 5a)
+
+A share group has Kafka's group configs: `share.record.lock.duration.ms` (default 30,000), `share.delivery.count.limit` (default 5), `share.partition.max.record.locks` (default 2,000) and `share.auto.offset.reset`, set per group through Kafka's config requests for groups, so Kafka's tools work unchanged. A record delivered the limit's number of times is archived and not delivered again. Lotse's queue settings (`ack.timeout`, `max.deliveries`) are not used: a share group sits on a stream, not on a queue.
+
+Left to the 5a design: how a share group relates to the consumer-group kinds of ADR 0154; the record formats and snapshot section; ACLs (`READ` on the group and topics); `ShareFetch` sessions; the simulation and its oracle (no record acknowledged twice, none lost, delivery counts bounded) under faults; MCP tools; the console.
 
 ## Gaps to weigh before 5c
 
