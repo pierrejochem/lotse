@@ -763,9 +763,10 @@ pub(super) fn push_telemetry<R: Runtime, S: StateMachine>(at: Translating<'_, R,
 
 /// `ListConfigResources`, versions 0 and 1: Kafka's `DESCRIBE_CONFIGS` on the Cluster resource (a role that sees the
 /// whole tenant, or an ACL), else `CLUSTER_AUTHORIZATION_FAILED`, audited. The resources whose configs Lotse answers
-/// in `DescribeConfigs`: the listener tenant's topics the principal may see. Version 0 asks for client metrics
-/// resources only, which Lotse has none of; version 1 for the types it names (all for none), and a type Kafka does not
-/// have is `UNSUPPORTED_VERSION`.
+/// in `DescribeConfigs`, in Kafka's order: the listener tenant's groups that hold group configs and the principal may
+/// describe the configs of (Kafka's `groupConfigManager.groupIds()`), then its topics the principal may see. Version 0
+/// asks for client metrics resources only, which Lotse has none of; version 1 for the types it names (all for none),
+/// and a type Kafka does not have is `UNSUPPORTED_VERSION`.
 pub(super) fn list_config_resources<R: Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     r: ListConfigResourcesRequest,
@@ -791,14 +792,29 @@ pub(super) fn list_config_resources<R: Runtime, S: StateMachine>(
     let response = if types.iter().any(|t| !known.contains(t)) {
         ListConfigResourcesResponse { error_code: code::UNSUPPORTED_VERSION, ..Default::default() }
     } else {
-        let config_resources = if types.contains(&TOPIC) {
-            at.visible_streams()
-                .into_iter()
-                .map(|s| ConfigResource { resource_name: s.name.clone(), resource_type: TOPIC, ..Default::default() })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut config_resources = Vec::new();
+        if types.contains(&GROUP) {
+            let tenant = at.listener.tenant.as_str();
+            // Left out, as a topic the principal may not see is: a group whose configs it may not describe.
+            let may_describe = |g: &str| {
+                let asked =
+                    lotse_proto::DescribeGroupConfigsRequest { groups: vec![g.to_string()], tenant: tenant.into() };
+                at.view.access.check(at.principal, at.host, &Request::DescribeGroupConfigs(asked)).is_ok()
+            };
+            let groups = at.state().into_iter().flat_map(|s| s.configured_groups(tenant)).filter(|g| may_describe(g));
+            config_resources.extend(groups.map(|g| ConfigResource {
+                resource_name: g.to_string(),
+                resource_type: GROUP,
+                ..Default::default()
+            }));
+        }
+        if types.contains(&TOPIC) {
+            config_resources.extend(at.visible_streams().into_iter().map(|s| ConfigResource {
+                resource_name: s.name.clone(),
+                resource_type: TOPIC,
+                ..Default::default()
+            }));
+        }
         ListConfigResourcesResponse { config_resources, ..Default::default() }
     };
     plan(answer(&at.header, KafkaResponse::ListConfigResources(response)), Vec::new())

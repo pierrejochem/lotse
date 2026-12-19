@@ -16,9 +16,10 @@
 //! `group.share.*` ([`ClusterDefaults`]).
 
 // The native requests that set and read group configs use this
-// (`client/group_configs.rs`); Kafka's config requests for groups (Task 7)
-// and the share partitions and heartbeats (Task 10) come in later changes.
-// Items only they will use carry `#[allow(dead_code)]` of their own.
+// (`client/group_configs.rs`), and Kafka's config requests for groups
+// (`client/kafka/topics/group_configs.rs`); the share partitions and
+// heartbeats come in later changes. Items only they will use carry
+// `#[allow(dead_code)]` of their own.
 
 use std::collections::BTreeMap;
 
@@ -64,7 +65,6 @@ enum Bounds {
 
 /// One group config Kafka defines.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // Task 7 reports `default` and `internal`
 pub(crate) struct GroupConfig {
     /// Its name.
     pub(crate) name: &'static str,
@@ -209,7 +209,6 @@ pub(crate) enum GroupConfigError {
 }
 
 impl GroupConfigError {
-    #[allow(dead_code)] // Task 7 answers with it
     /// Kafka's error code.
     pub(crate) fn code(&self) -> i16 {
         match self {

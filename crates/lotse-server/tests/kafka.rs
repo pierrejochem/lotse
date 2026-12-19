@@ -18208,7 +18208,7 @@ fn list_config_resources_lists_the_topics_the_principal_may_see() {
             send(&conn, 74, 1, 11, 0, &list(vec![2])).await;
             let r: ListConfigResourcesResponse = answer(&conn, 11, 1, true).await;
             assert_eq!((r.error_code, names(&r)), (0, topics));
-            // Groups and brokers: none Lotse answers configs of; version 0 asks for client metrics only.
+            // No group holds configs here, and Lotse answers no broker's; version 0 asks for client metrics only.
             send(&conn, 74, 1, 12, 0, &list(vec![4, 32])).await;
             let r: ListConfigResourcesResponse = answer(&conn, 12, 1, true).await;
             assert_eq!((r.error_code, names(&r)), (0, vec![]));
@@ -18378,6 +18378,473 @@ fn an_election_leaves_an_operators_pin_as_it_is() {
             rt.sleep(TICK * 500).await;
             assert_eq!(native_partition(&rt, &root, "q", 0).await.1, to as u32, "an operator's pin stays");
             stop_all(nodes).await;
+        })
+    });
+}
+
+// Group configs over Kafka's config requests: resource type 32 in DescribeConfigs, IncrementalAlterConfigs,
+// AlterConfigs and ListConfigResources, on the native AlterGroupConfigs and the metadata state (Kafka 4.4.0's
+// ConfigHelper, ControllerApis and ConfigAdminManager).
+
+/// Kafka's config resource type of a group.
+const GROUP: i8 = 32;
+/// Kafka's config sources: the broker's static config (Lotse's cluster file), and a group's own value.
+const STATIC_BROKER_CONFIG: i8 = 4;
+const GROUP_CONFIG: i8 = 8;
+/// Kafka's config type of an INT.
+const CONFIG_TYPE_INT: i8 = 3;
+/// Kafka's ACL operations `DESCRIBE_CONFIGS` and `ALTER_CONFIGS`.
+const DESCRIBE_CONFIGS_OP: i8 = 10;
+const ALTER_CONFIGS_OP: i8 = 11;
+
+/// One node for the default tenant at cluster version 0.5 with these share group defaults in its cluster file, a
+/// native client and a Kafka connection as alice.
+async fn group_configs_node(
+    rt: &SimRuntime,
+    share_defaults: lotse_server::KafkaGroupDefaults,
+) -> (Node<SimRuntime>, Client<SimRuntime>, SimConn) {
+    rt.net().verify_peers(true);
+    let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+    let mut config = config_with(vec![listener(lotse_server::DEFAULT_TENANT)]);
+    config.kafka =
+        Some(KafkaConfig { port: None, listeners: vec![listener(lotse_server::DEFAULT_TENANT)], share_defaults });
+    let node = Node::start(host, config, |_| Nothing).await.unwrap();
+    rt.sleep(TICK * 50).await;
+    let root = native(rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+    cluster_version_is(rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+    let conn = kafka_as(rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+    (node, root, conn)
+}
+
+/// `IncrementalAlterConfigs` v1 of one group: `(name, operation, value)`.
+async fn alter_group_incrementally(
+    conn: &SimConn,
+    id: i32,
+    group: &str,
+    ops: &[(&str, i8, Option<&str>)],
+    validate_only: bool,
+) -> (i16, Option<String>) {
+    let configs = ops
+        .iter()
+        .map(|(n, op, v)| incremental::AlterableConfig {
+            name: n.to_string(),
+            config_operation: *op,
+            value: v.map(str::to_string),
+            ..Default::default()
+        })
+        .collect();
+    let resources = vec![incremental::AlterConfigsResource {
+        resource_type: GROUP,
+        resource_name: group.into(),
+        configs,
+        ..Default::default()
+    }];
+    send(conn, 44, 1, id, 1, &IncrementalAlterConfigsRequest { resources, validate_only, ..Default::default() }).await;
+    let r: IncrementalAlterConfigsResponse = answer(conn, id, 1, true).await;
+    assert_eq!(r.responses.len(), 1, "{r:?}");
+    assert_eq!((r.responses[0].resource_type, r.responses[0].resource_name.as_str()), (GROUP, group));
+    (r.responses[0].error_code, r.responses[0].error_message.clone())
+}
+
+/// `AlterConfigs` v2 of one group: the group's configs become these.
+async fn alter_group_legacy(
+    conn: &SimConn,
+    id: i32,
+    group: &str,
+    set: &[(&str, Option<&str>)],
+) -> (i16, Option<String>) {
+    let configs = set
+        .iter()
+        .map(|(n, v)| AlterableConfig { name: n.to_string(), value: v.map(str::to_string), ..Default::default() })
+        .collect();
+    let resources =
+        vec![AlterConfigsResource { resource_type: GROUP, resource_name: group.into(), configs, ..Default::default() }];
+    send(conn, 33, 2, id, 2, &AlterConfigsRequest { resources, validate_only: false, ..Default::default() }).await;
+    let r: AlterConfigsResponse = answer(conn, id, 2, true).await;
+    assert_eq!(r.responses.len(), 1, "{r:?}");
+    assert_eq!((r.responses[0].resource_type, r.responses[0].resource_name.as_str()), (GROUP, group));
+    (r.responses[0].error_code, r.responses[0].error_message.clone())
+}
+
+/// `DescribeConfigs` v4 of one group with its synonyms.
+async fn describe_group_with_synonyms(conn: &SimConn, id: i32, group: &str) -> DescribeConfigsResult {
+    let resources = vec![DescribeConfigsResource {
+        resource_type: GROUP,
+        resource_name: group.into(),
+        configuration_keys: None,
+        ..Default::default()
+    }];
+    let req = DescribeConfigsRequest { resources, include_synonyms: true, ..Default::default() };
+    send(conn, 32, 4, id, 4, &req).await;
+    let mut r: DescribeConfigsResponse = answer(conn, id, 4, true).await;
+    assert_eq!(r.results.len(), 1, "{r:?}");
+    r.results.remove(0)
+}
+
+/// A config's value and source as `DescribeConfigs` shows it.
+fn shown(r: &DescribeConfigsResult, name: &str) -> (Option<String>, i8) {
+    let c = kafka_config(r, name);
+    (c.value.clone(), c.config_source)
+}
+
+/// Kafka's synonyms of a config: name, value, source.
+fn synonyms_of(r: &DescribeConfigsResult, name: &str) -> Vec<(String, Option<String>, i8)> {
+    kafka_config(r, name).synonyms.iter().map(|s| (s.name.clone(), s.value.clone(), s.source)).collect()
+}
+
+#[test]
+fn incremental_alter_configs_sets_a_share_group_config_and_describe_shows_its_source() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let defaults = lotse_server::KafkaGroupDefaults { delivery_count_limit: Some(7), ..Default::default() };
+            let (node, root, conn) = group_configs_node(&rt, defaults).await;
+            let ops = [
+                ("share.record.lock.duration.ms", SET, Some("45000")),
+                ("share.isolation.level", SET, Some("read_committed")),
+            ];
+            assert_eq!(alter_group_incrementally(&conn, 4, "workers", &ops, false).await, (0, None));
+
+            let d = describe_configs(&conn, 5, GROUP, "workers").await;
+            assert_eq!((d.error_code, d.resource_type, d.resource_name.as_str()), (0, GROUP, "workers"));
+            assert_eq!(shown(&d, "share.record.lock.duration.ms"), (Some("45000".into()), GROUP_CONFIG));
+            assert_eq!(shown(&d, "share.isolation.level"), (Some("read_committed".into()), GROUP_CONFIG));
+            // The cluster file's default, as a broker's static config; Kafka's own default.
+            assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("7".into()), STATIC_BROKER_CONFIG));
+            assert_eq!(shown(&d, "share.partition.max.record.locks"), (Some("2000".into()), DEFAULT_CONFIG));
+            assert_eq!(shown(&d, "share.auto.offset.reset"), (Some("latest".into()), DEFAULT_CONFIG));
+            let c = kafka_config(&d, "share.record.lock.duration.ms");
+            assert_eq!((c.config_type, c.read_only, c.is_sensitive), (CONFIG_TYPE_INT, false, false));
+            assert!(c.synonyms.is_empty(), "synonyms only when asked for");
+            // Internal configs are listed only when set for the group, as Kafka's createResponseConfig does.
+            assert!(d.configs.iter().all(|c| c.name != "consumer.assignor.offload.enable"), "{d:?}");
+            assert_eq!(d.configs.len(), 21, "Kafka's 27 group configs less its 6 internal ones");
+
+            // With synonyms: the group's value, then the broker's (by its broker name), then Kafka's default.
+            let d = describe_group_with_synonyms(&conn, 6, "workers").await;
+            assert_eq!(
+                synonyms_of(&d, "share.record.lock.duration.ms"),
+                [
+                    ("share.record.lock.duration.ms".to_string(), Some("45000".to_string()), GROUP_CONFIG),
+                    ("group.share.record.lock.duration.ms".to_string(), Some("30000".to_string()), DEFAULT_CONFIG),
+                ]
+            );
+            assert_eq!(
+                synonyms_of(&d, "share.delivery.count.limit"),
+                [
+                    ("group.share.delivery.count.limit".to_string(), Some("7".to_string()), STATIC_BROKER_CONFIG),
+                    ("group.share.delivery.count.limit".to_string(), Some("5".to_string()), DEFAULT_CONFIG),
+                ]
+            );
+            assert_eq!(
+                synonyms_of(&d, "share.auto.offset.reset"),
+                [("share.auto.offset.reset".to_string(), Some("latest".to_string()), DEFAULT_CONFIG)],
+                "no broker synonym: Kafka's default under the group config's own name"
+            );
+
+            // A native client reads what the Kafka client set.
+            let native = root.describe_group_configs(&["workers"]).await.unwrap();
+            let lock = native[0].configs.iter().find(|c| c.key == "share.record.lock.duration.ms").unwrap();
+            assert_eq!((lock.value.as_deref(), lock.source), (Some("45000"), lotse_proto::group_config_source::GROUP));
+
+            // Deleted: back to the default.
+            let ops = [("share.record.lock.duration.ms", DELETE, None)];
+            assert_eq!(alter_group_incrementally(&conn, 7, "workers", &ops, false).await.0, 0);
+            let d = describe_configs(&conn, 8, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.record.lock.duration.ms"), (Some("30000".into()), DEFAULT_CONFIG));
+            assert_eq!(shown(&d, "share.isolation.level"), (Some("read_committed".into()), GROUP_CONFIG));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_unknown_group_config_key_is_invalid_config_40() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root, conn) = group_configs_node(&rt, Default::default()).await;
+            let (code, why) = alter_group_incrementally(&conn, 4, "workers", &[("nope", SET, Some("1"))], false).await;
+            assert_eq!((code, why.as_deref()), (INVALID_CONFIG, Some("Unknown group config name: nope")));
+            // No group config is a list in Kafka's config schema: APPEND and SUBTRACT are refused for all.
+            let ops = [("streams.rack.aware.assignment.tags", APPEND, Some("zone"))];
+            let (code, why) = alter_group_incrementally(&conn, 5, "workers", &ops, false).await;
+            assert_eq!(
+                (code, why.as_deref()),
+                (
+                    INVALID_CONFIG,
+                    Some("Can't APPEND to key streams.rack.aware.assignment.tags because its type is not LIST.")
+                )
+            );
+            // Checked as Kafka's broker checks a request before it forwards it.
+            let ops = [("share.delivery.count.limit", SET, Some("3")), ("share.delivery.count.limit", DELETE, None)];
+            let (code, why) = alter_group_incrementally(&conn, 6, "workers", &ops, false).await;
+            assert_eq!((code, why.as_deref()), (INVALID_REQUEST, Some("Error due to duplicate config keys")));
+            let ops = [("share.delivery.count.limit", SET, None)];
+            let (code, why) = alter_group_incrementally(&conn, 7, "workers", &ops, false).await;
+            assert_eq!(
+                (code, why.as_deref()),
+                (INVALID_REQUEST, Some("Null value not supported for : share.delivery.count.limit"))
+            );
+            let (code, why) =
+                alter_group_incrementally(&conn, 8, "", &[("share.delivery.count.limit", SET, Some("3"))], false).await;
+            assert_eq!((code, why.as_deref()), (INVALID_REQUEST, Some("Default group resources are not allowed.")));
+            let d = describe_configs(&conn, 9, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("5".into()), DEFAULT_CONFIG), "nothing written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_value_out_of_range_is_invalid_config() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root, conn) = group_configs_node(&rt, Default::default()).await;
+            for (i, (key, value)) in [
+                ("share.delivery.count.limit", "11"),
+                ("share.record.lock.duration.ms", "999"),
+                ("share.isolation.level", "serializable"),
+                ("share.partition.max.record.locks", "many"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (code, why) =
+                    alter_group_incrementally(&conn, 4 + i as i32, "workers", &[(key, SET, Some(value))], false).await;
+                assert_eq!(code, INVALID_CONFIG, "{key}={value}: {why:?}");
+                assert!(why.is_some_and(|w| !w.is_empty()), "Kafka's message says why");
+            }
+            // One bad value refuses the whole resource: the good one is not written either.
+            let ops = [
+                ("share.isolation.level", SET, Some("read_committed")),
+                ("share.delivery.count.limit", SET, Some("1")),
+            ];
+            assert_eq!(alter_group_incrementally(&conn, 10, "workers", &ops, false).await.0, INVALID_CONFIG);
+            let d = describe_configs(&conn, 11, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.isolation.level"), (Some("read_uncommitted".into()), DEFAULT_CONFIG));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn validate_only_changes_nothing() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = group_configs_node(&rt, Default::default()).await;
+            let ops = [("share.delivery.count.limit", SET, Some("3"))];
+            assert_eq!(alter_group_incrementally(&conn, 4, "workers", &ops, true).await, (0, None));
+            let bad = [("share.delivery.count.limit", SET, Some("30"))];
+            assert_eq!(alter_group_incrementally(&conn, 5, "workers", &bad, true).await.0, INVALID_CONFIG);
+            rt.sleep(TICK * 20).await;
+            let d = describe_configs(&conn, 6, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("5".into()), DEFAULT_CONFIG));
+            let native = root.describe_group_configs(&["workers"]).await.unwrap();
+            assert!(native[0].configs.iter().all(|c| c.source != lotse_proto::group_config_source::GROUP));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_principal_without_alter_configs_on_the_group_gets_30() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, _conn) = group_configs_node(&rt, Default::default()).await;
+            audit_on(&rt, &root).await;
+            let bob = user_binding("bob", role::CONSUMER, lotse_server::DEFAULT_TENANT);
+            root.alter_role_bindings(vec![bob], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let b = kafka_as(&rt, "c2", KAFKA_ADDR, "bob", "bob-pw").await;
+            let ops = [("share.delivery.count.limit", SET, Some("3"))];
+            assert_eq!(alter_group_incrementally(&b, 4, "workers", &ops, false).await.0, GROUP_AUTHORIZATION_FAILED);
+            assert_eq!(
+                alter_group_incrementally(&b, 5, "workers", &ops, true).await.0,
+                GROUP_AUTHORIZATION_FAILED,
+                "validating needs the same right"
+            );
+            // Authorization comes before the configs are judged, as Kafka's controller orders it.
+            let bad = [("nope", SET, Some("1"))];
+            assert_eq!(alter_group_incrementally(&b, 6, "workers", &bad, false).await.0, GROUP_AUTHORIZATION_FAILED);
+            assert_eq!(
+                alter_group_legacy(&b, 7, "workers", &[("share.delivery.count.limit", Some("3"))]).await.0,
+                GROUP_AUTHORIZATION_FAILED
+            );
+            assert!(denied_in_audit(&rt, &root, "user:bob", "AlterGroupConfigs", "workers").await, "audited");
+            // A consumer may describe the group's configs; dave, with no binding, may not.
+            let d = describe_configs(&b, 8, GROUP, "workers").await;
+            assert_eq!(
+                (d.error_code, shown(&d, "share.delivery.count.limit")),
+                (0, (Some("5".into()), DEFAULT_CONFIG))
+            );
+            let dave = kafka_as(&rt, "c3", KAFKA_ADDR, "dave", "dave-pw").await;
+            let d = describe_configs(&dave, 9, GROUP, "workers").await;
+            assert_eq!((d.error_code, d.configs.len()), (GROUP_AUTHORIZATION_FAILED, 0));
+            // An ACL allowing ALTER_CONFIGS on the group lets dave change it.
+            let mut admin = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let created = admin
+                .create_acls(
+                    3,
+                    vec![creation(k::GROUP, "workers", k::LITERAL, "User:dave", ALTER_CONFIGS_OP, k::ALLOW)],
+                )
+                .await
+                .unwrap();
+            assert!(created.results.iter().all(|r| r.error_code == 0), "{created:?}");
+            rt.sleep(TICK * 20).await;
+            assert_eq!(alter_group_incrementally(&dave, 10, "workers", &ops, false).await.0, 0);
+            let d = describe_configs(&b, 11, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("3".into()), GROUP_CONFIG));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_of_a_group_without_configs_shows_the_defaults() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root, conn) = group_configs_node(&rt, Default::default()).await;
+            // Kafka answers any group id, whether or not such a group exists.
+            let d = describe_configs(&conn, 4, GROUP, "never-seen").await;
+            assert_eq!((d.error_code, d.configs.len()), (0, 21), "{d:?}");
+            assert!(d.configs.iter().all(|c| c.config_source == DEFAULT_CONFIG), "{d:?}");
+            assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("5".into()), DEFAULT_CONFIG));
+            assert_eq!(shown(&d, "streams.assignor.name"), (None, DEFAULT_CONFIG), "Kafka's null default");
+            let d = describe_configs(&conn, 5, GROUP, "").await;
+            assert_eq!(
+                (d.error_code, d.error_message.as_deref(), d.configs.len()),
+                (INVALID_REQUEST, Some("Group name must not be empty"), 0)
+            );
+            // Internal configs show once the group sets them; the value as Kafka parses it.
+            let ops = [("consumer.assignor.offload.enable", SET, Some("FALSE"))];
+            assert_eq!(alter_group_incrementally(&conn, 6, "workers", &ops, false).await.0, 0);
+            let d = describe_configs(&conn, 7, GROUP, "workers").await;
+            assert_eq!(d.configs.len(), 22);
+            assert_eq!(shown(&d, "consumer.assignor.offload.enable"), (Some("false".into()), GROUP_CONFIG));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn legacy_alter_configs_replaces_a_group_s_configs() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root, conn) = group_configs_node(&rt, Default::default()).await;
+            let ops = [
+                ("share.delivery.count.limit", SET, Some("3")),
+                ("share.isolation.level", SET, Some("read_committed")),
+            ];
+            assert_eq!(alter_group_incrementally(&conn, 4, "workers", &ops, false).await.0, 0);
+            // Kafka's controller takes a group in the legacy AlterConfigs: what it does not name goes back to the
+            // default.
+            assert_eq!(
+                alter_group_legacy(&conn, 5, "workers", &[("share.record.lock.duration.ms", Some("20000"))]).await,
+                (0, None)
+            );
+            let d = describe_configs(&conn, 6, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.record.lock.duration.ms"), (Some("20000".into()), GROUP_CONFIG));
+            assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("5".into()), DEFAULT_CONFIG));
+            assert_eq!(shown(&d, "share.isolation.level"), (Some("read_uncommitted".into()), DEFAULT_CONFIG));
+            // A null value is refused before anything is sent, as Kafka's broker refuses it.
+            let (code, why) = alter_group_legacy(&conn, 7, "workers", &[("share.delivery.count.limit", None)]).await;
+            assert_eq!(
+                (code, why.as_deref()),
+                (INVALID_REQUEST, Some("Null value not supported for : share.delivery.count.limit"))
+            );
+            let (code, _) =
+                alter_group_legacy(&conn, 8, "workers", &[("share.delivery.count.limit", Some("99"))]).await;
+            assert_eq!(code, INVALID_CONFIG);
+            let d = describe_configs(&conn, 9, GROUP, "workers").await;
+            assert_eq!(shown(&d, "share.record.lock.duration.ms"), (Some("20000".into()), GROUP_CONFIG), "unchanged");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn group_configs_need_0_5() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let ops = [("share.delivery.count.limit", SET, Some("3"))];
+            let (code, why) = alter_group_incrementally(&conn, 4, "workers", &ops, false).await;
+            assert_eq!(code, UNSUPPORTED_VERSION, "a 0.4 node could not read the record");
+            assert!(why.is_some_and(|w| w.contains("0.5")), "the refusal says from when");
+            assert_eq!(alter_group_incrementally(&conn, 5, "workers", &ops, true).await.0, UNSUPPORTED_VERSION);
+            assert_eq!(
+                alter_group_legacy(&conn, 6, "workers", &[("share.delivery.count.limit", Some("3"))]).await.0,
+                UNSUPPORTED_VERSION
+            );
+            // A describe reads either way: the defaults.
+            let d = describe_configs(&conn, 7, GROUP, "workers").await;
+            assert_eq!(
+                (d.error_code, shown(&d, "share.delivery.count.limit")),
+                (0, (Some("5".into()), DEFAULT_CONFIG))
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn list_config_resources_lists_the_groups_with_configs_the_principal_may_describe() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root, conn) = group_configs_node(&rt, Default::default()).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            let ops = [("share.delivery.count.limit", SET, Some("3"))];
+            assert_eq!(alter_group_incrementally(&conn, 4, "workers", &ops, false).await.0, 0);
+            assert_eq!(alter_group_incrementally(&conn, 5, "secret-batch", &ops, false).await.0, 0);
+            rt.sleep(TICK * 20).await;
+            let list = |types: Vec<i8>| ListConfigResourcesRequest { resource_types: types, ..Default::default() };
+            let names = |r: &ListConfigResourcesResponse| -> Vec<(String, i8)> {
+                r.config_resources.iter().map(|c| (c.resource_name.clone(), c.resource_type)).collect()
+            };
+            send(&conn, 74, 1, 6, 0, &list(vec![GROUP])).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 6, 1, true).await;
+            let groups = vec![("secret-batch".to_string(), GROUP), ("workers".to_string(), GROUP)];
+            assert_eq!((r.error_code, names(&r)), (0, groups.clone()));
+            // Every type: groups first, then topics, as Kafka lists them.
+            send(&conn, 74, 1, 7, 0, &list(Vec::new())).await;
+            let r: ListConfigResourcesResponse = answer(&conn, 7, 1, true).await;
+            let mut all = groups;
+            all.push(("orders".to_string(), TOPIC));
+            assert_eq!((r.error_code, names(&r)), (0, all));
+            // Carol sees the whole tenant's configs through a viewer binding on `w` only: the other group is left
+            // out, as a topic she may not see is.
+            let carol = RoleBindingData {
+                prefix: "w".into(),
+                ..user_binding("carol", role::VIEWER, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![carol], Vec::new()).await.unwrap();
+            let mut admin = acl_admin(&rt, "k", KAFKA_ADDR, "alice", "alice-pw");
+            let created = admin
+                .create_acls(
+                    3,
+                    vec![creation(
+                        k::CLUSTER,
+                        "kafka-cluster",
+                        k::LITERAL,
+                        "User:carol",
+                        DESCRIBE_CONFIGS_OP,
+                        k::ALLOW,
+                    )],
+                )
+                .await
+                .unwrap();
+            assert!(created.results.iter().all(|r| r.error_code == 0), "{created:?}");
+            rt.sleep(TICK * 20).await;
+            let c = kafka_as(&rt, "c2", KAFKA_ADDR, "carol", "carol-pw").await;
+            send(&c, 74, 1, 8, 0, &list(vec![GROUP])).await;
+            let r: ListConfigResourcesResponse = answer(&c, 8, 1, true).await;
+            assert_eq!((r.error_code, names(&r)), (0, vec![("workers".to_string(), GROUP)]));
+            stop(node).await;
         })
     });
 }

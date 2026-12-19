@@ -941,8 +941,14 @@ impl MetadataState {
 
     /// How many groups of `tenant` hold Kafka group configs.
     pub(crate) fn configured_groups_in(&self, tenant: &str) -> usize {
+        self.configured_groups(tenant).count()
+    }
+
+    /// The ids of `tenant`'s groups that hold Kafka group configs, in order:
+    /// what Kafka's `ListConfigResources` lists for resource type `GROUP`.
+    pub(crate) fn configured_groups<'a>(&'a self, tenant: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         let from = (tenant.to_string(), String::new());
-        self.group_configs.range(from..).take_while(|((t, _), _)| t == tenant).count()
+        self.group_configs.range(from..).take_while(move |((t, _), _)| t == tenant).map(|((_, g), _)| g.as_str())
     }
 
     /// Whether a format introduced by cluster version `since` may be
