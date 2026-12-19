@@ -705,3 +705,28 @@ fn a_state_that_does_not_read_is_a_load_failure() {
         assert_eq!(err, Some(ErrorCode::COORDINATOR_NOT_AVAILABLE));
     });
 }
+
+/// `latest` is the high watermark whatever the group's isolation, as Kafka's `offsetForLatestTimestamp` reads it
+/// (`READ_UNCOMMITTED`): a read_committed group does not start at a last stable offset an open transaction holds
+/// back, which would deliver records produced before it was created once the transaction commits.
+#[test]
+fn latest_is_the_high_watermark_for_a_read_committed_group() {
+    Sim::new(100).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        set_group_configs(&mut groups, &[("share.isolation.level", "read_committed")]).await;
+        let r = groups.get_mut(&G).unwrap();
+        r.propose(transactional_batch(5, 0, 0)).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        let (lso, hw) = (r.readable_end(true) as i64, r.readable_end(false) as i64);
+        assert!(lso < hw, "an open transaction holds the last stable offset back: {lso} < {hw}");
+        let mut d = CoordDriver::new(&rt);
+        let p = loaded(&mut d, &mut groups).await;
+        assert_eq!(p.config().isolation, crate::share::Isolation::ReadCommitted);
+        let start = p.settled().start_offset;
+        // The claim's record and the start's write come after the high watermark read here.
+        assert!(start >= hw, "the high watermark, not the last stable offset {lso}: {start} < {hw}");
+        assert!(start <= groups[&G].readable_end(false) as i64);
+    });
+}
