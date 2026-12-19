@@ -25,10 +25,17 @@
 //! and is version 3's layout with every transaction in the fields of
 //! transaction record version 3 (ADR 0155); version 5 begins with
 //! [`SNAPSHOT_MARK`] and [`SNAPSHOT_TXN_GROUPS`] and is version 4's layout
-//! with every transaction in the fields of transaction record version 4.
-//! Versions 3 to 5 are written only when the state holds what records of
-//! cluster version 0.5 made, so never before 0.5 is in force; all four are
-//! read.
+//! with every transaction in the fields of transaction record version 4;
+//! version 6 begins with [`SNAPSHOT_MARK`] and [`SNAPSHOT_SHARES`] and is
+//! version 5's layout followed by the share groups' settled states
+//! ([`ShareStates`]), written whenever any is held. Versions 3 to 6 are
+//! written only when the state holds what records of cluster version 0.5
+//! made, so never before 0.5 is in force; all five are read.
+//!
+//! Share groups' settled states (Kafka's share-group state, KIP-932) are
+//! records of their own (internal control type 13, [`crate::share::record`]),
+//! applied into [`ShareStates`]: a write with a lower leader or state epoch
+//! than the state held changes nothing on any replica.
 //!
 //! A transaction record has three versions: 2, the native fields; 3
 //! ([`VERSION_KAFKA`]), which adds the fields Kafka's transactions need
@@ -43,7 +50,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lotse_record::{Batch, Control, InternalControl};
 
-use crate::groups::{Committed, GroupsState, OffsetKey, get_offset, put_offset};
+use crate::groups::{Committed, GroupKind, GroupsState, OffsetKey, get_offset, put_offset};
+use crate::share::record::parse_share;
+use crate::share::states::ShareStates;
 
 const VERSION: u8 = 2;
 /// A transaction record with the fields of Kafka's transactions (ADR 0155).
@@ -63,6 +72,9 @@ const SNAPSHOT_TXN_KAFKA: u8 = 4;
 /// The snapshot version after [`SNAPSHOT_MARK`] whose transactions carry
 /// the groups `AddOffsetsToTxn` added (ADR 0155).
 const SNAPSHOT_TXN_GROUPS: u8 = 5;
+/// The snapshot version after [`SNAPSHOT_MARK`] that is version 5's layout
+/// followed by the share states.
+const SNAPSHOT_SHARES: u8 = 6;
 
 /// Where a transaction is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +397,7 @@ fn decode_forget(mut b: &[u8]) -> Result<Vec<String>, String> {
 pub(crate) struct CoordinatorState {
     txns: BTreeMap<String, TxnMeta>,
     groups: GroupsState,
+    shares: ShareStates,
 }
 
 impl CoordinatorState {
@@ -401,6 +414,11 @@ impl CoordinatorState {
     /// Consumer groups and their committed offsets, as applied.
     pub(crate) fn groups(&self) -> &GroupsState {
         &self.groups
+    }
+
+    /// Share groups' settled states, as applied.
+    pub(crate) fn shares(&self) -> &ShareStates {
+        &self.shares
     }
 
     /// Whether an open transaction holds an offset for `key` that is not
@@ -424,6 +442,11 @@ impl CoordinatorState {
             Ok(Some(Control::Internal(InternalControl::ClassicGroup, payload))) => {
                 return self.groups.apply_classic(&payload);
             }
+            Ok(Some(Control::Internal(InternalControl::ShareState, payload))) => {
+                let record = parse_share(&payload).map_err(|e| e.to_string())?;
+                self.shares.apply(record);
+                return Ok(());
+            }
             Ok(Some(Control::Internal(InternalControl::Forget, payload))) => {
                 for key in decode_forget(&payload)? {
                     self.forget(&key);
@@ -443,9 +466,14 @@ impl CoordinatorState {
         if meta.producer_id == 0 {
             meta.producer_id = last;
         }
-        // The decision is durable: the transaction's offsets take effect.
+        // The decision is durable: the transaction's offsets take effect. A share group has no committed offsets
+        // (Kafka's `ShareGroup.validateOffsetCommit`): a transaction that took a group's offsets before the group
+        // became a share group commits none for it, decided on the applied state, so alike on every replica.
         if meta.phase == Phase::PrepareCommit {
             for (k, c) in &meta.offsets {
+                if self.groups.groups.get(&k.0).is_some_and(|g| g.kind == GroupKind::Share) {
+                    continue;
+                }
                 self.groups.offsets.insert(k.clone(), c.clone());
             }
         }
@@ -454,13 +482,14 @@ impl CoordinatorState {
     }
 
     /// Drops everything under `key`: the transactional id or the group of
-    /// that key, whatever its kind, and the group's committed offsets (ADR
-    /// 0069).
+    /// that key, whatever its kind, the group's committed offsets and its
+    /// share states (ADR 0069).
     fn forget(&mut self, key: &str) {
         self.txns.remove(key);
         self.groups.groups.remove(key);
         self.groups.classic.remove(key);
         self.groups.offsets.retain(|(g, _, _), _| g != key);
+        self.shares.drop_group(key);
     }
 
     /// Every key under which this state holds something: transactional
@@ -470,17 +499,24 @@ impl CoordinatorState {
         out.extend(self.groups.groups.keys().map(String::as_str));
         out.extend(self.groups.classic.keys().map(String::as_str));
         out.extend(self.groups.offsets.keys().map(|(g, _, _)| g.as_str()));
+        out.extend(self.shares.keys());
         out
     }
 
     /// The applied state, for a snapshot.
     pub(crate) fn encode(&self) -> Bytes {
         let mut b = BytesMut::new();
-        let txn_form = self.txns.values().map(TxnMeta::form).max().unwrap_or(Form::Native);
+        let shares = !self.shares.is_empty();
+        let txn_form = match self.txns.values().map(TxnMeta::form).max().unwrap_or(Form::Native) {
+            // Version 6 is version 5's layout: every transaction in record version 4's fields.
+            _ if shares => Form::Groups,
+            form => form,
+        };
         let kafka = txn_form != Form::Native || self.groups.needs_kafka_form();
         if kafka {
             b.put_u32_le(SNAPSHOT_MARK);
             b.put_u8(match txn_form {
+                _ if shares => SNAPSHOT_SHARES,
                 Form::Native => SNAPSHOT_KAFKA,
                 Form::Kafka => SNAPSHOT_TXN_KAFKA,
                 Form::Groups => SNAPSHOT_TXN_GROUPS,
@@ -492,6 +528,9 @@ impl CoordinatorState {
         }
         if kafka {
             self.groups.encode_kafka(&mut b);
+            if shares {
+                self.shares.encode(&mut b);
+            }
         } else {
             self.groups.encode(&mut b);
             // Optional, at the end: a snapshot without instance ids reads
@@ -508,13 +547,14 @@ impl CoordinatorState {
             return Err(short());
         }
         let kafka = b[..4] == SNAPSHOT_MARK.to_le_bytes();
-        let mut txn_form = Form::Native;
+        let (mut txn_form, mut shares) = (Form::Native, false);
         if kafka {
             b.advance(4);
             match if b.remaining() < 1 { 0 } else { b.get_u8() } {
                 SNAPSHOT_KAFKA => {}
                 SNAPSHOT_TXN_KAFKA => txn_form = Form::Kafka,
                 SNAPSHOT_TXN_GROUPS => txn_form = Form::Groups,
+                SNAPSHOT_SHARES => (txn_form, shares) = (Form::Groups, true),
                 _ => return Err("coordinator state has an unknown version".into()),
             }
             if b.remaining() < 4 {
@@ -535,11 +575,13 @@ impl CoordinatorState {
             }
             groups
         };
+        let shares = if shares { ShareStates::decode(&mut b)? } else { ShareStates::default() };
         if b.has_remaining() {
             return Err("coordinator state has trailing bytes".into());
         }
         self.txns = txns;
         self.groups = groups;
+        self.shares = shares;
         Ok(())
     }
 }
@@ -880,7 +922,7 @@ mod tests {
         assert_eq!(back, v3);
         assert!(back.txns.values().all(|m| !m.has_kafka_fields()), "version 3 reads with defaults");
         let mut unknown = bytes.to_vec();
-        unknown[4] = 6;
+        unknown[4] = 7;
         assert!(CoordinatorState::default().restore(&unknown).is_err());
     }
 
@@ -951,6 +993,144 @@ mod tests {
         // Without recorded groups, version 4 as before.
         s.txns.remove("groups");
         assert_eq!(s.encode()[4], SNAPSHOT_TXN_KAFKA);
+    }
+
+    fn share_record(group: &str, resource: u64, leader_epoch: i32, state_epoch: i32, start: i64) -> Bytes {
+        use crate::share::record::{ShareRecord, share_batch};
+        use crate::share::{BatchState, Settled, StateBatch};
+        let batches =
+            vec![StateBatch { first: start, last: start + 3, delivery_count: 1, state: BatchState::Archived }];
+        let settled = Settled { start_offset: start, state_epoch, batches };
+        share_batch(&ShareRecord::Write { group: group.into(), resource, partition: 0, leader_epoch, settled }).unwrap()
+    }
+
+    fn apply(s: &mut CoordinatorState, index: u64, record: &Bytes) {
+        s.applied(index, &Batch::parse(record).unwrap().0).unwrap();
+    }
+
+    /// A state of every kind version 5 holds, and share states.
+    fn with_shares() -> CoordinatorState {
+        let mut s = with_kafka_groups();
+        s.txns.insert("kafka".into(), kafka_meta());
+        s.txns.insert("groups".into(), groups_meta());
+        apply(&mut s, 40, &share_record("share", 7, 3, 1, 10));
+        apply(&mut s, 41, &share_record("\x0041\0acme\0share", 8, 1, 0, 0));
+        s
+    }
+
+    #[test]
+    fn share_records_apply_and_a_stale_leader_epoch_cannot_overwrite_a_newer_one() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &share_record("g", 7, 3, 1, 10));
+        let held = s.shares().get("g", 7, 0).unwrap().clone();
+        assert_eq!((held.leader_epoch, held.settled.start_offset), (3, 10));
+        // Every replica ignores the same stale writes: a lower leader epoch, then a lower state epoch.
+        apply(&mut s, 2, &share_record("g", 7, 2, 1, 20));
+        apply(&mut s, 3, &share_record("g", 7, 9, 0, 20));
+        assert_eq!(s.shares().get("g", 7, 0), Some(&held));
+        apply(&mut s, 4, &share_record("g", 7, 3, 1, 30));
+        assert_eq!(s.shares().get("g", 7, 0).unwrap().settled.start_offset, 30);
+        assert_eq!(s.keys(), BTreeSet::from(["g"]), "a share group's key is a key of the state");
+    }
+
+    #[test]
+    fn a_damaged_share_record_is_an_error() {
+        let r = share_record("g", 7, 3, 1, 10);
+        let Ok(Some(Control::Internal(InternalControl::ShareState, payload))) =
+            lotse_record::control(&Batch::parse(&r).unwrap().0)
+        else {
+            panic!("a share record")
+        };
+        for cut in 0..payload.len() {
+            let batch = lotse_record::internal_control_batch(InternalControl::ShareState, &payload[..cut]).unwrap();
+            assert!(CoordinatorState::default().applied(1, &Batch::parse(&batch).unwrap().0).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_group_or_a_stream_removes_its_share_states() {
+        use crate::share::record::{ShareRecord, share_batch};
+        let mut s = CoordinatorState::default();
+        for (g, r) in [("g", 7), ("g", 8), ("h", 7)] {
+            apply(&mut s, 1, &share_record(g, r, 1, 0, 0));
+        }
+        let mut by_record = s.clone();
+        apply(&mut by_record, 2, &share_batch(&ShareRecord::Delete { group: "g".into(), resource: Some(7) }).unwrap());
+        assert!(by_record.shares().get("g", 7, 0).is_none() && by_record.shares().get("g", 8, 0).is_some());
+        apply(&mut by_record, 3, &share_batch(&ShareRecord::Delete { group: "g".into(), resource: None }).unwrap());
+        assert!(by_record.shares().get("g", 8, 0).is_none() && by_record.shares().get("h", 7, 0).is_some());
+        let mut stream = s.clone();
+        stream.shares.drop_resource(7);
+        assert!(stream.shares().get("g", 7, 0).is_none() && stream.shares().get("h", 7, 0).is_none());
+        assert!(stream.shares().get("g", 8, 0).is_some());
+        // A tenant incarnation that is gone forgets the group's share states with the rest of its key.
+        apply(&mut s, 4, &forget_record(&["g".into()]));
+        assert!(s.shares().get("g", 7, 0).is_none() && s.shares().get("g", 8, 0).is_none());
+        assert_eq!(s.keys(), BTreeSet::from(["h"]));
+    }
+
+    #[test]
+    fn a_commit_takes_no_offsets_for_a_share_group() {
+        use crate::groups::GroupMeta;
+        let mut s = CoordinatorState::default();
+        s.groups.groups.insert("share".into(), GroupMeta { epoch: 1, kind: GroupKind::Share, ..GroupMeta::default() });
+        let c = Committed { offset: 5, leader_term: 1, metadata: None };
+        let offsets = [(("share".to_string(), 7, 0), c.clone()), (("plain".to_string(), 7, 0), c.clone())].into();
+        let commit = TxnMeta { phase: Phase::PrepareCommit, offsets, ..plain() };
+        apply(&mut s, 5, &record("t", &commit, false).unwrap());
+        assert!(!s.groups().offsets.contains_key(&("share".to_string(), 7, 0)), "a share group has no offsets");
+        assert_eq!(s.groups().offsets.get(&("plain".to_string(), 7, 0)), Some(&c), "the others commit");
+    }
+
+    #[test]
+    fn the_snapshot_keeps_share_states_and_version_5_snapshots_still_read() {
+        let s = with_shares();
+        let bytes = s.encode();
+        assert_eq!(bytes[..5], [0xff, 0xff, 0xff, 0xff, SNAPSHOT_SHARES], "version 6");
+        let mut back = CoordinatorState::default();
+        back.restore(&bytes).unwrap();
+        assert_eq!(back, s);
+        // Only share states: still version 6, with native transactions in version 4's fields.
+        let mut only = native_state();
+        apply(&mut only, 40, &share_record("share", 7, 3, 1, 10));
+        let bytes6 = only.encode();
+        assert_eq!(bytes6[4], SNAPSHOT_SHARES);
+        let mut back = CoordinatorState::default();
+        back.restore(&bytes6).unwrap();
+        assert_eq!(back, only);
+        // Without share states the snapshot is version 5 as before, and reads.
+        let mut v5 = s.clone();
+        v5.shares = ShareStates::default();
+        let bytes5 = v5.encode();
+        assert_eq!(bytes5[4], SNAPSHOT_TXN_GROUPS);
+        let mut back = CoordinatorState::default();
+        back.restore(&bytes5).unwrap();
+        assert_eq!(back, v5);
+        assert!(back.shares().is_empty());
+        // Restoring an older snapshot drops share states a replica held.
+        let mut over = s.clone();
+        over.restore(&bytes5).unwrap();
+        assert!(over.shares().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_version_6_snapshot_is_an_error_not_a_panic() {
+        let bytes = with_shares().encode();
+        for cut in 0..bytes.len() {
+            assert!(CoordinatorState::default().restore(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut longer = bytes.to_vec();
+        longer.push(0);
+        assert!(CoordinatorState::default().restore(&longer).is_err(), "trailing bytes");
+        // Every byte flipped in turn: an error or another state, never a panic.
+        for at in 0..bytes.len() {
+            let mut hostile = bytes.to_vec();
+            hostile[at] ^= 0xff;
+            let _ = CoordinatorState::default().restore(&hostile);
+        }
+        let mut unknown = bytes.to_vec();
+        unknown[4] = 7;
+        assert!(CoordinatorState::default().restore(&unknown).is_err());
     }
 
     #[test]

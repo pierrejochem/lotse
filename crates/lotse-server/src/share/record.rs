@@ -15,6 +15,12 @@
 //! first (`i64`), last (`i64`), delivery count (`u16`) and state (`u8`). A
 //! delete holds the group and a flag, then the resource (`u64`) if the flag
 //! is set.
+//!
+//! The start offset is −1 (not initialised, as Kafka's persister has it) or
+//! an offset; batches name offsets (never negative) and none lies wholly
+//! below the start, which Kafka's share coordinator drops before it writes
+//! and so never writes. A batch that crosses the start is kept, as Kafka
+//! keeps it. Anything else is refused by the writer and by the reader alike.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -114,13 +120,17 @@ fn state_of(code: u8) -> Result<BatchState, RecordError> {
     }
 }
 
-/// Whether `batches` are each non-empty, in a settled state and strictly
+/// Whether `start` is −1 or an offset and `batches` are each non-empty, in
+/// a settled state, at offsets, not wholly below `start` and strictly
 /// ascending without overlap.
-fn check_batches(batches: &[StateBatch]) -> Result<(), RecordError> {
-    let mut next = i64::MIN;
+fn check_batches(start: i64, batches: &[StateBatch]) -> Result<(), RecordError> {
+    if start < -1 {
+        return Err(RecordError::BadBatches);
+    }
+    let mut next = 0;
     for x in batches {
         state_code(x.state)?;
-        if x.first > x.last || x.first < next {
+        if x.first > x.last || x.first < next || x.last < start {
             return Err(RecordError::BadBatches);
         }
         next = x.last.checked_add(1).ok_or(RecordError::BadBatches)?;
@@ -137,21 +147,8 @@ pub(crate) fn share_batch(r: &ShareRecord) -> Result<Bytes, RecordError> {
     b.put_u8(VERSION);
     match r {
         ShareRecord::Write { group, resource, partition, leader_epoch, settled } => {
-            check_batches(&settled.batches)?;
             b.put_u8(WRITE);
-            put_str(&mut b, group)?;
-            b.put_u64_le(*resource);
-            b.put_u32_le(*partition);
-            b.put_i32_le(*leader_epoch);
-            b.put_i64_le(settled.start_offset);
-            b.put_i32_le(settled.state_epoch);
-            b.put_u32_le(u32::try_from(settled.batches.len()).map_err(|_| RecordError::TooLarge)?);
-            for x in &settled.batches {
-                b.put_i64_le(x.first);
-                b.put_i64_le(x.last);
-                b.put_u16_le(x.delivery_count);
-                b.put_u8(state_code(x.state)?);
-            }
+            put_write(&mut b, group, (*resource, *partition), *leader_epoch, settled)?;
         }
         ShareRecord::Delete { group, resource } => {
             b.put_u8(DELETE);
@@ -166,6 +163,64 @@ pub(crate) fn share_batch(r: &ShareRecord) -> Result<Bytes, RecordError> {
         .map_err(|_| RecordError::TooLarge)
 }
 
+/// Writes the body of a write record: the group, resource, partition,
+/// leader epoch and the settled state. The coordinator's snapshot keeps
+/// each state in the same form.
+pub(crate) fn put_write(
+    b: &mut BytesMut,
+    group: &str,
+    (resource, partition): (u64, u32),
+    leader_epoch: i32,
+    settled: &Settled,
+) -> Result<(), RecordError> {
+    check_batches(settled.start_offset, &settled.batches)?;
+    put_str(b, group)?;
+    b.put_u64_le(resource);
+    b.put_u32_le(partition);
+    b.put_i32_le(leader_epoch);
+    b.put_i64_le(settled.start_offset);
+    b.put_i32_le(settled.state_epoch);
+    b.put_u32_le(u32::try_from(settled.batches.len()).map_err(|_| RecordError::TooLarge)?);
+    for x in &settled.batches {
+        b.put_i64_le(x.first);
+        b.put_i64_le(x.last);
+        b.put_u16_le(x.delivery_count);
+        b.put_u8(state_code(x.state)?);
+    }
+    Ok(())
+}
+
+/// Reads what [`put_write`] wrote, as a [`ShareRecord::Write`], and refuses
+/// what it would not write.
+pub(crate) fn get_write(b: &mut &[u8]) -> Result<ShareRecord, RecordError> {
+    let group = get_str(b)?;
+    need(b, 8 + 4 + 4 + 8 + 4 + 4)?;
+    let resource = b.get_u64_le();
+    let partition = b.get_u32_le();
+    let leader_epoch = b.get_i32_le();
+    let start_offset = b.get_i64_le();
+    let state_epoch = b.get_i32_le();
+    let n = b.get_u32_le() as usize;
+    // The count is checked against the bytes left before anything is
+    // reserved for it.
+    if b.remaining() / BATCH_LEN < n {
+        return Err(RecordError::Malformed("truncated"));
+    }
+    let mut batches = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (first, last, delivery_count) = (b.get_i64_le(), b.get_i64_le(), b.get_u16_le());
+        batches.push(StateBatch { first, last, delivery_count, state: state_of(b.get_u8())? });
+    }
+    check_batches(start_offset, &batches)?;
+    Ok(ShareRecord::Write {
+        group,
+        resource,
+        partition,
+        leader_epoch,
+        settled: Settled { start_offset, state_epoch, batches },
+    })
+}
+
 /// Reads the payload of a type-13 batch. Anything [`share_batch`] would not
 /// write is refused: an unknown version or tag, trailing bytes, a state that
 /// is not settled, and batches that overlap, are out of order or run
@@ -176,37 +231,10 @@ pub(crate) fn parse_share(payload: &[u8]) -> Result<ShareRecord, RecordError> {
     if b.get_u8() != VERSION {
         return Err(RecordError::Malformed("unknown version"));
     }
-    let tag = b.get_u8();
-    let group = get_str(&mut b)?;
-    let record = match tag {
-        WRITE => {
-            need(&b, 8 + 4 + 4 + 8 + 4 + 4)?;
-            let resource = b.get_u64_le();
-            let partition = b.get_u32_le();
-            let leader_epoch = b.get_i32_le();
-            let start_offset = b.get_i64_le();
-            let state_epoch = b.get_i32_le();
-            let n = b.get_u32_le() as usize;
-            // The count is checked against the bytes left before anything
-            // is reserved for it.
-            if b.remaining() / BATCH_LEN < n {
-                return Err(RecordError::Malformed("truncated"));
-            }
-            let mut batches = Vec::with_capacity(n);
-            for _ in 0..n {
-                let (first, last, delivery_count) = (b.get_i64_le(), b.get_i64_le(), b.get_u16_le());
-                batches.push(StateBatch { first, last, delivery_count, state: state_of(b.get_u8())? });
-            }
-            check_batches(&batches)?;
-            ShareRecord::Write {
-                group,
-                resource,
-                partition,
-                leader_epoch,
-                settled: Settled { start_offset, state_epoch, batches },
-            }
-        }
+    let record = match b.get_u8() {
+        WRITE => get_write(&mut b)?,
         DELETE => {
+            let group = get_str(&mut b)?;
             need(&b, 1)?;
             let resource = match b.get_u8() {
                 0 => None,
@@ -226,10 +254,13 @@ pub(crate) fn parse_share(payload: &[u8]) -> Result<ShareRecord, RecordError> {
     Ok(record)
 }
 
-/// Whether a write of state `new` may replace the state `held`: its state
-/// epoch is not lower. This is the epoch comparison alone: what an equal
-/// epoch from an older leader means is for the state store that applies
-/// records, not decided here.
-pub(crate) fn supersedes(held: &Settled, new: &Settled) -> bool {
-    new.state_epoch >= held.state_epoch
+/// Whether a write of state `new` by a leader of `leader_epoch` may replace
+/// the state `held`, written by a leader of `held_leader_epoch`: neither
+/// epoch is lower than the one held, as Kafka's share coordinator checks a
+/// write (`FENCED_LEADER_EPOCH`, then `FENCED_STATE_EPOCH`). Equal epochs
+/// write: the same leader writes again and again in one epoch. A lower
+/// leader epoch is a partition leader that was deposed and does not know
+/// it yet; a lower state epoch was written before the state was reset.
+pub(crate) fn supersedes(held_leader_epoch: i32, held: &Settled, leader_epoch: i32, new: &Settled) -> bool {
+    leader_epoch >= held_leader_epoch && new.state_epoch >= held.state_epoch
 }

@@ -44,6 +44,7 @@ mod code {
     pub(super) const NON_EMPTY_GROUP: i16 = 68;
     pub(super) const GROUP_ID_NOT_FOUND: i16 = 69;
     pub(super) const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
+    pub(super) const FENCED_STATE_EPOCH: i16 = 124;
     pub(super) const NONE: i16 = 0;
     pub(super) const OFFSET_OUT_OF_RANGE: i16 = 1;
     pub(super) const CORRUPT_MESSAGE: i16 = 2;
@@ -806,6 +807,7 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::GROUP_NOT_EMPTY => code::NON_EMPTY_GROUP,
         ErrorCode::GROUP_NOT_FOUND => code::GROUP_ID_NOT_FOUND,
         ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC => code::GROUP_SUBSCRIBED_TO_TOPIC,
+        ErrorCode::FENCED_STATE_EPOCH => code::FENCED_STATE_EPOCH,
         ErrorCode::PRODUCER_LIMIT | ErrorCode::CONNECTION_LIMIT => code::THROTTLING_QUOTA_EXCEEDED,
         _ => code::UNKNOWN_SERVER_ERROR,
     }

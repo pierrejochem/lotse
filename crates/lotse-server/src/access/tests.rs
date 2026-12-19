@@ -66,6 +66,32 @@ fn an_auditor_reads_metadata_but_changes_nothing() {
 }
 
 #[test]
+fn only_nodes_read_and_write_share_states() {
+    let a = access();
+    let read = Request::ReadShareState(ReadShareStateRequest {
+        group: "g".into(),
+        tenant: DEFAULT_TENANT.into(),
+        resource: 7,
+        partition: 0,
+    });
+    let write = Request::WriteShareState(WriteShareStateRequest {
+        group: "g".into(),
+        tenant: DEFAULT_TENANT.into(),
+        resource: 7,
+        partition: 0,
+        leader_epoch: 1,
+        state_epoch: 0,
+        start_offset: 0,
+        batches: vec![],
+    });
+    for r in [&read, &write] {
+        assert!(a.check(&Principal::Node(2), "h", r).is_ok(), "a node sends {r:?}");
+        assert!(a.check(&principal("root"), "h", r).is_err(), "a cluster admin may not send {r:?}");
+        assert!(a.check(&principal("mon"), "h", r).is_err());
+    }
+}
+
+#[test]
 fn binding_an_auditor_needs_0_4() {
     let auditor = RoleBinding {
         subject: Subject::User("aud".into()),

@@ -6469,3 +6469,182 @@ fn a_scram_change_that_did_nothing_when_it_applied_is_refused() {
         assert!(!groups[&G].metadata().users.contains_key("sam"), "SCRAM-SHA-256 alone is not held");
     });
 }
+
+/// A share state as the partition leader of `leader_epoch` writes it for group `g` on partition 0 of stream 7.
+fn share_write(leader_epoch: i32, state_epoch: i32, start_offset: i64) -> Request {
+    use lotse_proto::{ShareStateBatch, share_batch_state};
+    Request::WriteShareState(lotse_proto::WriteShareStateRequest {
+        group: "g".into(),
+        tenant: lotse_proto::DEFAULT_TENANT.into(),
+        resource: 7,
+        partition: 0,
+        leader_epoch,
+        state_epoch,
+        start_offset,
+        batches: vec![
+            ShareStateBatch {
+                first: start_offset,
+                last: start_offset + 2,
+                delivery_count: 1,
+                state: share_batch_state::ACKNOWLEDGED,
+            },
+            ShareStateBatch {
+                first: start_offset + 3,
+                last: start_offset + 3,
+                delivery_count: 2,
+                state: share_batch_state::AVAILABLE,
+            },
+        ],
+    })
+}
+
+fn share_read() -> Request {
+    Request::ReadShareState(lotse_proto::ReadShareStateRequest {
+        group: "g".into(),
+        tenant: lotse_proto::DEFAULT_TENANT.into(),
+        resource: 7,
+        partition: 0,
+    })
+}
+
+async fn share_write_code(d: &mut CoordDriver, groups: &mut Groups, request: Request) -> ErrorCode {
+    match d.ask(groups, Some(request)).await {
+        Some(Response::Outcome(o)) => o.error,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn share_read_answer(d: &mut CoordDriver, groups: &mut Groups) -> lotse_proto::ReadShareStateResponse {
+    match d.ask(groups, Some(share_read())).await {
+        Some(Response::ReadShareState(r)) => r,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_written_state_is_read_back_after_a_leader_change() {
+    Sim::new(41).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        assert!(!share_read_answer(&mut d, &mut groups).await.found, "nothing written yet");
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(3, 1, 10)).await, ErrorCode::NONE);
+        let before = groups[&G].raft_ref().term();
+        drop(groups);
+        // The same node, restarted: a new leader in a new term that has only its log.
+        let mut r = single(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let mut groups: Groups = BTreeMap::from([(G, r)]);
+        let early = share_read_answer(&mut d, &mut groups).await;
+        assert!(early.error != ErrorCode::NONE && !early.found, "served before it leads: {early:?}");
+        r = groups.remove(&G).unwrap();
+        lead(&mut r).await;
+        assert!(r.raft_ref().term() > before);
+        let mut groups: Groups = BTreeMap::from([(G, r)]);
+        let read = share_read_answer(&mut d, &mut groups).await;
+        let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+        assert_eq!(read.error, ErrorCode::NONE);
+        assert!(read.found);
+        assert_eq!((read.leader_epoch, read.state_epoch, read.start_offset), (3, 1, 10));
+        assert_eq!(read.batches, w.batches);
+    });
+}
+
+#[test]
+fn a_stale_leader_epoch_cannot_overwrite_a_newer_one() {
+    Sim::new(42).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(4, 2, 20)).await, ErrorCode::NONE);
+        let held = groups[&G].coordinator().shares().clone();
+        let last = groups[&G].raft_ref().last_index();
+        for (leader_epoch, state_epoch) in [(3, 2), (3, 9), (4, 1), (9, 1)] {
+            let code = share_write_code(&mut d, &mut groups, share_write(leader_epoch, state_epoch, 30)).await;
+            assert_eq!(code, ErrorCode::FENCED_STATE_EPOCH, "leader epoch {leader_epoch}, state epoch {state_epoch}");
+        }
+        assert_eq!(groups[&G].coordinator().shares(), &held, "nothing changed");
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "and nothing was written");
+        // The same epochs and higher ones write.
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(4, 2, 25)).await, ErrorCode::NONE);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(5, 3, 26)).await, ErrorCode::NONE);
+        assert_eq!(share_read_answer(&mut d, &mut groups).await.start_offset, 26);
+    });
+}
+
+#[test]
+fn a_fenced_write_already_proposed_is_answered_fenced() {
+    // Two writes proposed before either applied: the newer leader's first, then the deposed one's. Apply ignores
+    // the second on every replica, and its writer hears so once it applied.
+    Sim::new(43).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let outbox = d.outbox.clone();
+        for (n, request) in [share_write(5, 1, 40), share_write(4, 1, 99)].into_iter().enumerate() {
+            let Request::WriteShareState(w) = request else { unreachable!() };
+            // The busy check stands aside: each is proposed against a state that holds neither.
+            d.clients.busy.clear();
+            d.clients.write_share_state(outbox.clone(), n as u32 + 1, w, &view, &mut groups);
+        }
+        d.rounds(&mut groups).await;
+        let frames: Vec<Bytes> = outbox.queue.lock().unwrap().drain(..).collect();
+        let mut codes: Vec<(u32, ErrorCode)> = frames
+            .into_iter()
+            .map(|f| match lotse_proto::decode_response(f, ApiKey::WRITE_SHARE_STATE).unwrap() {
+                (id, Response::Outcome(o)) => (id, o.error),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        codes.sort();
+        assert_eq!(codes, vec![(1, ErrorCode::NONE), (2, ErrorCode::FENCED_STATE_EPOCH)]);
+        let held = groups[&G].coordinator().shares().get("g", 7, 0).unwrap();
+        assert_eq!((held.leader_epoch, held.settled.start_offset), (5, 40));
+    });
+}
+
+#[test]
+fn no_share_state_is_written_below_cluster_version_0_5() {
+    Sim::new(44).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+        let mut d = CoordDriver::new(&rt);
+        let last = groups[&G].raft_ref().last_index();
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(3, 1, 10)).await, ErrorCode::UNSUPPORTED_VERSION);
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written");
+        assert!(groups[&G].coordinator().shares().is_empty());
+        let read = share_read_answer(&mut d, &mut groups).await;
+        assert!(read.error == ErrorCode::NONE && !read.found, "a read finds nothing: {read:?}");
+    });
+}
+
+#[test]
+fn a_share_state_that_does_not_fit_a_batch_or_is_not_settled_is_refused() {
+    use lotse_proto::{ShareStateBatch, share_batch_state};
+    Sim::new(45).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let Request::WriteShareState(mut w) = share_write(3, 1, 0) else { unreachable!() };
+        // Alternating states never merge: 19 bytes each, past the 1 MiB a group takes.
+        w.batches = (0..80_000)
+            .map(|i| ShareStateBatch {
+                first: 2 * i,
+                last: 2 * i,
+                delivery_count: 1,
+                state: if i % 2 == 0 { share_batch_state::AVAILABLE } else { share_batch_state::ARCHIVED },
+            })
+            .collect();
+        let code = share_write_code(&mut d, &mut groups, Request::WriteShareState(w.clone())).await;
+        assert_eq!(code, ErrorCode::MESSAGE_TOO_LARGE);
+        w.batches = vec![ShareStateBatch { first: 0, last: 1, delivery_count: 1, state: 1 }];
+        let code = share_write_code(&mut d, &mut groups, Request::WriteShareState(w.clone())).await;
+        assert_eq!(code, ErrorCode::INVALID_REQUEST, "acquired is never written");
+        assert!(groups[&G].coordinator().shares().is_empty());
+        // Batches wholly below the start are dropped, as Kafka drops them.
+        w.start_offset = 10;
+        w.batches = vec![
+            ShareStateBatch { first: 0, last: 4, delivery_count: 1, state: share_batch_state::ACKNOWLEDGED },
+            ShareStateBatch { first: 8, last: 12, delivery_count: 1, state: share_batch_state::AVAILABLE },
+        ];
+        assert_eq!(share_write_code(&mut d, &mut groups, Request::WriteShareState(w)).await, ErrorCode::NONE);
+        let read = share_read_answer(&mut d, &mut groups).await;
+        assert_eq!(read.batches.iter().map(|b| (b.first, b.last)).collect::<Vec<_>>(), vec![(8, 12)]);
+    });
+}

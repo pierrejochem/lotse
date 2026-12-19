@@ -1,0 +1,182 @@
+//! `ReadShareState` and `WriteShareState`: a share partition's leader reads
+//! and writes the group's settled state in the coordinator group (Kafka's
+//! share-group state persister, KIP-932). Only nodes send them; the
+//! coordinator's leader serves them once it applied an entry of its term,
+//! so what it reads is everything any earlier leader answered.
+//!
+//! A write's record is written only from cluster version 0.5, and is
+//! answered once applied, by what applying it did: the state is the one
+//! written, or the write was fenced and changed nothing. One write per
+//! group and partition is in flight at a time, so nothing else can apply
+//! between the write and its answer. A write that is fenced by the state
+//! the leader has applied is refused before anything is written.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use lotse_proto::{
+    ErrorCode, OutcomeResponse, ReadShareStateRequest, ReadShareStateResponse, Response, ShareStateBatch,
+    WriteShareStateRequest, share_batch_state,
+};
+use lotse_rt::Runtime;
+
+use super::coord::{Busy, Then};
+use super::{Clients, ClusterView, Outbox, VERSION_UNKNOWN};
+use crate::replica::{Replica, StateMachine};
+use crate::share::record::{RecordError, ShareRecord, share_batch, supersedes};
+use crate::share::states::{Held, ShareStates};
+use crate::share::{BatchState, Settled, StateBatch};
+use crate::wire::GroupId;
+
+type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
+
+/// A share write waiting for its record to apply: the coordinator key, the partition and the state written.
+#[derive(Debug, Clone)]
+pub(super) struct ShareWrite {
+    key: String,
+    resource: u64,
+    partition: u32,
+    held: Held,
+}
+
+/// The answer to a share write whose record applied: `NONE` if the state now held is the one written, else
+/// `FENCED_STATE_EPOCH`: applying ignored it.
+pub(super) fn written_code(states: &ShareStates, w: &ShareWrite) -> ErrorCode {
+    if states.get(&w.key, w.resource, w.partition) == Some(&w.held) {
+        ErrorCode::NONE
+    } else {
+        ErrorCode::FENCED_STATE_EPOCH
+    }
+}
+
+fn batch_state(code: u8) -> Option<BatchState> {
+    Some(match code {
+        share_batch_state::AVAILABLE => BatchState::Available,
+        share_batch_state::ACKNOWLEDGED => BatchState::Acknowledged,
+        share_batch_state::ARCHIVED => BatchState::Archived,
+        share_batch_state::ARCHIVING => BatchState::Archiving,
+        _ => return None,
+    })
+}
+
+fn batch_code(state: BatchState) -> u8 {
+    match state {
+        BatchState::Available => share_batch_state::AVAILABLE,
+        BatchState::Acknowledged => share_batch_state::ACKNOWLEDGED,
+        BatchState::Archived => share_batch_state::ARCHIVED,
+        BatchState::Archiving => share_batch_state::ARCHIVING,
+        // Never written down, so never held.
+        BatchState::Acquired => unreachable!("an acquired batch is not settled"),
+    }
+}
+
+/// The settled state a write asks for, or `None` for a batch state that is not settled. Batches wholly below the
+/// start are dropped, as Kafka's share coordinator drops them; the record refuses them.
+fn settled_of(req: &WriteShareStateRequest) -> Option<Settled> {
+    let mut batches = Vec::with_capacity(req.batches.len());
+    for b in &req.batches {
+        let state = batch_state(b.state)?;
+        if b.last >= req.start_offset {
+            batches.push(StateBatch { first: b.first, last: b.last, delivery_count: b.delivery_count, state });
+        }
+    }
+    Some(Settled { start_offset: req.start_offset, state_epoch: req.state_epoch, batches })
+}
+
+impl Clients {
+    /// `ReadShareState`: the state of a group on a partition as the coordinator's leader applied it.
+    pub(super) fn read_share_state<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: &Outbox,
+        id: u32,
+        req: &ReadShareStateRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let (_, replica) = match Self::coordinator(view, groups) {
+            Ok(c) => c,
+            Err((error, leader_hint)) => {
+                let resp = ReadShareStateResponse { error, leader_hint, ..ReadShareStateResponse::default() };
+                return outbox.push(id, &Response::ReadShareState(resp));
+            }
+        };
+        let resp = match replica.coordinator().shares().get(&req.group, req.resource, req.partition) {
+            None => ReadShareStateResponse::default(),
+            Some(held) => ReadShareStateResponse {
+                found: true,
+                leader_epoch: held.leader_epoch,
+                state_epoch: held.settled.state_epoch,
+                start_offset: held.settled.start_offset,
+                batches: held
+                    .settled
+                    .batches
+                    .iter()
+                    .map(|b| ShareStateBatch {
+                        first: b.first,
+                        last: b.last,
+                        delivery_count: b.delivery_count,
+                        state: batch_code(b.state),
+                    })
+                    .collect(),
+                ..ReadShareStateResponse::default()
+            },
+        };
+        outbox.push(id, &Response::ReadShareState(resp));
+    }
+
+    /// `WriteShareState`: one record that sets the state, answered once applied.
+    pub(super) fn write_share_state<R: Runtime, S: StateMachine>(
+        &mut self,
+        outbox: Arc<Outbox>,
+        id: u32,
+        req: WriteShareStateRequest,
+        view: &ClusterView<'_>,
+        groups: &mut Groups<R, S>,
+    ) {
+        let refuse = |error| Response::Outcome(OutcomeResponse { error, leader_hint: None });
+        let version = super::groups::kafka_version(view, groups);
+        let (_, replica) = match Self::coordinator(view, groups) {
+            Ok(c) => c,
+            Err((error, leader_hint)) => {
+                return outbox.push(id, &Response::Outcome(OutcomeResponse { error, leader_hint }));
+            }
+        };
+        // A share state is a format of cluster version 0.5: nothing is written before it (ADR 0127), and a node
+        // that cannot tell answers a code the writer retries (ADR 0164).
+        if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
+            if code == ErrorCode::COORDINATOR_NOT_AVAILABLE {
+                tracing::debug!("{VERSION_UNKNOWN}");
+            }
+            return outbox.push(id, &refuse(code));
+        }
+        let busy = Busy::Share(req.group.clone(), req.resource, req.partition);
+        if self.busy.contains(&busy) {
+            return outbox.push(id, &refuse(ErrorCode::CONCURRENT_GROUP_CHANGE));
+        }
+        let Some(settled) = settled_of(&req) else {
+            return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST));
+        };
+        // The same rule apply follows, on the state applied: a fenced writer is told so with nothing written.
+        if let Some(held) = replica.coordinator().shares().get(&req.group, req.resource, req.partition)
+            && !supersedes(held.leader_epoch, &held.settled, req.leader_epoch, &settled)
+        {
+            return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
+        }
+        let record = ShareRecord::Write {
+            group: req.group.clone(),
+            resource: req.resource,
+            partition: req.partition,
+            leader_epoch: req.leader_epoch,
+            settled: settled.clone(),
+        };
+        let bytes = match share_batch(&record) {
+            Ok(bytes) => bytes,
+            Err(RecordError::TooLarge) => return outbox.push(id, &refuse(ErrorCode::MESSAGE_TOO_LARGE)),
+            Err(_) => return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST)),
+        };
+        let held = Held { leader_epoch: req.leader_epoch, settled };
+        let then =
+            Then::ShareWritten(ShareWrite { key: req.group, resource: req.resource, partition: req.partition, held });
+        self.propose_record(replica, view.now, bytes, busy, Some((outbox, id)), then);
+    }
+}

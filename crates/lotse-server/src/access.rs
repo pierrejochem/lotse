@@ -648,6 +648,8 @@ impl Access {
             | Request::ReportVersion(_)
             | Request::DeadLetter(_)
             | Request::VerifyTxn(_)
+            | Request::ReadShareState(_)
+            | Request::WriteShareState(_)
             | Request::CheckEmpty(_)
             | Request::SaslHandshake(_)
             | Request::SaslAuthenticate(_) => Ok(()),
@@ -673,6 +675,8 @@ impl Access {
                 | Request::ReportVersion(_)
                 | Request::DeadLetter(_)
                 | Request::VerifyTxn(_)
+                | Request::ReadShareState(_)
+                | Request::WriteShareState(_)
                 | Request::CheckEmpty(_)
                 | Request::AppendAudit(_)
                 | Request::Forward(_),
@@ -698,13 +702,16 @@ impl Access {
             (_, Request::ReportVersion(_)) => Err("only broker nodes report their version".into()),
             (_, Request::DeadLetter(_)) => Err("only broker nodes forward dead letters".into()),
             (_, Request::VerifyTxn(_)) => Err("only broker nodes verify transactions".into()),
+            (_, Request::ReadShareState(_) | Request::WriteShareState(_)) => {
+                Err("only broker nodes read and write share states".into())
+            }
             (_, Request::CheckEmpty(_)) => Err("only broker nodes ask whether a partition is empty".into()),
             (_, Request::AppendAudit(_)) => Err("only broker nodes write to the audit log".into()),
             // A node may act as any principal through it, so a client never
             // may (ADR 0152).
             (_, Request::Forward(_)) => Err("only broker nodes forward admin writes".into()),
             (Principal::Node(id), _) => Err(format!(
-                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, check partitions for a delete, write what it publishes and write audit events"
+                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, read and write share states, check partitions for a delete, write what it publishes and write audit events"
             )),
             _ => return None,
         };

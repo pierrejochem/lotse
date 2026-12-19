@@ -692,6 +692,27 @@ pub fn requests() -> Vec<Request> {
             groups: vec!["pipe".into(), "batch".into()],
             tenant: "shop".into(),
         }),
+        // Share states, between nodes.
+        Request::ReadShareState(ReadShareStateRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            resource: 1_099_511_627_776,
+            partition: 3,
+        }),
+        Request::WriteShareState(WriteShareStateRequest {
+            group: "pipe".into(),
+            tenant: DEFAULT_TENANT.into(),
+            resource: 1_099_511_627_776,
+            partition: 3,
+            leader_epoch: 4,
+            state_epoch: 1,
+            start_offset: 120,
+            batches: vec![
+                ShareStateBatch { first: 120, last: 124, delivery_count: 1, state: share_batch_state::ACKNOWLEDGED },
+                ShareStateBatch { first: 125, last: 125, delivery_count: 5, state: share_batch_state::ARCHIVED },
+                ShareStateBatch { first: 126, last: 130, delivery_count: 2, state: share_batch_state::AVAILABLE },
+            ],
+        }),
     ]
 }
 
@@ -1869,6 +1890,35 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
                 groups: vec![],
             }),
+        ),
+        (
+            ApiKey::READ_SHARE_STATE,
+            Response::ReadShareState(ReadShareStateResponse {
+                error: ErrorCode::NONE,
+                leader_hint: None,
+                found: true,
+                leader_epoch: 4,
+                state_epoch: 1,
+                start_offset: 120,
+                batches: vec![ShareStateBatch {
+                    first: 125,
+                    last: 125,
+                    delivery_count: 5,
+                    state: share_batch_state::ARCHIVING,
+                }],
+            }),
+        ),
+        (
+            ApiKey::READ_SHARE_STATE,
+            Response::ReadShareState(ReadShareStateResponse {
+                error: ErrorCode::NOT_LEADER,
+                leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                ..ReadShareStateResponse::default()
+            }),
+        ),
+        (
+            ApiKey::WRITE_SHARE_STATE,
+            Response::Outcome(OutcomeResponse { error: ErrorCode::FENCED_STATE_EPOCH, leader_hint: None }),
         ),
     ]
 }

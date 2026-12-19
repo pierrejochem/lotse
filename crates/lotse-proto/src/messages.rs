@@ -6684,3 +6684,174 @@ impl DescribeGroupConfigsResponse {
         Ok(DescribeGroupConfigsResponse { error, error_msg, leader_hint: get_hint(r)?, groups })
     }
 }
+
+/// What one run of offsets in a share state is ([`ShareStateBatch::state`]),
+/// as Kafka's `RecordState` numbers them; acquired offsets are never written.
+pub mod share_batch_state {
+    /// May be delivered again.
+    pub const AVAILABLE: u8 = 0;
+    /// Accepted by a member: done.
+    pub const ACKNOWLEDGED: u8 = 2;
+    /// Rejected or delivered too often: done.
+    pub const ARCHIVED: u8 = 3;
+    /// On its way to the group's dead-letter topic, then archived.
+    pub const ARCHIVING: u8 = 4;
+}
+
+/// A run of offsets of a share partition in one settled state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareStateBatch {
+    /// Its first offset.
+    pub first: i64,
+    /// Its last offset, inclusive.
+    pub last: i64,
+    /// How often its offsets were delivered.
+    pub delivery_count: u16,
+    /// [`share_batch_state`].
+    pub state: u8,
+}
+
+fn put_share_batches(w: &mut Writer, batches: &[ShareStateBatch]) {
+    w.array(batches, |w, b| {
+        w.i64(b.first);
+        w.i64(b.last);
+        w.u16(b.delivery_count);
+        w.u8(b.state);
+    });
+}
+
+fn get_share_batches(r: &mut Reader) -> Result<Vec<ShareStateBatch>, DecodeError> {
+    // first, last, delivery count, state: 8 + 8 + 2 + 1 bytes.
+    r.array(19, |r| Ok(ShareStateBatch { first: r.i64()?, last: r.i64()?, delivery_count: r.u16()?, state: r.u8()? }))
+}
+
+/// The settled state of a share group on one stream partition, as the
+/// coordinator group keeps it (internal: only nodes send it, the
+/// partition's leader when it loads the partition for the group). Served
+/// by the coordinator's leader once it applied an entry of its term.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadShareStateRequest {
+    /// The share group.
+    pub group: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// The stream.
+    pub resource: u64,
+    /// The partition.
+    pub partition: u32,
+}
+
+impl ReadShareStateRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group);
+        w.u64(self.resource);
+        w.u32(self.partition);
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (group, resource, partition) = (r.string()?, r.u64()?, r.u32()?);
+        Ok(ReadShareStateRequest { group, tenant: get_tenant(r)?, resource, partition })
+    }
+}
+
+/// The answer to [`ReadShareStateRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadShareStateResponse {
+    /// `NONE`, or why it was not served here.
+    pub error: ErrorCode,
+    /// The coordinator group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// Whether the group has a state for the partition; the rest is zero
+    /// without one.
+    pub found: bool,
+    /// The data partition's leader epoch the state was last written with.
+    pub leader_epoch: i32,
+    /// The state epoch.
+    pub state_epoch: i32,
+    /// The share-partition start offset; −1 for one not initialised.
+    pub start_offset: i64,
+    /// The settled runs at or above the start, in order.
+    pub batches: Vec<ShareStateBatch>,
+}
+
+impl ReadShareStateResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.u8(u8::from(self.found));
+        w.i32(self.leader_epoch);
+        w.i32(self.state_epoch);
+        w.i64(self.start_offset);
+        put_share_batches(w, &self.batches);
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, found) = (ErrorCode(r.u16()?), r.u8()? != 0);
+        let (leader_epoch, state_epoch, start_offset) = (r.i32()?, r.i32()?, r.i64()?);
+        let batches = get_share_batches(r)?;
+        Ok(ReadShareStateResponse {
+            error,
+            leader_hint: get_hint(r)?,
+            found,
+            leader_epoch,
+            state_epoch,
+            start_offset,
+            batches,
+        })
+    }
+}
+
+/// Sets the settled state of a share group on one stream partition
+/// (internal: only nodes send it, the partition's leader). Answered with
+/// an [`OutcomeResponse`] once applied: `FENCED_STATE_EPOCH` when the
+/// state held has a higher state epoch or leader epoch, and nothing
+/// changes; `MESSAGE_TOO_LARGE` when the state does not fit one batch;
+/// `UNSUPPORTED_VERSION` below cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteShareStateRequest {
+    /// The share group.
+    pub group: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// The stream.
+    pub resource: u64,
+    /// The partition.
+    pub partition: u32,
+    /// The data partition's leader epoch (its Raft term) of the writer.
+    pub leader_epoch: i32,
+    /// The state epoch.
+    pub state_epoch: i32,
+    /// The share-partition start offset; −1 for one not initialised.
+    pub start_offset: i64,
+    /// The settled runs at or above the start, in order, not overlapping.
+    pub batches: Vec<ShareStateBatch>,
+}
+
+impl WriteShareStateRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group);
+        w.u64(self.resource);
+        w.u32(self.partition);
+        w.i32(self.leader_epoch);
+        w.i32(self.state_epoch);
+        w.i64(self.start_offset);
+        put_share_batches(w, &self.batches);
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (group, resource, partition) = (r.string()?, r.u64()?, r.u32()?);
+        let (leader_epoch, state_epoch, start_offset) = (r.i32()?, r.i32()?, r.i64()?);
+        let batches = get_share_batches(r)?;
+        Ok(WriteShareStateRequest {
+            group,
+            tenant: get_tenant(r)?,
+            resource,
+            partition,
+            leader_epoch,
+            state_epoch,
+            start_offset,
+            batches,
+        })
+    }
+}

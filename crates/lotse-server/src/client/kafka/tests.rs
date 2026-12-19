@@ -241,6 +241,7 @@ fn every_native_error_has_a_kafka_code() {
     let expected = [
         (ErrorCode::NONE, 0),
         (ErrorCode::NOT_LEADER, 6),
+        (ErrorCode::FENCED_STATE_EPOCH, 124),
         (ErrorCode::UNKNOWN_RESOURCE, 3),
         (ErrorCode::OUT_OF_ORDER_SEQUENCE, 45),
         (ErrorCode::QUOTA_EXCEEDED, 44),

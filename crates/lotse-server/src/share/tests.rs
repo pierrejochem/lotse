@@ -577,7 +577,7 @@ mod record_tests {
             resource: 7,
             partition: 2,
             leader_epoch: 3,
-            settled: Settled { start_offset: 10, state_epoch: 4, batches },
+            settled: Settled { start_offset: 1, state_epoch: 4, batches },
         }
     }
 
@@ -614,9 +614,14 @@ mod record_tests {
     #[test]
     fn a_write_with_an_older_state_epoch_is_ignored_by_the_state() {
         let s = |e| Settled { start_offset: 0, state_epoch: e, batches: vec![] };
-        assert!(!supersedes(&s(5), &s(4)));
-        assert!(supersedes(&s(5), &s(5)));
-        assert!(supersedes(&s(5), &s(6)));
+        assert!(!supersedes(3, &s(5), 3, &s(4)));
+        assert!(supersedes(3, &s(5), 3, &s(5)));
+        assert!(supersedes(3, &s(5), 3, &s(6)));
+        // The leader epoch too, whatever the state epoch.
+        assert!(!supersedes(3, &s(5), 2, &s(5)));
+        assert!(!supersedes(3, &s(5), 2, &s(6)));
+        assert!(supersedes(3, &s(5), 4, &s(5)));
+        assert!(!supersedes(3, &s(5), 4, &s(4)));
     }
 
     #[test]
@@ -652,6 +657,32 @@ mod record_tests {
     }
 
     #[test]
+    fn a_start_below_minus_one_or_a_batch_below_the_start_is_refused() {
+        let at = |start: i64, batches: Vec<StateBatch>| ShareRecord::Write {
+            group: "g".into(),
+            resource: 7,
+            partition: 2,
+            leader_epoch: 3,
+            settled: Settled { start_offset: start, state_epoch: 4, batches },
+        };
+        let ok = at(-1, vec![b(0, 3, 1, BatchState::Available)]);
+        assert_eq!(parse_share(&payload(&share_batch(&ok).unwrap())).unwrap(), ok, "−1: not initialised");
+        let crossing = at(5, vec![b(3, 6, 1, BatchState::Available)]);
+        assert_eq!(parse_share(&payload(&share_batch(&crossing).unwrap())).unwrap(), crossing, "crosses: kept");
+        assert_eq!(share_batch(&at(-2, vec![])), Err(RecordError::BadBatches));
+        assert_eq!(share_batch(&at(5, vec![b(1, 4, 1, BatchState::Available)])), Err(RecordError::BadBatches));
+        assert_eq!(share_batch(&at(-1, vec![b(-3, 4, 1, BatchState::Available)])), Err(RecordError::BadBatches));
+        // The reader refuses the same: the start patched to −2, then to 7.
+        let raw = payload(&share_batch(&ok).unwrap());
+        let start_at = 2 + 2 + 1 + 8 + 4 + 4;
+        for start in [-2i64, 7] {
+            let mut p = raw.clone();
+            p[start_at..start_at + 8].copy_from_slice(&start.to_le_bytes());
+            assert!(parse_share(&p).is_err(), "start {start}");
+        }
+    }
+
+    #[test]
     fn strings_longer_than_u16_are_refused() {
         let long = "x".repeat(65_536);
         assert_eq!(share_batch(&write(&long, vec![])), Err(RecordError::StringTooLong(65_536)));
@@ -669,7 +700,7 @@ mod record_tests {
         // Alternating states cannot merge; far more than a batch holds.
         let n = 80_000;
         let batches: Vec<_> = (0..n)
-            .map(|i| b(2 * i, 2 * i, 1, if i % 2 == 0 { BatchState::Available } else { BatchState::Archived }))
+            .map(|i| b(2 * i + 1, 2 * i + 1, 1, if i % 2 == 0 { BatchState::Available } else { BatchState::Archived }))
             .collect();
         assert_eq!(share_batch(&write("g", batches)), Err(RecordError::TooLarge));
     }

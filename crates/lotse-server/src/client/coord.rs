@@ -383,6 +383,9 @@ pub(super) enum Then {
     DeleteGroups(DeleteGroupsResponse),
     /// `DeleteOffsets`: the answer once the record is written; partitions refused before keep their codes.
     DeleteOffsets(DeleteOffsetsResponse),
+    /// `WriteShareState`: `NONE` once applied if the state then held is the one written, else
+    /// `FENCED_STATE_EPOCH`: apply ignored it.
+    ShareWritten(super::share_state::ShareWrite),
     /// The coordinator's own record (completion, timeout): nobody waits.
     Nothing,
 }
@@ -399,6 +402,9 @@ pub(super) enum Busy {
     /// Forgetting keys of tenant incarnations that are gone (ADR 0069): one
     /// such record at a time.
     Forget,
+    /// A share group's state on a partition: one write at a time, so the state applied when its answer is
+    /// given is its own or the one it was fenced by.
+    Share(String, u64, u32),
 }
 
 /// How often the coordinator leader looks for keys to forget.
@@ -445,7 +451,7 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             Response::AddPartitionsToTxn(resp)
         }
         Then::End { .. } => Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 }),
-        Then::Verified => Response::Outcome(OutcomeResponse { error, leader_hint }),
+        Then::Verified | Then::ShareWritten(_) => Response::Outcome(OutcomeResponse { error, leader_hint }),
         Then::Heartbeat(resp) => Response::GroupHeartbeat(GroupHeartbeatResponse {
             error,
             assignment: None,
@@ -846,6 +852,11 @@ impl Clients {
             };
             let raft = replica.raft_ref();
             let code = match outcome(raft, w.last, w.term) {
+                // A share write is answered by what applying it did, so it waits for that.
+                Some(ErrorCode::NONE) if matches!(w.then, Then::ShareWritten(_)) && replica.applied() < w.last => {
+                    self.writes.push(w);
+                    continue;
+                }
                 Some(code) => code,
                 None if view.now >= w.deadline => ErrorCode::REQUEST_TIMED_OUT,
                 None => {
@@ -870,6 +881,10 @@ impl Clients {
                         producer_epoch: epoch,
                     }),
                     Then::Verified => Response::Outcome(OutcomeResponse { error: ErrorCode::NONE, leader_hint: None }),
+                    Then::ShareWritten(w) => {
+                        let error = super::share_state::written_code(replica.coordinator().shares(), &w);
+                        Response::Outcome(OutcomeResponse { error, leader_hint: None })
+                    }
                     Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
                     Then::Offsets(resp) => Response::CommitOffsets(resp),
                     Then::DeleteGroups(resp) => Response::DeleteGroups(resp),

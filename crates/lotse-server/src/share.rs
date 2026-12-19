@@ -17,6 +17,7 @@
 
 mod partition;
 pub(crate) mod record;
+pub(crate) mod states;
 
 #[allow(unused_imports)] // until the partition leader uses it
 pub(crate) use partition::SharePartition;

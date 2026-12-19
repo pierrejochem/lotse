@@ -1379,3 +1379,50 @@ fn group_configs_round_trip_at_keys_83_and_84() {
     });
     assert_eq!(decode_response(encode_response(4, &answer), ApiKey::DESCRIBE_GROUP_CONFIGS).unwrap().1, answer);
 }
+
+#[test]
+fn share_state_requests_round_trip_at_keys_85_and_86() {
+    assert_eq!((ApiKey::READ_SHARE_STATE.0, ApiKey::WRITE_SHARE_STATE.0), (85, 86));
+    let batches = vec![
+        ShareStateBatch { first: 0, last: 9, delivery_count: 1, state: share_batch_state::ACKNOWLEDGED },
+        ShareStateBatch { first: 10, last: 10, delivery_count: 3, state: share_batch_state::AVAILABLE },
+    ];
+    for req in [
+        Request::ReadShareState(ReadShareStateRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            resource: 7,
+            partition: 2,
+        }),
+        Request::WriteShareState(WriteShareStateRequest {
+            group: "pipe".into(),
+            tenant: DEFAULT_TENANT.into(),
+            resource: 7,
+            partition: 2,
+            leader_epoch: 3,
+            state_epoch: 1,
+            start_offset: -1,
+            batches: batches.clone(),
+        }),
+    ] {
+        let bytes = encode_request(9, &req);
+        assert_eq!(decode_request(bytes.clone()).unwrap().1, req);
+        for cut in 0..bytes.len() {
+            assert!(decode_request(bytes.slice(..cut)).is_err(), "cut at {cut}");
+        }
+    }
+    let answer = Response::ReadShareState(ReadShareStateResponse {
+        error: ErrorCode::NONE,
+        leader_hint: None,
+        found: true,
+        leader_epoch: 3,
+        state_epoch: 1,
+        start_offset: 0,
+        batches,
+    });
+    assert_eq!(decode_response(encode_response(4, &answer), ApiKey::READ_SHARE_STATE).unwrap().1, answer);
+    let fenced = Response::Outcome(OutcomeResponse { error: ErrorCode::FENCED_STATE_EPOCH, leader_hint: None });
+    assert_eq!(decode_response(encode_response(5, &fenced), ApiKey::WRITE_SHARE_STATE).unwrap().1, fenced);
+    assert_eq!(ErrorCode(43).name(), "FENCED_STATE_EPOCH");
+    assert!(!ErrorCode::FENCED_STATE_EPOCH.retriable(), "a fenced writer must reload, not retry");
+}
