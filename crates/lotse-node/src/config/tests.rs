@@ -361,3 +361,33 @@ fn max_batch_bytes_has_kafka_s_default_and_bounds() {
         assert!(err(&set).contains("cluster.max_batch_bytes"), "{}", err(&set));
     }
 }
+
+#[cfg(feature = "kafka")]
+#[test]
+fn share_group_defaults_come_from_the_kafka_section() {
+    // The keys belong to `[kafka]`, before its first listener.
+    let keys = "share_record_lock_duration_ms = 20000\nshare_delivery_count_limit = 3\n\
+                share_partition_max_record_locks = 500\nshare_session_timeout_ms = 50000\n\
+                share_heartbeat_interval_ms = 6000\n";
+    let with = format!("{THREE}{}", KAFKA.replacen("port = 9092\n", &format!("port = 9092\n{keys}"), 1));
+    let c = ClusterFile::parse(&with, "t").unwrap().node_config(1).unwrap();
+    assert_eq!(
+        c.kafka.unwrap().share_defaults,
+        lotse_server::KafkaGroupDefaults {
+            record_lock_duration_ms: Some(20_000),
+            delivery_count_limit: Some(3),
+            partition_max_record_locks: Some(500),
+            session_timeout_ms: Some(50_000),
+            heartbeat_interval_ms: Some(6000),
+        }
+    );
+    let none = ClusterFile::parse(&format!("{THREE}{KAFKA}"), "t").unwrap().node_config(1).unwrap();
+    assert_eq!(none.kafka.unwrap().share_defaults, lotse_server::KafkaGroupDefaults::default(), "Kafka's");
+    // Outside the group config's range, as Kafka's broker refuses to start.
+    let short =
+        format!("{THREE}{}", KAFKA.replacen("port = 9092\n", "port = 9092\nshare_record_lock_duration_ms = 1000\n", 1));
+    assert!(err(&short).contains("share_record_lock_duration_ms"), "{}", err(&short));
+    let many =
+        format!("{THREE}{}", KAFKA.replacen("port = 9092\n", "port = 9092\nshare_delivery_count_limit = 11\n", 1));
+    assert!(err(&many).contains("share.delivery.count.limit must be in the range 2 to 10"), "{}", err(&many));
+}

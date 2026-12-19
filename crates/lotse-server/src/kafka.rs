@@ -44,6 +44,8 @@ pub struct KafkaConfig {
     pub port: Option<u16>,
     /// The listeners, one tenant each.
     pub listeners: Vec<KafkaListener>,
+    /// The cluster's defaults of share groups' configs, as Kafka's broker sets them with `group.share.*`.
+    pub share_defaults: crate::KafkaGroupDefaults,
 }
 
 /// A Kafka listener: the tenant its clients act in, and how they reach it.
@@ -86,6 +88,7 @@ impl KafkaListener {
 impl KafkaConfig {
     /// Checks the listeners; `tls` says whether connections speak TLS, without which no server name comes.
     pub fn check(&self, tls: bool) -> Result<(), String> {
+        self.share_defaults.check()?;
         let mut ports: BTreeMap<u16, Vec<&KafkaListener>> = BTreeMap::new();
         for l in &self.listeners {
             if l.tenant.is_empty() {

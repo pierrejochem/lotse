@@ -179,3 +179,30 @@ fn stored_kafka_configs_show_before_and_after() {
     assert!(changed.after.contains("\"compression.type\":\"zstd\""), "{}", changed.after);
     assert!(changed.after.contains("120000"), "{}", changed.after);
 }
+
+#[test]
+fn group_configs_name_the_group_and_keys() {
+    let mut state = at(crate::version::KAFKA_SINCE);
+    let set = Change::AlterGroupConfig {
+        tenant: "shop".into(),
+        group: "billing".into(),
+        configs: std::collections::BTreeMap::from([("share.delivery.count.limit".to_string(), Some("3".to_string()))]),
+    };
+    let made = describe(&state, &set);
+    assert_eq!(
+        (made.tenant.as_str(), made.action.as_str(), made.resource.as_str(), made.before.as_str()),
+        ("shop", "alter_group_config", "billing", "")
+    );
+    assert!(made.after.contains("\"share.delivery.count.limit\":\"3\""), "{}", made.after);
+    state.apply(5, &record_payload(&set)).unwrap();
+    let remove = Change::AlterGroupConfig {
+        tenant: "shop".into(),
+        group: "billing".into(),
+        configs: std::collections::BTreeMap::from([("share.delivery.count.limit".to_string(), None)]),
+    };
+    let removed = describe(&state, &remove);
+    assert!(removed.before.contains("\"share.delivery.count.limit\":\"3\""), "{}", removed.before);
+    assert!(removed.after.contains("\"share.delivery.count.limit\":null"), "{}", removed.after);
+    // Attributed from 0.4, as every change.
+    assert!(matches!(attribute(&state, &Actor::default(), remove), Change::Attributed { .. }));
+}

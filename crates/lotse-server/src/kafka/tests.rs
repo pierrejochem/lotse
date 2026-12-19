@@ -88,7 +88,8 @@ fn without_tls_the_listener_without_names_serves_a_shared_port() {
 
 #[test]
 fn listeners_sharing_a_port_need_names() {
-    let config = |listeners: Vec<KafkaListener>| KafkaConfig { port: Some(9092), listeners };
+    let config =
+        |listeners: Vec<KafkaListener>| KafkaConfig { port: Some(9092), listeners, share_defaults: Default::default() };
     let two = config(vec![listener("payments", None, &["payments.example.com"]), listener("billing", None, &[])]);
     let e = two.check(true).unwrap_err();
     assert!(e.contains("9092") && e.contains("billing") && e.contains("server_names"), "{e}");
@@ -99,7 +100,11 @@ fn listeners_sharing_a_port_need_names() {
     assert!(apart.check(true).is_ok(), "a port of its own needs no names");
     let twice = config(vec![listener("a", None, &["x.example.com"]), listener("b", None, &["X.example.com"])]);
     assert!(twice.check(true).unwrap_err().contains("twice"));
-    let portless = KafkaConfig { port: None, listeners: vec![listener("payments", None, &[])] };
+    let portless = KafkaConfig {
+        port: None,
+        listeners: vec![listener("payments", None, &[])],
+        share_defaults: Default::default(),
+    };
     assert!(portless.check(true).unwrap_err().contains("no port"));
     let nameless = config(vec![listener("", None, &[])]);
     assert!(nameless.check(true).unwrap_err().contains("tenant"));

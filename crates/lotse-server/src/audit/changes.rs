@@ -439,6 +439,15 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
             json!({ "acls": state.acls_of(tenant).acls.len() }),
             json!({ "add": acls.iter().map(acl).collect::<Vec<_>>() }),
         ),
+        // Group configs hold no secrets: the keys named, as they were and
+        // as set (`null` removed).
+        Change::AlterGroupConfig { tenant, group, configs } => {
+            let held = state.group_config(tenant, group);
+            let was: serde_json::Map<String, Value> =
+                configs.keys().filter_map(|k| held.get(k).map(|v| (k.clone(), json!(v)))).collect();
+            let before = if was.is_empty() { Value::Null } else { json!({ "configs": was }) };
+            d(tenant, "alter_group_config", group.clone(), before, json!({ "configs": configs }))
+        }
         Change::RemoveAcls { tenant, acls } => d(
             tenant,
             "remove_acls",

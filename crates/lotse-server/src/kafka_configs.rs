@@ -13,6 +13,8 @@
 //! metadata group (`Change::CreateTopic`, `Change::AlterTopic`) and reported, so that tools
 //! that set them do not fail, though it changes nothing.
 
+pub(crate) mod group;
+
 use crate::metadata::MetadataState;
 
 /// What Lotse does with a Kafka topic config.

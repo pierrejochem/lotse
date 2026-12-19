@@ -92,6 +92,26 @@ pub struct KafkaSection {
     /// The listeners.
     #[serde(default, rename = "listener")]
     pub listeners: Vec<KafkaListenerEntry>,
+    /// The default of every share group's `share.record.lock.duration.ms`,
+    /// as Kafka's `group.share.record.lock.duration.ms` (Kafka's 30,000).
+    #[serde(default)]
+    pub share_record_lock_duration_ms: Option<u32>,
+    /// The default of `share.delivery.count.limit`, as Kafka's
+    /// `group.share.delivery.count.limit` (Kafka's 5).
+    #[serde(default)]
+    pub share_delivery_count_limit: Option<u16>,
+    /// The default of `share.partition.max.record.locks`, as Kafka's
+    /// `group.share.partition.max.record.locks` (Kafka's 2,000).
+    #[serde(default)]
+    pub share_partition_max_record_locks: Option<u32>,
+    /// The default of `share.session.timeout.ms`, as Kafka's
+    /// `group.share.session.timeout.ms` (Kafka's 45,000).
+    #[serde(default)]
+    pub share_session_timeout_ms: Option<u32>,
+    /// The default of `share.heartbeat.interval.ms`, as Kafka's
+    /// `group.share.heartbeat.interval.ms` (Kafka's 5,000).
+    #[serde(default)]
+    pub share_heartbeat_interval_ms: Option<u32>,
 }
 
 /// One Kafka listener.
@@ -132,6 +152,13 @@ impl KafkaSection {
                     auto_create_topics: l.auto_create_topics,
                 })
                 .collect(),
+            share_defaults: lotse_server::KafkaGroupDefaults {
+                record_lock_duration_ms: self.share_record_lock_duration_ms,
+                delivery_count_limit: self.share_delivery_count_limit,
+                partition_max_record_locks: self.share_partition_max_record_locks,
+                session_timeout_ms: self.share_session_timeout_ms,
+                heartbeat_interval_ms: self.share_heartbeat_interval_ms,
+            },
         }
     }
 }
