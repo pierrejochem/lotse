@@ -1,0 +1,498 @@
+//! Kafka's share partitions (KIP-932) on the data partition's leader: one
+//! [`SharePartition`] per share group and stream partition this node leads,
+//! held in memory beside the other leader-local state.
+//!
+//! A share partition is loaded the first time a request needs it, and only
+//! once the data partition's leader has applied an entry of its term (before
+//! that, `NOT_LEADER`, Kafka's `NOT_LEADER_OR_FOLLOWER`): the node reads the
+//! settled state from the coordinator group with `ReadShareState`, naming
+//! the data partition's term as its leader epoch, which claims the state for
+//! this leader so that no write of an earlier one applies after the read
+//! (`client/share_state.rs`). Until the answer comes the partition is
+//! loading; a load that fails is answered `COORDINATOR_NOT_AVAILABLE` for a
+//! moment and then tried again. A state without a start offset starts where
+//! the group's `share.auto.offset.reset` says, and that start is written at
+//! once, so a failover does not move it.
+//!
+//! What changes the settled state is written with `WriteShareState`, the
+//! whole state each time (the coordinator replaces what it holds), one
+//! write at a time per partition. An acknowledgement is answered only once
+//! the write that holds it succeeded; changes made while a write is in
+//! flight wait for the next one. A failed write drops the partition and
+//! answers what waited for it with a retriable code, so the next request
+//! loads the state the coordinator holds: what a member accepted and was
+//! told so is in it, and what was not written is delivered again. A fenced
+//! write means a newer leader claimed the state: this node was deposed and
+//! answers `NOT_LEADER`.
+//!
+//! Every round, on the runtime's clock ([`SharePartitions::round`]): a
+//! partition whose data partition this node no longer leads in the term it
+//! was loaded in is dropped, which leaves its acquired records to the new
+//! leader as available; the group's configs are taken up when the metadata
+//! state changed; members that held records here and are no longer in the
+//! group (they left, or their session ran out) give them back; locks that
+//! ran out end; and what changed is written in the background.
+
+// `ShareFetch` and `ShareAcknowledge` (the next changes) call
+// `SharePartitions::partition` and `acknowledge`; until then only the
+// tests do, and the loading they start.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use lotse_proto::{ErrorCode, ReadShareStateRequest, ReadShareStateResponse, WriteShareStateRequest};
+use lotse_raft::Role;
+use lotse_rt::{Instant, Runtime};
+
+use super::super::ClusterView;
+use super::super::ids;
+use super::super::share_state::{batches_of, settled_of_answer};
+use crate::groups::GroupKind;
+use crate::kafka_configs::group::{self, GroupConfigs, ShareReset};
+use crate::metadata::MetadataState;
+use crate::replica::{Replica, StateMachine};
+use crate::share::{AckBatch, AckOutcome, Isolation, Settled, ShareConfig, SharePartition, merge_adjacent};
+use crate::wire::GroupId;
+
+type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
+
+/// A share group on one stream partition: the tenant, the group id as its
+/// clients name it, the stream and the partition.
+pub(crate) type ShareKey = (String, String, u64, u32);
+
+/// How long a load that failed is answered with its code before the next
+/// request tries again.
+const LOAD_RETRY: Duration = Duration::from_millis(100);
+
+/// A request for the node to send to the coordinator's leader.
+#[derive(Debug, Clone)]
+pub(crate) struct ShareJob {
+    /// The partition it is for.
+    pub(crate) key: ShareKey,
+    /// The load it belongs to: an answer for an older one is dropped.
+    pub(crate) generation: u64,
+    /// What to send.
+    pub(crate) request: ShareRequest,
+}
+
+/// The two requests a share partition's leader sends.
+#[derive(Debug, Clone)]
+pub(crate) enum ShareRequest {
+    /// Load, claiming the state for this leader's epoch.
+    Read(ReadShareStateRequest),
+    /// Write the whole settled state.
+    Write(WriteShareStateRequest),
+}
+
+/// What the coordinator answered to a [`ShareJob`], or the code that stands
+/// for not reaching it.
+#[derive(Debug, Clone)]
+pub(crate) enum ShareAnswer {
+    /// The state as claimed, or why not.
+    Read(Result<ReadShareStateResponse, ErrorCode>),
+    /// `NONE` once written, else why not.
+    Written(ErrorCode),
+}
+
+/// What became of an acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShareAck {
+    /// The partition is loading: ask again once it is.
+    Loading,
+    /// Not served here (`NOT_LEADER`, `COORDINATOR_NOT_AVAILABLE`, ...):
+    /// nothing changed.
+    Refused(ErrorCode),
+    /// Answered now: refused per batch, or nothing that needs writing.
+    Answered(Vec<AckOutcome>),
+    /// Applied; the outcomes come with this ticket from
+    /// [`SharePartitions::take_acks`] once written, or a retriable code if
+    /// the write failed.
+    Waiting(u64),
+}
+
+/// An acknowledgement applied in memory and waiting for its write.
+#[derive(Debug)]
+struct Waiter {
+    ticket: u64,
+    outcomes: Vec<AckOutcome>,
+}
+
+/// A loaded share partition.
+#[derive(Debug)]
+struct Loaded {
+    /// The data partition's group and the term the state was loaded in.
+    group: GroupId,
+    term: u64,
+    generation: u64,
+    partition: SharePartition,
+    /// The start offset was resolved here and is not written yet.
+    start_unwritten: bool,
+    /// A write in flight and the acknowledgements it answers.
+    writing: Option<Vec<Waiter>>,
+    /// Acknowledgements applied since that write was taken: the next one
+    /// answers them.
+    waiting: Vec<Waiter>,
+    /// Holders this node has seen as members of the group: one that is no
+    /// longer a member gives its records back.
+    members: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+enum Slot {
+    Loading { group: GroupId, term: u64, generation: u64 },
+    Failed { until: Instant, code: ErrorCode },
+    Ready(Box<Loaded>),
+}
+
+/// The share partitions of this node. See the module docs.
+#[derive(Debug, Default)]
+pub(crate) struct SharePartitions {
+    slots: BTreeMap<ShareKey, Slot>,
+    next_generation: u64,
+    next_ticket: u64,
+    jobs: Vec<ShareJob>,
+    acks: Vec<(u64, Result<Vec<AckOutcome>, ErrorCode>)>,
+    /// The metadata state's applied index when the configs were last read.
+    configs_at: Option<u64>,
+}
+
+/// The group that replicates `partition` of `resource`.
+fn data_group(view: &ClusterView<'_>, resource: u64, partition: u32) -> Option<GroupId> {
+    let stream = view.streams.iter().find(|s| s.resource_id == resource)?;
+    stream.partitions.get(partition as usize).copied()
+}
+
+/// The term `g` is led in here, once its leader applied an entry of it.
+fn leading_term<R: Runtime, S: StateMachine>(groups: &Groups<R, S>, g: GroupId) -> Option<u64> {
+    let replica = groups.get(&g)?;
+    let raft = replica.raft_ref();
+    (raft.role() == Role::Leader && raft.log().term_at(replica.applied()) == Some(raft.term())).then(|| raft.term())
+}
+
+/// The leader epoch a term stands for (Kafka's is an `int32`).
+fn epoch(term: u64) -> i32 {
+    i32::try_from(term).unwrap_or(i32::MAX)
+}
+
+/// The metadata state this node applied, if it holds the group.
+fn metadata<'a, R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &'a Groups<R, S>,
+) -> Option<&'a Replica<R, S>> {
+    view.admin.metadata.and_then(|g| groups.get(&g))
+}
+
+fn configs_of<'a>(state: Option<&'a MetadataState>, key: &ShareKey, empty: &'a GroupConfigs) -> &'a GroupConfigs {
+    state.map_or(empty, |s| s.group_config(&key.0, &key.1))
+}
+
+impl SharePartitions {
+    /// The share partition of `key`, once loaded: `Ok(None)` while it loads
+    /// (the load starts now if it had not), `Err` where it is not served:
+    /// `NOT_LEADER` if this node does not lead the data partition or has not
+    /// applied an entry of its term, `UNKNOWN_RESOURCE` for a partition the
+    /// node does not know, and the code of a load that just failed.
+    pub(crate) fn partition<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) -> Result<Option<&mut SharePartition>, ErrorCode> {
+        let g = data_group(view, key.2, key.3).ok_or(ErrorCode::UNKNOWN_RESOURCE)?;
+        let term = leading_term(groups, g).ok_or(ErrorCode::NOT_LEADER)?;
+        match self.slots.get(key) {
+            Some(Slot::Ready(l)) if l.group == g && l.term == term => {}
+            Some(Slot::Loading { group, term: t, .. }) if *group == g && *t == term => return Ok(None),
+            Some(Slot::Failed { until, code }) if view.now < *until => return Err(*code),
+            _ => {
+                self.drop_slot(key, ErrorCode::NOT_LEADER);
+                self.load(key, g, term);
+                return Ok(None);
+            }
+        }
+        match self.slots.get_mut(key) {
+            Some(Slot::Ready(l)) => Ok(Some(&mut l.partition)),
+            _ => unreachable!("matched as loaded above"),
+        }
+    }
+
+    /// Acknowledges for `member` (Kafka's `ShareAcknowledge`, and the
+    /// acknowledgements a `ShareFetch` carries): applied at once, answered
+    /// once the state that holds it is written. See [`ShareAck`].
+    pub(crate) fn acknowledge<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        member: &str,
+        acks: &[AckBatch],
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) -> ShareAck {
+        let now_ms = crate::throttle::millis(view.now);
+        let outcomes = match self.partition(key, view, groups) {
+            Err(code) => return ShareAck::Refused(code),
+            Ok(None) => return ShareAck::Loading,
+            Ok(Some(p)) => p.acknowledge(now_ms, member, acks),
+        };
+        let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { unreachable!("loaded above") };
+        // A refusal changed nothing (the call is all or nothing); a state not dirty has nothing new to write.
+        if outcomes.iter().any(|o| o.error.is_some()) || !l.partition.dirty() {
+            return ShareAck::Answered(outcomes);
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        l.waiting.push(Waiter { ticket, outcomes });
+        write_if_due(key, l, &mut self.jobs);
+        ShareAck::Waiting(ticket)
+    }
+
+    /// The requests for the node to send.
+    pub(crate) fn take_jobs(&mut self) -> Vec<ShareJob> {
+        std::mem::take(&mut self.jobs)
+    }
+
+    /// Acknowledgements decided since the last call, by ticket: their
+    /// outcomes once written, or the retriable code to answer.
+    pub(crate) fn take_acks(&mut self) -> Vec<(u64, Result<Vec<AckOutcome>, ErrorCode>)> {
+        std::mem::take(&mut self.acks)
+    }
+
+    /// The coordinator answered a job (or could not be reached).
+    pub(crate) fn answered<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        generation: u64,
+        answer: ShareAnswer,
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) {
+        match answer {
+            ShareAnswer::Read(read) => {
+                let Some(&Slot::Loading { group, term, generation: g }) = self.slots.get(key) else { return };
+                if g != generation {
+                    return;
+                }
+                if leading_term(groups, group) != Some(term) {
+                    self.slots.remove(key);
+                    return;
+                }
+                let slot = match read {
+                    Ok(resp) => match loaded(key, (group, term, generation), &resp, view, groups) {
+                        Some(l) => Slot::Ready(Box::new(l)),
+                        None => Slot::Failed { until: view.now + LOAD_RETRY, code: ErrorCode::NOT_LEADER },
+                    },
+                    // A newer leader claimed the state: this node is deposed and does not know it yet.
+                    Err(ErrorCode::FENCED_STATE_EPOCH) => {
+                        Slot::Failed { until: view.now + LOAD_RETRY, code: ErrorCode::NOT_LEADER }
+                    }
+                    Err(code) => {
+                        tracing::debug!(?key, %code, "a share partition did not load");
+                        Slot::Failed { until: view.now + LOAD_RETRY, code: ErrorCode::COORDINATOR_NOT_AVAILABLE }
+                    }
+                };
+                self.slots.insert(key.clone(), slot);
+                if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
+                    write_if_due(key, l, &mut self.jobs);
+                }
+            }
+            ShareAnswer::Written(code) => {
+                let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { return };
+                if l.generation != generation || l.writing.is_none() {
+                    return;
+                }
+                if code == ErrorCode::NONE {
+                    let done = l.writing.take().expect("checked");
+                    self.acks.extend(done.into_iter().map(|w| (w.ticket, Ok(w.outcomes))));
+                    write_if_due(key, l, &mut self.jobs);
+                    return;
+                }
+                // Fenced: a newer leader claimed the state. Otherwise the coordinator could not be reached in time,
+                // and the write may or may not apply: either way what memory holds is no longer what is written.
+                tracing::debug!(?key, %code, "a share partition's write failed; it is loaded again");
+                let answer = if code == ErrorCode::FENCED_STATE_EPOCH {
+                    ErrorCode::NOT_LEADER
+                } else {
+                    ErrorCode::COORDINATOR_NOT_AVAILABLE
+                };
+                self.drop_slot(key, answer);
+                self.slots.insert(key.clone(), Slot::Failed { until: view.now + LOAD_RETRY, code: answer });
+            }
+        }
+    }
+
+    /// The round's work on every share partition: see the module docs.
+    pub(crate) fn round<R: Runtime, S: StateMachine>(&mut self, view: &ClusterView<'_>, groups: &Groups<R, S>) {
+        let now_ms = crate::throttle::millis(view.now);
+        let keys: Vec<ShareKey> = self.slots.keys().cloned().collect();
+        for key in &keys {
+            let led = data_group(view, key.2, key.3).and_then(|g| leading_term(groups, g).map(|t| (g, t)));
+            match self.slots.get(key) {
+                Some(Slot::Loading { group, term, .. }) if led != Some((*group, *term)) => {
+                    self.slots.remove(key);
+                }
+                Some(Slot::Ready(l)) if led != Some((l.group, l.term)) => self.drop_slot(key, ErrorCode::NOT_LEADER),
+                Some(Slot::Failed { until, .. }) if view.now >= *until => {
+                    self.slots.remove(key);
+                }
+                _ => {}
+            }
+        }
+
+        // The group configs, taken up when the metadata state moved.
+        let meta = metadata(view, groups);
+        let at = meta.map(|m| m.applied());
+        if at != self.configs_at {
+            self.configs_at = at;
+            let empty = GroupConfigs::new();
+            let state = meta.map(|m| m.metadata());
+            for (key, slot) in &mut self.slots {
+                if let Slot::Ready(l) = slot {
+                    let config = group::share_config(configs_of(state, key, &empty), &view.node.kafka_group_defaults);
+                    if config != *l.partition.config() {
+                        l.partition.set_config(config);
+                    }
+                }
+            }
+        }
+
+        // Members gone from the group, as this node's replica of the coordinator group applied it.
+        let coordinator = view.coordinator.and_then(|g| groups.get(&g)).map(|r| r.coordinator());
+        for (key, slot) in &mut self.slots {
+            let Slot::Ready(l) = slot else { continue };
+            if let Some(c) = coordinator {
+                let gk = ids::key(&key.0, view.access.incarnation(&key.0), &key.1);
+                let members = c.groups().groups.get(&gk).filter(|g| g.kind == GroupKind::Share).map(|g| &g.members);
+                let present = |m: &String| members.is_some_and(|ms| ms.contains_key(m));
+                for holder in l.partition.holders() {
+                    if present(&holder) {
+                        l.members.insert(holder);
+                    } else if l.members.remove(&holder) {
+                        l.partition.release_member(&holder);
+                    }
+                }
+                l.members.retain(|m| present(m));
+            }
+            l.partition.tick(now_ms);
+            write_if_due(key, l, &mut self.jobs);
+        }
+    }
+
+    /// Drops the partition of `key`, answering what waits for its writes
+    /// with `code`. Its acquisitions are gone: whoever loads it next finds
+    /// those records available.
+    fn drop_slot(&mut self, key: &ShareKey, code: ErrorCode) {
+        if let Some(Slot::Ready(l)) = self.slots.remove(key) {
+            let l = *l;
+            let waiters = l.writing.into_iter().flatten().chain(l.waiting);
+            self.acks.extend(waiters.map(|w| (w.ticket, Err(code))));
+        }
+    }
+
+    /// Starts loading `key` for the leader of `group` in `term`.
+    fn load(&mut self, key: &ShareKey, group: GroupId, term: u64) {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let request = ReadShareStateRequest {
+            group: key.1.clone(),
+            tenant: key.0.clone(),
+            resource: key.2,
+            partition: key.3,
+            leader_epoch: epoch(term),
+        };
+        self.jobs.push(ShareJob { key: key.clone(), generation, request: ShareRequest::Read(request) });
+        self.slots.insert(key.clone(), Slot::Loading { group, term, generation });
+    }
+
+    /// Whether `key` is loaded, for tests.
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self, key: &ShareKey) -> bool {
+        matches!(self.slots.get(key), Some(Slot::Ready(_)))
+    }
+}
+
+/// The partition a claimed state builds, its start resolved where it has
+/// none; `None` for a state that names another leader epoch or does not
+/// read.
+fn loaded<R: Runtime, S: StateMachine>(
+    key: &ShareKey,
+    (group, term, generation): (GroupId, u64, u64),
+    resp: &ReadShareStateResponse,
+    view: &ClusterView<'_>,
+    groups: &Groups<R, S>,
+) -> Option<Loaded> {
+    if !resp.found || resp.leader_epoch != epoch(term) {
+        return None;
+    }
+    let mut settled: Settled = settled_of_answer(resp)?;
+    let empty = GroupConfigs::new();
+    let state = metadata(view, groups).map(|m| m.metadata());
+    let configs = configs_of(state, key, &empty);
+    let config: ShareConfig = group::share_config(configs, &view.node.kafka_group_defaults);
+    let start_unwritten = settled.start_offset < 0;
+    if start_unwritten {
+        let replica = groups.get(&group)?;
+        let start = match group::share_reset(configs, &view.node.kafka_group_defaults) {
+            ShareReset::Earliest => replica.log_start(),
+            ShareReset::Latest => replica.readable_end(config.isolation == Isolation::ReadCommitted),
+        };
+        let start = i64::try_from(start).ok()?;
+        settled.start_offset = start;
+        settled.batches.retain(|b| b.last >= start);
+        if let Some(b) = settled.batches.first_mut() {
+            b.first = b.first.max(start);
+        }
+    }
+    let partition = SharePartition::new(config, settled, epoch(term));
+    Some(Loaded {
+        group,
+        term,
+        generation,
+        partition,
+        start_unwritten,
+        writing: None,
+        waiting: Vec::new(),
+        members: BTreeSet::new(),
+    })
+}
+
+/// Sends the whole settled state of `l` when it changed and no write is in
+/// flight; the acknowledgements applied so far wait for it.
+fn write_if_due(key: &ShareKey, l: &mut Loaded, jobs: &mut Vec<ShareJob>) {
+    if l.writing.is_some() || !(l.partition.dirty() || l.start_unwritten) {
+        return;
+    }
+    let settled = merge_adjacent(&l.partition.settled());
+    let request = WriteShareStateRequest {
+        group: key.1.clone(),
+        tenant: key.0.clone(),
+        resource: key.2,
+        partition: key.3,
+        leader_epoch: l.partition.leader_epoch(),
+        state_epoch: settled.state_epoch,
+        start_offset: settled.start_offset,
+        batches: batches_of(&settled),
+    };
+    l.partition.mark_persisted();
+    l.start_unwritten = false;
+    l.writing = Some(std::mem::take(&mut l.waiting));
+    jobs.push(ShareJob { key: key.clone(), generation: l.generation, request: ShareRequest::Write(request) });
+}
+
+impl super::super::Clients {
+    /// The share-state requests for the node to send to the coordinator's leader.
+    pub(crate) fn take_share_jobs(&mut self) -> Vec<ShareJob> {
+        self.shares.take_jobs()
+    }
+
+    /// The coordinator's answer to a share-state request, or the code that stands for not reaching it.
+    pub(crate) fn share_answered<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        generation: u64,
+        answer: ShareAnswer,
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) {
+        self.shares.answered(key, generation, answer, view, groups);
+    }
+}

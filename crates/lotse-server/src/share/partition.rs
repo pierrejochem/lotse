@@ -212,6 +212,40 @@ impl SharePartition {
         self.leader_epoch
     }
 
+    /// The group's settings in force here.
+    pub(crate) fn config(&self) -> &ShareConfig {
+        &self.config
+    }
+
+    /// Takes the group's changed settings, Kafka's reaction to a group
+    /// config change: what is acquired from now on gets the new lock
+    /// duration and counts against the new limits, and a record that comes
+    /// back is judged by the new delivery limit. Locks already running keep
+    /// their deadlines, as in Kafka.
+    pub(crate) fn set_config(&mut self, config: ShareConfig) {
+        self.config = config;
+    }
+
+    /// The members that hold acquired records here.
+    pub(crate) fn holders(&self) -> BTreeSet<String> {
+        let mut holders = BTreeSet::new();
+        let mut note = |r: &Record| {
+            if r.state == BatchState::Acquired
+                && let Some(m) = &r.member
+                && !holders.contains(m)
+            {
+                holders.insert(m.clone());
+            }
+        };
+        for batch in self.batches.values() {
+            match &batch.states {
+                States::Whole(r) => note(r),
+                States::PerOffset(offsets) => offsets.values().for_each(&mut note),
+            }
+        }
+        holders
+    }
+
     /// The offset the next fetch for this group reads from: the first
     /// available record in flight (or the first gap of the settled state),
     /// else the offset after the end. Kafka's `nextFetchOffset`, computed

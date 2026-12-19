@@ -386,6 +386,8 @@ pub(super) enum Then {
     /// `WriteShareState`: `NONE` once applied if the state then held is the one written, else
     /// `FENCED_STATE_EPOCH`: apply ignored it.
     ShareWritten(super::share_state::ShareWrite),
+    /// `ReadShareState` with a leader epoch: the state as claimed once applied, else `FENCED_STATE_EPOCH`.
+    ShareClaimed(super::share_state::ShareWrite),
     /// The coordinator's own record (completion, timeout): nobody waits.
     Nothing,
 }
@@ -452,6 +454,9 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
         }
         Then::End { .. } => Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 }),
         Then::Verified | Then::ShareWritten(_) => Response::Outcome(OutcomeResponse { error, leader_hint }),
+        Then::ShareClaimed(_) => {
+            Response::ReadShareState(lotse_proto::ReadShareStateResponse { error, leader_hint, ..Default::default() })
+        }
         Then::Heartbeat(resp) => Response::GroupHeartbeat(GroupHeartbeatResponse {
             error,
             assignment: None,
@@ -856,7 +861,10 @@ impl Clients {
             let raft = replica.raft_ref();
             let code = match outcome(raft, w.last, w.term) {
                 // A share write is answered by what applying it did, so it waits for that.
-                Some(ErrorCode::NONE) if matches!(w.then, Then::ShareWritten(_)) && replica.applied() < w.last => {
+                Some(ErrorCode::NONE)
+                    if matches!(w.then, Then::ShareWritten(_) | Then::ShareClaimed(_))
+                        && replica.applied() < w.last =>
+                {
                     self.writes.push(w);
                     continue;
                 }
@@ -887,6 +895,9 @@ impl Clients {
                     Then::ShareWritten(w) => {
                         let error = super::share_state::written_code(replica.coordinator().shares(), &w);
                         Response::Outcome(OutcomeResponse { error, leader_hint: None })
+                    }
+                    Then::ShareClaimed(w) => {
+                        Response::ReadShareState(super::share_state::claimed_answer(replica.coordinator().shares(), &w))
                     }
                     Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
                     Then::Offsets(resp) => Response::CommitOffsets(resp),

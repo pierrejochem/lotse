@@ -1117,6 +1117,59 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Internal, used by a share partition's leader (KIP-932): a share
+    /// group's settled state on a partition from the coordinator group,
+    /// claimed for the leader epoch the request names (`-1` reads only).
+    /// Retried while the coordinator answers a retriable code, as a write
+    /// of the same partition in flight is answered.
+    pub async fn read_share_state(
+        &self,
+        req: lotse_proto::ReadShareStateRequest,
+    ) -> Result<lotse_proto::ReadShareStateResponse, ClientError> {
+        self.retrying(|| self.read_share_state_once(&req)).await
+    }
+
+    async fn read_share_state_once(
+        &self,
+        req: &lotse_proto::ReadShareStateRequest,
+    ) -> Result<lotse_proto::ReadShareStateResponse, Attempt> {
+        let request = Request::ReadShareState(req.clone());
+        let Response::ReadShareState(r) = self.call_coordinator(&req.group, &request).await? else {
+            return Err(Attempt::Retry("unexpected response".into()));
+        };
+        match r.error {
+            ErrorCode::NONE => Ok(r),
+            code if code.retriable() => {
+                self.forget_coordinator();
+                Err(Attempt::Retry(code.to_string()))
+            }
+            code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+        }
+    }
+
+    /// Internal, used by a share partition's leader (KIP-932): writes a
+    /// share group's whole settled state on a partition into the
+    /// coordinator group, answered once applied. Sending it again is safe:
+    /// the coordinator replaces what it holds.
+    pub async fn write_share_state(&self, req: lotse_proto::WriteShareStateRequest) -> Result<(), ClientError> {
+        self.retrying(|| self.write_share_state_once(&req)).await
+    }
+
+    async fn write_share_state_once(&self, req: &lotse_proto::WriteShareStateRequest) -> Result<(), Attempt> {
+        let request = Request::WriteShareState(req.clone());
+        let Response::Outcome(r) = self.call_coordinator(&req.group, &request).await? else {
+            return Err(Attempt::Retry("unexpected response".into()));
+        };
+        match r.error {
+            ErrorCode::NONE => Ok(()),
+            code if code.retriable() => {
+                self.forget_coordinator();
+                Err(Attempt::Retry(code.to_string()))
+            }
+            code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+        }
+    }
+
     /// Internal, used by a node serving a Kafka client's `InitProducerId`:
     /// a new producer id and its epoch from the transaction coordinator, as
     /// an idempotent producer gets one, for a producer without a

@@ -1300,6 +1300,7 @@ mod producer_id;
 mod quotas;
 mod records;
 pub(crate) mod sessions;
+pub(crate) mod share;
 mod share_groups;
 pub(crate) mod tokens;
 pub(super) mod topics;

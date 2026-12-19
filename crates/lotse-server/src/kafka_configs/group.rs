@@ -96,6 +96,8 @@ pub(crate) const SHARE_PARTITION_MAX_RECORD_LOCKS: &str = "share.partition.max.r
 pub(crate) const SHARE_SESSION_TIMEOUT_MS: &str = "share.session.timeout.ms";
 /// `share.heartbeat.interval.ms`.
 pub(crate) const SHARE_HEARTBEAT_INTERVAL_MS: &str = "share.heartbeat.interval.ms";
+/// `share.auto.offset.reset`.
+pub(crate) const SHARE_AUTO_OFFSET_RESET: &str = "share.auto.offset.reset";
 /// `share.isolation.level`.
 pub(crate) const SHARE_ISOLATION_LEVEL: &str = "share.isolation.level";
 /// `share.renew.acknowledge.enable`.
@@ -132,7 +134,7 @@ pub(crate) const GROUP_CONFIGS: [GroupConfig; 27] = [
     c(SHARE_RECORD_LOCK_DURATION_MS, Kind::Int, "30000", Valid::AtLeast(1000), Bounds::Range(15_000, 60_000)),
     c(SHARE_DELIVERY_COUNT_LIMIT, Kind::Int, "5", Valid::AtLeast(2), Bounds::Range(2, 10)),
     c(SHARE_PARTITION_MAX_RECORD_LOCKS, Kind::Int, "2000", Valid::AtLeast(100), Bounds::Range(100, 4000)),
-    c("share.auto.offset.reset", Kind::String, "latest", Valid::ResetStrategy, Bounds::None),
+    c(SHARE_AUTO_OFFSET_RESET, Kind::String, "latest", Valid::ResetStrategy, Bounds::None),
     c(
         SHARE_ISOLATION_LEVEL,
         Kind::String,
@@ -305,7 +307,6 @@ pub(crate) fn effective(name: &str, configs: &GroupConfigs, defaults: &ClusterDe
     c.default.map(|d| (d.to_string(), Source::Kafka))
 }
 
-#[allow(dead_code)] // Task 10's share partitions take it
 /// What a share group with `configs` does on each of its partitions: each
 /// setting from [`effective`]. A value kept was [`validate`]d when it was
 /// set, so it parses; one that would not counts as unset.
@@ -329,6 +330,35 @@ pub(crate) fn share_config(configs: &GroupConfigs, defaults: &ClusterDefaults) -
         dlq: topic.map(|topic| DlqConfig { topic, copy_record: boolean(DLQ_COPY_RECORD_ENABLE).unwrap_or(false) }),
         renew_enabled: boolean(SHARE_RENEW_ACKNOWLEDGE_ENABLE).unwrap_or(kafka.renew_enabled),
     }
+}
+
+/// Where a share partition the group has no start offset for starts: `share.auto.offset.reset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareReset {
+    /// At the log start.
+    Earliest,
+    /// At the end of what readers see when the partition is loaded.
+    Latest,
+}
+
+/// `share.auto.offset.reset` in force for a group with `configs`. Kafka's `by_duration:` strategy, which starts at
+/// the first record no older than the duration, is taken as `earliest`: it never starts later than that record, so
+/// it may deliver older records but never skips one it should deliver.
+pub(crate) fn share_reset(configs: &GroupConfigs, defaults: &ClusterDefaults) -> ShareReset {
+    match effective(SHARE_AUTO_OFFSET_RESET, configs, defaults).map(|(v, _)| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "latest" => ShareReset::Latest,
+        Some(_) => ShareReset::Earliest,
+        None => ShareReset::Latest,
+    }
+}
+
+/// A share group's session timeout and heartbeat interval in milliseconds: `share.session.timeout.ms` and
+/// `share.heartbeat.interval.ms` from [`effective`], Kafka's 45,000 and 5,000 for a value that does not parse.
+pub(crate) fn share_session(configs: &GroupConfigs, defaults: &ClusterDefaults) -> (u32, u32) {
+    let whole = |name: &str, kafka: u32| {
+        effective(name, configs, defaults).and_then(|(v, _)| v.trim().parse::<u32>().ok()).unwrap_or(kafka)
+    };
+    (whole(SHARE_SESSION_TIMEOUT_MS, 45_000), whole(SHARE_HEARTBEAT_INTERVAL_MS, 5_000))
 }
 
 /// Why Kafka would refuse `value` for the group config `name` on its own:

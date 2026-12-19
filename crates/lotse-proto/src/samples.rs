@@ -698,6 +698,7 @@ pub fn requests() -> Vec<Request> {
             tenant: "shop".into(),
             resource: 1_099_511_627_776,
             partition: 3,
+            leader_epoch: 4,
         }),
         Request::WriteShareState(WriteShareStateRequest {
             group: "pipe".into(),

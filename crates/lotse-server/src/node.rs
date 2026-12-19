@@ -870,6 +870,13 @@ enum Command {
         key: crate::client::VerifyKey,
         error: lotse_proto::ErrorCode,
     },
+    /// The coordinator's leader answered a share partition's read or
+    /// write, or could not be reached (KIP-932).
+    ShareAnswered {
+        key: crate::client::ShareKey,
+        generation: u64,
+        answer: crate::client::ShareAnswer,
+    },
     /// The transaction coordinator handed out a producer id for a Kafka
     /// client's `InitProducerId`, or refused.
     ProducerIdGot {
@@ -1612,6 +1619,37 @@ async fn verify_txn<R: Runtime>(
     shared.work.set();
 }
 
+/// Sends a share partition's read or write to the coordinator's leader and
+/// hands the answer to the main loop (KIP-932). A refusal that is not
+/// retriable is passed on as it is (`FENCED_STATE_EPOCH` above all); a
+/// coordinator not reached in time counts as `COORDINATOR_NOT_AVAILABLE`,
+/// and a write so answered may still apply, which the main loop allows for.
+async fn share_state<R: Runtime>(
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::ShareJob,
+    shared: Arc<Shared>,
+) {
+    use crate::client::{ShareAnswer, ShareRequest};
+    let stop = [&shared.stop];
+    let code = |e: lotse_client::ClientError| match e {
+        lotse_client::ClientError::Broker { code, .. } if !code.retriable() => code,
+        _ => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
+    };
+    let answer = match job.request {
+        ShareRequest::Read(req) => {
+            let Some(result) = race(client.read_share_state(req), &stop).await else { return };
+            ShareAnswer::Read(result.map_err(code))
+        }
+        ShareRequest::Write(req) => {
+            let Some(result) = race(client.write_share_state(req), &stop).await else { return };
+            ShareAnswer::Written(result.map_or_else(code, |()| lotse_proto::ErrorCode::NONE))
+        }
+    };
+    let command = Command::ShareAnswered { key: job.key, generation: job.generation, answer };
+    shared.commands.lock().expect("commands lock").push_back(command);
+    shared.work.set();
+}
+
 /// Gets a producer id from the transaction coordinator for a Kafka client's
 /// `InitProducerId`, and hands it to the main loop. A failure to ask
 /// counts as retriable: nothing was handed out that anyone holds.
@@ -2056,6 +2094,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                     clients.producer_id_got(key, result);
                     continue;
                 }
+                Command::ShareAnswered { key, generation, answer } => {
+                    clients.share_answered(&key, generation, answer, &view, groups);
+                    continue;
+                }
                 Command::AdminForwarded { key, forwarded } => {
                     clients.admin_forwarded(key, forwarded);
                     continue;
@@ -2166,6 +2208,9 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for job in clients.take_producer_id_jobs() {
             jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_share_jobs() {
+            jobs.spawn(rt, share_state(marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_admin_forward_jobs() {
             jobs.spawn(rt, forward_admin(rt.clone(), marker_client.clone(), job, shared.clone()));

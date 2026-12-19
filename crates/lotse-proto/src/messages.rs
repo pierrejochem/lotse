@@ -6740,6 +6740,14 @@ pub struct ReadShareStateRequest {
     pub resource: u64,
     /// The partition.
     pub partition: u32,
+    /// The data partition's leader epoch of the leader that loads the
+    /// state, or −1 to read only. With one, the coordinator raises the
+    /// state's leader epoch to it with a record before it answers (a state
+    /// not found is written not initialised, start offset −1), so no write
+    /// of an earlier leader applies after the answer: Kafka's
+    /// `readStateAndMaybeUpdateLeaderEpoch`. An epoch below the one held is
+    /// refused with [`ErrorCode::FENCED_STATE_EPOCH`].
+    pub leader_epoch: i32,
 }
 
 impl ReadShareStateRequest {
@@ -6747,11 +6755,12 @@ impl ReadShareStateRequest {
         w.string(&self.group);
         w.u64(self.resource);
         w.u32(self.partition);
+        w.i32(self.leader_epoch);
         put_tenant(w, &self.tenant);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
-        let (group, resource, partition) = (r.string()?, r.u64()?, r.u32()?);
-        Ok(ReadShareStateRequest { group, tenant: get_tenant(r)?, resource, partition })
+        let (group, resource, partition, leader_epoch) = (r.string()?, r.u64()?, r.u32()?, r.i32()?);
+        Ok(ReadShareStateRequest { group, tenant: get_tenant(r)?, resource, partition, leader_epoch })
     }
 }
 

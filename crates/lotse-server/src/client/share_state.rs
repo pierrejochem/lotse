@@ -10,6 +10,16 @@
 //! group and partition is in flight at a time, so nothing else can apply
 //! between the write and its answer. A write that is fenced by the state
 //! the leader has applied is refused before anything is written.
+//!
+//! A read that names the reader's leader epoch claims the state for it
+//! first, as Kafka's `readStateAndMaybeUpdateLeaderEpoch`: a record that
+//! keeps the state and raises its leader epoch, written under the same
+//! one-at-a-time rule and answered once applied. A write of an earlier
+//! leader is then fenced wherever it is: applied before the claim, it is
+//! in the state the reader gets; after it, it is ignored. Without the
+//! claim, such a write could apply between the read and the reader's own
+//! first write and be answered as written, and the new leader would deliver
+//! again what a member had accepted.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,6 +47,63 @@ pub(super) struct ShareWrite {
     resource: u64,
     partition: u32,
     held: Held,
+}
+
+/// The answer to a read whose claim applied: the state as written, or `FENCED_STATE_EPOCH`.
+pub(super) fn claimed_answer(states: &ShareStates, w: &ShareWrite) -> ReadShareStateResponse {
+    match written_code(states, w) {
+        ErrorCode::NONE => read_answer(&w.held),
+        error => ReadShareStateResponse { error, ..ReadShareStateResponse::default() },
+    }
+}
+
+/// The answer that names `held`.
+fn read_answer(held: &Held) -> ReadShareStateResponse {
+    ReadShareStateResponse {
+        found: true,
+        leader_epoch: held.leader_epoch,
+        state_epoch: held.settled.state_epoch,
+        start_offset: held.settled.start_offset,
+        batches: held
+            .settled
+            .batches
+            .iter()
+            .map(|b| ShareStateBatch {
+                first: b.first,
+                last: b.last,
+                delivery_count: b.delivery_count,
+                state: batch_code(b.state),
+            })
+            .collect(),
+        ..ReadShareStateResponse::default()
+    }
+}
+
+/// The settled state a read answer names, or `None` for a batch in no settled state.
+pub(super) fn settled_of_answer(resp: &ReadShareStateResponse) -> Option<Settled> {
+    let batches = resp
+        .batches
+        .iter()
+        .map(|b| {
+            let state = batch_state(b.state)?;
+            Some(StateBatch { first: b.first, last: b.last, delivery_count: b.delivery_count, state })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Settled { start_offset: resp.start_offset, state_epoch: resp.state_epoch, batches })
+}
+
+/// The batches of a write of `settled`.
+pub(super) fn batches_of(settled: &Settled) -> Vec<ShareStateBatch> {
+    settled
+        .batches
+        .iter()
+        .map(|b| ShareStateBatch {
+            first: b.first,
+            last: b.last,
+            delivery_count: b.delivery_count,
+            state: batch_code(b.state),
+        })
+        .collect()
 }
 
 /// The answer to a share write whose record applied: `NONE` if the state now held is the one written, else
@@ -84,15 +151,18 @@ fn settled_of(req: &WriteShareStateRequest) -> Option<Settled> {
 }
 
 impl Clients {
-    /// `ReadShareState`: the state of a group on a partition as the coordinator's leader applied it.
+    /// `ReadShareState`: the state of a group on a partition as the coordinator's leader applied it, claimed first
+    /// for the reader's leader epoch when it names one above the state's (see the module docs).
     pub(super) fn read_share_state<R: Runtime, S: StateMachine>(
         &mut self,
-        outbox: &Outbox,
+        outbox: Arc<Outbox>,
         id: u32,
         req: &ReadShareStateRequest,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
+        let refuse = |error| Response::ReadShareState(ReadShareStateResponse { error, ..Default::default() });
+        let version = super::groups::kafka_version(view, groups);
         let (_, replica) = match Self::coordinator(view, groups) {
             Ok(c) => c,
             Err((error, leader_hint)) => {
@@ -100,28 +170,48 @@ impl Clients {
                 return outbox.push(id, &Response::ReadShareState(resp));
             }
         };
-        let resp = match replica.coordinator().shares().get(&req.group, req.resource, req.partition) {
-            None => ReadShareStateResponse::default(),
-            Some(held) => ReadShareStateResponse {
-                found: true,
-                leader_epoch: held.leader_epoch,
-                state_epoch: held.settled.state_epoch,
-                start_offset: held.settled.start_offset,
-                batches: held
-                    .settled
-                    .batches
-                    .iter()
-                    .map(|b| ShareStateBatch {
-                        first: b.first,
-                        last: b.last,
-                        delivery_count: b.delivery_count,
-                        state: batch_code(b.state),
-                    })
-                    .collect(),
-                ..ReadShareStateResponse::default()
-            },
+        let held = replica.coordinator().shares().get(&req.group, req.resource, req.partition);
+        if req.leader_epoch < 0 {
+            let resp = held.map_or_else(ReadShareStateResponse::default, read_answer);
+            return outbox.push(id, &Response::ReadShareState(resp));
+        }
+        // A claim waits for a write in flight, which it would otherwise overtake: the answer would not name it.
+        let busy = Busy::Share(req.group.clone(), req.resource, req.partition);
+        if self.busy.contains(&busy) {
+            return outbox.push(id, &refuse(ErrorCode::CONCURRENT_GROUP_CHANGE));
+        }
+        let settled = match held {
+            Some(held) if req.leader_epoch < held.leader_epoch => {
+                return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
+            }
+            Some(held) if req.leader_epoch == held.leader_epoch => {
+                return outbox.push(id, &Response::ReadShareState(read_answer(held)));
+            }
+            Some(held) => held.settled.clone(),
+            // Not initialised: the reader resolves its start and writes it.
+            None => Settled { start_offset: -1, state_epoch: 0, batches: Vec::new() },
         };
-        outbox.push(id, &Response::ReadShareState(resp));
+        if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
+            if code == ErrorCode::COORDINATOR_NOT_AVAILABLE {
+                tracing::debug!("{VERSION_UNKNOWN}");
+            }
+            return outbox.push(id, &refuse(code));
+        }
+        let record = ShareRecord::Write {
+            group: req.group.clone(),
+            resource: req.resource,
+            partition: req.partition,
+            leader_epoch: req.leader_epoch,
+            settled: settled.clone(),
+        };
+        let bytes = match share_batch(&record) {
+            Ok(bytes) => bytes,
+            // It was written once, so it fits; should it not, the reader is told it cannot load, not a panic.
+            Err(_) => return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE)),
+        };
+        let held = Held { leader_epoch: req.leader_epoch, settled };
+        let claim = ShareWrite { key: req.group.clone(), resource: req.resource, partition: req.partition, held };
+        self.propose_record(replica, view.now, bytes, busy, Some((outbox, id)), Then::ShareClaimed(claim));
     }
 
     /// `WriteShareState`: one record that sets the state, answered once applied.

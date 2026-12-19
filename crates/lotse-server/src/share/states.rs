@@ -27,13 +27,15 @@ pub(crate) struct Held {
 /// See the module docs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ShareStates {
-    states: BTreeMap<(String, u64, u32), Held>,
+    /// By group, then stream and partition: a lookup by a borrowed group key
+    /// allocates nothing. No group is held without a state.
+    states: BTreeMap<String, BTreeMap<(u64, u32), Held>>,
 }
 
 impl ShareStates {
     /// The state of group `key` on `partition` of `resource`.
     pub(crate) fn get(&self, key: &str, resource: u64, partition: u32) -> Option<&Held> {
-        self.states.get(&(key.to_string(), resource, partition))
+        self.states.get(key)?.get(&(resource, partition))
     }
 
     /// Whether no state is held.
@@ -43,7 +45,7 @@ impl ShareStates {
 
     /// The groups that hold a state, once per state.
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
-        self.states.keys().map(|(g, _, _)| g.as_str())
+        self.states.iter().flat_map(|(g, held)| held.keys().map(move |_| g.as_str()))
     }
 
     /// Applies a record: a write that [`supersedes`] what is held replaces
@@ -51,17 +53,21 @@ impl ShareStates {
     pub(crate) fn apply(&mut self, record: ShareRecord) {
         match record {
             ShareRecord::Write { group, resource, partition, leader_epoch, settled } => {
-                let key = (group, resource, partition);
-                if let Some(held) = self.states.get(&key)
+                if let Some(held) = self.get(&group, resource, partition)
                     && !supersedes(held.leader_epoch, &held.settled, leader_epoch, &settled)
                 {
                     return;
                 }
-                self.states.insert(key, Held { leader_epoch, settled });
+                self.states.entry(group).or_default().insert((resource, partition), Held { leader_epoch, settled });
             }
             ShareRecord::Delete { group, resource: None } => self.drop_group(&group),
             ShareRecord::Delete { group, resource: Some(r) } => {
-                self.states.retain(|(g, res, _), _| !(g == &group && *res == r));
+                if let Some(held) = self.states.get_mut(&group) {
+                    held.retain(|(res, _), _| *res != r);
+                    if held.is_empty() {
+                        self.states.remove(&group);
+                    }
+                }
             }
         }
     }
@@ -69,23 +75,30 @@ impl ShareStates {
     /// Drops every state of group `key`: the group was deleted, or its
     /// tenant incarnation is gone (ADR 0069).
     pub(crate) fn drop_group(&mut self, key: &str) {
-        self.states.retain(|(g, _, _), _| g != key);
+        self.states.remove(key);
     }
 
     /// Drops every group's states on `resource`: the stream was deleted.
     pub(crate) fn drop_resource(&mut self, resource: u64) {
-        self.states.retain(|(_, r, _), _| *r != resource);
+        for held in self.states.values_mut() {
+            held.retain(|(r, _), _| *r != resource);
+        }
+        self.states.retain(|_, held| !held.is_empty());
     }
 
     /// Appends the states for a snapshot: a `u32` count, then each in the
-    /// form of a write record's body.
+    /// form of a write record's body, in order of group, stream and
+    /// partition.
     pub(crate) fn encode(&self, b: &mut BytesMut) {
-        b.put_u32_le(self.states.len() as u32);
-        for ((group, resource, partition), held) in &self.states {
-            // Only what a record applied is held, and every record applied
-            // was written by `put_write`, so it writes again.
-            put_write(b, group, (*resource, *partition), held.leader_epoch, &held.settled)
-                .expect("a state held was written by a record");
+        let count: usize = self.states.values().map(BTreeMap::len).sum();
+        b.put_u32_le(count as u32);
+        for (group, held) in &self.states {
+            for ((resource, partition), held) in held {
+                // Only what a record applied is held, and every record
+                // applied was written by `put_write`, so it writes again.
+                put_write(b, group, (*resource, *partition), held.leader_epoch, &held.settled)
+                    .expect("a state held was written by a record");
+            }
         }
     }
 
@@ -94,11 +107,12 @@ impl ShareStates {
         if b.remaining() < 4 {
             return Err("share states are truncated".into());
         }
-        let mut states = BTreeMap::new();
+        let mut states: BTreeMap<String, BTreeMap<(u64, u32), Held>> = BTreeMap::new();
         for _ in 0..b.get_u32_le() {
             match get_write(b).map_err(|e| format!("a share state does not read: {e}"))? {
                 ShareRecord::Write { group, resource, partition, leader_epoch, settled } => {
-                    if states.insert((group, resource, partition), Held { leader_epoch, settled }).is_some() {
+                    let held = states.entry(group).or_default();
+                    if held.insert((resource, partition), Held { leader_epoch, settled }).is_some() {
                         return Err("a share state is named twice".into());
                     }
                 }

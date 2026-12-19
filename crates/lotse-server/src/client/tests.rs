@@ -4761,6 +4761,7 @@ fn a_node_behind_does_not_call_a_name_unknown() {
 }
 
 mod behind;
+mod share;
 mod throttling;
 
 #[test]
@@ -6499,11 +6500,17 @@ fn share_write(leader_epoch: i32, state_epoch: i32, start_offset: i64) -> Reques
 }
 
 fn share_read() -> Request {
+    share_read_at(-1)
+}
+
+/// A `ReadShareState` of group `g` on partition 0 of stream 7 by a leader of `leader_epoch` (−1: read only).
+fn share_read_at(leader_epoch: i32) -> Request {
     Request::ReadShareState(lotse_proto::ReadShareStateRequest {
         group: "g".into(),
         tenant: lotse_proto::DEFAULT_TENANT.into(),
         resource: 7,
         partition: 0,
+        leader_epoch,
     })
 }
 

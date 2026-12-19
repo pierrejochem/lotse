@@ -11,15 +11,16 @@
 //! Everything here is free of I/O; time arrives as milliseconds from the
 //! caller's clock.
 
-// The partition leader drives this from a later change; until then only the
-// tests do, and not all of it.
-#![allow(dead_code)]
+// The partition leader holds these (`client/kafka/share.rs`); its acquiring
+// side and the acknowledge types are driven by `ShareFetch` and
+// `ShareAcknowledge`, and `ShareStates::drop_resource` by deleting a
+// stream, which come in later changes. Until then only tests use those.
+#![cfg_attr(not(test), allow(dead_code))]
 
 mod partition;
 pub(crate) mod record;
 pub(crate) mod states;
 
-#[allow(unused_imports)] // until the partition leader uses it
 pub(crate) use partition::SharePartition;
 
 /// A share group's settings that bear on one partition, Kafka 4.4.0's group

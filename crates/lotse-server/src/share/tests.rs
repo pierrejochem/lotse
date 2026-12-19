@@ -739,3 +739,35 @@ mod record_tests {
         assert!(merge_adjacent(&Settled { start_offset: 0, state_epoch: 0, batches: vec![] }).batches.is_empty());
     }
 }
+
+#[test]
+fn holders_are_the_members_with_acquired_records() {
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    assert!(p.holders().is_empty());
+    p.acquire(NOW, "m1", &[r(0, 4)], 500, AcquireMode::BatchOptimized);
+    p.acquire(NOW, "m2", &singles(5, 6), 500, AcquireMode::BatchOptimized);
+    assert_eq!(p.holders(), ["m1", "m2"].map(String::from).into());
+    // Part of m1's batch acknowledged: the rest still held, per offset.
+    p.acknowledge(NOW, "m1", &[AckBatch { first: 0, last: 3, types: vec![AckType::Accept] }]);
+    assert_eq!(p.holders(), ["m1", "m2"].map(String::from).into());
+    p.release_member("m1");
+    assert_eq!(p.holders(), ["m2"].map(String::from).into());
+    p.tick(NOW + u64::from(ShareConfig::default().lock_duration_ms));
+    assert!(p.holders().is_empty());
+}
+
+#[test]
+fn a_changed_config_holds_for_what_comes_after() {
+    let mut p = SharePartition::new(config(10), settled(0, vec![]), 0);
+    let first = p.acquire(NOW, "m1", &singles(0, 19), 500, AcquireMode::BatchOptimized);
+    assert_eq!(first.iter().map(|a| a.last - a.first + 1).sum::<i64>(), 10, "the old limit");
+    p.set_config(ShareConfig { lock_duration_ms: 1_000, ..config(15) });
+    assert_eq!(p.config().max_record_locks, 15);
+    let more = p.acquire(NOW, "m1", &singles(10, 19), 500, AcquireMode::BatchOptimized);
+    assert_eq!(more.iter().map(|a| a.last - a.first + 1).sum::<i64>(), 5, "the new limit");
+    // The new lock duration for the new locks only.
+    p.tick(NOW + 1_000);
+    assert_eq!(p.next_fetch_offset(), 10);
+    p.tick(NOW + 30_000);
+    assert_eq!(p.next_fetch_offset(), 0);
+}

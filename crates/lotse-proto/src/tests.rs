@@ -1393,6 +1393,7 @@ fn share_state_requests_round_trip_at_keys_85_and_86() {
             tenant: "shop".into(),
             resource: 7,
             partition: 2,
+            leader_epoch: 4,
         }),
         Request::WriteShareState(WriteShareStateRequest {
             group: "pipe".into(),

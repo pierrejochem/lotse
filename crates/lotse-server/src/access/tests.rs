@@ -73,6 +73,7 @@ fn only_nodes_read_and_write_share_states() {
         tenant: DEFAULT_TENANT.into(),
         resource: 7,
         partition: 0,
+        leader_epoch: -1,
     });
     let write = Request::WriteShareState(WriteShareStateRequest {
         group: "g".into(),

@@ -171,6 +171,22 @@ fn as_tps(resources: &[TxnResource]) -> BTreeSet<Tp> {
     resources.iter().flat_map(|r| r.partitions.iter().map(|p| (r.resource_id, *p))).collect()
 }
 
+/// A share group's session timeout and heartbeat interval: its own `share.session.timeout.ms` and
+/// `share.heartbeat.interval.ms`, else the cluster file's, else Kafka's (KIP-932). `key` is the coordinator's key of
+/// the group. Other kinds take the node's, which `view` carries.
+pub(super) fn share_timing<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &Groups<R, S>,
+    key: &str,
+) -> (Duration, Duration) {
+    let (tenant, id) = super::ids::split(key);
+    let empty = crate::kafka_configs::group::GroupConfigs::new();
+    let meta = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    let configs = meta.map_or(&empty, |m| m.group_config(tenant, id));
+    let (session, heartbeat) = crate::kafka_configs::group::share_session(configs, &view.node.kafka_group_defaults);
+    (Duration::from_millis(u64::from(session)), Duration::from_millis(u64::from(heartbeat)))
+}
+
 /// Whether cluster version 0.5 is in force (ADR 0154), so group and
 /// coordinator records may take its form, by the metadata state this node has
 /// applied: [`Version::Unknown`] while that state may be behind (ADR 0164).
@@ -429,7 +445,10 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let interval = view.group_heartbeat.as_millis() as u32;
+        let kind = kafka.as_ref().map_or(GroupKind::Native, |k| k.kind);
+        let share = kind == GroupKind::Share;
+        let interval = if share { share_timing(view, groups, &req.group_id).1 } else { view.group_heartbeat };
+        let interval = interval.as_millis() as u32;
         let refuse = |error| {
             Response::GroupHeartbeat(GroupHeartbeatResponse {
                 throttle_ms: 0,
@@ -446,8 +465,6 @@ impl Clients {
             Err((code, _)) => return outbox.push(id, &refuse(code)),
         };
         let key = Busy::Group(req.group_id.clone());
-        let kind = kafka.as_ref().map_or(GroupKind::Native, |k| k.kind);
-        let share = kind == GroupKind::Share;
         let applied = replica.coordinator().groups().groups.get(&req.group_id);
         // A group of another kind with members keeps them (ADR 0154): classic members in the state or, during
         // their first rebalance, only in this coordinator's memory; native, KIP-848 or share members in the group
@@ -936,6 +953,13 @@ impl Clients {
         };
         let state: Vec<(String, GroupMeta)> =
             replica.coordinator().groups().groups.iter().map(|(id, g)| (id.clone(), g.clone())).collect();
+        // A share group's members time out by its own session timeout (KIP-932), any other's by the node's.
+        let sessions: BTreeMap<&str, Duration> = state
+            .iter()
+            .filter(|(_, g)| g.kind == GroupKind::Share)
+            .map(|(gid, _)| (gid.as_str(), share_timing(view, groups, gid).0))
+            .collect();
+        let Ok((_, replica)) = Self::coordinator(view, groups) else { return };
         let t = &mut self.group_timers;
         let live: BTreeSet<(String, String)> =
             state.iter().flat_map(|(gid, g)| g.members.keys().map(move |m| (gid.clone(), m.clone()))).collect();
@@ -943,15 +967,16 @@ impl Clients {
         t.revoking.retain(|k, _| live.contains(k));
         let mut expired: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (gid, g) in &state {
+            let session = sessions.get(gid.as_str()).copied().unwrap_or(view.group_session);
             for (mid, m) in &g.members {
                 let k = (gid.clone(), mid.clone());
                 let seen = *t.seen.entry(k.clone()).or_insert(view.now);
-                let mut gone = view.now - seen >= view.group_session;
+                let mut gone = view.now - seen >= session;
                 if m.revoking.is_empty() {
                     t.revoking.remove(&k);
                 } else {
                     let since = oldest_revocation(t.revoking.entry(k).or_default(), &m.revoking, view.now);
-                    let limit = Duration::from_millis(u64::from(m.rebalance_timeout_ms)).max(view.group_session);
+                    let limit = Duration::from_millis(u64::from(m.rebalance_timeout_ms)).max(session);
                     gone |= view.now - since >= limit;
                 }
                 if gone {

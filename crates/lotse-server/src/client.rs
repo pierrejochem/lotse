@@ -79,6 +79,7 @@ pub(crate) mod hold;
 mod ids;
 mod kafka;
 pub(crate) use kafka::ProducerIdJob;
+pub(crate) use kafka::share::{ShareAnswer, ShareJob, ShareKey, ShareRequest};
 mod length;
 mod limits;
 mod nodes;
@@ -1004,6 +1005,8 @@ pub(crate) struct Clients {
     fetch_sessions: kafka::SharedSessions,
     /// Kafka's classic groups while this node coordinates (ADR 0154).
     classic: kafka::classic::ClassicGroups,
+    /// Kafka's share partitions this node leads (KIP-932).
+    shares: kafka::share::SharePartitions,
 }
 
 impl Clients {
@@ -1129,7 +1132,7 @@ impl Clients {
             },
             Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups, false),
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
-            Request::ReadShareState(req) => self.read_share_state(&outbox, id, &req, view, groups),
+            Request::ReadShareState(req) => self.read_share_state(outbox.clone(), id, &req, view, groups),
             Request::WriteShareState(req) => self.write_share_state(outbox, id, req, view, groups),
             Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, None),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
@@ -1522,6 +1525,7 @@ impl Clients {
         self.settle_queue_writes(view.now, groups);
         self.serve_queues(view, groups).await?;
         self.replay_nacks(view, groups);
+        self.shares.round(view, groups);
 
         // Commits bring new data, applying moves the last stable offset.
         let commits: u64 = groups.values().map(|g| g.raft_ref().commit() + g.applied()).sum();
