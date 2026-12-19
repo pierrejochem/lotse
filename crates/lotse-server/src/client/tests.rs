@@ -1298,6 +1298,75 @@ fn offsets_for_a_released_partition_are_refused() {
     });
 }
 
+/// A share group's members hold partitions, but a share group has no consumer offsets: a native `CommitOffsets` or
+/// `AddOffsetsToTxn` naming a share member and the partitions it holds, which `ShareGroupDescribe` shows anyone who
+/// may describe the group, is refused with `GROUP_NOT_FOUND` and writes nothing, as Kafka's requests are refused
+/// (`ShareGroup.validateOffsetCommit`). Otherwise the offsets would stay under the group's key and come back as an
+/// empty classic group's once the share group empties.
+#[test]
+fn native_offsets_for_a_share_group_are_refused_and_nothing_is_written() {
+    use crate::groups::{GroupKind, GroupMeta, MemberMeta, group_change_record};
+    Sim::new(36).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let held: BTreeSet<(u64, u32)> = BTreeSet::from([(7, 0)]);
+        let member = MemberMeta {
+            epoch: 3,
+            subscribed: BTreeSet::from([7]),
+            target: held.clone(),
+            assigned: held,
+            topic_names: Some(BTreeSet::from(["orders".to_string()])),
+            ..MemberMeta::default()
+        };
+        let share = GroupMeta { epoch: 2, kind: GroupKind::Share, members: BTreeMap::from([("s1".into(), member)]) };
+        let r = groups.get_mut(&G).unwrap();
+        r.propose_internal(group_change_record("g", None, &share, true).unwrap()).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        assert_eq!(r.coordinator().groups().groups.get("g"), Some(&share));
+        put_txn(&mut groups, &txn_meta(crate::coordinator::Phase::Ongoing)).await;
+        let resources = vec![lotse_proto::OffsetCommitResource {
+            resource_id: 7,
+            partitions: vec![lotse_proto::OffsetCommitPartition {
+                partition: 0,
+                offset: 9,
+                leader_term: 0,
+                metadata: None,
+            }],
+        }];
+        let commit = Request::CommitOffsets(lotse_proto::CommitOffsetsRequest {
+            tenant: lotse_proto::DEFAULT_TENANT.into(),
+            group_id: "g".into(),
+            member_id: "s1".into(),
+            member_epoch: 3,
+            resources: resources.clone(),
+        });
+        let in_txn = Request::AddOffsetsToTxn(lotse_proto::AddOffsetsToTxnRequest {
+            txn_id: "t".into(),
+            tenant: lotse_proto::DEFAULT_TENANT.into(),
+            producer_id: 42,
+            producer_epoch: 5,
+            group_id: "g".into(),
+            member_id: "s1".into(),
+            member_epoch: 3,
+            resources,
+        });
+        let mut d = CoordDriver::new(&rt);
+        for request in [commit, in_txn] {
+            let errors: Vec<ErrorCode> = match d.ask(&mut groups, Some(request.clone())).await {
+                Some(Response::CommitOffsets(c)) => {
+                    c.resources.iter().flat_map(|r| &r.partitions).map(|p| p.error).collect()
+                }
+                other => panic!("{request:?}: {other:?}"),
+            };
+            assert_eq!(errors, vec![ErrorCode::GROUP_NOT_FOUND], "{request:?}");
+        }
+        let state = groups[&G].coordinator();
+        assert!(state.groups().offsets.is_empty(), "a refused commit wrote offsets");
+        assert!(state.get("t").unwrap().offsets.is_empty(), "the transaction took the offsets");
+    });
+}
+
 /// A queue's limits through the admin requests: a dead-letter queue must be
 /// another queue, a queue others dead-letter into cannot be deleted, and the
 /// settings are described and changed like the ack timeout.

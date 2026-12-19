@@ -754,6 +754,12 @@ impl Clients {
                 return outbox.push(id, &Response::CommitOffsets(resp));
             }
         };
+        // A share group's members hold partitions but have no consumer offsets: refused as a Kafka commit is, or they
+        // would stay under the group's key and read back as an empty classic group's once it empties.
+        if is_share(replica.coordinator().groups(), &req.group_id) {
+            set_all(&mut resp, ErrorCode::GROUP_NOT_FOUND);
+            return outbox.push(id, &Response::CommitOffsets(resp));
+        }
         let group = replica.coordinator().groups().groups.get(&req.group_id);
         if check_owner(group, &req.member_id, &req.resources, &mut resp) {
             // All or nothing: a commit that is refused in part is not written.
@@ -880,6 +886,11 @@ impl Clients {
         }
         // A member that no longer holds a partition is fenced: its
         // transaction must abort, so a zombie cannot move the group's offsets.
+        // A share group has no consumer offsets, in a transaction or out of one (see `commit_offsets`); a Kafka request
+        // was refused before by `kafka_commit_check`.
+        if is_share(replica.coordinator().groups(), &req.group_id) {
+            return outbox.push(id, &fail(&mut resp, ErrorCode::GROUP_NOT_FOUND));
+        }
         let group = replica.coordinator().groups().groups.get(&req.group_id);
         if !kafka && check_owner(group, &req.member_id, &req.resources, &mut resp) {
             return outbox.push(id, &Response::CommitOffsets(resp));
