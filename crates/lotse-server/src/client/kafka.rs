@@ -380,6 +380,8 @@ pub(crate) enum KafkaCtx {
     OffsetCommit(groups::OffsetCommitCtx),
     /// `ConsumerGroupHeartbeat`.
     ConsumerGroupHeartbeat(groups::ConsumerHeartbeatCtx),
+    /// `ShareGroupHeartbeat`.
+    ShareGroupHeartbeat(share_groups::ShareHeartbeatCtx),
     /// `DeleteGroups`.
     DeleteGroups(group_admin::DeleteGroupsCtx),
     /// `OffsetDelete`.
@@ -407,6 +409,7 @@ impl KafkaCtx {
             KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::ShareGroupHeartbeat(c) => return c.answer(response),
             KafkaCtx::Txn(c) => return c.answer(response),
             KafkaCtx::DeleteRecords(c) => return c.answer(response),
             KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
@@ -460,11 +463,11 @@ enum Then {
     Classic(Box<classic::ClassicRequest>),
     /// An offset commit for the coordinator ([`groups`]).
     Commit(Box<groups::KafkaCommit>),
-    /// A KIP-848 member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the member
-    /// tells of itself ([`groups`]).
+    /// A KIP-848 or share member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the
+    /// member tells of itself ([`groups`], [`share_groups`]).
     Member(Box<(Request, super::groups::KafkaMember, KafkaCtx)>),
-    /// `ListGroups`, `DescribeGroups` or `ConsumerGroupDescribe`, answered by the coordinator's leader from its
-    /// state and classic groups ([`group_admin`]).
+    /// `ListGroups`, `DescribeGroups`, `ConsumerGroupDescribe` or `ShareGroupDescribe`, answered by the coordinator's
+    /// leader from its state and classic groups ([`group_admin`]).
     GroupAdmin(Box<group_admin::GroupAdmin>),
     /// A transaction request for the coordinator's leader ([`txn`]).
     Txn(Box<txn::KafkaTxnCall>),
@@ -582,6 +585,8 @@ impl Clients {
             KafkaRequest::ListGroups(r) => group_admin::list_groups(at, r),
             KafkaRequest::DescribeGroups(r) => group_admin::describe_groups(at, r),
             KafkaRequest::ConsumerGroupDescribe(r) => group_admin::consumer_group_describe(at, r),
+            KafkaRequest::ShareGroupHeartbeat(r) => share_groups::share_group_heartbeat(at, r),
+            KafkaRequest::ShareGroupDescribe(r) => group_admin::share_group_describe(at, r),
             KafkaRequest::DeleteGroups(r) => group_admin::delete_groups(at, r),
             KafkaRequest::OffsetDelete(r) => group_admin::offset_delete(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
@@ -1293,6 +1298,7 @@ mod producer_id;
 mod quotas;
 mod records;
 pub(crate) mod sessions;
+mod share_groups;
 pub(crate) mod tokens;
 pub(super) mod topics;
 pub(super) mod txn;

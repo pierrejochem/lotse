@@ -1,11 +1,12 @@
-//! Kafka's group admin requests (ADR 0154): `ListGroups`, `DescribeGroups` and `ConsumerGroupDescribe`, answered by
-//! the coordinator's leader from its applied state and its classic groups, and `DeleteGroups` and `OffsetDelete`,
+//! Kafka's group admin requests (ADR 0154): `ListGroups`, `DescribeGroups`, `ConsumerGroupDescribe` and
+//! `ShareGroupDescribe` (KIP-932), answered by the coordinator's leader from its applied state and its classic groups,
+//! and `DeleteGroups` and `OffsetDelete`,
 //! translated into the native `DeleteGroups` and `DeleteOffsets` ([`Clients::delete_groups`],
 //! [`Clients::delete_offsets`]).
 //!
-//! All three kinds of group answer: a classic group as Kafka's coordinator describes a classic group, a KIP-848 group
-//! and a native group as a consumer group (type `consumer`, protocol type `consumer`), and a group of committed offsets
-//! only, which Kafka keeps as an empty classic group, as one. Only groups of the listener's tenant (and its current
+//! Every kind of group answers: a classic group as Kafka's coordinator describes a classic group, a KIP-848 group
+//! and a native group as a consumer group (type `consumer`, protocol type `consumer`), a share group as one (type and
+//! protocol type `share`), and a group of committed offsets only, which Kafka keeps as an empty classic group, as one. Only groups of the listener's tenant (and its current
 //! incarnation, ADR 0069) are named, and of those only what the principal may see: a listing leaves out the others, a
 //! description refuses them with `GROUP_AUTHORIZATION_FAILED`, audited.
 //!
@@ -25,10 +26,11 @@ use lotse_kafka::messages::delete_groups_response::DeletableGroupResult;
 use lotse_kafka::messages::describe_groups_response::{DescribedGroup, DescribedGroupMember};
 use lotse_kafka::messages::list_groups_response::ListedGroup;
 use lotse_kafka::messages::offset_delete_response::{OffsetDeleteResponsePartition, OffsetDeleteResponseTopic};
+use lotse_kafka::messages::share_group_describe_response::DescribedGroup as ShareGroup;
 use lotse_kafka::messages::{
     ConsumerGroupDescribeRequest, ConsumerGroupDescribeResponse, DeleteGroupsRequest, DeleteGroupsResponse,
     DescribeGroupsRequest, DescribeGroupsResponse, ListGroupsRequest, ListGroupsResponse, OffsetDeleteRequest,
-    OffsetDeleteResponse,
+    OffsetDeleteResponse, ShareGroupDescribeRequest, ShareGroupDescribeResponse,
 };
 use lotse_proto::{
     DeleteGroupsRequest as NativeDelete, DeleteOffsetsRequest, ErrorCode, Request, Response, TxnResource,
@@ -36,6 +38,7 @@ use lotse_proto::{
 use lotse_rt::Runtime;
 
 use super::groups::{Named, group_refusal, id_ok, known_of, resolve};
+use super::share_groups::describe_share;
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, topic_id};
 use crate::access::acl_host;
 use crate::auth::Principal;
@@ -63,6 +66,8 @@ enum AdminCall {
     Describe(Vec<(String, Option<i16>)>),
     /// `ConsumerGroupDescribe`, the same.
     ConsumerDescribe(Vec<(String, Option<i16>)>),
+    /// `ShareGroupDescribe`, the same.
+    ShareDescribe(Vec<(String, Option<i16>)>),
 }
 
 /// A native request that stands for describing `group` in the audit log when the principal may not see it.
@@ -126,6 +131,17 @@ pub(super) fn consumer_group_describe<R: Runtime, S: StateMachine>(
     let mut denied = Vec::new();
     let groups = decide(&at, r.group_ids, &mut denied);
     admin(&at, AdminCall::ConsumerDescribe(groups), denied)
+}
+
+/// `ShareGroupDescribe`, version 1: `DESCRIBE` on each group (the viewer role), as `KafkaApis.handleShareGroupDescribe`
+/// authorizes it, then the empty id `INVALID_GROUP_ID`, as Kafka's coordinator answers it.
+pub(super) fn share_group_describe<R: Runtime, S: StateMachine>(
+    at: Translating<'_, R, S>,
+    r: ShareGroupDescribeRequest,
+) -> Plan {
+    let mut denied = Vec::new();
+    let groups = decide(&at, r.group_ids, &mut denied);
+    admin(&at, AdminCall::ShareDescribe(groups), denied)
 }
 
 /// Kafka's code for a native one in an answer of the coordinator: `NOT_COORDINATOR` for a node that does not lead it,
@@ -361,6 +377,10 @@ impl Clients {
     /// of committed offsets only, an empty classic group. `None` for no group.
     fn kafka_kind(&self, state: &GroupsState, key: &str) -> Option<Kind> {
         if let Some(g) = state.groups.get(key) {
+            // A group of the native state always has members: a share group is Kafka's `Stable` one.
+            if g.kind == GroupKind::Share {
+                return Some(Kind { kind: "share", protocol_type: "share".into(), state: "Stable" });
+            }
             return Some(Kind { kind: "consumer", protocol_type: "consumer".into(), state: consumer_state(g) });
         }
         if let Some((s, g)) = self.classic.current(key) {
@@ -448,6 +468,31 @@ impl Clients {
                     self.record_denied(principal, mechanism, view, &outbox.peer, request, Some(&tenant));
                 }
                 KafkaResponse::ConsumerGroupDescribe(ConsumerGroupDescribeResponse {
+                    groups: described,
+                    ..Default::default()
+                })
+            }
+            AdminCall::ShareDescribe(asked) => {
+                let mut denied = Vec::new();
+                let described = asked
+                    .into_iter()
+                    .map(|(id, decided)| match (decided, ready, state) {
+                        (Some(error_code), _, _) => ShareGroup { group_id: id, error_code, ..Default::default() },
+                        (None, Err(error_code), _) => ShareGroup { group_id: id, error_code, ..Default::default() },
+                        (None, Ok(()), None) => {
+                            ShareGroup { group_id: id, error_code: code::NOT_COORDINATOR, ..Default::default() }
+                        }
+                        (None, Ok(()), Some(state)) => {
+                            let k = key(&id);
+                            let who = (principal, acl_host(&outbox.peer));
+                            describe_share(state, &k, id, &tenant, who, view, &mut denied)
+                        }
+                    })
+                    .collect();
+                for request in &denied {
+                    self.record_denied(principal, mechanism, view, &outbox.peer, request, Some(&tenant));
+                }
+                KafkaResponse::ShareGroupDescribe(ShareGroupDescribeResponse {
                     groups: described,
                     ..Default::default()
                 })
@@ -556,7 +601,8 @@ impl Clients {
 }
 
 /// A group as Kafka's `ConsumerGroupDescribe` describes a consumer group: a group of the native state, KIP-848 or
-/// native, with each member's subscription, assignment and target; any other `GROUP_ID_NOT_FOUND`. A group that names
+/// native, with each member's subscription, assignment and target; any other, a share group too,
+/// `GROUP_ID_NOT_FOUND`. A group that names
 /// a topic the principal may not see is refused with `TOPIC_AUTHORIZATION_FAILED` and described no further, as Kafka
 /// refuses it; the refusal is recorded in `denied`.
 fn describe_consumer(
@@ -568,8 +614,9 @@ fn describe_consumer(
     view: &ClusterView<'_>,
     denied: &mut Vec<Request>,
 ) -> ConsumerGroup {
-    let Some(g) = state.groups.get(key) else {
-        let message = if state.classic.contains_key(key)
+    let Some(g) = state.groups.get(key).filter(|g| g.kind != GroupKind::Share) else {
+        let message = if state.groups.contains_key(key)
+            || state.classic.contains_key(key)
             || state.offsets.range((key.to_string(), 0, 0)..).next().is_some_and(|((g, _, _), _)| g == key)
         {
             format!("Group {group_id} is not a consumer group.")

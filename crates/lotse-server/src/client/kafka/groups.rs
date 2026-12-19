@@ -48,7 +48,7 @@ use crate::client::coord::{Busy, Then as Written};
 use crate::client::groups::{KafkaCommitter, KafkaMember, kafka_fetch_check};
 use crate::client::{Clients, ClusterView, Outbox};
 use crate::coordinator::CoordinatorState;
-use crate::groups::{ASSIGNORS, Committed, MAX_TOPIC_NAMES_BYTES, Tp, offsets_record, topic_names_bytes};
+use crate::groups::{ASSIGNORS, Committed, GroupKind, MAX_TOPIC_NAMES_BYTES, Tp, offsets_record, topic_names_bytes};
 use crate::leaders::Leaders;
 use crate::replica::{Replica, StateMachine};
 use crate::throttle::millis;
@@ -59,7 +59,7 @@ const GROUP: i8 = 0;
 const TRANSACTION: i8 = 1;
 
 /// The longest group or transactional id Kafka takes: a string's length is an `int16`.
-const MAX_ID_BYTES: usize = 32_767;
+pub(super) const MAX_ID_BYTES: usize = 32_767;
 
 /// Whether `id` can name a group or a transactional id: not empty, no NUL (the coordinator's keys use it to
 /// separate tenant and id, ADR 0062) and at most 32,767 bytes.
@@ -406,6 +406,7 @@ pub(super) fn consumer_group_heartbeat<R: Runtime, S: StateMachine>(
             .collect()
     });
     let member = KafkaMember {
+        kind: GroupKind::Kafka,
         member_id: r.member_id.clone(),
         client_id: at.header.client_id.clone().unwrap_or_default(),
         client_host: String::new(),

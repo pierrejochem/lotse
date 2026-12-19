@@ -29,6 +29,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::classic::ClassicStable;
 
+pub(crate) mod simple;
+
 /// A partition: `(resource id, partition)`.
 pub(crate) type Tp = (u64, u32);
 
@@ -85,6 +87,9 @@ pub(crate) enum GroupKind {
     Native,
     /// Kafka consumers of the KIP-848 protocol.
     Kafka,
+    /// Kafka share consumers (KIP-932): members share the partitions and the coordinator assigns them with
+    /// [`simple`], each member's assignment its target at once, with nothing revoked first.
+    Share,
 }
 
 impl GroupKind {
@@ -92,6 +97,7 @@ impl GroupKind {
         match self {
             GroupKind::Native => 0,
             GroupKind::Kafka => 1,
+            GroupKind::Share => 2,
         }
     }
 
@@ -99,6 +105,7 @@ impl GroupKind {
         match v {
             0 => Ok(GroupKind::Native),
             1 => Ok(GroupKind::Kafka),
+            2 => Ok(GroupKind::Share),
             _ => Err("group record has an unknown kind".into()),
         }
     }
@@ -121,8 +128,12 @@ pub(crate) const ASSIGNORS: [&str; 2] = ["uniform", "range"];
 impl GroupMeta {
     /// The assignor the group uses: the one most of its members name, as Kafka's
     /// `computePreferredServerAssignor` chooses, a tie going to the one first in [`ASSIGNORS`]; `uniform`, the
-    /// default, when none names one. Native members name none.
+    /// default, when none names one. Native members name none. A share group's is always Kafka's `simple`, which its
+    /// members cannot choose.
     pub(crate) fn assignor(&self) -> &'static str {
+        if self.kind == GroupKind::Share {
+            return simple::NAME;
+        }
         let count = |a: &str| self.members.values().filter(|m| m.server_assignor.as_deref() == Some(a)).count();
         let mut best = ASSIGNORS[0];
         for a in ASSIGNORS {
@@ -137,7 +148,40 @@ impl GroupMeta {
     pub(crate) fn retarget_by_assignor(&mut self, partitions_of: impl Fn(u64) -> u32) {
         match self.assignor() {
             "range" => self.retarget_range(partitions_of),
+            simple::NAME => self.retarget_simple(partitions_of),
             _ => self.retarget(partitions_of),
+        }
+    }
+
+    /// Recomputes every member's target as Kafka's `SimpleAssignor` does ([`simple::assign`]): while every member
+    /// subscribes to the same streams, their partitions all together over all members (Kafka's homogeneous builder);
+    /// otherwise each stream's partitions over the members subscribed to it (the heterogeneous builder). Sticky: each
+    /// member's current target is where it starts from.
+    pub(crate) fn retarget_simple(&mut self, partitions_of: impl Fn(u64) -> u32) {
+        let mut targets: BTreeMap<String, BTreeSet<Tp>> =
+            self.members.keys().map(|id| (id.clone(), BTreeSet::new())).collect();
+        let current: BTreeMap<String, BTreeSet<Tp>> =
+            self.members.iter().map(|(id, m)| (id.clone(), m.target.clone())).collect();
+        let parts = |r: u64| (0..partitions_of(r)).map(move |p| (r, p));
+        let mut subscriptions = self.members.values().map(|m| &m.subscribed);
+        let first = subscriptions.next();
+        if first.is_some_and(|f| subscriptions.all(|s| s == f)) {
+            let partitions: Vec<Tp> = first.into_iter().flatten().flat_map(|&r| parts(r)).collect();
+            let ids: Vec<String> = self.members.keys().cloned().collect();
+            targets = simple::assign(&partitions, &ids, &current);
+        } else {
+            let streams: BTreeSet<u64> = self.members.values().flat_map(|m| m.subscribed.iter().copied()).collect();
+            for r in streams {
+                let partitions: Vec<Tp> = parts(r).collect();
+                let ids: Vec<String> =
+                    self.members.iter().filter(|(_, m)| m.subscribed.contains(&r)).map(|(id, _)| id.clone()).collect();
+                for (id, got) in simple::assign(&partitions, &ids, &current) {
+                    targets.get_mut(&id).expect("a member").extend(got);
+                }
+            }
+        }
+        for (id, t) in targets {
+            self.members.get_mut(&id).expect("a member").target = t;
         }
     }
 
@@ -228,8 +272,20 @@ impl GroupMeta {
             .filter(|(id, _)| id.as_str() != member)
             .flat_map(|(_, m)| m.assigned.iter().chain(m.revoking.iter()).copied())
             .collect();
+        let share = self.kind == GroupKind::Share;
         let Some(m) = self.members.get_mut(member) else { return false };
         let before = m.clone();
+        if share {
+            // A share group's partitions are shared by design and every record in them is locked to one member as it
+            // is delivered, so a member takes its target at once and gives up what left it at once, as Kafka's
+            // `ShareGroupAssignmentBuilder` installs the target assignment: nothing is revoked first.
+            m.revoking.clear();
+            m.assigned.clone_from(&m.target);
+            if m.assigned != before.assigned {
+                m.epoch = m.epoch.saturating_add(1);
+            }
+            return *m != before;
+        }
         if let Some(owned) = owned {
             m.revoking.retain(|tp| owned.contains(tp));
         }
@@ -559,9 +615,11 @@ const DELETED: u8 = 2;
 /// left without members is removed when the record applies.
 ///
 /// With `writes_kafka` (cluster version 0.5 in force) the record is version
-/// 5, which also names the kind and each member's details (ADR 0154).
-/// Without it a native group is written as version 4, and a Kafka group not
-/// at all ([`Unwritten::BeforeKafka`]): callers refuse before that.
+/// 5, which also names the kind and each member's details (ADR 0154); a
+/// share group's kind is value 2 there, which only nodes of 0.5 read, so no
+/// new version. Without it a native group is written as version 4, and a
+/// KIP-848 or share group not at all ([`Unwritten::BeforeKafka`]): callers
+/// refuse before that.
 ///
 /// A record longer than a batch may be is not made ([`Unwritten::TooLarge`]):
 /// a member's details are bounded ([`MAX_TOPIC_NAMES_BYTES`]), but a change
@@ -574,7 +632,8 @@ pub(crate) fn group_change_record(
     after: &GroupMeta,
     writes_kafka: bool,
 ) -> Result<Bytes, Unwritten> {
-    let kafka = |g: Option<&GroupMeta>| g.is_some_and(|g| g.kind == GroupKind::Kafka);
+    // Kafka's kinds and share groups are written in version 5 alone, which names the kind.
+    let kafka = |g: Option<&GroupMeta>| g.is_some_and(|g| g.kind != GroupKind::Native);
     if !writes_kafka && (kafka(before) || kafka(Some(after))) {
         return Err(Unwritten::BeforeKafka);
     }

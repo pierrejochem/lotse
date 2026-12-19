@@ -17654,9 +17654,9 @@ fn describe_apis_are_in_the_api_versions_table() {
 #[test]
 fn unanswered_requests_are_not_in_api_versions() {
     let table = lotse_kafka::frame::api_versions_table();
-    // WriteTxnMarkers, AlterReplicaLogDirs, DescribeQuorum, UpdateFeatures, UnregisterBroker, and the share and
-    // streams groups with the share state requests (76 to 94).
-    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(76..=94).collect();
+    // WriteTxnMarkers, AlterReplicaLogDirs, DescribeQuorum, UpdateFeatures, UnregisterBroker, and the share requests
+    // after the share group's own two (78 to 94: fetch, acknowledge, the share state and offsets, streams groups).
+    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(78..=94).collect();
     for key in unanswered {
         assert!(table.iter().all(|a| a.api_key != key), "API key {key} is not answered, so not offered");
     }
@@ -18844,6 +18844,459 @@ fn list_config_resources_lists_the_groups_with_configs_the_principal_may_describ
             send(&c, 74, 1, 8, 0, &list(vec![GROUP])).await;
             let r: ListConfigResourcesResponse = answer(&c, 8, 1, true).await;
             assert_eq!((r.error_code, names(&r)), (0, vec![("workers".to_string(), GROUP)]));
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's share groups (KIP-932): the group kind `share` on the native group state, `ShareGroupHeartbeat` translated
+// into the native `GroupHeartbeat` and `ShareGroupDescribe` answered from the coordinator leader's state, with Kafka's
+// `simple` assignor.
+
+use std::collections::BTreeSet;
+
+use lotse_kafka::messages::{
+    ShareGroupDescribeRequest, ShareGroupDescribeResponse, ShareGroupHeartbeatRequest, ShareGroupHeartbeatResponse,
+};
+
+/// A raw `ShareGroupHeartbeat` v1: the answer.
+async fn share_heartbeat_raw(conn: &SimConn, id: i32, req: &ShareGroupHeartbeatRequest) -> ShareGroupHeartbeatResponse {
+    send(conn, ShareGroupHeartbeatRequest::API_KEY, 1, id, 0, req).await;
+    answer(conn, id, 1, true).await
+}
+
+/// A raw `ShareGroupDescribe` v1 of `groups`.
+async fn share_group_describe(conn: &SimConn, id: i32, groups: &[&str]) -> ShareGroupDescribeResponse {
+    let req =
+        ShareGroupDescribeRequest { group_ids: groups.iter().map(|g| g.to_string()).collect(), ..Default::default() };
+    send(conn, ShareGroupDescribeRequest::API_KEY, 1, id, 0, &req).await;
+    answer(conn, id, 1, true).await
+}
+
+/// A share group member as Kafka's share consumer heartbeats: its own member id, its topic names when it joins, its
+/// epoch after; the assignment as the last answer that carried one said.
+#[derive(Debug)]
+struct ShareMember {
+    conn: SimConn,
+    group: String,
+    member_id: String,
+    epoch: i32,
+    topics: Vec<String>,
+    assignment: BTreeSet<([u8; 16], i32)>,
+    next: i32,
+}
+
+impl ShareMember {
+    async fn new(rt: &SimRuntime, host: &str, user: (&str, &str), group: &str, topics: &[&str]) -> Self {
+        let conn = kafka_as(rt, host, KAFKA_ADDR, user.0, user.1).await;
+        ShareMember {
+            conn,
+            group: group.into(),
+            member_id: format!("share-{host}"),
+            epoch: 0,
+            topics: topics.iter().map(|t| t.to_string()).collect(),
+            assignment: BTreeSet::new(),
+            next: 0,
+        }
+    }
+
+    fn request(&self) -> ShareGroupHeartbeatRequest {
+        ShareGroupHeartbeatRequest {
+            group_id: self.group.clone(),
+            member_id: self.member_id.clone(),
+            member_epoch: self.epoch,
+            subscribed_topic_names: (self.epoch == 0).then(|| self.topics.clone()),
+            ..Default::default()
+        }
+    }
+
+    async fn send(&mut self, req: &ShareGroupHeartbeatRequest) -> ShareGroupHeartbeatResponse {
+        self.next += 1;
+        share_heartbeat_raw(&self.conn, self.next, req).await
+    }
+
+    async fn heartbeat(&mut self) -> ShareGroupHeartbeatResponse {
+        let r = self.send(&self.request()).await;
+        if r.error_code == 0 {
+            self.epoch = r.member_epoch;
+            if let Some(a) = &r.assignment {
+                self.assignment = a
+                    .topic_partitions
+                    .iter()
+                    .flat_map(|t| t.partitions.iter().map(move |p| (t.topic_id, *p)))
+                    .collect();
+            }
+        }
+        r
+    }
+
+    async fn leave(&mut self) -> ShareGroupHeartbeatResponse {
+        let req = ShareGroupHeartbeatRequest { member_epoch: -1, subscribed_topic_names: None, ..self.request() };
+        self.send(&req).await
+    }
+}
+
+/// Heartbeat rounds of `members` until `done` holds of their assignments; each answer a success or a code Kafka's
+/// share consumer retries.
+async fn share_rounds(rt: &SimRuntime, members: &mut [&mut ShareMember], done: impl Fn(&[&mut ShareMember]) -> bool) {
+    for _ in 0..300 {
+        for m in members.iter_mut() {
+            let r = m.heartbeat().await;
+            assert!(r.error_code == 0 || retriable(r.error_code), "{r:?}");
+        }
+        if done(members) {
+            return;
+        }
+        rt.sleep(TICK * 2).await;
+    }
+    panic!("the share members did not get there: {members:?}");
+}
+
+/// How many members hold each partition.
+fn holders(members: &[&mut ShareMember]) -> BTreeMap<([u8; 16], i32), usize> {
+    let mut n = BTreeMap::new();
+    for m in members {
+        for tp in &m.assignment {
+            *n.entry(*tp).or_default() += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn share_group_heartbeat_and_describe_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(ShareGroupHeartbeatRequest::API_KEY), Some((1, 1)), "ShareGroupHeartbeat");
+    assert_eq!(range(ShareGroupDescribeRequest::API_KEY), Some((1, 1)), "ShareGroupDescribe");
+}
+
+#[test]
+fn a_share_group_splits_partitions_with_the_simple_assignor() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let alice = ("alice", "alice-pw");
+            let mut a = ShareMember::new(&rt, "c1", alice, "workers", &["orders"]).await;
+            let mut b = ShareMember::new(&rt, "c2", alice, "workers", &["orders"]).await;
+            let mut c = ShareMember::new(&rt, "c3", alice, "workers", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut a], |m| m[0].assignment.len() == 6).await;
+            // Members no more than partitions: each partition goes to one member, two each.
+            share_rounds(&rt, &mut [&mut a, &mut b, &mut c], |m| {
+                let h = holders(m);
+                m.iter().all(|m| m.assignment.len() == 2) && h.len() == 6 && h.values().all(|&n| n == 1)
+            })
+            .await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn more_members_than_partitions_share_a_partition() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("pair", 2, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let alice = ("alice", "alice-pw");
+            let mut members = Vec::new();
+            for host in ["c1", "c2", "c3", "c4"] {
+                members.push(ShareMember::new(&rt, host, alice, "workers", &["pair"]).await);
+            }
+            let mut refs: Vec<&mut ShareMember> = members.iter_mut().collect();
+            // Four members, two partitions: each partition shared by two members, each member one partition.
+            share_rounds(&rt, &mut refs, |m| {
+                let h = holders(m);
+                m.iter().all(|m| m.assignment.len() == 1) && h.len() == 2 && h.values().all(|&n| n == 2)
+            })
+            .await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_heartbeat_with_epoch_minus_one_leaves() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let alice = ("alice", "alice-pw");
+            let mut a = ShareMember::new(&rt, "c1", alice, "workers", &["orders"]).await;
+            let mut b = ShareMember::new(&rt, "c2", alice, "workers", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut a, &mut b], |m| m.iter().all(|m| m.assignment.len() == 3)).await;
+            let left = b.leave().await;
+            assert_eq!((left.error_code, left.member_epoch, left.member_id.as_deref()), (0, -1, Some("share-c2")));
+            share_rounds(&rt, &mut [&mut a], |m| m[0].assignment.len() == 6).await;
+            // A member the group does not know cannot leave it, nor a group with no members, as Kafka answers.
+            let r = b.leave().await;
+            assert_eq!(r.error_code, UNKNOWN_MEMBER_ID, "{r:?}");
+            let mut stranger = ShareMember::new(&rt, "c3", alice, "nobody-here", &["orders"]).await;
+            let r = stranger.leave().await;
+            assert_eq!(r.error_code, GROUP_ID_NOT_FOUND_CODE, "{r:?}");
+            // An epoch the member never had is fenced; the one before is taken, its answer may have been lost.
+            let ahead = ShareGroupHeartbeatRequest { member_epoch: a.epoch + 1, ..a.request() };
+            assert_eq!(a.send(&ahead).await.error_code, FENCED_MEMBER_EPOCH);
+            let before = ShareGroupHeartbeatRequest { member_epoch: a.epoch - 1, ..a.request() };
+            let r = a.send(&before).await;
+            assert_eq!((r.error_code, r.member_epoch), (0, a.epoch), "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn share_heartbeat_fields_are_checked_as_kafka_checks_them() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let join = ShareGroupHeartbeatRequest {
+                group_id: "workers".into(),
+                member_id: "m1".into(),
+                member_epoch: 0,
+                subscribed_topic_names: Some(vec!["orders".into()]),
+                ..Default::default()
+            };
+            // KafkaApis: a member id empty or longer than 36 characters.
+            for member_id in [String::new(), "x".repeat(37)] {
+                let r = share_heartbeat_raw(&conn, 1, &ShareGroupHeartbeatRequest { member_id, ..join.clone() }).await;
+                assert_eq!((r.error_code, r.member_id.as_deref()), (INVALID_REQUEST, None), "{r:?}");
+            }
+            // The coordinator's checks: no topics when joining, an empty rack, an epoch below −1, an empty group id.
+            let checks = [
+                ShareGroupHeartbeatRequest { subscribed_topic_names: None, ..join.clone() },
+                ShareGroupHeartbeatRequest { subscribed_topic_names: Some(Vec::new()), ..join.clone() },
+                ShareGroupHeartbeatRequest { rack_id: Some(String::new()), ..join.clone() },
+                ShareGroupHeartbeatRequest { member_epoch: -2, ..join.clone() },
+                ShareGroupHeartbeatRequest { group_id: String::new(), ..join.clone() },
+            ];
+            for (i, req) in checks.iter().enumerate() {
+                let r = share_heartbeat_raw(&conn, 10 + i as i32, req).await;
+                assert_eq!(r.error_code, INVALID_REQUEST, "{req:?}: {r:?}");
+                assert!(r.error_message.is_some(), "{r:?}");
+            }
+            // A member the group does not know with an epoch above 0: no group yet, then no such member.
+            let unknown = ShareGroupHeartbeatRequest { member_epoch: 3, subscribed_topic_names: None, ..join.clone() };
+            assert_eq!(share_heartbeat_raw(&conn, 20, &unknown).await.error_code, GROUP_ID_NOT_FOUND_CODE);
+            let r = share_heartbeat_raw(&conn, 21, &join).await;
+            assert_eq!((r.error_code, r.member_id.as_deref(), r.member_epoch > 0), (0, Some("m1"), true), "{r:?}");
+            let unknown = ShareGroupHeartbeatRequest { member_id: "m2".into(), ..unknown };
+            assert_eq!(share_heartbeat_raw(&conn, 22, &unknown).await.error_code, UNKNOWN_MEMBER_ID);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_share_heartbeat_to_a_consumer_group_with_members_is_group_id_not_found_69_and_the_reverse() {
+    // Kafka 4.4.0 answers a heartbeat of either modern protocol for a group of the other type with GROUP_ID_NOT_FOUND
+    // ("Group g is not a share group", `getOrMaybeCreateShareGroup`, and "is not a consumer group"), and a classic
+    // JoinGroup for a share group with INCONSISTENT_GROUP_PROTOCOL; either way the members keep their partitions.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let alice = ("alice", "alice-pw");
+            let mut k = kip848(&rt, "c1", "modern", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut k], 6).await;
+            let mut s = ShareMember::new(&rt, "c2", alice, "modern", &["orders"]).await;
+            let r = s.heartbeat().await;
+            assert_eq!(r.error_code, GROUP_ID_NOT_FOUND_CODE, "{r:?}");
+            heartbeat_round(&mut [&mut k]).await;
+            assert_eq!(k.assignment_by_id().values().map(Vec::len).sum::<usize>(), 6, "the member keeps its place");
+
+            let mut share = ShareMember::new(&rt, "c3", alice, "shared", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut share], |m| m[0].assignment.len() == 6).await;
+            let mut late = kip848(&rt, "c4", "shared", &["orders"]);
+            assert_eq!(late.heartbeat().await.unwrap().error_code, GROUP_ID_NOT_FOUND_CODE);
+            let mut classic = classic_member(&rt, "c5", "shared", 1);
+            assert_eq!(classic.join().await.unwrap().error_code, INCONSISTENT_GROUP_PROTOCOL);
+            // A native member is refused with the native protocol's own code.
+            let native = native_conn(&rt, "nat", "n1:9000").await;
+            let refused = native_join(&native, 1, "shared").await;
+            assert_eq!(refused.error, lotse_proto::ErrorCode::INCONSISTENT_GROUP_PROTOCOL, "{refused:?}");
+            share_rounds(&rt, &mut [&mut share], |m| m[0].assignment.len() == 6).await;
+            // And a share heartbeat for a classic group with members.
+            let mut c = classic_member(&rt, "c6", "old", 1);
+            assert_eq!(c.join().await.unwrap().error_code, 0);
+            assert_eq!(c.sync().await.unwrap().error_code, 0);
+            let mut s = ShareMember::new(&rt, "c7", alice, "old", &["orders"]).await;
+            assert_eq!(s.heartbeat().await.error_code, GROUP_ID_NOT_FOUND_CODE);
+            assert_eq!(c.heartbeat().await.unwrap().error_code, 0, "the classic member keeps its place");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn the_kind_changes_only_when_the_group_is_empty() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let alice = ("alice", "alice-pw");
+            let mut k = kip848(&rt, "c1", "turns", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut k], 6).await;
+            let left = k.leave(-1).await.unwrap();
+            assert_eq!(left.error_code, 0, "{left:?}");
+            // The consumer group has no members now: a share member may take the id.
+            let mut s = ShareMember::new(&rt, "c2", alice, "turns", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut s], |m| m[0].assignment.len() == 6).await;
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            let d = share_group_describe(&conn, 1, &["turns"]).await;
+            assert_eq!((d.groups[0].error_code, d.groups[0].members.len()), (0, 1), "{d:?}");
+            assert_eq!(s.leave().await.error_code, 0);
+            // And back.
+            let mut again = kip848(&rt, "c4", "turns", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut again], 6).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn share_group_describe_shows_members_assignments_and_the_epoch() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let alice = ("alice", "alice-pw");
+            let mut a = ShareMember::new(&rt, "c1", alice, "workers", &["orders"]).await;
+            let mut b = ShareMember::new(&rt, "c2", alice, "workers", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut a, &mut b], |m| m.iter().all(|m| m.assignment.len() == 3)).await;
+            let mut k = kip848(&rt, "c3", "consumers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut k], 6).await;
+            let conn = kafka_as(&rt, "c4", KAFKA_ADDR, "alice", "alice-pw").await;
+            let d = share_group_describe(&conn, 1, &["workers", "consumers", "missing", ""]).await;
+            let g = &d.groups[0];
+            assert_eq!((g.error_code, g.group_id.as_str(), g.group_state.as_str()), (0, "workers", "Stable"), "{g:?}");
+            assert_eq!(g.assignor_name, "simple");
+            assert!(g.group_epoch > 0 && g.assignment_epoch == g.group_epoch, "{g:?}");
+            assert_eq!(g.members.len(), 2, "{g:?}");
+            let mut all = BTreeSet::new();
+            for (m, mine) in g.members.iter().zip([&a, &b]) {
+                assert_eq!((m.member_id.as_str(), m.member_epoch), (mine.member_id.as_str(), mine.epoch), "{m:?}");
+                assert_eq!(m.subscribed_topic_names, vec!["orders".to_string()]);
+                assert!(!m.client_host.is_empty(), "{m:?}");
+                for t in &m.assignment.topic_partitions {
+                    assert_eq!(t.topic_name, "orders");
+                    all.extend(t.partitions.iter().copied());
+                }
+            }
+            assert_eq!(all, (0..6).collect::<BTreeSet<i32>>());
+            // A consumer group is not a share group, an id no group has is not found, and the empty id is invalid.
+            assert_eq!(d.groups[1].error_code, GROUP_ID_NOT_FOUND_CODE, "{d:?}");
+            assert_eq!(d.groups[2].error_code, GROUP_ID_NOT_FOUND_CODE, "{d:?}");
+            assert_eq!(d.groups[3].error_code, INVALID_GROUP_ID, "{d:?}");
+            // The other descriptions and the listing see a share group as Kafka shows it.
+            let c = consumer_group_describe(&conn, 2, &["workers"]).await;
+            assert_eq!(c.groups[0].error_code, GROUP_ID_NOT_FOUND_CODE, "{c:?}");
+            let (code, listed) = list_groups(&conn, 3, 5, &[], &["share"]).await;
+            assert_eq!(code, 0);
+            assert_eq!(
+                listed,
+                vec![("workers".to_string(), "share".to_string(), "Stable".to_string(), "share".to_string())]
+            );
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn read_on_the_group_and_describe_on_topics_are_checked() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("app-in", 2, 1).await.unwrap();
+            let binding = RoleBindingData {
+                prefix: "app-".into(),
+                ..user_binding("bob", role::CONSUMER, lotse_server::DEFAULT_TENANT)
+            };
+            root.alter_role_bindings(vec![binding], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = ("bob", "bob-pw");
+            // READ on the group: a group outside the binding is refused.
+            let mut other = ShareMember::new(&rt, "c1", bob, "other", &["app-in"]).await;
+            assert_eq!(other.heartbeat().await.error_code, GROUP_AUTHORIZATION_FAILED);
+            // DESCRIBE on every topic named, existing or not (ADR 0165): one the principal may not describe refuses the
+            // heartbeat as a whole.
+            for topics in [&["app-in", "orders"][..], &["app-in", "nope"]] {
+                let mut m = ShareMember::new(&rt, "c2", bob, "app-g", topics).await;
+                let r = m.heartbeat().await;
+                assert_eq!((r.error_code, r.member_id.as_deref()), (TOPIC_AUTHORIZATION_FAILED, None), "{r:?}");
+            }
+            // A name it may describe that no stream has is kept, as Kafka keeps it.
+            let mut m = ShareMember::new(&rt, "c3", bob, "app-g", &["app-in", "app-later"]).await;
+            share_rounds(&rt, &mut [&mut m], |m| m[0].assignment.len() == 2).await;
+            // ShareGroupDescribe needs DESCRIBE on the group, and every topic the members hold.
+            let alice = ("alice", "alice-pw");
+            let mut a = ShareMember::new(&rt, "c4", alice, "app-wide", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut a], |m| m[0].assignment.len() == 6).await;
+            let conn = kafka_as(&rt, "c5", KAFKA_ADDR, "bob", "bob-pw").await;
+            let d = share_group_describe(&conn, 1, &["app-g", "other", "app-wide"]).await;
+            let codes: Vec<i16> = d.groups.iter().map(|g| g.error_code).collect();
+            assert_eq!(codes, vec![0, GROUP_AUTHORIZATION_FAILED, TOPIC_AUTHORIZATION_FAILED], "{d:?}");
+            assert!(d.groups[2].members.is_empty(), "{d:?}");
+
+            let denied = |log: &[lotse_proto::AuditRecord], resource: &str| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:bob" && r.resource == resource)
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if denied(&log, "other") && denied(&log, "orders") {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(denied(&log, "other") && denied(&log, "orders"), "{log:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn heartbeat_below_cluster_version_0_5_is_unsupported_version_35() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let mut m = ShareMember::new(&rt, "c1", ("alice", "alice-pw"), "workers", &["orders"]).await;
+            let r = m.heartbeat().await;
+            assert_eq!((r.error_code, r.member_id.as_deref()), (UNSUPPORTED_VERSION, None), "{r:?}");
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn consumer_offsets_of_a_share_group_are_group_id_not_found() {
+    // A share group has no consumer offsets: Kafka's `ShareGroup.validateOffsetCommit`, `validateOffsetFetch` and
+    // `validateOffsetDelete` answer GROUP_ID_NOT_FOUND whoever asks, a member of the group or an admin.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut s = ShareMember::new(&rt, "c1", ("alice", "alice-pw"), "workers", &["orders"]).await;
+            share_rounds(&rt, &mut [&mut s], |m| m[0].assignment.len() == 6).await;
+            let mut k = kip848(&rt, "c2", "workers", &["orders"]);
+            k.member_id = s.member_id.clone();
+            let r = k.commit_with_epoch(10, s.epoch, &[("orders", 0, 5, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![GROUP_ID_NOT_FOUND_CODE], "as the member: {r:?}");
+            let r = k.commit_with_epoch(10, -1, &[("orders", 0, 5, None)]).await.unwrap();
+            assert_eq!(commit_codes(&r), vec![GROUP_ID_NOT_FOUND_CODE], "as an admin: {r:?}");
+            let c = k.committed(Some(&[("orders", &[0])])).await.unwrap();
+            assert_eq!(c.error_code, GROUP_ID_NOT_FOUND_CODE, "{c:?}");
+            let conn = kafka_as(&rt, "c3", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (code, _) = offset_delete(&conn, 1, "workers", &[("orders", &[0])]).await;
+            assert_eq!(code, GROUP_ID_NOT_FOUND_CODE);
             stop(node).await;
         })
     });

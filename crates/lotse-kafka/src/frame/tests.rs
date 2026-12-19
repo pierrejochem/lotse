@@ -255,12 +255,15 @@ fn the_table_lists_kafka_s_stable_ranges() {
     assert_eq!(range(72), None, "PushTelemetry");
     assert!(matches!(decode_request(frame(71, 0, 5, None, true, &[0; 17])).unwrap(), Decoded::Request(..)));
     assert_eq!(range(74), Some((0, 1)), "ListConfigResources");
+    assert_eq!(range(76), Some((1, 1)), "ShareGroupHeartbeat");
+    assert_eq!(range(77), Some((1, 1)), "ShareGroupDescribe");
     let keys: Vec<i16> = table.iter().map(|a| a.api_key).collect();
     assert_eq!(
         keys,
         [
             0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32,
-            33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 60, 61, 65, 66, 68, 69, 74, 75
+            33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 60, 61, 65, 66, 68, 69, 74, 75, 76,
+            77
         ],
         "only what is answered, in key order"
     );

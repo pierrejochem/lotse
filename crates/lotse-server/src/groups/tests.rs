@@ -567,3 +567,66 @@ fn an_offsets_delete_record_too_long_for_a_batch_is_not_made() {
     let many: Vec<Tp> = (0..200_000).map(|p| (7, p)).collect();
     assert_eq!(offsets_delete_record("g", &many, true), Err(Unwritten::TooLarge));
 }
+
+/// A share group of two members of stream 7, in the state a change leaves it.
+fn share_group() -> GroupMeta {
+    let mut g = GroupMeta { epoch: 3, kind: GroupKind::Share, ..GroupMeta::default() };
+    g.members.insert("a".into(), kafka_member(&[7], None));
+    g.members.insert("b".into(), kafka_member(&[7], None));
+    g.retarget_by_assignor(seven);
+    for id in ["a", "b"] {
+        g.reconcile(id, None);
+    }
+    g
+}
+
+#[test]
+fn a_share_group_is_kind_2_of_version_5_and_reads_back() {
+    let g = share_group();
+    let payload = payload_of(&group_change_record("g", None, &g, true).expect("written while 0.5 is in force"));
+    assert_eq!(payload[0], VERSION_KAFKA, "no new version: the kind byte carries it");
+    let mut s = GroupsState::default();
+    s.apply_group(&payload).unwrap();
+    assert_eq!(s.groups["g"], g);
+    assert_eq!(s.groups["g"].kind, GroupKind::Share);
+    // And in a snapshot.
+    assert!(s.needs_kafka_form());
+    let mut b = BytesMut::new();
+    s.encode_kafka(&mut b);
+    assert_eq!(GroupsState::decode_kafka(&mut &b[..]).unwrap(), s);
+}
+
+#[test]
+fn a_share_group_is_not_written_while_0_4_is_in_force() {
+    let g = share_group();
+    assert!(group_change_record("g", None, &g, false) == Err(Unwritten::BeforeKafka), "a new share group");
+    let mut after = g.clone();
+    after.members.remove("b");
+    assert!(group_change_record("g", Some(&g), &after, false) == Err(Unwritten::BeforeKafka), "a change to one");
+}
+
+#[test]
+fn a_share_member_takes_its_target_at_once_and_revokes_nothing() {
+    let mut g = share_group();
+    assert_eq!(g.assignor(), "simple");
+    // Seven partitions over two members: four and three, each partition held once.
+    let (a, b) = (&g.members["a"], &g.members["b"]);
+    assert_eq!((a.assigned.len(), b.assigned.len()), (4, 3), "{g:?}");
+    assert!(a.assigned.is_disjoint(&b.assigned));
+    // `b` leaves: `a`'s target is everything, and it holds everything at its next heartbeat, nothing revoked first.
+    g.members.remove("b");
+    g.retarget_by_assignor(seven);
+    let epoch = g.members["a"].epoch;
+    assert!(g.reconcile("a", None));
+    let a = &g.members["a"];
+    assert_eq!(a.assigned.len(), 7);
+    assert!(a.revoking.is_empty());
+    assert_eq!(a.epoch, epoch + 1, "the assignment changed");
+    // Three join: `a` gives up what its new target leaves out at its next heartbeat, nothing kept back.
+    for id in ["c", "d", "e"] {
+        g.members.insert(id.into(), kafka_member(&[7], None));
+    }
+    g.retarget_by_assignor(seven);
+    g.reconcile("a", None);
+    assert!(g.members["a"].revoking.is_empty() && g.members["a"].assigned == g.members["a"].target);
+}
