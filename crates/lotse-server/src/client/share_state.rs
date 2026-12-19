@@ -16,7 +16,9 @@
 //! keeps the state and raises its leader epoch, written under the same
 //! one-at-a-time rule and answered once applied. A write of an earlier
 //! leader is then fenced wherever it is: applied before the claim, it is
-//! in the state the reader gets; after it, it is ignored. Without the
+//! in the state the reader gets; after it, it is ignored. A claim at the
+//! leader epoch held (the same leader loading again) raises the state epoch
+//! instead, which fences that leader's own earlier writes. Without the
 //! claim, such a write could apply between the read and the reader's own
 //! first write and be answered as written, and the new leader would deliver
 //! again what a member had accepted.
@@ -184,8 +186,14 @@ impl Clients {
             Some(held) if req.leader_epoch < held.leader_epoch => {
                 return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
             }
+            // The same leader loading again, after a write it gave up on: that write may still be on its way
+            // and would apply over what the new load writes, both at the same epochs. A raised state epoch fences
+            // it. (A claim sent again after a lost answer raises it once more, which fences nothing it should not.)
             Some(held) if req.leader_epoch == held.leader_epoch => {
-                return outbox.push(id, &Response::ReadShareState(read_answer(held)));
+                let Some(state_epoch) = held.settled.state_epoch.checked_add(1) else {
+                    return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE));
+                };
+                Settled { state_epoch, ..held.settled.clone() }
             }
             Some(held) => held.settled.clone(),
             // Not initialised: the reader resolves its start and writes it.

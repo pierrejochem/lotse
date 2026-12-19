@@ -11,14 +11,18 @@
 //! (`client/share_state.rs`). Until the answer comes the partition is
 //! loading; a load that fails is answered `COORDINATOR_NOT_AVAILABLE` for a
 //! moment and then tried again. A state without a start offset starts where
-//! the group's `share.auto.offset.reset` says, and that start is written at
-//! once, so a failover does not move it.
+//! the group's `share.auto.offset.reset` says; that start is written at once
+//! and the partition serves nothing until the write succeeded, so a
+//! failover does not move it. A leader that loads again in the same term
+//! (after a failed write) claims with a raised state epoch, so a write of
+//! its earlier load still on its way is fenced too.
 //!
 //! What changes the settled state is written with `WriteShareState`, the
 //! whole state each time (the coordinator replaces what it holds), one
 //! write at a time per partition. An acknowledgement is answered only once
 //! the write that holds it succeeded; changes made while a write is in
-//! flight wait for the next one. A failed write drops the partition and
+//! flight wait for the next one, and one that changes nothing waits for the
+//! write in flight, which may be the only place its effect is. A failed write drops the partition and
 //! answers what waited for it with a retriable code, so the next request
 //! loads the state the coordinator holds: what a member accepted and was
 //! told so is in it, and what was not written is delivered again. A fenced
@@ -52,7 +56,7 @@ use crate::groups::GroupKind;
 use crate::kafka_configs::group::{self, GroupConfigs, ShareReset};
 use crate::metadata::MetadataState;
 use crate::replica::{Replica, StateMachine};
-use crate::share::{AckBatch, AckOutcome, Isolation, Settled, ShareConfig, SharePartition, merge_adjacent};
+use crate::share::{AckBatch, AckOutcome, Settled, ShareConfig, SharePartition, merge_adjacent};
 use crate::wire::GroupId;
 
 type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
@@ -126,7 +130,8 @@ struct Loaded {
     term: u64,
     generation: u64,
     partition: SharePartition,
-    /// The start offset was resolved here and is not written yet.
+    /// The start offset was resolved here and no write holding it has
+    /// succeeded yet: nothing is served until one has.
     start_unwritten: bool,
     /// A write in flight and the acknowledgements it answers.
     writing: Option<Vec<Waiter>>,
@@ -202,6 +207,8 @@ impl SharePartitions {
         let g = data_group(view, key.2, key.3).ok_or(ErrorCode::UNKNOWN_RESOURCE)?;
         let term = leading_term(groups, g).ok_or(ErrorCode::NOT_LEADER)?;
         match self.slots.get(key) {
+            // A start resolved here is served only once written, so a failover finds the same one.
+            Some(Slot::Ready(l)) if l.group == g && l.term == term && l.start_unwritten => return Ok(None),
             Some(Slot::Ready(l)) if l.group == g && l.term == term => {}
             Some(Slot::Loading { group, term: t, .. }) if *group == g && *t == term => return Ok(None),
             Some(Slot::Failed { until, code }) if view.now < *until => return Err(*code),
@@ -235,14 +242,24 @@ impl SharePartitions {
             Ok(Some(p)) => p.acknowledge(now_ms, member, acks),
         };
         let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { unreachable!("loaded above") };
-        // A refusal changed nothing (the call is all or nothing); a state not dirty has nothing new to write.
-        if outcomes.iter().any(|o| o.error.is_some()) || !l.partition.dirty() {
+        // A refusal changed nothing (the call is all or nothing).
+        if outcomes.iter().any(|o| o.error.is_some()) {
             return ShareAck::Answered(outcomes);
         }
         let ticket = self.next_ticket;
+        if l.partition.dirty() {
+            // Changed since the last write was taken: the next one holds it.
+            l.waiting.push(Waiter { ticket, outcomes });
+            write_if_due(key, l, &mut self.jobs);
+        } else if let Some(writing) = &mut l.writing {
+            // Nothing new, yet what it asks for may exist only in the write in flight (an acknowledgement sent
+            // again finds its offsets below the start already): that write answers it, or its failure does.
+            writing.push(Waiter { ticket, outcomes });
+        } else {
+            // Nothing new and nothing in flight: what memory holds is written.
+            return ShareAck::Answered(outcomes);
+        }
         self.next_ticket += 1;
-        l.waiting.push(Waiter { ticket, outcomes });
-        write_if_due(key, l, &mut self.jobs);
         ShareAck::Waiting(ticket)
     }
 
@@ -278,8 +295,11 @@ impl SharePartitions {
                 }
                 let slot = match read {
                     Ok(resp) => match loaded(key, (group, term, generation), &resp, view, groups) {
-                        Some(l) => Slot::Ready(Box::new(l)),
-                        None => Slot::Failed { until: view.now + LOAD_RETRY, code: ErrorCode::NOT_LEADER },
+                        Ok(l) => Slot::Ready(Box::new(l)),
+                        Err(code) => {
+                            tracing::debug!(?key, %code, "a share partition's claimed state cannot be loaded");
+                            Slot::Failed { until: view.now + LOAD_RETRY, code }
+                        }
                     },
                     // A newer leader claimed the state: this node is deposed and does not know it yet.
                     Err(ErrorCode::FENCED_STATE_EPOCH) => {
@@ -301,6 +321,8 @@ impl SharePartitions {
                     return;
                 }
                 if code == ErrorCode::NONE {
+                    // Every write holds the start: a resolved one is written now.
+                    l.start_unwritten = false;
                     let done = l.writing.take().expect("checked");
                     self.acks.extend(done.into_iter().map(|w| (w.ticket, Ok(w.outcomes))));
                     write_if_due(key, l, &mut self.jobs);
@@ -406,36 +428,42 @@ impl SharePartitions {
     /// Whether `key` is loaded, for tests.
     #[cfg(test)]
     pub(crate) fn is_loaded(&self, key: &ShareKey) -> bool {
-        matches!(self.slots.get(key), Some(Slot::Ready(_)))
+        matches!(self.slots.get(key), Some(Slot::Ready(l)) if !l.start_unwritten)
     }
 }
 
 /// The partition a claimed state builds, its start resolved where it has
-/// none; `None` for a state that names another leader epoch or does not
-/// read.
+/// none. `NOT_LEADER` for a state claimed by a newer leader epoch (this node
+/// was deposed) or a data partition no longer here; `COORDINATOR_NOT_AVAILABLE`
+/// for an answer that does not read as a state claimed for this epoch.
 fn loaded<R: Runtime, S: StateMachine>(
     key: &ShareKey,
     (group, term, generation): (GroupId, u64, u64),
     resp: &ReadShareStateResponse,
     view: &ClusterView<'_>,
     groups: &Groups<R, S>,
-) -> Option<Loaded> {
-    if !resp.found || resp.leader_epoch != epoch(term) {
-        return None;
+) -> Result<Loaded, ErrorCode> {
+    if resp.found && resp.leader_epoch > epoch(term) {
+        return Err(ErrorCode::NOT_LEADER);
     }
-    let mut settled: Settled = settled_of_answer(resp)?;
+    if !resp.found || resp.leader_epoch != epoch(term) {
+        return Err(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+    }
+    let mut settled: Settled = settled_of_answer(resp).ok_or(ErrorCode::COORDINATOR_NOT_AVAILABLE)?;
     let empty = GroupConfigs::new();
     let state = metadata(view, groups).map(|m| m.metadata());
     let configs = configs_of(state, key, &empty);
     let config: ShareConfig = group::share_config(configs, &view.node.kafka_group_defaults);
     let start_unwritten = settled.start_offset < 0;
     if start_unwritten {
-        let replica = groups.get(&group)?;
+        let replica = groups.get(&group).ok_or(ErrorCode::NOT_LEADER)?;
         let start = match group::share_reset(configs, &view.node.kafka_group_defaults) {
             ShareReset::Earliest => replica.log_start(),
-            ShareReset::Latest => replica.readable_end(config.isolation == Isolation::ReadCommitted),
+            // The high watermark whatever the isolation, as Kafka's `offsetForLatestTimestamp` reads it
+            // (`READ_UNCOMMITTED`); a read_committed group then waits there for the last stable offset.
+            ShareReset::Latest => replica.readable_end(false),
         };
-        let start = i64::try_from(start).ok()?;
+        let start = i64::try_from(start).map_err(|_| ErrorCode::COORDINATOR_NOT_AVAILABLE)?;
         settled.start_offset = start;
         settled.batches.retain(|b| b.last >= start);
         if let Some(b) = settled.batches.first_mut() {
@@ -443,7 +471,7 @@ fn loaded<R: Runtime, S: StateMachine>(
         }
     }
     let partition = SharePartition::new(config, settled, epoch(term));
-    Some(Loaded {
+    Ok(Loaded {
         group,
         term,
         generation,
@@ -473,7 +501,6 @@ fn write_if_due(key: &ShareKey, l: &mut Loaded, jobs: &mut Vec<ShareJob>) {
         batches: batches_of(&settled),
     };
     l.partition.mark_persisted();
-    l.start_unwritten = false;
     l.writing = Some(std::mem::take(&mut l.waiting));
     jobs.push(ShareJob { key: key.clone(), generation: l.generation, request: ShareRequest::Write(request) });
 }

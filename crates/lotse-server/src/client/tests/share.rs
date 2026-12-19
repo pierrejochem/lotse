@@ -538,10 +538,12 @@ fn a_read_with_a_leader_epoch_claims_the_state() {
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(2))).await else { panic!() };
         assert_eq!((r.error, r.found, r.leader_epoch, r.start_offset), (ErrorCode::NONE, true, 2, -1));
         assert_eq!(groups[&G].raft_ref().last_index(), before + 1, "one record");
-        // The same epoch reads without a record; a lower one is fenced.
+        // The same epoch, a reload by the same leader, raises the state epoch with a record; a lower one is fenced.
         let at = groups[&G].raft_ref().last_index();
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(2))).await else { panic!() };
-        assert_eq!((r.error, r.leader_epoch), (ErrorCode::NONE, 2));
+        assert_eq!((r.error, r.leader_epoch, r.state_epoch), (ErrorCode::NONE, 2, 1));
+        assert_eq!(groups[&G].raft_ref().last_index(), at + 1, "one record");
+        let at = at + 1;
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(1))).await else { panic!() };
         assert_eq!(r.error, ErrorCode::FENCED_STATE_EPOCH);
         assert_eq!(groups[&G].raft_ref().last_index(), at);
@@ -579,5 +581,127 @@ fn no_claim_is_written_below_cluster_version_0_5() {
         // A plain read still answers.
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read())).await else { panic!() };
         assert_eq!((r.error, r.found), (ErrorCode::NONE, false));
+    });
+}
+
+/// An acknowledgement sent again while the write holding the first is in flight is answered by that write: had it
+/// been answered at once, a failed write would leave a member told "accepted" while the records go out again.
+#[test]
+fn a_repeated_acknowledgement_waits_for_the_write_in_flight() {
+    Sim::new(96).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let now = d.now;
+        let p = loaded(&mut d, &mut groups).await;
+        let s = p.next_fetch_offset();
+        acquire(p, now, "m1", s, s + 1);
+        let view = d.view();
+        let ShareAck::Waiting(first) = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s + 1)], &view, &groups)
+        else {
+            panic!()
+        };
+        let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let job = job.clone();
+        // The same acknowledgement again: below the start now, so it changes nothing in memory.
+        let again = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s + 1)], &view, &groups);
+        let ShareAck::Waiting(second) = again else { panic!("answered before its write: {again:?}") };
+        assert!(d.clients.take_share_jobs().is_empty(), "nothing new to write");
+        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups);
+        let mut acks = d.clients.shares.take_acks();
+        acks.sort_by_key(|a| a.0);
+        let unavailable = Err(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        assert_eq!(acks, vec![(first, unavailable.clone()), (second, unavailable)]);
+        d.now = now + Duration::from_millis(100);
+        assert_eq!(loaded(&mut d, &mut groups).await.next_fetch_offset(), s, "delivered again");
+    });
+}
+
+/// A write of a load that failed may still reach the coordinator after the state was loaded again and written: the
+/// reload's claim raises the state epoch, so that write is fenced and cannot take back what a later one answered.
+#[test]
+fn a_write_of_an_earlier_load_cannot_overwrite_a_later_one() {
+    Sim::new(97).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let now = d.now;
+        let p = loaded(&mut d, &mut groups).await;
+        let s = p.next_fetch_offset();
+        acquire(p, now, "m1", s, s + 1);
+        let view = d.view();
+        let ShareAck::Waiting(_) = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s)], &view, &groups) else {
+            panic!()
+        };
+        // Its answer is lost; the write itself is held up on its way.
+        let [stale] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let stale = stale.clone();
+        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        d.clients.share_answered(&stale.key, stale.generation, lost, &view, &groups);
+        d.clients.shares.take_acks();
+        d.now = now + Duration::from_millis(100);
+        let p = loaded(&mut d, &mut groups).await;
+        assert_eq!(acquire(p, now, "m2", s, s + 1), vec![(s, s + 1, 1)], "the lost write counted nothing");
+        let view = d.view();
+        let ShareAck::Waiting(later) = d.clients.shares.acknowledge(&key(), "m2", &[accept(s, s + 1)], &view, &groups)
+        else {
+            panic!()
+        };
+        serve(&mut d, &mut groups).await;
+        assert!(d.clients.shares.take_acks().iter().any(|a| a.0 == later && a.1.is_ok()));
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 2);
+        // The held-up write arrives now.
+        let ShareRequest::Write(w) = stale.request else { panic!() };
+        let code = share_write_code(&mut d, &mut groups, Request::WriteShareState(w)).await;
+        assert_eq!(code, ErrorCode::FENCED_STATE_EPOCH);
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 2, "what was answered stands");
+    });
+}
+
+/// A start resolved by `share.auto.offset.reset` is written before anything is served from it, so a failover finds
+/// the same start.
+#[test]
+fn a_resolved_start_is_written_before_the_partition_serves() {
+    Sim::new(98).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
+        let [read] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let read = read.clone();
+        let answer = answer_of(&mut d, &mut groups, &read).await;
+        d.clients.share_answered(&read.key, read.generation, answer, &view, &groups);
+        let [write] = &d.clients.take_share_jobs()[..] else { panic!("the start is written at once") };
+        let write = write.clone();
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)), "not before it is written");
+        assert!(matches!(
+            d.clients.shares.acknowledge(&key(), "m1", &[accept(0, 0)], &view, &groups),
+            ShareAck::Loading
+        ));
+        let answer = answer_of(&mut d, &mut groups, &write).await;
+        d.clients.share_answered(&write.key, write.generation, answer, &view, &groups);
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(Some(_))));
+    });
+}
+
+/// A claimed state that does not read is the coordinator's trouble, not a sign this node was deposed.
+#[test]
+fn a_state_that_does_not_read_is_a_load_failure() {
+    Sim::new(99).run(|rt| async move {
+        let groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
+        let [read] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let ShareRequest::Read(r) = &read.request else { panic!() };
+        let bad = ReadShareStateResponse {
+            found: true,
+            leader_epoch: r.leader_epoch,
+            start_offset: 0,
+            batches: vec![lotse_proto::ShareStateBatch { first: 0, last: 1, delivery_count: 1, state: 1 }],
+            ..ReadShareStateResponse::default()
+        };
+        d.clients.share_answered(&read.key, read.generation, ShareAnswer::Read(Ok(bad)), &view, &groups);
+        let err = d.clients.shares.partition(&key(), &view, &groups).err();
+        assert_eq!(err, Some(ErrorCode::COORDINATOR_NOT_AVAILABLE));
     });
 }

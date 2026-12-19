@@ -352,6 +352,24 @@ fn a_share_write_on_a_node_behind_is_retried_and_writes_nothing() {
     }
 }
 
+/// A share partition's leader claiming a state (a read with a leader epoch) writes a record, so a coordinator that
+/// cannot tell the cluster version writes none and is retried, as for a write.
+#[test]
+fn a_share_claim_on_a_node_behind_is_retried_and_writes_nothing() {
+    for behind in [false, true] {
+        Sim::new(17).run(move |rt| async move {
+            let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+            let last = groups[&G].raft_ref().last_index();
+            let answer = native_as(&rt, &mut groups, behind, Principal::Node(2), share_read_at(2)).await;
+            let Response::ReadShareState(r) = answer else { panic!("a read's answer") };
+            let expected = if behind { ErrorCode::COORDINATOR_NOT_AVAILABLE } else { ErrorCode::UNSUPPORTED_VERSION };
+            assert_eq!(r.error, expected, "0.4 in force, behind {behind}");
+            assert!(!r.found);
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written, behind {behind}");
+        });
+    }
+}
+
 /// Every group record's form follows the cluster version (version 4 before
 /// 0.5, version 5 from it): a coordinator whose metadata view may be behind
 /// writes none and asks the member to retry, where one whose view is current

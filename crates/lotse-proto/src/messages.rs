@@ -6745,8 +6745,10 @@ pub struct ReadShareStateRequest {
     /// state's leader epoch to it with a record before it answers (a state
     /// not found is written not initialised, start offset −1), so no write
     /// of an earlier leader applies after the answer: Kafka's
-    /// `readStateAndMaybeUpdateLeaderEpoch`. An epoch below the one held is
-    /// refused with [`ErrorCode::FENCED_STATE_EPOCH`].
+    /// `readStateAndMaybeUpdateLeaderEpoch`. The leader epoch held raises
+    /// the state epoch instead, which fences the same leader's earlier
+    /// writes. An epoch below the one held is refused with
+    /// [`ErrorCode::FENCED_STATE_EPOCH`].
     pub leader_epoch: i32,
 }
 
