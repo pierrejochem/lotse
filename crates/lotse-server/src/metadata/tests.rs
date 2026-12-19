@@ -2117,3 +2117,59 @@ fn configured_groups_beyond_the_cap_are_not_kept() {
     s.apply(6, &payload(&alter_group("lab", "one-more", &[("share.delivery.count.limit", Some("3"))]))).unwrap();
     assert_eq!(s.group_config("lab", "one-more").len(), 1, "the cap is per tenant");
 }
+
+#[test]
+fn a_change_with_an_overlong_key_or_too_many_entries_is_refused() {
+    use crate::kafka_configs::group::{GroupConfigError, MAX_CHANGE_ENTRIES, MAX_KEY_BYTES, alter_change};
+    let mut s = acl_state();
+    s.apply(4, &payload(&alter_group("shop", "billing", &[("share.delivery.count.limit", Some("3"))]))).unwrap();
+    let before = s.clone();
+    // A removal names any key, but not one longer than a record can hold: put_str writes a u16 length.
+    let long = BTreeMap::from([("k".repeat(65_536), None)]);
+    assert!(matches!(alter_change(&s, "shop", "billing", &long), Err(GroupConfigError::Invalid(_))));
+    let over = BTreeMap::from([("k".repeat(MAX_KEY_BYTES + 1), None)]);
+    assert!(matches!(alter_change(&s, "shop", "billing", &over), Err(GroupConfigError::Invalid(_))));
+    let at = BTreeMap::from([("k".repeat(MAX_KEY_BYTES), None)]);
+    assert!(alter_change(&s, "shop", "billing", &at).is_ok(), "a removal at the bound is taken");
+    // Too many entries in one change.
+    let many: BTreeMap<String, Option<String>> =
+        (0..=MAX_CHANGE_ENTRIES).map(|i| (format!("gone.{i}"), None)).collect();
+    assert!(matches!(alter_change(&s, "shop", "billing", &many), Err(GroupConfigError::Invalid(_))));
+    assert_eq!(s, before, "a refusal writes nothing");
+}
+
+#[test]
+fn the_largest_change_alter_change_takes_round_trips() {
+    use crate::kafka_configs::group::{GROUP_CONFIGS, MAX_CHANGE_ENTRIES, MAX_KEY_BYTES, alter_change};
+    let s = acl_state();
+    let mut changes: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for c in &GROUP_CONFIGS {
+        if let Some(d) = c.default {
+            changes.insert(c.name.to_string(), Some(d.to_string()));
+        }
+    }
+    changes.insert("streams.assignor.name".into(), Some("sticky".into()));
+    // The longest values the checks take: a string of Kafka's longest, a list of distinct tags as long.
+    changes.insert("errors.deadletterqueue.topic.name".into(), Some("d".repeat(32_767)));
+    let mut tags = String::new();
+    let mut i = 0;
+    while tags.len() + 8 <= 32_767 {
+        tags.push_str(&format!("{i:07},"));
+        i += 1;
+    }
+    tags.pop();
+    changes.insert("streams.rack.aware.assignment.tags".into(), Some(tags));
+    // The rest removals of the longest keys.
+    let mut n = 0;
+    while changes.len() < MAX_CHANGE_ENTRIES {
+        let key = format!("{n:0width$}", width = MAX_KEY_BYTES);
+        changes.insert(key, None);
+        n += 1;
+    }
+    let group = "g".repeat(32_767);
+    let change = alter_change(&s, "shop", &group, &changes).expect("the largest change is taken");
+    assert_eq!(decode_change(&payload(&change)).unwrap(), change, "and reads back");
+    let mut applied = s.clone();
+    applied.apply(4, &payload(&change)).unwrap();
+    assert_eq!(MetadataState::decode(&applied.encode()).unwrap(), applied, "in the snapshot and back");
+}

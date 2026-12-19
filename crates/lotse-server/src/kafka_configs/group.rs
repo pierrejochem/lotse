@@ -15,10 +15,10 @@
 //! cluster file sets only the defaults Kafka's broker sets with
 //! `group.share.*` ([`ClusterDefaults`]).
 
-// The requests that set and read group configs, and the share partitions
-// that use them, come in later changes; until then only the tests use all
-// of this.
-#![allow(dead_code)]
+// The requests that set and read group configs (Tasks 6 and 7) and the
+// share partitions and heartbeats that use them (Task 10) come in later
+// changes; until then only the tests use all of this. Items they will use
+// carry `#[allow(dead_code)]` of their own.
 
 use std::collections::BTreeMap;
 
@@ -64,6 +64,7 @@ enum Bounds {
 
 /// One group config Kafka defines.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // Task 7 reports `default` and `internal`
 pub(crate) struct GroupConfig {
     /// Its name.
     pub(crate) name: &'static str,
@@ -103,6 +104,19 @@ pub(crate) const SHARE_RENEW_ACKNOWLEDGE_ENABLE: &str = "share.renew.acknowledge
 pub(crate) const DLQ_TOPIC_NAME: &str = "errors.deadletterqueue.topic.name";
 /// `errors.deadletterqueue.copy.record.enable`.
 pub(crate) const DLQ_COPY_RECORD_ENABLE: &str = "errors.deadletterqueue.copy.record.enable";
+
+#[allow(dead_code)] // Task 6 refuses with it
+/// The longest key a change names, bytes. Every key Kafka defines is far
+/// shorter (the longest has 41); a removal may name a key Kafka does not
+/// define, and this keeps it well within the two-byte length a metadata
+/// record writes a string with.
+pub(crate) const MAX_KEY_BYTES: usize = 255;
+
+#[allow(dead_code)] // Task 6 refuses with it
+/// The most keys one change sets or removes: every key Kafka defines and
+/// as many again for removals of keys it does not, so that one record stays
+/// bounded (at most about 64 KiB of values and 16 KiB of keys).
+pub(crate) const MAX_CHANGE_ENTRIES: usize = 2 * GROUP_CONFIGS.len();
 
 /// The streams task assignors a Kafka 4.4.0 broker registers by default.
 const STREAMS_ASSIGNORS: &[&str] = &["sticky"];
@@ -153,6 +167,7 @@ pub(crate) const GROUP_CONFIGS: [GroupConfig; 27] = [
     c(DLQ_COPY_RECORD_ENABLE, Kind::Boolean, "false", Valid::Any, Bounds::None),
 ];
 
+#[allow(dead_code)] // only a test reads it, to keep the reasoning above true
 /// The session timeouts that must exceed their heartbeat intervals, as
 /// `GroupConfig.validateSessionExceedsHeartbeat` checks them. With the
 /// bounds fixed at Kafka's defaults it always holds of values in range:
@@ -165,6 +180,7 @@ const SESSION_AND_HEARTBEAT: [(&str, &str); 3] = [
     ("streams.session.timeout.ms", "streams.heartbeat.interval.ms"),
 ];
 
+#[allow(dead_code)] // Task 6 constructs every variant
 /// Why a group config is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum GroupConfigError {
@@ -196,6 +212,7 @@ pub(crate) enum GroupConfigError {
 }
 
 impl GroupConfigError {
+    #[allow(dead_code)] // Tasks 6 and 7 answer with it
     /// Kafka's error code.
     pub(crate) fn code(&self) -> i16 {
         match self {
@@ -241,6 +258,7 @@ impl ClusterDefaults {
         ]
     }
 
+    #[allow(dead_code)] // through `effective`, Tasks 7 and 10
     /// The default of the group config `name`, where the cluster sets one.
     fn of(&self, name: &str) -> Option<u32> {
         self.named().into_iter().find(|(_, n, _)| *n == name).and_then(|(_, _, v)| v)
@@ -261,6 +279,7 @@ impl ClusterDefaults {
     }
 }
 
+#[allow(dead_code)] // Task 7 reports it
 /// Where a group config's value in force comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -277,6 +296,7 @@ pub(crate) fn config(name: &str) -> Option<&'static GroupConfig> {
     GROUP_CONFIGS.iter().find(|c| c.name == name)
 }
 
+#[allow(dead_code)] // Task 7 reports it
 /// The value of `name` in force for a group with `configs` and where it
 /// comes from: the group's own, else the cluster's default, else Kafka's;
 /// `None` for a name Kafka does not define and for one whose default is
@@ -292,6 +312,7 @@ pub(crate) fn effective(name: &str, configs: &GroupConfigs, defaults: &ClusterDe
     c.default.map(|d| (d.to_string(), Source::Kafka))
 }
 
+#[allow(dead_code)] // Task 10's share partitions take it
 /// What a share group with `configs` does on each of its partitions: each
 /// setting from [`effective`]. A value kept was [`validate`]d when it was
 /// set, so it parses; one that would not counts as unset.
@@ -397,6 +418,7 @@ pub(crate) fn validate(name: &str, value: &str) -> Result<(), GroupConfigError> 
     }
 }
 
+#[allow(dead_code)] // through `alter_change`, Task 6
 /// Why Kafka would refuse a group whose configs would be `configs`, as
 /// `GroupConfig.validate` checks the configs a change leaves: each key on
 /// its own ([`validate`]). Kafka's one check across keys, a session timeout
@@ -409,12 +431,16 @@ pub(crate) fn validate_all(configs: &GroupConfigs) -> Result<(), GroupConfigErro
     Ok(())
 }
 
+#[allow(dead_code)] // Task 6 proposes with it
 /// The record that sets (`Some`) and removes (`None`) `changes` of group
 /// `group` in `tenant`, or why it is refused, judged against the applied
 /// `state`: only while cluster version 0.5 is in force, every config it
 /// would leave valid, and a group new to the tenant's configs
 /// only below the cap. A key removed need not be one Kafka defines, so
-/// that a key a later release knows can still be removed.
+/// that a key a later release knows can still be removed; every key is at
+/// most [`MAX_KEY_BYTES`], a key set one Kafka defines and its value at
+/// most 32,767 bytes, the group id too, and a change names at most
+/// [`MAX_CHANGE_ENTRIES`] keys, so a record it makes always decodes.
 pub(crate) fn alter_change(
     state: &MetadataState,
     tenant: &str,
@@ -429,6 +455,20 @@ pub(crate) fn alter_change(
     }
     if group.len() > MAX_VALUE_BYTES {
         return Err(GroupConfigError::GroupTooLong);
+    }
+    // Bounded before anything else: the record writes each key with a
+    // two-byte length, and the state every snapshot holds stays bounded.
+    if changes.len() > MAX_CHANGE_ENTRIES {
+        return Err(GroupConfigError::Invalid(format!(
+            "a change names at most {MAX_CHANGE_ENTRIES} group configs, not {}",
+            changes.len()
+        )));
+    }
+    if let Some(name) = changes.keys().find(|k| k.len() > MAX_KEY_BYTES) {
+        return Err(GroupConfigError::Invalid(format!(
+            "a group config name is at most {MAX_KEY_BYTES} bytes, not {}",
+            name.len()
+        )));
     }
     let held = state.group_config(tenant, group);
     let mut after = held.clone();
