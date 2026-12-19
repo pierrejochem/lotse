@@ -15,10 +15,10 @@
 //! cluster file sets only the defaults Kafka's broker sets with
 //! `group.share.*` ([`ClusterDefaults`]).
 
-// The requests that set and read group configs (Tasks 6 and 7) and the
-// share partitions and heartbeats that use them (Task 10) come in later
-// changes; until then only the tests use all of this. Items they will use
-// carry `#[allow(dead_code)]` of their own.
+// The native requests that set and read group configs use this
+// (`client/group_configs.rs`); Kafka's config requests for groups (Task 7)
+// and the share partitions and heartbeats (Task 10) come in later changes.
+// Items only they will use carry `#[allow(dead_code)]` of their own.
 
 use std::collections::BTreeMap;
 
@@ -105,14 +105,12 @@ pub(crate) const DLQ_TOPIC_NAME: &str = "errors.deadletterqueue.topic.name";
 /// `errors.deadletterqueue.copy.record.enable`.
 pub(crate) const DLQ_COPY_RECORD_ENABLE: &str = "errors.deadletterqueue.copy.record.enable";
 
-#[allow(dead_code)] // Task 6 refuses with it
 /// The longest key a change names, bytes. Every key Kafka defines is far
 /// shorter (the longest has 41); a removal may name a key Kafka does not
 /// define, and this keeps it well within the two-byte length a metadata
 /// record writes a string with.
 pub(crate) const MAX_KEY_BYTES: usize = 255;
 
-#[allow(dead_code)] // Task 6 refuses with it
 /// The most keys one change sets or removes: every key Kafka defines and
 /// as many again for removals of keys it does not, so that one record stays
 /// bounded (at most about 64 KiB of values and 16 KiB of keys).
@@ -180,7 +178,6 @@ const SESSION_AND_HEARTBEAT: [(&str, &str); 3] = [
     ("streams.session.timeout.ms", "streams.heartbeat.interval.ms"),
 ];
 
-#[allow(dead_code)] // Task 6 constructs every variant
 /// Why a group config is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum GroupConfigError {
@@ -212,7 +209,7 @@ pub(crate) enum GroupConfigError {
 }
 
 impl GroupConfigError {
-    #[allow(dead_code)] // Tasks 6 and 7 answer with it
+    #[allow(dead_code)] // Task 7 answers with it
     /// Kafka's error code.
     pub(crate) fn code(&self) -> i16 {
         match self {
@@ -258,7 +255,6 @@ impl ClusterDefaults {
         ]
     }
 
-    #[allow(dead_code)] // through `effective`, Tasks 7 and 10
     /// The default of the group config `name`, where the cluster sets one.
     fn of(&self, name: &str) -> Option<u32> {
         self.named().into_iter().find(|(_, n, _)| *n == name).and_then(|(_, _, v)| v)
@@ -279,7 +275,6 @@ impl ClusterDefaults {
     }
 }
 
-#[allow(dead_code)] // Task 7 reports it
 /// Where a group config's value in force comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -296,7 +291,6 @@ pub(crate) fn config(name: &str) -> Option<&'static GroupConfig> {
     GROUP_CONFIGS.iter().find(|c| c.name == name)
 }
 
-#[allow(dead_code)] // Task 7 reports it
 /// The value of `name` in force for a group with `configs` and where it
 /// comes from: the group's own, else the cluster's default, else Kafka's;
 /// `None` for a name Kafka does not define and for one whose default is
@@ -418,7 +412,6 @@ pub(crate) fn validate(name: &str, value: &str) -> Result<(), GroupConfigError> 
     }
 }
 
-#[allow(dead_code)] // through `alter_change`, Task 6
 /// Why Kafka would refuse a group whose configs would be `configs`, as
 /// `GroupConfig.validate` checks the configs a change leaves: each key on
 /// its own ([`validate`]). Kafka's one check across keys, a session timeout
@@ -431,7 +424,6 @@ pub(crate) fn validate_all(configs: &GroupConfigs) -> Result<(), GroupConfigErro
     Ok(())
 }
 
-#[allow(dead_code)] // Task 6 proposes with it
 /// The record that sets (`Some`) and removes (`None`) `changes` of group
 /// `group` in `tenant`, or why it is refused, judged against the applied
 /// `state`: only while cluster version 0.5 is in force, every config it

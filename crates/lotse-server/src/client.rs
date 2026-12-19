@@ -73,6 +73,7 @@ mod coord;
 mod empty;
 mod forward;
 pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT, Forwarded};
+mod group_configs;
 mod groups;
 pub(crate) mod hold;
 mod ids;
@@ -669,6 +670,7 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
         | Request::DescribeTenants(_)
         | Request::DescribeLimits(_)
         | Request::DescribeAcls(_)
+        | Request::DescribeGroupConfigs(_)
         | Request::DescribeRoleBindings(_) => view.admin.metadata,
         _ => None,
     }
@@ -756,6 +758,8 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::CreateAcls(r) => (String::new(), r.tenant.clone()),
         Request::DescribeAcls(r) => (String::new(), r.tenant.clone()),
         Request::DeleteAcls(r) => (String::new(), r.tenant.clone()),
+        Request::AlterGroupConfigs(r) => (r.group.clone(), r.tenant.clone()),
+        Request::DescribeGroupConfigs(r) => (r.groups.first().cloned().unwrap_or_default(), r.tenant.clone()),
         _ => (String::new(), String::new()),
     }
 }
@@ -815,7 +819,9 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::DescribeLimits(_)
         | Request::CreateAcls(_)
         | Request::DescribeAcls(_)
-        | Request::DeleteAcls(_) => [metadata, None],
+        | Request::DeleteAcls(_)
+        | Request::AlterGroupConfigs(_)
+        | Request::DescribeGroupConfigs(_) => [metadata, None],
         Request::AppendAudit(_) | Request::DescribeAudit(_) => [None, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
@@ -1192,6 +1198,8 @@ impl Clients {
             Request::CreateAcls(req) => self.create_acls(outbox, id, req, view, groups),
             Request::DescribeAcls(req) => self.describe_acls(&outbox, id, req, at_least, view, groups),
             Request::DeleteAcls(req) => self.delete_acls(outbox, id, req, view, groups),
+            Request::AlterGroupConfigs(req) => self.alter_group_configs(outbox, id, req, view, groups),
+            Request::DescribeGroupConfigs(req) => self.describe_group_configs(&outbox, id, req, at_least, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
             Request::Forward(req) => self.serve_forward(outbox, id, req, (&principal, mechanism), view, groups).await?,

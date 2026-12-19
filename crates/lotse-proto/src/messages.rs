@@ -6540,3 +6540,147 @@ impl DeleteRecordsResponse {
         Ok(DeleteRecordsResponse { resources })
     }
 }
+
+/// Sets and removes a consumer or share group's Kafka group configs, such
+/// as `share.delivery.count.limit`. Needs the tenant admin role on the
+/// group's name or a Kafka ACL `AlterConfigs` on the group, and cluster
+/// version 0.5 (`UNSUPPORTED_VERSION` before, nothing written). Answered
+/// with an [`AdminResponse`] once applied; with `validate_only`, once
+/// checked, and nothing is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterGroupConfigsRequest {
+    /// The group.
+    pub group: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// Configs to set, `key = value`.
+    pub set: Vec<(String, String)>,
+    /// Configs to return to their default.
+    pub delete: Vec<String>,
+    /// Check the change as if it were made, and make nothing.
+    pub validate_only: bool,
+}
+
+impl AlterGroupConfigsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group);
+        put_configs(w, &self.set);
+        w.array(&self.delete, |w, k| w.string(k));
+        w.u8(u8::from(self.validate_only));
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (group, set, delete) = (r.string()?, get_configs(r)?, r.array(2, Reader::string)?);
+        let validate_only = r.u8()? != 0;
+        Ok(AlterGroupConfigsRequest { group, tenant: get_tenant(r)?, set, delete, validate_only })
+    }
+}
+
+/// The group configs in force for some groups, every config Kafka defines
+/// with its value and where that comes from. Needs the consumer or viewer
+/// role on every group named, or a Kafka ACL `DescribeConfigs` on it, all
+/// or nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeGroupConfigsRequest {
+    /// The groups.
+    pub groups: Vec<String>,
+    /// The tenant the group ids live in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+}
+
+impl DescribeGroupConfigsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.groups, |w, g| w.string(g));
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let groups = r.array(2, Reader::string)?;
+        Ok(DescribeGroupConfigsRequest { groups, tenant: get_tenant(r)? })
+    }
+}
+
+/// Where a group config's value in force comes from
+/// ([`GroupConfigEntry::source`]).
+pub mod group_config_source {
+    /// Set for the group.
+    pub const GROUP: u8 = 1;
+    /// The cluster's default for share groups (`[kafka]` in the cluster
+    /// file).
+    pub const CLUSTER: u8 = 2;
+    /// Kafka's default.
+    pub const KAFKA: u8 = 3;
+}
+
+/// One group config in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupConfigEntry {
+    /// Its key.
+    pub key: String,
+    /// Its value; `None` where Kafka's default is `null` and nothing sets
+    /// one.
+    pub value: Option<String>,
+    /// Where the value comes from ([`group_config_source`]).
+    pub source: u8,
+}
+
+/// One group's configs in a [`DescribeGroupConfigsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupConfigsResult {
+    /// The group, as the request named it.
+    pub group: String,
+    /// `NONE`, or `INVALID_REQUEST` for the empty group id, which names no
+    /// group.
+    pub error: ErrorCode,
+    /// Every config Kafka defines, in Kafka's order; none with an error.
+    pub configs: Vec<GroupConfigEntry>,
+}
+
+/// The answer to [`DescribeGroupConfigsRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DescribeGroupConfigsResponse {
+    /// Whether the request could be served here at all.
+    pub error: ErrorCode,
+    /// Why, for a refusal.
+    pub error_msg: Option<String>,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// Per group, in the request's order; none with an error.
+    pub groups: Vec<GroupConfigsResult>,
+}
+
+impl DescribeGroupConfigsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.opt_string(self.error_msg.as_deref());
+        w.array(&self.groups, |w, g| {
+            w.string(&g.group);
+            w.u16(g.error.0);
+            w.array(&g.configs, |w, c| {
+                w.string(&c.key);
+                w.opt_string(c.value.as_deref());
+                w.u8(c.source);
+                w.no_tags();
+            });
+            w.no_tags();
+        });
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, error_msg) = (ErrorCode(r.u16()?), r.opt_string()?);
+        // group, error, an empty configs array, no tags: 2 + 2 + 1 + 1 bytes.
+        let groups = r.array(6, |r| {
+            let (group, error) = (r.string()?, ErrorCode(r.u16()?));
+            // key, a null value, source, no tags: 2 + 2 + 1 + 1 bytes.
+            let configs = r.array(6, |r| {
+                let c = GroupConfigEntry { key: r.string()?, value: r.opt_string()?, source: r.u8()? };
+                r.tags()?;
+                Ok(c)
+            })?;
+            r.tags()?;
+            Ok(GroupConfigsResult { group, error, configs })
+        })?;
+        Ok(DescribeGroupConfigsResponse { error, error_msg, leader_hint: get_hint(r)?, groups })
+    }
+}

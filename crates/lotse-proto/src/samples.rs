@@ -673,6 +673,25 @@ pub fn requests() -> Vec<Request> {
             }],
             timeout_ms: 30_000,
         }),
+        // Kafka group configs.
+        Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            set: vec![("share.delivery.count.limit".into(), "7".into())],
+            delete: vec!["share.record.lock.duration.ms".into()],
+            validate_only: false,
+        }),
+        Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+            group: "pipe".into(),
+            tenant: DEFAULT_TENANT.into(),
+            set: vec![("share.auto.offset.reset".into(), "earliest".into())],
+            delete: vec![],
+            validate_only: true,
+        }),
+        Request::DescribeGroupConfigs(DescribeGroupConfigsRequest {
+            groups: vec!["pipe".into(), "batch".into()],
+            tenant: "shop".into(),
+        }),
     ]
 }
 
@@ -1800,6 +1819,55 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                         },
                     ],
                 }],
+            }),
+        ),
+        (
+            ApiKey::ALTER_GROUP_CONFIGS,
+            Response::Admin(AdminResponse {
+                error: ErrorCode::UNSUPPORTED_VERSION,
+                error_msg: Some("group configs need cluster version 0.5".into()),
+                leader_hint: None,
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_GROUP_CONFIGS,
+            Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                groups: vec![
+                    GroupConfigsResult {
+                        group: "pipe".into(),
+                        error: ErrorCode::NONE,
+                        configs: vec![
+                            GroupConfigEntry {
+                                key: "share.delivery.count.limit".into(),
+                                value: Some("7".into()),
+                                source: group_config_source::GROUP,
+                            },
+                            GroupConfigEntry {
+                                key: "share.record.lock.duration.ms".into(),
+                                value: Some("15000".into()),
+                                source: group_config_source::CLUSTER,
+                            },
+                            GroupConfigEntry {
+                                key: "streams.assignor.name".into(),
+                                value: None,
+                                source: group_config_source::KAFKA,
+                            },
+                        ],
+                    },
+                    GroupConfigsResult { group: String::new(), error: ErrorCode::INVALID_REQUEST, configs: vec![] },
+                ],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_GROUP_CONFIGS,
+            Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+                error: ErrorCode::NOT_LEADER,
+                error_msg: None,
+                leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                groups: vec![],
             }),
         ),
     ]

@@ -1312,3 +1312,70 @@ fn delete_records_round_trips_at_key_82() {
     });
     assert_eq!(decode_response(encode_response(4, &resp), ApiKey::DELETE_RECORDS).unwrap().1, resp);
 }
+
+#[test]
+fn group_configs_round_trip_at_keys_83_and_84() {
+    assert_eq!((ApiKey::ALTER_GROUP_CONFIGS.0, ApiKey::DESCRIBE_GROUP_CONFIGS.0), (83, 84));
+    for key in [ApiKey::ALTER_GROUP_CONFIGS, ApiKey::DESCRIBE_GROUP_CONFIGS] {
+        assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == key), "{key:?} is advertised");
+    }
+    let alter = Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+        group: "pipe".into(),
+        tenant: "shop".into(),
+        set: vec![("share.delivery.count.limit".into(), "7".into())],
+        delete: vec!["share.record.lock.duration.ms".into()],
+        validate_only: true,
+    });
+    assert_eq!(alter.api_key(), ApiKey::ALTER_GROUP_CONFIGS);
+    let (header, back) = decode_request(encode_request(3, &alter)).unwrap();
+    assert_eq!((back, header.api_key), (alter, ApiKey::ALTER_GROUP_CONFIGS));
+    // The default tenant is no tag, as for every request naming a group.
+    let plain = Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+        group: "pipe".into(),
+        tenant: DEFAULT_TENANT.into(),
+        set: vec![],
+        delete: vec![],
+        validate_only: false,
+    });
+    assert_eq!(encode_request(1, &plain).last(), Some(&0));
+    assert_eq!(decode_request(encode_request(1, &plain)).unwrap().1, plain);
+    let answer = Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None });
+    assert_eq!(decode_response(encode_response(3, &answer), ApiKey::ALTER_GROUP_CONFIGS).unwrap().1, answer);
+
+    let describe = Request::DescribeGroupConfigs(DescribeGroupConfigsRequest {
+        groups: vec!["pipe".into(), "".into()],
+        tenant: "shop".into(),
+    });
+    assert_eq!(describe.api_key(), ApiKey::DESCRIBE_GROUP_CONFIGS);
+    assert_eq!(decode_request(encode_request(4, &describe)).unwrap().1, describe);
+    let answer = Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+        error: ErrorCode::NONE,
+        error_msg: None,
+        leader_hint: Some(LeaderHint { leader: 2, term: 9 }),
+        groups: vec![
+            GroupConfigsResult {
+                group: "pipe".into(),
+                error: ErrorCode::NONE,
+                configs: vec![
+                    GroupConfigEntry {
+                        key: "share.delivery.count.limit".into(),
+                        value: Some("7".into()),
+                        source: group_config_source::GROUP,
+                    },
+                    GroupConfigEntry {
+                        key: "share.record.lock.duration.ms".into(),
+                        value: Some("15000".into()),
+                        source: group_config_source::CLUSTER,
+                    },
+                    GroupConfigEntry {
+                        key: "streams.assignor.name".into(),
+                        value: None,
+                        source: group_config_source::KAFKA,
+                    },
+                ],
+            },
+            GroupConfigsResult { group: "".into(), error: ErrorCode::INVALID_REQUEST, configs: vec![] },
+        ],
+    });
+    assert_eq!(decode_response(encode_response(4, &answer), ApiKey::DESCRIBE_GROUP_CONFIGS).unwrap().1, answer);
+}

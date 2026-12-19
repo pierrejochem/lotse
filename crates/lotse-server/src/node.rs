@@ -2010,6 +2010,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 quota_usage: quota_usage.as_deref(),
                 limits: &known.limits,
                 tokens: auth.cfg.tokens,
+                kafka_group_defaults: cfg.kafka.as_ref().map(|k| k.share_defaults).unwrap_or_default(),
             },
             now: rt.now(),
             unix_ms: rt.unix_time().as_millis() as u64,

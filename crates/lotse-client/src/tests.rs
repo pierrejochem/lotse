@@ -509,6 +509,78 @@ fn alter_and_describe_quotas_reach_the_metadata_leader() {
     });
 }
 
+/// `alter_group_configs` and `describe_group_configs` reach the metadata
+/// leader with the group, what the caller gave and the client's tenant.
+#[test]
+fn group_configs_reach_the_metadata_leader_in_the_client_s_tenant() {
+    use lotse_proto::{
+        AdminResponse, DescribeGroupConfigsResponse, GroupConfigEntry, GroupConfigsResult, MetadataResponse, Request,
+        Response, group_config_source,
+    };
+    use std::sync::{Arc, Mutex};
+    lotse_sim::Sim::new(1).run(|rt| async move {
+        let all = brokers(&[(1, "a")]);
+        let asked: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let log = asked.clone();
+        let pipe = GroupConfigsResult {
+            group: "pipe".into(),
+            error: ErrorCode::NONE,
+            configs: vec![GroupConfigEntry {
+                key: "share.delivery.count.limit".into(),
+                value: Some("7".into()),
+                source: group_config_source::GROUP,
+            }],
+        };
+        let answer = pipe.clone();
+        serve(&rt, "a", move |r| match r {
+            Request::AlterGroupConfigs(_) => {
+                log.lock().unwrap().push(r.clone());
+                Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None })
+            }
+            Request::DescribeGroupConfigs(_) => {
+                log.lock().unwrap().push(r.clone());
+                Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+                    error: ErrorCode::NONE,
+                    error_msg: None,
+                    leader_hint: None,
+                    groups: vec![answer.clone()],
+                })
+            }
+            _ => Response::Metadata(MetadataResponse { brokers: all.clone(), resources: vec![] }),
+        });
+        let mut cfg = crate::ClientConfig::new(vec!["a:9000".into()]);
+        cfg.tenant = "shop".into();
+        let client = crate::Client::new(rt.node("client"), cfg);
+        client
+            .alter_group_configs(
+                "pipe",
+                &[("share.delivery.count.limit", "7")],
+                &["share.record.lock.duration.ms"],
+                true,
+            )
+            .await
+            .expect("altered");
+        assert_eq!(client.describe_group_configs(&["pipe"]).await.expect("described"), vec![pipe]);
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            asked[..],
+            [
+                Request::AlterGroupConfigs(lotse_proto::AlterGroupConfigsRequest {
+                    group: "pipe".into(),
+                    tenant: "shop".into(),
+                    set: vec![("share.delivery.count.limit".into(), "7".into())],
+                    delete: vec!["share.record.lock.duration.ms".into()],
+                    validate_only: true,
+                }),
+                Request::DescribeGroupConfigs(lotse_proto::DescribeGroupConfigsRequest {
+                    groups: vec!["pipe".into()],
+                    tenant: "shop".into(),
+                }),
+            ]
+        );
+    });
+}
+
 /// What `create_token` sends is the hash of the secret and nothing else of
 /// it: the cluster never sees the secret, and the text the caller gets
 /// carries the id the cluster chose.

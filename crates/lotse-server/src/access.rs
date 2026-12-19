@@ -486,6 +486,16 @@ impl Access {
                 group(AclOperation::Delete, &r.tenant, &r.group_id)?;
                 topics(Read, &mut r.resources.iter().map(|x| x.resource_id))
             }
+            // A group's configs as a topic's (ADR 0156's table): Kafka's IncrementalAlterConfigs for a group needs
+            // ALTER_CONFIGS on it, which of the roles the tenant admin's on the group's name grants; its
+            // DescribeConfigs needs DESCRIBE_CONFIGS, which every role that sees the group grants (the consumer's
+            // and the viewer's among them). A describe names every group, all or nothing.
+            Request::AlterGroupConfigs(r) => {
+                self.id(p, host, (Admin, AclOperation::AlterConfigs), ResourceType::Group, &r.tenant, &r.group)
+            }
+            Request::DescribeGroupConfigs(r) => r.groups.iter().try_for_each(|g| {
+                self.id(p, host, (Describe, AclOperation::DescribeConfigs), ResourceType::Group, &r.tenant, g)
+            }),
             Request::CreateStream(r) => self.create(p, host, &r.tenant, &r.name),
             Request::CreateQueue(r) => self.create(p, host, &r.tenant, &r.name),
             Request::DeclareExchange(r) => self.create(p, host, &r.tenant, &r.name),

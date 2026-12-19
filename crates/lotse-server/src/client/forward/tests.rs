@@ -159,6 +159,13 @@ fn only_listed_requests_are_forwarded() {
             partition: 0,
             voters: vec![1],
         }),
+        Request::AlterGroupConfigs(lotse_proto::AlterGroupConfigsRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            set: Vec::new(),
+            delete: Vec::new(),
+            validate_only: true,
+        }),
     ] {
         assert!(forwardable(&listed), "{listed:?}");
     }
@@ -336,4 +343,34 @@ fn what_came_of_a_forward() {
     assert!(matches!(Forwarded::of(None, key), Forwarded::Lost(_)), "timed out");
     let refused = ClientError::Broker { code: ErrorCode::UNAUTHORIZED, message: None };
     assert!(matches!(Forwarded::of(Some(Err(refused)), key), Forwarded::NotSent(_)));
+}
+
+/// A group's configs are a metadata write a Kafka client may send any node
+/// (Task 7): forwarded, the leader runs it as the principal named.
+#[test]
+fn a_forwarded_group_config_change_is_written_on_the_leader() {
+    lotse_sim::Sim::new(5).run(|rt| async move {
+        let mut groups = led(&rt).await;
+        {
+            let replica = groups.get_mut(&G).unwrap();
+            let version = crate::metadata::Change::SetClusterVersion { version: KAFKA_SINCE };
+            replica.propose_internal(crate::metadata::record(&version)).unwrap();
+            for _ in 0..3 {
+                replica.process().await.unwrap();
+            }
+        }
+        let parts = Parts::new();
+        let view = parts.view(rt.now(), false);
+        let mut clients = Clients::default();
+        let inner = Request::AlterGroupConfigs(lotse_proto::AlterGroupConfigsRequest {
+            group: "pipe".into(),
+            tenant: crate::DEFAULT_TENANT.into(),
+            set: vec![("share.delivery.count.limit".into(), "7".into())],
+            delete: Vec::new(),
+            validate_only: false,
+        });
+        let outbox = serve(&mut clients, &view, &mut groups, "", &inner).await;
+        assert_eq!(clients.admin_writes.len(), 1, "the change is proposed");
+        assert!(answers(&outbox).is_empty(), "answered once it applies");
+    });
 }
