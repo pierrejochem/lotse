@@ -6602,6 +6602,65 @@ fn a_fenced_write_already_proposed_is_answered_fenced() {
 }
 
 #[test]
+fn a_second_write_for_a_partition_with_one_in_flight_is_refused_and_writes_nothing() {
+    Sim::new(46).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let outbox = d.outbox.clone();
+        let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+        d.clients.write_share_state(outbox.clone(), 1, w.clone(), &view, &mut groups);
+        let last = groups[&G].raft_ref().last_index();
+        // No round ran: the first is proposed and not applied.
+        d.clients.write_share_state(outbox.clone(), 2, w.clone(), &view, &mut groups);
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "the second added nothing to the log");
+        let answered: Vec<_> = outbox.queue.lock().unwrap().drain(..).collect();
+        match answered.as_slice() {
+            [f] => match lotse_proto::decode_response(f.clone(), ApiKey::WRITE_SHARE_STATE).unwrap() {
+                (2, Response::Outcome(o)) => assert_eq!(o.error, ErrorCode::CONCURRENT_GROUP_CHANGE),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("expected one answer, got {} frames", other.len()),
+        }
+        // Another partition is not held up, and the first one is answered once applied.
+        let mut other = w;
+        other.partition = 1;
+        d.clients.write_share_state(outbox.clone(), 3, other, &view, &mut groups);
+        d.rounds(&mut groups).await;
+        let mut codes: Vec<(u32, ErrorCode)> = outbox
+            .queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|f| match lotse_proto::decode_response(f, ApiKey::WRITE_SHARE_STATE).unwrap() {
+                (id, Response::Outcome(o)) => (id, o.error),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        codes.sort();
+        assert_eq!(codes, vec![(1, ErrorCode::NONE), (3, ErrorCode::NONE)]);
+        assert!(d.clients.busy.is_empty(), "nothing stays busy");
+    });
+}
+
+#[test]
+fn a_share_write_dropped_with_the_coordinator_leaves_nothing_busy() {
+    Sim::new(47).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+        d.clients.write_share_state(d.outbox.clone(), 1, w, &view, &mut groups);
+        assert!(!d.clients.busy.is_empty(), "the write holds its partition");
+        // The node stops coordinating before the record applied.
+        let mut gone = d.view();
+        gone.coordinator = None;
+        d.clients.coordinate(&gone, &mut groups);
+        assert!(d.clients.busy.is_empty(), "a dropped write frees its partition");
+    });
+}
+
+#[test]
 fn no_share_state_is_written_below_cluster_version_0_5() {
     Sim::new(44).run(|rt| async move {
         let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;

@@ -244,13 +244,24 @@ fn kafka_admin_requests_on_a_node_behind_are_retried() {
 
 /// The native answer to `request` from the node in `groups`.
 async fn native(rt: &SimRuntime, groups: &mut Groups, behind: bool, request: Request) -> Response {
+    native_as(rt, groups, behind, Principal::Anonymous, request).await
+}
+
+/// The native answer to `request` from `principal`, asked of the node in `groups`.
+async fn native_as(
+    rt: &SimRuntime,
+    groups: &mut Groups,
+    behind: bool,
+    principal: Principal,
+    request: Request,
+) -> Response {
     let outbox = Arc::new(Outbox::default());
     let key = request.api_key();
     let req = ClientRequest {
         outbox: outbox.clone(),
         header: RequestHeader { api_key: key, api_version: 0, correlation_id: 3, flags: 0 },
         request,
-        principal: Principal::Anonymous,
+        principal,
         mechanism: 0,
         read_at_least: Vec::new(),
         dialect: Dialect::Native,
@@ -305,6 +316,38 @@ fn native_requests_on_a_node_behind_are_retried() {
             };
             let expected = if behind { ErrorCode::COORDINATOR_NOT_AVAILABLE } else { ErrorCode::UNSUPPORTED_VERSION };
             assert_eq!(r.results[0].error, expected, "DeleteGroups, behind {behind}");
+        });
+    }
+}
+
+/// `WriteShareState` is a format of cluster version 0.5: a coordinator that
+/// cannot tell whether it is in force answers `COORDINATOR_NOT_AVAILABLE`,
+/// which the share partition's leader retries, and one that can tell it is
+/// not answers `UNSUPPORTED_VERSION`; neither writes anything (ADR 0164).
+#[test]
+fn a_share_write_on_a_node_behind_is_retried_and_writes_nothing() {
+    for behind in [false, true] {
+        Sim::new(15).run(move |rt| async move {
+            let mut groups = unversioned(&rt).await;
+            let last = groups[&G].raft_ref().last_index();
+            let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+            let answer = native_as(&rt, &mut groups, behind, Principal::Node(2), Request::WriteShareState(w)).await;
+            let Response::Outcome(o) = answer else { panic!("an outcome") };
+            let expected = if behind { ErrorCode::COORDINATOR_NOT_AVAILABLE } else { ErrorCode::UNSUPPORTED_VERSION };
+            assert_eq!(o.error, expected, "no cluster version, behind {behind}");
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written, behind {behind}");
+            assert!(groups[&G].coordinator().shares().is_empty());
+        });
+        // 0.4 in force, which the node can tell: refused for good, unless its view may be behind.
+        Sim::new(16).run(move |rt| async move {
+            let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+            let last = groups[&G].raft_ref().last_index();
+            let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+            let answer = native_as(&rt, &mut groups, behind, Principal::Node(2), Request::WriteShareState(w)).await;
+            let Response::Outcome(o) = answer else { panic!("an outcome") };
+            let expected = if behind { ErrorCode::COORDINATOR_NOT_AVAILABLE } else { ErrorCode::UNSUPPORTED_VERSION };
+            assert_eq!(o.error, expected, "0.4 in force, behind {behind}");
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written, behind {behind}");
         });
     }
 }

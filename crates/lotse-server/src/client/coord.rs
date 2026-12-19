@@ -848,6 +848,9 @@ impl Clients {
         let writes = std::mem::take(&mut self.writes);
         for w in writes {
             let Some((group, replica)) = view.coordinator.and_then(|g| groups.get(&g).map(|r| (g, r))) else {
+                // Dropped with nobody to answer: its key must not stay busy, or the next write of it would be
+                // refused for as long as this node lives.
+                self.busy.remove(&w.key);
                 continue;
             };
             let raft = replica.raft_ref();
