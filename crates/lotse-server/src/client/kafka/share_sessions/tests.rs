@@ -15,6 +15,23 @@ fn ask<'a>(epoch: i32, wanted: &'a [Tp], forgotten: &'a [Tp], conn: &'a Arc<Outb
     Asked { owner: owner("alice"), epoch, wanted, forgotten, acknowledges: false, conn }
 }
 
+/// The partitions of what a fetch got.
+fn tps(c: Result<Context, Refusal>) -> Vec<Tp> {
+    match c.expect("served") {
+        Context::Full { partitions, .. } | Context::Subsequent { partitions, .. } | Context::Final(partitions) => {
+            partitions
+        }
+    }
+}
+
+/// The session a fetch got.
+fn within(c: Result<Context, Refusal>) -> Within {
+    match c.expect("served") {
+        Context::Full { within, .. } | Context::Subsequent { within, .. } => within,
+        Context::Final(_) => panic!("closed"),
+    }
+}
+
 #[test]
 fn session_epochs_are_checked_122_123() {
     let conn = Arc::new(Outbox::default());
@@ -23,15 +40,15 @@ fn session_epochs_are_checked_122_123() {
     assert_eq!(s.context(&key("m"), ask(1, &[], &[], &conn)), Err(Refusal::Code(SHARE_SESSION_NOT_FOUND)));
     assert_eq!(s.context(&key("m"), ask(-1, &[], &[], &conn)), Err(Refusal::Code(SHARE_SESSION_NOT_FOUND)));
     // Epoch 0 opens it; the next fetch names 1, then 2.
-    assert_eq!(s.context(&key("m"), ask(0, &[(T, 0), (T, 1)], &[], &conn)), Ok(Context::Full(vec![(T, 0), (T, 1)])));
+    assert_eq!(tps(s.context(&key("m"), ask(0, &[(T, 1), (T, 0)], &[], &conn))), [(T, 1), (T, 0)], "in its order");
     assert_eq!(s.context(&key("m"), ask(2, &[], &[], &conn)), Err(Refusal::Code(INVALID_SHARE_SESSION_EPOCH)));
-    assert_eq!(
-        s.context(&key("m"), ask(1, &[(T, 2)], &[(T, 0)], &conn)),
-        Ok(Context::Subsequent { epoch: 1, partitions: vec![(T, 1), (T, 2)] })
-    );
+    assert_eq!(tps(s.context(&key("m"), ask(1, &[(T, 2)], &[(T, 0)], &conn))), [(T, 1), (T, 2)]);
     // The same epoch again, a request sent twice, is out of order.
     assert_eq!(s.context(&key("m"), ask(1, &[], &[], &conn)), Err(Refusal::Code(INVALID_SHARE_SESSION_EPOCH)));
-    assert!(matches!(s.context(&key("m"), ask(2, &[], &[], &conn)), Ok(Context::Subsequent { epoch: 2, .. })));
+    assert!(matches!(
+        s.context(&key("m"), ask(2, &[], &[], &conn)),
+        Ok(Context::Subsequent { within: Within { continued: Some(2), .. }, .. })
+    ));
     // Another principal naming the member's session is told it does not exist, and cannot continue or close it.
     let mallory = Asked { owner: owner("mallory"), ..ask(3, &[], &[], &conn) };
     assert_eq!(s.context(&key("m"), mallory), Err(Refusal::Code(SHARE_SESSION_NOT_FOUND)));
@@ -52,7 +69,7 @@ fn session_epochs_are_checked_122_123() {
 #[test]
 fn a_node_keeps_at_most_its_limit_of_sessions() {
     let conn = Arc::new(Outbox::default());
-    let mut s = ShareSessions::with_limit(2);
+    let mut s = ShareSessions::with_limits(Limits { sessions: 2, ..Limits::default() });
     assert!(s.context(&key("a"), ask(0, &[(T, 0)], &[], &conn)).is_ok());
     assert!(s.context(&key("b"), ask(0, &[(T, 0)], &[], &conn)).is_ok());
     assert_eq!(s.context(&key("c"), ask(0, &[(T, 0)], &[], &conn)), Err(Refusal::LimitReached));
@@ -69,19 +86,19 @@ fn a_continued_session_answers_only_partitions_with_news() {
     let conn = Arc::new(Outbox::default());
     let mut s = ShareSessions::default();
     s.context(&key("m"), ask(0, &[(T, 0), (T, 1)], &[], &conn)).unwrap();
-    s.context(&key("m"), ask(1, &[(T, 2)], &[], &conn)).unwrap();
+    let first = within(s.context(&key("m"), ask(1, &[(T, 2)], &[], &conn)));
     // Records, an error, or a partition just added are answered; a quiet one is not.
     let parts = [((T, 0), true, false), ((T, 1), false, false), ((T, 2), false, false)];
-    assert_eq!(s.answered(&key("m"), 1, &parts), Ok(vec![true, false, true]));
-    s.context(&key("m"), ask(2, &[], &[], &conn)).unwrap();
+    assert_eq!(s.answered(&key("m"), first, &parts), Ok(vec![true, false, true]));
+    let second = within(s.context(&key("m"), ask(2, &[], &[], &conn)));
     let parts = [((T, 0), false, true), ((T, 1), false, false), ((T, 2), false, false)];
-    assert_eq!(s.answered(&key("m"), 2, &parts), Ok(vec![true, false, false]));
+    assert_eq!(s.answered(&key("m"), second, &parts), Ok(vec![true, false, false]));
     // The partition that had an error is answered once more after it is gone.
-    s.context(&key("m"), ask(3, &[], &[], &conn)).unwrap();
+    let third = within(s.context(&key("m"), ask(3, &[], &[], &conn)));
     let parts = [((T, 0), false, false), ((T, 1), false, false), ((T, 2), false, false)];
-    assert_eq!(s.answered(&key("m"), 3, &parts), Ok(vec![true, false, false]));
+    assert_eq!(s.answered(&key("m"), third, &parts), Ok(vec![true, false, false]));
     // An answer for an epoch the session has moved past is refused.
-    assert_eq!(s.answered(&key("m"), 2, &parts), Err(INVALID_SHARE_SESSION_EPOCH));
+    assert_eq!(s.answered(&key("m"), second, &parts), Err(INVALID_SHARE_SESSION_EPOCH));
 }
 
 #[test]
@@ -103,16 +120,61 @@ fn a_session_ends_with_its_connection() {
 }
 
 #[test]
-fn a_fetch_that_waited_is_checked_against_its_session() {
+fn a_fetch_that_waited_is_checked_against_its_own_session() {
     let conn = Arc::new(Outbox::default());
     let mut s = ShareSessions::default();
-    assert_eq!(s.check(&key("m"), None), Err(SHARE_SESSION_NOT_FOUND));
-    s.context(&key("m"), ask(0, &[(T, 0)], &[], &conn)).unwrap();
-    assert_eq!(s.check(&key("m"), None), Ok(()));
-    s.context(&key("m"), ask(1, &[], &[], &conn)).unwrap();
-    assert_eq!(s.check(&key("m"), Some(1)), Ok(()));
+    let opened = within(s.context(&key("m"), ask(0, &[(T, 0)], &[], &conn)));
+    assert_eq!(s.check(&key("m"), opened), Ok(()));
+    let first = within(s.context(&key("m"), ask(1, &[], &[], &conn)));
+    assert_eq!(s.check(&key("m"), first), Ok(()));
     s.context(&key("m"), ask(2, &[], &[], &conn)).unwrap();
-    assert_eq!(s.check(&key("m"), Some(1)), Err(INVALID_SHARE_SESSION_EPOCH), "a later fetch took its place");
+    assert_eq!(s.check(&key("m"), first), Err(INVALID_SHARE_SESSION_EPOCH), "a later fetch took its place");
     s.context(&key("m"), ask(-1, &[], &[], &conn)).unwrap();
-    assert_eq!(s.check(&key("m"), Some(2)), Err(SHARE_SESSION_NOT_FOUND));
+    assert_eq!(s.check(&key("m"), first), Err(SHARE_SESSION_NOT_FOUND));
+    // Another session of the member, even at the same epoch, is not the fetch's own.
+    s.context(&key("m"), ask(0, &[(T, 0)], &[], &conn)).unwrap();
+    assert_eq!(s.check(&key("m"), opened), Err(SHARE_SESSION_NOT_FOUND));
+    s.context(&key("m"), ask(1, &[], &[], &conn)).unwrap();
+    assert_eq!(s.check(&key("m"), first), Err(SHARE_SESSION_NOT_FOUND));
+}
+
+/// `n` partitions of the topic from `from` on.
+fn run(from: i32, n: i32) -> Vec<Tp> {
+    (from..from + n).map(|i| (T, i)).collect()
+}
+
+#[test]
+fn a_session_holds_at_most_5000_partitions() {
+    let conn = Arc::new(Outbox::default());
+    let mut s = ShareSessions::default();
+    assert_eq!(s.context(&key("m"), ask(0, &run(0, 5001), &[], &conn)), Err(Refusal::LimitReached));
+    assert_eq!((s.len(), s.cached), (0, 0));
+    assert_eq!(tps(s.context(&key("m"), ask(0, &run(0, 5000), &[], &conn))).len(), 5000);
+    // One more is refused and changes nothing: the same epoch goes on, with one partition for another or named again.
+    assert_eq!(s.context(&key("m"), ask(1, &run(5000, 1), &[], &conn)), Err(Refusal::LimitReached));
+    assert_eq!(s.cached, 5000);
+    assert_eq!(tps(s.context(&key("m"), ask(1, &run(5000, 1), &run(0, 1), &conn))).len(), 5000);
+    assert_eq!(tps(s.context(&key("m"), ask(2, &run(1, 5000), &[], &conn))).len(), 5000);
+}
+
+#[test]
+fn all_sessions_together_hold_at_most_their_limit_of_partitions() {
+    assert_eq!(Limits::default().cached, 200_000);
+    let conn = Arc::new(Outbox::default());
+    let mut s = ShareSessions::with_limits(Limits { cached: 10, ..Limits::default() });
+    s.context(&key("a"), ask(0, &run(0, 6), &[], &conn)).unwrap();
+    assert_eq!(s.context(&key("b"), ask(0, &run(0, 5), &[], &conn)), Err(Refusal::LimitReached));
+    s.context(&key("b"), ask(0, &run(0, 4), &[], &conn)).unwrap();
+    assert_eq!(s.context(&key("b"), ask(1, &run(4, 1), &[], &conn)), Err(Refusal::LimitReached));
+    // Forgetting, closing, opening again and a closed connection give their room back.
+    s.context(&key("a"), ask(1, &[], &run(0, 2), &conn)).unwrap();
+    assert_eq!(s.cached, 8);
+    s.context(&key("b"), ask(1, &run(4, 2), &[], &conn)).unwrap();
+    s.context(&key("b"), ask(0, &run(0, 1), &[], &conn)).unwrap();
+    assert_eq!(s.cached, 5);
+    s.context(&key("a"), ask(-1, &[], &[], &conn)).unwrap();
+    assert_eq!(s.cached, 1);
+    conn.closed.store(true, Ordering::Release);
+    s.closed();
+    assert_eq!((s.len(), s.cached), (0, 0));
 }

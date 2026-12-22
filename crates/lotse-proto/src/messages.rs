@@ -6748,7 +6748,9 @@ pub struct ReadShareStateRequest {
     /// `readStateAndMaybeUpdateLeaderEpoch`. The leader epoch held raises
     /// the state epoch instead, which fences the same leader's earlier
     /// writes. An epoch below the one held is refused with
-    /// [`ErrorCode::FENCED_STATE_EPOCH`].
+    /// [`ErrorCode::FENCED_STATE_EPOCH`], and a group that is not a share
+    /// group with members with [`ErrorCode::GROUP_NOT_FOUND`]: nothing is
+    /// written for either.
     pub leader_epoch: i32,
 }
 

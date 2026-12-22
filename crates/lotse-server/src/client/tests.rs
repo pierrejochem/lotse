@@ -5188,6 +5188,8 @@ struct CoordDriver {
     outbox: Arc<Outbox>,
     jobs: Vec<MarkerJob>,
     now: Instant,
+    /// The coordinator group: `G`, unless a test keeps it apart.
+    coordinator: GroupId,
 }
 
 impl CoordDriver {
@@ -5197,6 +5199,7 @@ impl CoordDriver {
             outbox: Arc::new(Outbox::default()),
             jobs: Vec::new(),
             now: rt.now(),
+            coordinator: G,
         }
     }
 
@@ -5222,7 +5225,7 @@ impl CoordDriver {
             },
             client_addrs: &ADDRS,
             zones: &NO_ZONES,
-            coordinator: Some(G),
+            coordinator: Some(self.coordinator),
             node: NodeView::default(),
             now: self.now,
             unix_ms: 0,

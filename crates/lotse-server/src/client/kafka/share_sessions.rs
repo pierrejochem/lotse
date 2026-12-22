@@ -11,16 +11,18 @@
 //! records are released then too. Sessions live in memory only: after a restart a member's next fetch gets
 //! `SHARE_SESSION_NOT_FOUND`, and Kafka's share consumer opens a new session.
 //!
-//! A node keeps at most `group.share.max.share.sessions` sessions, Kafka's default 2,000 ([`MAX_SHARE_SESSIONS`]); a
-//! fetch that would open one more gets `SHARE_SESSION_LIMIT_REACHED` after its wait, as in Kafka, and Kafka's
-//! consumer tries again.
+//! Memory is bounded as for Kafka's fetch sessions ([`super::sessions`]): at most `group.share.max.share.sessions`
+//! sessions, Kafka's default 2,000 ([`MAX_SHARE_SESSIONS`]), [`MAX_SESSION_PARTITIONS`] partitions in one and
+//! [`MAX_CACHED_PARTITIONS`] in all, which Kafka does not bound. A share fetch cannot be served without a session, so
+//! one that would go past any of them gets `SHARE_SESSION_LIMIT_REACHED` after its wait, as Kafka answers it for the
+//! first, and Kafka's consumer tries again with a new session. A continued fetch so refused changed nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::code::{INVALID_REQUEST, INVALID_SHARE_SESSION_EPOCH, SHARE_SESSION_NOT_FOUND};
-use super::sessions::Owner;
+use super::sessions::{MAX_CACHED_PARTITIONS, MAX_SESSION_PARTITIONS, Owner};
 use crate::client::Outbox;
 
 /// The sessions a node keeps at most: Kafka's default `group.share.max.share.sessions`.
@@ -49,30 +51,65 @@ pub(crate) fn next_epoch(epoch: i32) -> i32 {
 /// A partition of a session, Kafka's `CachedSharePartition`.
 #[derive(Debug)]
 struct Cached {
-    tp: Tp,
+    /// Its place among the session's partitions: the order they were named in.
+    order: u64,
     /// Answered in the next answer whatever it holds: added since the last answer, or an error last time.
     requires_update: bool,
 }
 
 struct Session {
     owner: Owner,
+    /// Which session this is of all the node ever had: a member's new session is not the one before.
+    serial: u64,
     /// The epoch the next fetch names.
     epoch: i32,
-    partitions: Vec<Cached>,
+    partitions: BTreeMap<Tp, Cached>,
+    next_order: u64,
     /// The connection that opened it: the session ends with it.
     conn: Arc<Outbox>,
+}
+
+impl Session {
+    /// Its partitions in the order they were named.
+    fn named(&self) -> Vec<Tp> {
+        let mut all: Vec<(u64, Tp)> = self.partitions.iter().map(|(tp, c)| (c.order, *tp)).collect();
+        all.sort_unstable();
+        all.into_iter().map(|(_, tp)| tp).collect()
+    }
+
+    fn add(&mut self, tp: Tp, requires_update: bool) {
+        let order = self.next_order;
+        self.partitions.entry(tp).or_insert_with(|| {
+            self.next_order += 1;
+            Cached { order, requires_update }
+        });
+    }
+}
+
+/// The session a fetch runs in, to find it again once the fetch waited ([`ShareSessions::check`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Within {
+    /// The session.
+    pub(crate) serial: u64,
+    /// The epoch a continuing fetch named; `None` for the fetch that opened it.
+    pub(crate) continued: Option<i32>,
 }
 
 /// What a `ShareFetch` gets from its session.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Context {
     /// Epoch 0: a new session of these partitions; the answer names each of them.
-    Full(Vec<Tp>),
+    Full {
+        /// The new session.
+        within: Within,
+        /// Its partitions.
+        partitions: Vec<Tp>,
+    },
     /// A continued session: fetch all of these; the answer names those with news ([`ShareSessions::answered`]).
     Subsequent {
-        /// The epoch the request named.
-        epoch: i32,
-        /// The session's partitions.
+        /// The session and the epoch the request named.
+        within: Within,
+        /// The session's partitions, in the order they were named.
         partitions: Vec<Tp>,
     },
     /// Epoch −1: the session is gone and nothing is fetched; the member's records in these partitions are released.
@@ -84,7 +121,7 @@ pub(crate) enum Context {
 pub(crate) enum Refusal {
     /// Answered with this top-level code at once.
     Code(i16),
-    /// The node holds as many sessions as it may: `SHARE_SESSION_LIMIT_REACHED` once the fetch's wait is over.
+    /// The node holds as many sessions or partitions as it may, or the session would: `SHARE_SESSION_LIMIT_REACHED` once the fetch's wait is over.
     LimitReached,
 }
 
@@ -107,19 +144,46 @@ pub(crate) struct Asked<'a> {
 /// The share sessions of a node.
 pub(crate) struct ShareSessions {
     sessions: BTreeMap<SessionKey, Session>,
-    max: usize,
+    /// The partitions all sessions hold.
+    cached: usize,
+    next_serial: u64,
+    limits: Limits,
+}
+
+/// What a node keeps at most.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Sessions.
+    pub(crate) sessions: usize,
+    /// Partitions in one session.
+    pub(crate) per_session: usize,
+    /// Partitions in all sessions together.
+    pub(crate) cached: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { sessions: MAX_SHARE_SESSIONS, per_session: MAX_SESSION_PARTITIONS, cached: MAX_CACHED_PARTITIONS }
+    }
 }
 
 impl Default for ShareSessions {
     fn default() -> Self {
-        ShareSessions::with_limit(MAX_SHARE_SESSIONS)
+        ShareSessions::with_limits(Limits::default())
     }
 }
 
 impl ShareSessions {
-    /// Sessions of which a node keeps at most `max`.
-    pub(crate) fn with_limit(max: usize) -> ShareSessions {
-        ShareSessions { sessions: BTreeMap::new(), max }
+    /// Sessions within `limits`.
+    pub(crate) fn with_limits(limits: Limits) -> ShareSessions {
+        ShareSessions { sessions: BTreeMap::new(), cached: 0, next_serial: 0, limits }
+    }
+
+    /// Takes a session out.
+    fn remove(&mut self, key: &SessionKey) -> Option<Session> {
+        let s = self.sessions.remove(key)?;
+        self.cached -= s.partitions.len();
+        Some(s)
     }
 
     /// How many sessions there are.
@@ -136,8 +200,8 @@ impl ShareSessions {
                 if !theirs || !self.sessions.contains_key(key) {
                     return Err(Refusal::Code(SHARE_SESSION_NOT_FOUND));
                 }
-                let s = self.sessions.remove(key).expect("checked");
-                Ok(Context::Final(s.partitions.into_iter().map(|c| c.tp).collect()))
+                let s = self.remove(key).expect("checked");
+                Ok(Context::Final(s.named()))
             }
             INITIAL_EPOCH => {
                 if asked.acknowledges {
@@ -147,25 +211,31 @@ impl ShareSessions {
                     return Err(Refusal::Code(SHARE_SESSION_NOT_FOUND));
                 }
                 // The member's earlier session goes whether or not there is room for the new one, as in Kafka.
-                self.sessions.remove(key);
-                if self.sessions.len() >= self.max {
+                self.remove(key);
+                let distinct = asked.wanted.iter().collect::<BTreeSet<_>>().len();
+                if self.sessions.len() >= self.limits.sessions
+                    || distinct > self.limits.per_session
+                    || self.cached + distinct > self.limits.cached
+                {
                     return Err(Refusal::LimitReached);
                 }
-                let mut partitions: Vec<Cached> = Vec::with_capacity(asked.wanted.len());
-                for &tp in asked.wanted {
-                    if partitions.iter().all(|c| c.tp != tp) {
-                        partitions.push(Cached { tp, requires_update: false });
-                    }
-                }
-                let tps = partitions.iter().map(|c| c.tp).collect();
-                let session = Session {
+                let mut session = Session {
                     owner: asked.owner,
+                    serial: self.next_serial,
                     epoch: next_epoch(INITIAL_EPOCH),
-                    partitions,
+                    partitions: BTreeMap::new(),
+                    next_order: 0,
                     conn: asked.conn.clone(),
                 };
+                self.next_serial += 1;
+                for &tp in asked.wanted {
+                    session.add(tp, false);
+                }
+                self.cached += session.partitions.len();
+                let within = Within { serial: session.serial, continued: None };
+                let partitions = session.named();
                 self.sessions.insert(key.clone(), session);
-                Ok(Context::Full(tps))
+                Ok(Context::Full { within, partitions })
             }
             epoch => {
                 let Some(s) = self.sessions.get_mut(key).filter(|_| theirs) else {
@@ -174,23 +244,40 @@ impl ShareSessions {
                 if s.epoch != epoch {
                     return Err(Refusal::Code(INVALID_SHARE_SESSION_EPOCH));
                 }
-                for &tp in asked.wanted {
-                    if s.partitions.iter().all(|c| c.tp != tp) {
-                        s.partitions.push(Cached { tp, requires_update: true });
-                    }
+                // Judged before anything changes: what is added, less what is forgotten (Kafka adds first, so a
+                // partition both named and forgotten is gone).
+                let forgotten: BTreeSet<&Tp> = asked.forgotten.iter().collect();
+                let new = |tp: &&Tp| !s.partitions.contains_key(*tp) && !forgotten.contains(*tp);
+                let added = asked.wanted.iter().filter(new).collect::<BTreeSet<_>>().len();
+                let before = s.partitions.len();
+                let kept = before - forgotten.iter().filter(|tp| s.partitions.contains_key(**tp)).count();
+                let after = kept + added;
+                // A session that does not grow is never refused.
+                if after > before
+                    && (after > self.limits.per_session || self.cached - before + after > self.limits.cached)
+                {
+                    return Err(Refusal::LimitReached);
                 }
-                s.partitions.retain(|c| !asked.forgotten.contains(&c.tp));
+                for tp in forgotten.iter().copied() {
+                    s.partitions.remove(tp);
+                }
+                for &tp in asked.wanted.iter().filter(|tp| !forgotten.contains(tp)) {
+                    s.add(tp, true);
+                }
+                self.cached = self.cached - before + after;
                 s.epoch = next_epoch(epoch);
-                Ok(Context::Subsequent { epoch, partitions: s.partitions.iter().map(|c| c.tp).collect() })
+                let within = Within { serial: s.serial, continued: Some(epoch) };
+                Ok(Context::Subsequent { within, partitions: s.named() })
             }
         }
     }
 
-    /// Whether the session of a fetch that waited is still there to acquire records for: `SHARE_SESSION_NOT_FOUND` once
-    /// it ended, `INVALID_SHARE_SESSION_EPOCH` when it moved past `continued`, the epoch a continuing fetch named.
-    pub(crate) fn check(&self, key: &SessionKey, continued: Option<i32>) -> Result<(), i16> {
-        let s = self.sessions.get(key).ok_or(SHARE_SESSION_NOT_FOUND)?;
-        match continued {
+    /// The session of a fetch that waited, if it is still there to acquire records for and to answer within:
+    /// `SHARE_SESSION_NOT_FOUND` once it ended, also when the member opened another since, and
+    /// `INVALID_SHARE_SESSION_EPOCH` when a later fetch moved it past the epoch a continuing fetch named.
+    pub(crate) fn check(&self, key: &SessionKey, within: Within) -> Result<(), i16> {
+        let s = self.sessions.get(key).filter(|s| s.serial == within.serial).ok_or(SHARE_SESSION_NOT_FOUND)?;
+        match within.continued {
             Some(epoch) if s.epoch != next_epoch(epoch) => Err(INVALID_SHARE_SESSION_EPOCH),
             _ => Ok(()),
         }
@@ -198,20 +285,19 @@ impl ShareSessions {
 
     /// Which partitions of a continued session's answer go out, Kafka's `updateAndGenerateResponseData`: each
     /// `(partition, has records, has an error)` in the answer's order gets whether it is included, or the answer is
-    /// `INVALID_SHARE_SESSION_EPOCH` when the session moved on meanwhile (a fetch sent twice).
+    /// refused as [`ShareSessions::check`] refuses it (a fetch sent twice).
     pub(crate) fn answered(
         &mut self,
         key: &SessionKey,
-        epoch: i32,
+        within: Within,
         parts: &[(Tp, bool, bool)],
     ) -> Result<Vec<bool>, i16> {
-        let Some(s) = self.sessions.get_mut(key).filter(|s| s.epoch == next_epoch(epoch)) else {
-            return Err(INVALID_SHARE_SESSION_EPOCH);
-        };
+        self.check(key, within)?;
+        let s = self.sessions.get_mut(key).expect("checked");
         Ok(parts
             .iter()
             .map(|&(tp, records, error)| {
-                let Some(c) = s.partitions.iter_mut().find(|c| c.tp == tp) else { return records || error };
+                let Some(c) = s.partitions.get_mut(&tp) else { return records || error };
                 let must = records || c.requires_update || error;
                 // An error is answered again once it is gone.
                 c.requires_update = error;
@@ -231,8 +317,8 @@ impl ShareSessions {
             .collect();
         gone.into_iter()
             .filter_map(|k| {
-                let s = self.sessions.remove(&k)?;
-                Some((k, s.partitions.into_iter().map(|c| c.tp).collect()))
+                let s = self.remove(&k)?;
+                Some((k, s.named()))
             })
             .collect()
     }

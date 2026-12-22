@@ -22,6 +22,13 @@
 //! claim, such a write could apply between the read and the reader's own
 //! first write and be answered as written, and the new leader would deliver
 //! again what a member had accepted.
+//!
+//! A claim is refused with `GROUP_NOT_FOUND`, nothing written, unless the
+//! group is a share group with members. Only this leader can tell: the
+//! partition's leader may hold no replica of the coordinator group, or one
+//! that is behind, and any id would otherwise make a record that nothing
+//! removes. Kafka refuses the read of a share partition that no share group
+//! initialised in the same way.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,6 +41,7 @@ use lotse_rt::Runtime;
 
 use super::coord::{Busy, Then};
 use super::{Clients, ClusterView, Outbox, VERSION_UNKNOWN};
+use crate::groups::GroupKind;
 use crate::replica::{Replica, StateMachine};
 use crate::share::record::{RecordError, ShareRecord, share_batch, supersedes};
 use crate::share::states::{Held, ShareStates};
@@ -204,6 +212,10 @@ impl Clients {
                 tracing::debug!("{VERSION_UNKNOWN}");
             }
             return outbox.push(id, &refuse(code));
+        }
+        let group = replica.coordinator().groups().groups.get(&req.group);
+        if !group.is_some_and(|g| g.kind == GroupKind::Share && !g.members.is_empty()) {
+            return outbox.push(id, &refuse(ErrorCode::GROUP_NOT_FOUND));
         }
         let record = ShareRecord::Write {
             group: req.group.clone(),

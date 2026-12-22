@@ -25,7 +25,10 @@
 //! write in flight, which may be the only place its effect is. A failed write drops the partition and
 //! answers what waited for it with a retriable code, so the next request
 //! loads the state the coordinator holds: what a member accepted and was
-//! told so is in it, and what was not written is delivered again. A fenced
+//! told so is in it, and what was not written is delivered again. A claim
+//! the coordinator refuses because the group is not a share group with
+//! members (`GROUP_NOT_FOUND`) wrote nothing; it is answered so for the same
+//! moment and then tried again, since the group may come. A fenced
 //! write means a newer leader claimed the state: this node was deposed and
 //! answers `NOT_LEADER`.
 //!
@@ -159,7 +162,7 @@ pub(crate) struct SharePartitions {
     /// The metadata state's applied index when the configs were last read.
     configs_at: Option<u64>,
     /// Something a waiting fetch may now find changed: a partition loaded or written, records released or
-    /// acknowledged, a lock that ran out, a failed load that may be tried again.
+    /// acknowledged, a lock that ran out, a failed load that may be tried again, a partition no longer led here.
     changed: bool,
 }
 
@@ -170,7 +173,7 @@ fn data_group(view: &ClusterView<'_>, resource: u64, partition: u32) -> Option<G
 }
 
 /// The term `g` is led in here, once its leader applied an entry of it.
-fn leading_term<R: Runtime, S: StateMachine>(groups: &Groups<R, S>, g: GroupId) -> Option<u64> {
+pub(crate) fn leading_term<R: Runtime, S: StateMachine>(groups: &Groups<R, S>, g: GroupId) -> Option<u64> {
     let replica = groups.get(&g)?;
     let raft = replica.raft_ref();
     (raft.role() == Role::Leader && raft.log().term_at(replica.applied()) == Some(raft.term())).then(|| raft.term())
@@ -218,7 +221,19 @@ impl SharePartitions {
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,
     ) -> Result<Option<&mut SharePartition>, ErrorCode> {
-        let g = data_group(view, key.2, key.3).ok_or(ErrorCode::UNKNOWN_RESOURCE)?;
+        self.partition_in(key, data_group(view, key.2, key.3), view, groups)
+    }
+
+    /// [`SharePartitions::partition`] for a caller that knows the partition's group, `None` if there is none: a fetch
+    /// of many partitions looks its streams up once.
+    pub(crate) fn partition_in<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        group: Option<GroupId>,
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) -> Result<Option<&mut SharePartition>, ErrorCode> {
+        let g = group.ok_or(ErrorCode::UNKNOWN_RESOURCE)?;
         let term = leading_term(groups, g).ok_or(ErrorCode::NOT_LEADER)?;
         match self.slots.get(key) {
             // A start resolved here is served only once written, so a failover finds the same one.
@@ -323,6 +338,7 @@ impl SharePartitions {
                 }
                 if leading_term(groups, group) != Some(term) {
                     self.slots.remove(key);
+                    self.changed = true;
                     return;
                 }
                 let slot = match read {
@@ -336,6 +352,10 @@ impl SharePartitions {
                     // A newer leader claimed the state: this node is deposed and does not know it yet.
                     Err(ErrorCode::FENCED_STATE_EPOCH) => {
                         Slot::Failed { until: view.now + LOAD_RETRY, code: ErrorCode::NOT_LEADER }
+                    }
+                    // No share group with members: nothing was claimed.
+                    Err(ErrorCode::GROUP_NOT_FOUND) => {
+                        Slot::Failed { until: view.now + LOAD_RETRY, code: ErrorCode::GROUP_NOT_FOUND }
                     }
                     Err(code) => {
                         tracing::debug!(?key, %code, "a share partition did not load");
@@ -385,6 +405,7 @@ impl SharePartitions {
             match self.slots.get(key) {
                 Some(Slot::Loading { group, term, .. }) if led != Some((*group, *term)) => {
                     self.slots.remove(key);
+                    self.changed = true;
                 }
                 Some(Slot::Ready(l)) if led != Some((l.group, l.term)) => self.drop_slot(key, ErrorCode::NOT_LEADER),
                 Some(Slot::Failed { until, .. }) if view.now >= *until => {
@@ -437,9 +458,11 @@ impl SharePartitions {
 
     /// Drops the partition of `key`, answering what waits for its writes
     /// with `code`. Its acquisitions are gone: whoever loads it next finds
-    /// those records available.
+    /// those records available. A fetch that waits for it here is told where
+    /// to go instead.
     fn drop_slot(&mut self, key: &ShareKey, code: ErrorCode) {
         if let Some(Slot::Ready(l)) = self.slots.remove(key) {
+            self.changed = true;
             let l = *l;
             let waiters = l.writing.into_iter().flatten().chain(l.waiting);
             self.acks.extend(waiters.map(|w| (w.ticket, Err(code))));

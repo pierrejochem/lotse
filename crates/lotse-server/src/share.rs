@@ -151,6 +151,19 @@ pub(crate) enum AcquireMode {
     RecordLimit,
 }
 
+/// What a fetch asks to acquire of one share partition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ask {
+    /// At most so many records, in batch-optimized mode by whole log batches.
+    pub(crate) max_records: u32,
+    /// Offsets a new batch holds before it is cut (batch-optimized mode).
+    pub(crate) batch_size: i64,
+    /// At most so many ranges: what the answer has room to name.
+    pub(crate) max_ranges: usize,
+    /// How strictly `max_records` holds.
+    pub(crate) mode: AcquireMode,
+}
+
 /// An acknowledge type, Kafka's `AcknowledgeType` with 0 for a gap.
 // Driven by `ShareAcknowledge` and a `ShareFetch`'s acknowledgements (the next change); until then only tests use it.
 #[cfg_attr(not(test), allow(dead_code))]

@@ -88,7 +88,9 @@ async fn put_share_group(groups: &mut Groups, members: &[&str]) {
     for _ in 0..3 {
         r.process().await.unwrap();
     }
-    assert_eq!(r.coordinator().groups().groups["g"].members.len(), members.len());
+    // A group without members or offsets is no longer kept.
+    let held = r.coordinator().groups().groups.get("g").map_or(0, |g| g.members.len());
+    assert_eq!(held, members.len());
 }
 
 /// Sets group `g`'s configs in the metadata state.
@@ -101,6 +103,13 @@ async fn set_group_configs(groups: &mut Groups, configs: &[(&str, &str)]) {
     for _ in 0..3 {
         r.process().await.unwrap();
     }
+}
+
+/// A coordinator at cluster version 0.5 whose share group `g` has members `m1` and `m2`.
+async fn with_group(rt: &SimRuntime) -> Groups {
+    let mut groups = coordinator_at(rt, crate::version::KAFKA_SINCE).await;
+    put_share_group(&mut groups, &["m1", "m2"]).await;
+    groups
 }
 
 /// `G`'s node restarted: the same files, not leading yet.
@@ -143,7 +152,7 @@ fn acquire(
 #[test]
 fn a_new_leader_loads_state_before_it_serves() {
     Sim::new(81).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         // An earlier leader's state: 10 to 12 accepted, 13 back once.
         assert_eq!(share_write_code(&mut d, &mut groups, share_write(0, 1, 10)).await, ErrorCode::NONE);
@@ -189,7 +198,7 @@ fn a_new_leader_loads_state_before_it_serves() {
 #[test]
 fn a_partition_without_state_starts_at_the_end_and_writes_that_start() {
     Sim::new(82).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let before = groups[&G].readable_end(false) as i64;
         assert!(before > 0);
@@ -205,7 +214,7 @@ fn a_partition_without_state_starts_at_the_end_and_writes_that_start() {
 #[test]
 fn a_partition_without_state_starts_at_the_log_start_with_earliest() {
     Sim::new(95).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         set_group_configs(&mut groups, &[("share.auto.offset.reset", "earliest")]).await;
         let start = groups[&G].log_start() as i64;
@@ -297,7 +306,7 @@ fn a_member_that_leaves_before_its_locks_run_out_is_released_at_once() {
 #[test]
 fn locks_expire_on_the_runtimes_clock() {
     Sim::new(86).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let start = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -327,7 +336,7 @@ fn locks_expire_on_the_runtimes_clock() {
 #[test]
 fn a_failover_makes_acquired_records_available_again() {
     Sim::new(87).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -382,7 +391,7 @@ fn a_failover_makes_acquired_records_available_again() {
 #[test]
 fn acknowledgements_during_a_write_wait_for_the_next_one() {
     Sim::new(88).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -420,7 +429,7 @@ fn acknowledgements_during_a_write_wait_for_the_next_one() {
 #[test]
 fn a_refused_or_empty_acknowledgement_is_answered_at_once() {
     Sim::new(89).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -449,7 +458,7 @@ fn a_refused_or_empty_acknowledgement_is_answered_at_once() {
 #[test]
 fn a_failed_write_answers_a_retriable_code_and_the_state_is_loaded_again() {
     Sim::new(90).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -479,7 +488,7 @@ fn a_failed_write_answers_a_retriable_code_and_the_state_is_loaded_again() {
 #[test]
 fn a_fenced_write_drops_the_partition_and_answers_not_leader() {
     Sim::new(91).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -512,7 +521,7 @@ fn a_fenced_write_drops_the_partition_and_answers_not_leader() {
 #[test]
 fn a_changed_group_config_reaches_a_loaded_partition() {
     Sim::new(92).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         assert_eq!(loaded(&mut d, &mut groups).await.config().delivery_limit, 5);
         set_group_configs(
@@ -531,7 +540,7 @@ fn a_changed_group_config_reaches_a_loaded_partition() {
 #[test]
 fn a_read_with_a_leader_epoch_claims_the_state() {
     Sim::new(93).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         // Nothing held: claimed not initialised.
         let before = groups[&G].raft_ref().last_index();
@@ -589,7 +598,7 @@ fn no_claim_is_written_below_cluster_version_0_5() {
 #[test]
 fn a_repeated_acknowledgement_waits_for_the_write_in_flight() {
     Sim::new(96).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -622,7 +631,7 @@ fn a_repeated_acknowledgement_waits_for_the_write_in_flight() {
 #[test]
 fn a_write_of_an_earlier_load_cannot_overwrite_a_later_one() {
     Sim::new(97).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let now = d.now;
         let p = loaded(&mut d, &mut groups).await;
@@ -662,7 +671,7 @@ fn a_write_of_an_earlier_load_cannot_overwrite_a_later_one() {
 #[test]
 fn a_resolved_start_is_written_before_the_partition_serves() {
     Sim::new(98).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let view = d.view();
         assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
@@ -687,7 +696,7 @@ fn a_resolved_start_is_written_before_the_partition_serves() {
 #[test]
 fn a_state_that_does_not_read_is_a_load_failure() {
     Sim::new(99).run(|rt| async move {
-        let groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
         let view = d.view();
         assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
@@ -712,7 +721,7 @@ fn a_state_that_does_not_read_is_a_load_failure() {
 #[test]
 fn latest_is_the_high_watermark_for_a_read_committed_group() {
     Sim::new(100).run(|rt| async move {
-        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut groups = with_group(&rt).await;
         set_group_configs(&mut groups, &[("share.isolation.level", "read_committed")]).await;
         let r = groups.get_mut(&G).unwrap();
         r.propose(transactional_batch(5, 0, 0)).unwrap();
@@ -756,9 +765,21 @@ async fn share_fetch(
     id: i32,
     (member, epoch, max_wait_ms): (&str, i32, i32),
 ) {
+    share_fetch_with(d, groups, outbox, id, (member, epoch, max_wait_ms), |_| ()).await;
+}
+
+/// [`share_fetch`] with its request changed by `change`, at version 2.
+async fn share_fetch_with(
+    d: &mut CoordDriver,
+    groups: &mut Groups,
+    outbox: &Arc<Outbox>,
+    id: i32,
+    (member, epoch, max_wait_ms): (&str, i32, i32),
+    change: impl FnOnce(&mut lotse_kafka::messages::ShareFetchRequest),
+) {
     use lotse_kafka::frame::{KafkaRequest, RequestHeader as KafkaHeader};
     use lotse_kafka::messages::{ShareFetchRequest, share_fetch_request};
-    let r = ShareFetchRequest {
+    let mut r = ShareFetchRequest {
         group_id: Some("g".into()),
         member_id: Some(member.into()),
         share_session_epoch: epoch,
@@ -774,7 +795,8 @@ async fn share_fetch(
         }],
         ..Default::default()
     };
-    let header = KafkaHeader { api_key: 78, api_version: 1, correlation_id: id, client_id: None };
+    change(&mut r);
+    let header = KafkaHeader { api_key: 78, api_version: 2, correlation_id: id, client_id: None };
     assert!(outbox.kafka_reserve(id as u32));
     let call = crate::kafka::KafkaCall { header, request: KafkaRequest::ShareFetch(r), listener: listener() };
     let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
@@ -786,7 +808,7 @@ async fn share_fetch(
 fn share_answer(outbox: &Outbox) -> Option<lotse_kafka::messages::ShareFetchResponse> {
     use lotse_kafka::wire::Decode;
     let mut frame = outbox.queue.lock().unwrap().pop_front()?.slice(5..);
-    Some(lotse_kafka::messages::ShareFetchResponse::decode(&mut frame, 1).unwrap())
+    Some(lotse_kafka::messages::ShareFetchResponse::decode(&mut frame, 2).unwrap())
 }
 
 /// A share group `g` of `m1` and `m2` whose partition is loaded and has data, and `m1`'s fetch waiting for more.
@@ -862,7 +884,9 @@ fn a_share_session_over_the_limit_is_refused_133_after_the_wait() {
         let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
         put_share_group(&mut groups, &["m1"]).await;
         let mut d = CoordDriver::new(&rt);
-        d.clients.share_sessions = crate::client::kafka::share_sessions::ShareSessions::with_limit(0);
+        d.clients.share_sessions = crate::client::kafka::share_sessions::ShareSessions::with_limits(
+            crate::client::kafka::share_sessions::Limits { sessions: 0, ..Default::default() },
+        );
         let conn = kafka_outbox();
         share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000)).await;
         d.rounds(&mut groups).await;
@@ -916,5 +940,232 @@ fn a_read_committed_share_fetch_stops_at_the_last_stable_offset() {
         let r = share_answer(&conn).expect("answered");
         let acquired = &r.responses[0].partitions[0].acquired_records;
         assert_eq!(acquired.last().map(|a| a.last_offset), Some(lso - 1), "{r:?}");
+    });
+}
+
+#[test]
+fn a_claim_for_no_share_group_with_members_is_refused_and_writes_nothing() {
+    Sim::new(108).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        async fn claim(d: &mut CoordDriver, groups: &mut Groups) -> (ErrorCode, u64) {
+            let before = groups[&G].raft_ref().last_index();
+            let Some(Response::ReadShareState(r)) = d.ask(groups, Some(share_read_at(2))).await else { panic!() };
+            (r.error, groups[&G].raft_ref().last_index() - before)
+        }
+        assert_eq!(claim(&mut d, &mut groups).await, (ErrorCode::GROUP_NOT_FOUND, 0), "no such group");
+        // A consumer group with a member of that id.
+        let r = groups.get_mut(&G).unwrap();
+        let mut g = GroupMeta { epoch: 1, kind: GroupKind::Kafka, ..Default::default() };
+        g.members.insert("m1".into(), MemberMeta { epoch: 1, ..Default::default() });
+        r.propose_internal(crate::groups::group_change_record("g", None, &g, true).unwrap()).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        assert_eq!(claim(&mut d, &mut groups).await, (ErrorCode::GROUP_NOT_FOUND, 0), "of another kind");
+        put_share_group(&mut groups, &["m1"]).await;
+        assert_eq!(claim(&mut d, &mut groups).await, (ErrorCode::NONE, 1), "one record");
+        put_share_group(&mut groups, &[]).await;
+        assert_eq!(claim(&mut d, &mut groups).await, (ErrorCode::GROUP_NOT_FOUND, 0), "without members");
+    });
+}
+
+#[test]
+fn a_refused_claim_is_answered_retriably_and_tried_again() {
+    Sim::new(109).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 10_000)).await;
+        let jobs = d.clients.take_share_jobs();
+        assert_eq!(jobs.len(), 1, "it claims the state");
+        // The coordinator's leader knows no such group: the member's fetch goes on, only the partition is refused, with
+        // the one code Kafka's consumer takes for such a partition without giving up.
+        let view = d.view();
+        let refused = ShareAnswer::Read(Err(ErrorCode::GROUP_NOT_FOUND));
+        d.clients.share_answered(&jobs[0].key, jobs[0].generation, refused, &view, &groups);
+        d.rounds(&mut groups).await;
+        let r = share_answer(&conn).expect("answered at once, not at the end of its wait");
+        assert_eq!((r.error_code, r.responses[0].partitions[0].error_code), (0, -1), "{r:?}");
+        // A moment later the next fetch claims it again.
+        d.now = d.now + Duration::from_millis(101);
+        d.rounds(&mut groups).await;
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
+        assert_eq!(serve(&mut d, &mut groups).await, 2, "claimed, and its start written");
+        assert!(d.clients.shares.is_loaded(&key()));
+    });
+}
+
+#[test]
+fn only_the_coordinator_s_leader_calls_a_member_unknown() {
+    Sim::new(110).run(|rt| async move {
+        // This node leads the partition's group and holds a replica of the coordinator group that knows no such
+        // member and does not lead: it may be behind the member's join.
+        const COORDINATOR: GroupId = G + 1;
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let cfg = Config { pre_vote: false, ..Config::new(1, vec![1]) };
+        let r = Replica::open(rt.clone(), "coordinator", cfg, Nothing, LogConfig::default()).await.unwrap();
+        groups.insert(COORDINATOR, r);
+        let mut d = CoordDriver::new(&rt);
+        d.coordinator = COORDINATOR;
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 0)).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 0);
+        assert_eq!(d.clients.take_share_jobs().len(), 1, "the coordinator's leader decides about the claim");
+        // Leading, but with nothing of its term applied yet, it cannot tell either.
+        let r = groups.get_mut(&COORDINATOR).unwrap();
+        for _ in 0..50 {
+            if r.raft_ref().role() == Role::Leader {
+                break;
+            }
+            r.raft().tick();
+        }
+        assert_eq!(r.raft_ref().role(), Role::Leader);
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 0);
+        lead(groups.get_mut(&COORDINATOR).unwrap()).await;
+        share_fetch(&mut d, &mut groups, &conn, 3, ("m1", 2, 0)).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 25);
+    });
+}
+
+#[test]
+fn a_partition_no_longer_led_wakes_the_fetches_that_wait_for_it() {
+    Sim::new(111).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        d.clients.shares.take_changed();
+        let view = d.view();
+        d.clients.shares.round(&view, &groups);
+        assert!(!d.clients.shares.take_changed(), "nothing changed");
+        restarted(&rt, &mut groups).await;
+        d.clients.shares.round(&view, &groups);
+        assert!(d.clients.shares.take_changed(), "loaded, then not led");
+
+        lead(groups.get_mut(&G).unwrap()).await;
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)), "loading");
+        d.clients.shares.take_changed();
+        restarted(&rt, &mut groups).await;
+        d.clients.shares.round(&view, &groups);
+        assert!(d.clients.shares.take_changed(), "loading, then not led");
+    });
+}
+
+#[test]
+fn a_waiting_share_fetch_of_an_earlier_session_acquires_nothing() {
+    Sim::new(112).run(|rt| async move {
+        let (mut d, mut groups, conn) = waiting_fetch(&rt).await;
+        // The member opens its session again on another connection, for no partition: what its first fetch acquired
+        // would be in no session.
+        let other = kafka_outbox();
+        share_fetch_with(&mut d, &mut groups, &other, 1, ("m1", 0, 0), |r| r.topics.clear()).await;
+        assert_eq!(share_answer(&other).expect("answered").error_code, 0);
+        past_the_wait(&mut d, &mut groups).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 122);
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty());
+    });
+}
+
+#[test]
+fn a_share_fetch_of_more_partitions_than_a_session_holds_is_refused_133() {
+    use lotse_kafka::messages::share_fetch_request::FetchPartition;
+    Sim::new(113).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let conn = kafka_outbox();
+        let of = |n: i32| {
+            move |r: &mut lotse_kafka::messages::ShareFetchRequest| {
+                r.topics[0].partitions =
+                    (0..n).map(|partition_index| FetchPartition { partition_index, ..Default::default() }).collect();
+            }
+        };
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000), of(5001)).await;
+        d.rounds(&mut groups).await;
+        assert!(share_answer(&conn).is_none(), "refused once its wait is over");
+        assert_eq!(d.clients.share_sessions.len(), 0);
+        past_the_wait(&mut d, &mut groups).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 133);
+        // One partition named 5,001 times is as much work.
+        let again = |r: &mut lotse_kafka::messages::ShareFetchRequest| {
+            r.topics[0].partitions = vec![FetchPartition::default(); 5001];
+        };
+        share_fetch_with(&mut d, &mut groups, &conn, 3, ("m1", 0, 0), again).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 133);
+        share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 0, 0), of(5000)).await;
+        let r = share_answer(&conn).expect("answered");
+        assert_eq!((r.error_code, r.responses[0].partitions.len()), (0, 5000));
+    });
+}
+
+#[test]
+fn min_bytes_above_max_bytes_does_not_keep_a_share_fetch_waiting() {
+    Sim::new(114).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        set_group_configs(&mut groups, &[("share.auto.offset.reset", "earliest")]).await;
+        put_share_group(&mut groups, &["m1"]).await;
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        // The whole log fits what it may take, and it asks for more than that at least.
+        let conn = kafka_outbox();
+        let all = groups[&G].log().read(groups[&G].log_start(), 1 << 20).await.unwrap().len() as i32;
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000), |r| r.max_bytes = all).await;
+        let r = share_answer(&conn).expect("answered at once");
+        assert_eq!(r.responses[0].partitions[0].acquired_records.len(), 1, "{r:?}");
+    });
+}
+
+#[test]
+fn a_renewing_share_fetch_answers_only_its_acknowledgements() {
+    use lotse_kafka::messages::share_fetch_request::AcknowledgementBatch;
+    Sim::new(115).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        let conn = kafka_outbox();
+        // Partition 9 is not there: named in the first answer.
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), |r| {
+            let mut gone = r.topics[0].partitions[0].clone();
+            gone.partition_index = 9;
+            r.topics[0].partitions.push(gone);
+        })
+        .await;
+        let codes = |r: &lotse_kafka::messages::ShareFetchResponse| -> Vec<(i32, i16, i16)> {
+            let parts = r.responses.iter().flat_map(|t| &t.partitions);
+            parts.map(|p| (p.partition_index, p.error_code, p.acknowledge_error_code)).collect()
+        };
+        assert_eq!(codes(&share_answer(&conn).unwrap()), [(0, 0, 0), (9, 3, 0)]);
+        // A renewing fetch that asks for data is refused, and its session stays where it is.
+        share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), |r| r.is_renew_ack = true).await;
+        assert_eq!(share_answer(&conn).unwrap().error_code, 42);
+        // One that does not is answered with the acknowledgements' outcomes and nothing of its partitions.
+        let renew = |r: &mut lotse_kafka::messages::ShareFetchRequest| {
+            (r.is_renew_ack, r.max_bytes, r.min_bytes, r.max_records, r.max_wait_ms) = (true, 0, 0, 0, 0);
+            let batch = AcknowledgementBatch { acknowledge_types: vec![4], ..Default::default() };
+            r.topics[0].partitions[0].acknowledgement_batches = vec![batch];
+        };
+        share_fetch_with(&mut d, &mut groups, &conn, 3, ("m1", 1, 0), renew).await;
+        let r = share_answer(&conn).unwrap();
+        assert_eq!((r.error_code, codes(&r)), (0, vec![(0, 0, 42)]), "{r:?}");
+        // An acknowledgement's outcome stands on its partition beside the fetch's own.
+        share_fetch_with(&mut d, &mut groups, &conn, 4, ("m1", 2, 0), |r| {
+            let batch = AcknowledgementBatch { acknowledge_types: vec![1], ..Default::default() };
+            r.topics[0].partitions[0].acknowledgement_batches = vec![batch];
+        })
+        .await;
+        let r = share_answer(&conn).unwrap();
+        assert!(codes(&r).contains(&(0, 0, 42)) && codes(&r).contains(&(9, 3, 0)), "{r:?}");
+    });
+}
+
+#[test]
+fn an_unknown_share_acquire_mode_is_refused() {
+    Sim::new(116).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let conn = kafka_outbox();
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), |r| r.share_acquire_mode = 2).await;
+        assert_eq!(share_answer(&conn).unwrap().error_code, 42);
+        assert_eq!(d.clients.share_sessions.len(), 0);
     });
 }

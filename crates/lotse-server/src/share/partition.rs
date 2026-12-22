@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    AckBatch, AckOutcome, AckType, AcquireMode, Acquired, Archive, ArchiveCause, BatchState, Expired, Range, Settled,
-    ShareConfig, ShareError, StateBatch,
+    AckBatch, AckOutcome, AckType, AcquireMode, Acquired, Archive, ArchiveCause, Ask, BatchState, Expired, Range,
+    Settled, ShareConfig, ShareError, StateBatch,
 };
 
 /// The state of an offset, or of a whole batch whose offsets share one,
@@ -280,6 +280,18 @@ impl SharePartition {
         self.end + 1
     }
 
+    /// Whether a fetch may get anything here: a record in flight came back,
+    /// or fewer than `max_record_locks` are in flight. Kafka's
+    /// `canAcquireRecords`, asked before the log is read.
+    pub(crate) fn can_acquire(&self) -> bool {
+        self.next_fetch_offset() != self.end + 1 || self.in_flight() < i64::from(self.config.max_record_locks)
+    }
+
+    /// The offsets from the start to the end, Kafka's `numInFlightRecords`.
+    fn in_flight(&self) -> i64 {
+        if self.batches.is_empty() { 0 } else { self.end - self.start + 1 }
+    }
+
     /// Acquires for `member` what a fetch returned (the log's batches, in
     /// order): available records in flight and new ones past the end, at
     /// most `max_records` of them (by whole log batches in batch-optimized
@@ -297,24 +309,24 @@ impl SharePartition {
         max_records: u32,
         mode: AcquireMode,
     ) -> Vec<Acquired> {
-        self.acquire_in_batches(now_ms, member, fetched, max_records, i64::MAX, mode)
+        let ask = Ask { max_records, batch_size: i64::MAX, max_ranges: usize::MAX, mode };
+        self.acquire_in_batches(now_ms, member, fetched, ask)
     }
 
     /// [`acquire`](Self::acquire) with the fetch's `BatchSize`: in
     /// batch-optimized mode, new records beyond `batch_size` are acquired as
     /// several batches, each cut where a log batch starts once it holds
     /// `batch_size` offsets or more, as Kafka's `createBatches` cuts them, so
-    /// a member acknowledges them in pieces of about that size.
+    /// a member acknowledges them in pieces of about that size. At most
+    /// `max_ranges` ranges come back; what is beyond them stays available.
     pub(crate) fn acquire_in_batches(
         &mut self,
         now_ms: u64,
         member: &str,
         fetched: &[Range],
-        max_records: u32,
-        batch_size: i64,
-        mode: AcquireMode,
+        ask: Ask,
     ) -> Vec<Acquired> {
-        let acquired = self.acquire_locked(now_ms, member, fetched, max_records, batch_size, mode);
+        let acquired = self.acquire_locked(now_ms, member, fetched, ask);
         let deadline = now_ms.saturating_add(u64::from(self.config.lock_duration_ms));
         self.timers.extend(acquired.iter().map(|a| (deadline, a.first, a.last)));
         acquired
@@ -326,9 +338,7 @@ impl SharePartition {
         now_ms: u64,
         member: &str,
         fetched: &[Range],
-        max_records: u32,
-        batch_size: i64,
-        mode: AcquireMode,
+        Ask { max_records, batch_size, max_ranges, mode }: Ask,
     ) -> Vec<Acquired> {
         // The log's batches are in order and each first <= last. Should a
         // caller pass anything else, the bad ranges are skipped rather than
@@ -339,7 +349,7 @@ impl SharePartition {
         let (Some(first_batch), Some(last_batch)) = (fetched.first(), fetched.last()) else {
             return Vec::new();
         };
-        if max_records == 0 || last_batch.last < self.start {
+        if max_records == 0 || max_ranges == 0 || last_batch.last < self.start {
             return Vec::new();
         }
         let deadline = now_ms.saturating_add(u64::from(self.config.lock_duration_ms));
@@ -368,7 +378,15 @@ impl SharePartition {
         let keys: Vec<i64> = self.batches.range(low..=last_to_acquire).map(|(&k, _)| k).collect();
         if keys.is_empty() {
             return self
-                .acquire_new(member, fetched, (record_limit, batch_size), base, last_to_acquire, max, deadline)
+                .acquire_new(
+                    member,
+                    fetched,
+                    (record_limit, batch_size, max_ranges),
+                    base,
+                    last_to_acquire,
+                    max,
+                    deadline,
+                )
                 .0;
         }
         let sub_last = self.batches[keys.last().expect("not empty")].last;
@@ -377,7 +395,7 @@ impl SharePartition {
         let mut count: i64 = 0;
         let mut gap_start = base;
         for key in keys {
-            if count >= max {
+            if count >= max || result.len() >= max_ranges {
                 break;
             }
             if self.gap_active() {
@@ -385,7 +403,7 @@ impl SharePartition {
                     let (got, n) = self.acquire_new(
                         member,
                         fetched,
-                        (record_limit, batch_size),
+                        (record_limit, batch_size, max_ranges - result.len()),
                         gap_start,
                         key - 1,
                         max - count,
@@ -395,7 +413,7 @@ impl SharePartition {
                     count += n;
                 }
                 gap_start = self.batches[&key].last + 1;
-                if count >= max {
+                if count >= max || result.len() >= max_ranges {
                     break;
                 }
             }
@@ -424,6 +442,7 @@ impl SharePartition {
                     member,
                     record_limit,
                     remaining,
+                    max_ranges - result.len(),
                     fetch_first,
                     last_to_acquire,
                     batch,
@@ -449,11 +468,11 @@ impl SharePartition {
         }
 
         // What the fetch holds past the batches in flight is new.
-        if count < max && sub_last < last_to_acquire {
+        if count < max && result.len() < max_ranges && sub_last < last_to_acquire {
             let (got, _) = self.acquire_new(
                 member,
                 fetched,
-                (record_limit, batch_size),
+                (record_limit, batch_size, max_ranges - result.len()),
                 sub_last + 1,
                 last_to_acquire,
                 max - count,
@@ -725,7 +744,7 @@ impl SharePartition {
     /// no more than `max_record_locks` offsets are in flight. Kafka's
     /// `lastOffsetAndMaxRecordsToAcquire`.
     fn limits(&self, fetch_offset: i64, max_records: u32, last_offset: i64) -> (i64, i64) {
-        let in_flight = if self.batches.is_empty() { 0 } else { self.end - self.start + 1 };
+        let in_flight = self.in_flight();
         let max_records = i64::from(max_records);
         let mut max = max_records.min(i64::from(self.config.max_record_locks) - in_flight);
         let mut last = last_offset;
@@ -762,13 +781,14 @@ impl SharePartition {
     /// batch-optimized mode). Returns what was acquired and how many
     /// offsets. Kafka's `acquireNewBatchRecords` and `createBatches`: in
     /// batch-optimized mode more than `batch_size` new offsets become
-    /// several batches, cut at log batch starts.
+    /// several batches, cut at log batch starts, at most `max_ranges` of
+    /// them (at least 1), the last holding what is left.
     #[allow(clippy::too_many_arguments)]
     fn acquire_new(
         &mut self,
         member: &str,
         fetched: &[Range],
-        (record_limit, batch_size): (bool, i64),
+        (record_limit, batch_size, max_ranges): (bool, i64, usize),
         first: i64,
         last: i64,
         max: i64,
@@ -820,6 +840,9 @@ impl SharePartition {
             let mut from = first_acquired;
             if !record_limit && len > batch_size {
                 for b in fetched.iter().filter(|b| b.first > first_acquired && b.first <= last_acquired) {
+                    if batches.len() + 1 >= max_ranges {
+                        break;
+                    }
                     if b.first - from >= batch_size {
                         let whole = States::Whole(Record::acquired(1, member, deadline));
                         batches.push((from, b.first - 1, whole, b.first - 1));
@@ -1098,6 +1121,7 @@ fn acquire_subset(
     member: &str,
     record_limit: bool,
     max: i64,
+    max_ranges: usize,
     first: i64,
     last: i64,
     batch: &mut Batch,
@@ -1115,7 +1139,9 @@ fn acquire_subset(
     let size = offsets.len();
     let mut throttled_max: Option<i64> = None;
     let mut count: i64 = 0;
-    let mut got: Vec<Acquired> = Vec::new();
+    // Neighbouring offsets with one count are one run, as Kafka's
+    // `accumulateAcquiredRecords` makes them.
+    let mut runs: Vec<Acquired> = Vec::new();
     for (&o, r) in offsets.range_mut(first..=last) {
         if !r.is_available() {
             continue;
@@ -1130,8 +1156,15 @@ fn acquire_subset(
             let shift = u32::from(r.delivery_count - throttle + 1);
             throttled_max = Some((size.checked_shr(shift).unwrap_or(0) as i64).max(1));
         }
+        let delivery_count = r.delivery_count.saturating_add(1);
+        let room = runs.len() < max_ranges;
+        match runs.last_mut() {
+            Some(run) if run.last + 1 == o && run.delivery_count == delivery_count => run.last = o,
+            // No room to name another run: the rest stays available.
+            _ if !room => break,
+            _ => runs.push(Acquired { first: o, last: o, delivery_count }),
+        }
         r.acquire(member, deadline);
-        got.push(Acquired { first: o, last: o, delivery_count: r.delivery_count });
         count += 1;
         if r.delivery_count == limit && limit > 2 {
             break;
@@ -1141,15 +1174,6 @@ fn acquire_subset(
         }
         if throttled_max == Some(count) {
             break;
-        }
-    }
-    // Neighbouring offsets with one count are one run, as Kafka's
-    // `accumulateAcquiredRecords` makes them.
-    let mut runs: Vec<Acquired> = Vec::new();
-    for a in got {
-        match runs.last_mut() {
-            Some(run) if run.last + 1 == a.first && run.delivery_count == a.delivery_count => run.last = a.last,
-            _ => runs.push(a),
         }
     }
     result.extend(runs);

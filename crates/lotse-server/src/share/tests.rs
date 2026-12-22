@@ -772,13 +772,17 @@ fn a_changed_config_holds_for_what_comes_after() {
     assert_eq!(p.next_fetch_offset(), 0);
 }
 
+fn ask(max_records: u32, batch_size: i64, mode: AcquireMode) -> Ask {
+    Ask { max_records, batch_size, max_ranges: usize::MAX, mode }
+}
+
 #[test]
 fn new_records_are_acquired_in_pieces_of_the_batch_size_cut_at_log_batches() {
     // Log batches 0..=2, 3..=5, 6..=8, 9..=9; a batch size of 4 cuts once a
     // piece holds 4 offsets or more, at the next log batch start: 0..=5, 6..=9.
     let fetched = [r(0, 2), r(3, 5), r(6, 8), r(9, 9)];
     let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
-    let acquired = p.acquire_in_batches(NOW, "m1", &fetched, 500, 4, AcquireMode::BatchOptimized);
+    let acquired = p.acquire_in_batches(NOW, "m1", &fetched, ask(500, 4, AcquireMode::BatchOptimized));
     assert_eq!(acquired, vec![got(0, 5, 1), got(6, 9, 1)]);
     // Each piece is acknowledged on its own: accepting the first leaves the second acquired.
     let accept = AckBatch { first: 0, last: 5, types: vec![AckType::Accept] };
@@ -787,11 +791,53 @@ fn new_records_are_acquired_in_pieces_of_the_batch_size_cut_at_log_batches() {
 
     // A batch size above what is fetched, or record-limit mode, cuts nothing.
     let mut q = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
-    assert_eq!(q.acquire_in_batches(NOW, "m1", &fetched, 500, 10, AcquireMode::BatchOptimized), vec![got(0, 9, 1)]);
+    assert_eq!(
+        q.acquire_in_batches(NOW, "m1", &fetched, ask(500, 10, AcquireMode::BatchOptimized)),
+        vec![got(0, 9, 1)]
+    );
     let mut q = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
-    assert_eq!(q.acquire_in_batches(NOW, "m1", &fetched, 500, 1, AcquireMode::RecordLimit), vec![got(0, 9, 1)]);
+    assert_eq!(q.acquire_in_batches(NOW, "m1", &fetched, ask(500, 1, AcquireMode::RecordLimit)), vec![got(0, 9, 1)]);
     // A batch size of 1 cuts at every log batch.
     let mut q = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
-    let acquired = q.acquire_in_batches(NOW, "m1", &fetched, 500, 1, AcquireMode::BatchOptimized);
+    let acquired = q.acquire_in_batches(NOW, "m1", &fetched, ask(500, 1, AcquireMode::BatchOptimized));
     assert_eq!(acquired, vec![got(0, 2, 1), got(3, 5, 1), got(6, 8, 1), got(9, 9, 1)]);
+}
+
+#[test]
+fn a_partition_can_acquire_below_its_locks_or_what_came_back() {
+    let config = ShareConfig { max_record_locks: 4, ..ShareConfig::default() };
+    let mut p = SharePartition::new(config, settled(0, vec![]), 0);
+    assert!(p.can_acquire(), "nothing in flight");
+    p.acquire(NOW, "m1", &[r(0, 2)], 500, AcquireMode::BatchOptimized);
+    assert!(p.can_acquire(), "3 of 4");
+    p.acquire(NOW, "m2", &[r(3, 3)], 500, AcquireMode::BatchOptimized);
+    assert!(!p.can_acquire(), "all locks used");
+    p.release_member("m2");
+    assert!(p.can_acquire(), "one came back");
+    p.acquire(NOW, "m1", &[r(3, 3)], 500, AcquireMode::BatchOptimized);
+    assert!(!p.can_acquire());
+}
+
+#[test]
+fn no_more_ranges_are_acquired_than_the_answer_can_name() {
+    // Every other offset of 0..=9 comes back: five ranges of one offset, then a new log batch.
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    p.acquire(NOW, "m1", &[r(0, 9)], 500, AcquireMode::BatchOptimized);
+    for o in (0..10).step_by(2) {
+        let back = AckBatch { first: o, last: o, types: vec![AckType::Release] };
+        assert!(p.acknowledge(NOW, "m1", &[back]).iter().all(|o| o.error.is_none()));
+    }
+    let few = |max_ranges| Ask { max_ranges, ..ask(500, 500, AcquireMode::BatchOptimized) };
+    let fetched = [r(0, 9), r(10, 12)];
+    assert_eq!(p.acquire_in_batches(NOW, "m2", &fetched, few(0)), vec![]);
+    assert_eq!(p.acquire_in_batches(NOW, "m2", &fetched, few(2)), vec![got(0, 0, 2), got(2, 2, 2)]);
+    assert_eq!(p.next_fetch_offset(), 4, "the rest stays available");
+    let rest = p.acquire_in_batches(NOW, "m2", &fetched, few(4));
+    assert_eq!(rest, vec![got(4, 4, 2), got(6, 6, 2), got(8, 8, 2), got(10, 12, 1)]);
+
+    // New log batches are cut into no more pieces than that; the last holds the rest.
+    let fetched = [r(0, 2), r(3, 5), r(6, 8)];
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    let two = Ask { max_ranges: 2, ..ask(500, 1, AcquireMode::BatchOptimized) };
+    assert_eq!(p.acquire_in_batches(NOW, "m1", &fetched, two), vec![got(0, 2, 1), got(3, 8, 1)]);
 }

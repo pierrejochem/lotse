@@ -19535,6 +19535,135 @@ fn a_share_fetch_waits_while_the_partition_s_record_locks_are_used_up() {
     });
 }
 
+/// A member `workers` of `orders` whose partitions 0 and 1 are loaded with nothing to hand out, its connection and
+/// session's next epoch.
+async fn two_loaded(rt: &SimRuntime) -> (ShareMember, [u8; 16], SimConn, i32) {
+    let (m, topic) = share_member(rt, "c1", "workers").await;
+    let conn = kafka_as(rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+    let tps = [(topic, 0), (topic, 1)];
+    for epoch in 0..20 {
+        let r = share_fetch_raw(&conn, epoch, 1, &share_fetch_of("workers", &m.member_id, epoch, &tps, 0)).await;
+        assert_eq!((r.error_code, acquired_of(&r)), (0, vec![]), "{r:?}");
+        rt.sleep(TICK * 5).await;
+    }
+    (m, topic, conn, 20)
+}
+
+/// The partitions an answer hands records out of.
+fn served(r: &ShareFetchResponse) -> Vec<i32> {
+    share_parts(r).into_iter().filter(|p| !p.3.is_empty()).map(|p| p.1).collect()
+}
+
+#[test]
+fn a_busy_partition_does_not_starve_the_others_of_max_records() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, _, conn, epoch) = two_loaded(&rt).await;
+            root.produce("orders", 1, native_batch(&[(1000, None, b"rare")])).await.unwrap();
+            let mut seen = Vec::new();
+            for epoch in epoch..epoch + 4 {
+                // Always more in partition 0 than one fetch takes.
+                root.produce("orders", 0, native_batch(&[(1000, None, b"busy".as_slice()); 4])).await.unwrap();
+                let mut req = share_fetch_of("workers", &m.member_id, epoch, &[], 0);
+                (req.share_acquire_mode, req.max_records) = (1, 2);
+                let r = share_fetch_raw(&conn, epoch, 2, &req).await;
+                seen.extend(served(&r));
+            }
+            assert!(seen.contains(&1), "partition 1 was served in its turn: {seen:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn the_bytes_of_a_share_fetch_are_divided_among_its_partitions() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, _, conn, epoch) = two_loaded(&rt).await;
+            let long = [b'x'; 400];
+            for _ in 0..8 {
+                root.produce("orders", 0, native_batch(&[(1000, None, &long)])).await.unwrap();
+                root.produce("orders", 1, native_batch(&[(1000, None, &long)])).await.unwrap();
+            }
+            for epoch in epoch..epoch + 2 {
+                // Room for four of the batches: two of each partition, whichever comes first.
+                let mut req = share_fetch_of("workers", &m.member_id, epoch, &[], 0);
+                req.max_bytes = 2_000;
+                let r = share_fetch_raw(&conn, epoch, 1, &req).await;
+                let each: Vec<(i32, usize)> = share_parts(&r).into_iter().map(|p| (p.1, p.4.len())).collect();
+                assert!(each.contains(&(0, 2)) && each.contains(&(1, 2)), "{each:?}");
+            }
+            // Partition 0 has more than its half and partition 1 nothing any more but one short record: as many bytes
+            // as asked for never come, and the fetch does not wait for them.
+            let mut req = share_fetch_of("workers", &m.member_id, epoch + 2, &[], 0);
+            req.max_bytes = 1 << 20;
+            share_fetch_raw(&conn, 200, 1, &req).await;
+            for _ in 0..8 {
+                root.produce("orders", 0, native_batch(&[(1000, None, &long)])).await.unwrap();
+            }
+            root.produce("orders", 1, native_batch(&[(1000, None, b"short")])).await.unwrap();
+            let mut req = share_fetch_of("workers", &m.member_id, epoch + 3, &[], 5_000);
+            (req.min_bytes, req.max_bytes) = (2_000, 2_000);
+            let started = rt.now();
+            let r = share_fetch_raw(&conn, 201, 1, &req).await;
+            assert_eq!(served(&r).len(), 2, "{r:?}");
+            assert!(rt.now() - started < Duration::from_millis(5_000), "answered at once");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_partition_with_its_locks_used_up_does_not_take_the_others_bytes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (a, topic, conn_a, epoch) = two_loaded(&rt).await;
+            let (b, _) = share_member(&rt, "c2", "workers").await;
+            share_configs(&conn_a, 100, "workers", &[("share.partition.max.record.locks", "100")]).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"x".as_slice()); 120])).await.unwrap();
+            let r = share_fetch_raw(&conn_a, 101, 1, &share_fetch_of("workers", &a.member_id, epoch, &[], 0)).await;
+            assert_eq!(served(&r), [0], "{r:?}");
+            // Partition 0 has more to read than the next fetch takes, and none of it can be handed out.
+            let long = [b'x'; 400];
+            for _ in 0..8 {
+                root.produce("orders", 0, native_batch(&[(1000, None, &long)])).await.unwrap();
+            }
+            for v in [&long, &long] {
+                root.produce("orders", 1, native_batch(&[(1000, None, v)])).await.unwrap();
+            }
+            let conn_b = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let mut req = share_fetch_of("workers", &b.member_id, 0, &[(topic, 0), (topic, 1)], 0);
+            req.max_bytes = 1_000;
+            let r = share_fetch_raw(&conn_b, 1, 1, &req).await;
+            let records: Vec<(i32, usize)> = share_parts(&r).into_iter().map(|p| (p.1, p.4.len())).collect();
+            assert_eq!(records, [(0, 0), (1, 2)], "all the bytes go to partition 1");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn batch_size_cuts_what_a_share_fetch_acquires() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, _, conn, epoch) = two_loaded(&rt).await;
+            for _ in 0..3 {
+                root.produce("orders", 0, native_batch(&[(1000, None, b"a"), (1000, None, b"b")])).await.unwrap();
+            }
+            let mut req = share_fetch_of("workers", &m.member_id, epoch, &[], 0);
+            req.batch_size = 3;
+            let r = share_fetch_raw(&conn, 100, 1, &req).await;
+            let lens: Vec<i64> = acquired_of(&r).iter().map(|(first, last, _)| last - first + 1).collect();
+            assert_eq!(lens, [4, 2], "cut at the first log batch once it holds 3: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn a_second_fetch_does_not_return_acquired_records() {
     lotse_sim::check_few_seeds(2, |seed| {
@@ -19677,19 +19806,9 @@ fn a_fetch_from_a_follower_is_refused_not_leader_6() {
             let follower = (1..=3).find(|n| *n != leader).unwrap();
             let topic = topic(&metadata(&probe, 2, 12, Some(&["orders"]), false).await, "orders").topic_id;
             let conn = kafka_as(&rt, "f1", &format!("n{follower}:9092"), "alice", "alice-pw").await;
-            let mut got = None;
-            for i in 0..100 {
-                // The follower's replica of the coordinator group may not know the member yet.
-                let r =
-                    share_fetch_raw(&conn, i, 1, &share_fetch_of("workers", &m.member_id, 0, &[(topic, 0)], 0)).await;
-                if r.error_code == 0 {
-                    got = Some(r);
-                    break;
-                }
-                assert_eq!(r.error_code, UNKNOWN_MEMBER_ID, "{r:?}");
-                rt.sleep(TICK * 10).await;
-            }
-            let r = got.expect("the follower answers");
+            // Whether or not its replica of the coordinator group knows the member yet, it is not called unknown.
+            let r = share_fetch_raw(&conn, 1, 1, &share_fetch_of("workers", &m.member_id, 0, &[(topic, 0)], 0)).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
             let p = &r.responses[0].partitions[0];
             assert_eq!(p.error_code, NOT_LEADER_OR_FOLLOWER, "{r:?}");
             assert_eq!((p.current_leader.leader_id, p.current_leader.leader_epoch), (leader, epoch), "{r:?}");
