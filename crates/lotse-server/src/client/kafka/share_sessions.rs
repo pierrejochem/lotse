@@ -63,6 +63,9 @@ struct Session {
     serial: u64,
     /// The epoch the next fetch names.
     epoch: i32,
+    /// The fetches that continued it. Which partition comes first goes by them, not by the epoch, which a
+    /// `ShareAcknowledge` moves on too: a member that sends one after each fetch would always start at the same.
+    turns: u64,
     partitions: BTreeMap<Tp, Cached>,
     next_order: u64,
     /// The connection that opened it: the session ends with it.
@@ -109,7 +112,8 @@ pub(crate) enum Context {
     Subsequent {
         /// The session and the epoch the request named.
         within: Within,
-        /// The session's partitions, in the order they were named.
+        /// The session's partitions, in the order they were named, but with each fetch starting at the next one, so
+        /// that none is served last every time.
         partitions: Vec<Tp>,
     },
     /// Epoch −1: the session is gone and nothing is fetched; the member's records in these partitions are released.
@@ -223,6 +227,7 @@ impl ShareSessions {
                     owner: asked.owner,
                     serial: self.next_serial,
                     epoch: next_epoch(INITIAL_EPOCH),
+                    turns: 0,
                     partitions: BTreeMap::new(),
                     next_order: 0,
                     conn: asked.conn.clone(),
@@ -266,8 +271,12 @@ impl ShareSessions {
                 }
                 self.cached = self.cached - before + after;
                 s.epoch = next_epoch(epoch);
+                s.turns += 1;
                 let within = Within { serial: s.serial, continued: Some(epoch) };
-                Ok(Context::Subsequent { within, partitions: s.named() })
+                let mut partitions = s.named();
+                let turn = s.turns % (partitions.len() as u64).max(1);
+                partitions.rotate_left(turn as usize);
+                Ok(Context::Subsequent { within, partitions })
             }
         }
     }

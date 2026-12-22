@@ -42,7 +42,7 @@ fn session_epochs_are_checked_122_123() {
     // Epoch 0 opens it; the next fetch names 1, then 2.
     assert_eq!(tps(s.context(&key("m"), ask(0, &[(T, 1), (T, 0)], &[], &conn))), [(T, 1), (T, 0)], "in its order");
     assert_eq!(s.context(&key("m"), ask(2, &[], &[], &conn)), Err(Refusal::Code(INVALID_SHARE_SESSION_EPOCH)));
-    assert_eq!(tps(s.context(&key("m"), ask(1, &[(T, 2)], &[(T, 0)], &conn))), [(T, 1), (T, 2)]);
+    assert_eq!(tps(s.context(&key("m"), ask(1, &[(T, 2)], &[(T, 0)], &conn))), [(T, 2), (T, 1)], "one turn on");
     // The same epoch again, a request sent twice, is out of order.
     assert_eq!(s.context(&key("m"), ask(1, &[], &[], &conn)), Err(Refusal::Code(INVALID_SHARE_SESSION_EPOCH)));
     assert!(matches!(

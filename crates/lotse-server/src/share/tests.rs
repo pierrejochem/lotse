@@ -949,3 +949,12 @@ fn acquirable_offsets_are_those_an_acquisition_would_take() {
     let p = SharePartition::new(config(100), settled(0, state), 1);
     assert_eq!((p.acquirable(0, 8), p.acquirable(0, 10)), (7, 9));
 }
+
+#[test]
+fn a_fetch_reaches_past_the_end_only_with_a_free_lock() {
+    let mut p = SharePartition::new(config(5), settled(0, vec![]), 1);
+    p.acquire(0, "m1", &[r(0, 3)], 4, AcquireMode::BatchOptimized);
+    assert_eq!(p.reach(), i64::MAX);
+    p.acquire(0, "m1", &[r(4, 4)], 1, AcquireMode::BatchOptimized);
+    assert_eq!(p.reach(), 4);
+}

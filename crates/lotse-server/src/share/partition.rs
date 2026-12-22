@@ -294,6 +294,11 @@ impl SharePartition {
         if free > 0 { max_records.min(free) } else { max_records }
     }
 
+    /// The last offset a fetch may acquire: with no free lock, nothing past the end offset.
+    pub(crate) fn reach(&self) -> i64 {
+        if self.in_flight() < i64::from(self.config.max_record_locks) { i64::MAX } else { self.end }
+    }
+
     /// How many of the offsets `first..=last`, at or after the next fetch
     /// offset, a fetch may acquire: those that came back, those the settled
     /// state left out while its gaps are still open, and new ones while
@@ -303,8 +308,7 @@ impl SharePartition {
             return 0;
         }
         let new = in_range(self.end + i64::from(!self.batches.is_empty()), i64::MAX, first, last);
-        let locks = self.in_flight() < i64::from(self.config.max_record_locks);
-        let mut n = if locks { new } else { 0 };
+        let mut n = if self.reach() == i64::MAX { new } else { 0 };
         let floor = self.batches.range(..=first).next_back().map_or(first, |(&k, _)| k);
         let mut covered = new;
         for b in self.batches.range(floor..=last).map(|(_, b)| b) {

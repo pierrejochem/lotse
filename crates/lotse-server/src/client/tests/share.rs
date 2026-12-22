@@ -129,7 +129,12 @@ async fn new_term(rt: &SimRuntime, groups: &mut Groups) -> u64 {
 
 /// Appends `raw` to partition 0 of stream 7 and commits it; its first offset.
 async fn put(groups: &mut Groups, raw: Bytes) -> i64 {
-    let r = groups.get_mut(&G).unwrap();
+    put_in(groups, G, raw).await
+}
+
+/// [`put`] for the partition of group `g`.
+async fn put_in(groups: &mut Groups, g: GroupId, raw: Bytes) -> i64 {
+    let r = groups.get_mut(&g).unwrap();
     let first = r.raft_ref().last_index() as i64;
     r.propose(raw).unwrap();
     for _ in 0..3 {
@@ -1761,5 +1766,132 @@ fn a_deferred_share_fetch_goes_on_though_nothing_changed() {
         let view = d.view();
         d.clients.after_round(&view, &mut groups).await.unwrap();
         assert_eq!(offsets(&share_answer(&conns[1]).expect("answered")), [first + 6, first + 10]);
+    });
+}
+
+/// Stream 7 with compacted batches in partition 0, as [`compacted_log`], and partition 1 plain, both loaded, and `m1`'s
+/// session of partition 1, then 0, its next epoch 1.
+async fn plain_beside_compacted(rt: &SimRuntime) -> (CoordDriver, Groups, Arc<Outbox>, i64) {
+    let mut groups = with_group(rt).await;
+    let mut plain =
+        Replica::open(rt.clone(), "plain", Config::new(1, vec![1]), Nothing, LogConfig::default()).await.unwrap();
+    lead(&mut plain).await;
+    groups.insert(G + 1, plain);
+    let mut d = CoordDriver::new(rt);
+    d.two_partitions = true;
+    let conn = kafka_outbox();
+    let both = |r: &mut lotse_kafka::messages::ShareFetchRequest| {
+        let mut plain = r.topics[0].partitions[0].clone();
+        plain.partition_index = 1;
+        r.topics[0].partitions.insert(0, plain);
+    };
+    share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), both).await;
+    assert_eq!(share_answer(&conn).expect("answered").error_code, 0);
+    serve(&mut d, &mut groups).await;
+    let view = d.view();
+    assert!((0..2).all(|p| d.clients.shares.is_loaded(&(DEFAULT_TENANT.into(), "g".into(), 7, p))));
+    d.clients.after_round(&view, &mut groups).await.unwrap();
+    let first = put_compacted(&mut groups, |o| o == 0 || o == 4).await;
+    for _ in 1..10 {
+        put_compacted(&mut groups, |o| o == 0 || o == 4).await;
+    }
+    (d, groups, conn, first)
+}
+
+/// Partition `index` of an answer: its error and how many ranges it acquired.
+fn part(r: &lotse_kafka::messages::ShareFetchResponse, index: i32) -> Option<(i16, usize)> {
+    let mut parts = r.responses.iter().flat_map(|t| &t.partitions);
+    parts.find(|p| p.partition_index == index).map(|p| (p.error_code, p.acquired_records.len()))
+}
+
+#[test]
+fn a_compacted_partition_is_served_beside_one_that_always_has_an_answer() {
+    // The other has data every time, or answers an error: it is not led.
+    for led in [true, false] {
+        Sim::new(138).run(move |rt| async move {
+            let (mut d, mut groups, conn, _) = plain_beside_compacted(&rt).await;
+            d.clients.share_scan.limit = 1;
+            if !led {
+                let cfg = Config::new(1, vec![1]);
+                let r = Replica::open(rt.clone(), "other", cfg, Nothing, LogConfig::default()).await.unwrap();
+                groups.insert(G + 1, r);
+            }
+            let mut served = 0;
+            for epoch in 1..=4 {
+                if led {
+                    put_in(&mut groups, G + 1, data(1)).await;
+                }
+                // Others used up the round's decoding before the fetch came.
+                d.clients.share_scan.decoded = 1;
+                // An error ends the wait for more bytes, a turn at decoding or not.
+                let wait = if led { 0 } else { 60_000 };
+                share_fetch_with(&mut d, &mut groups, &conn, epoch + 1, ("m1", epoch, wait), |r| r.topics.clear())
+                    .await;
+                let view = d.view();
+                d.clients.after_round(&view, &mut groups).await.unwrap();
+                let r = share_answer(&conn).expect("answered within a round");
+                assert_eq!(part(&r, 1), Some(if led { (0, 1) } else { (6, 0) }), "the other's answer stands: {r:?}");
+                served += usize::from(part(&r, 0).is_some_and(|p| p.1 > 0));
+            }
+            assert_eq!(served, 4, "led {led}: every fetch had its turn at decoding");
+        });
+    }
+}
+
+#[test]
+fn the_partitions_take_turns_though_acknowledgements_move_the_epoch_on_too() {
+    Sim::new(139).run(|rt| async move {
+        let (mut d, mut groups, conn, _) = plain_beside_compacted(&rt).await;
+        let mut served = [0, 0];
+        for i in 0..4 {
+            put_in(&mut groups, G + 1, data(4)).await;
+            let epoch = 1 + 2 * i;
+            share_fetch_with(&mut d, &mut groups, &conn, 2 * i + 2, ("m1", epoch, 0), |r| {
+                r.topics.clear();
+                (r.max_records, r.share_acquire_mode) = (1, 1);
+            })
+            .await;
+            let r = share_answer(&conn).expect("answered");
+            for p in 0..2 {
+                served[p as usize] += part(&r, p).map_or(0, |p| p.1);
+            }
+            share_ack(&mut d, &mut groups, &conn, 2 * i + 3, ("m1", epoch + 1, 0), &[]).await;
+            assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+            d.rounds(&mut groups).await;
+        }
+        assert_eq!(served, [2, 2]);
+    });
+}
+
+#[test]
+fn with_every_lock_used_nothing_past_the_end_is_decoded() {
+    Sim::new(140).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 100, &[("share.partition.max.record.locks", "100")]).await;
+        for _ in 0..5 {
+            put_compacted(&mut groups, |o| o == 0).await;
+        }
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s + 50, s + 50, &[2])]).await;
+        // The record that came back goes out; those past the end could not, and are not looked at.
+        let other = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &other, 1, ("m2", 0, 0)).await;
+        assert_eq!(acquired(&share_answer(&other).unwrap()), [(s + 50, s + 50, 2)]);
+        assert_eq!(d.clients.share_scan.batches, 0);
+    });
+}
+
+#[test]
+fn a_partition_s_error_still_ends_the_wait_of_a_deferred_share_fetch() {
+    Sim::new(141).run(|rt| async move {
+        let (mut d, mut groups, conn, first) = plain_beside_compacted(&rt).await;
+        let r = Replica::open(rt.clone(), "other", Config::new(1, vec![1]), Nothing, LogConfig::default());
+        groups.insert(G + 1, r.await.unwrap());
+        d.clients.share_scan.decoded = usize::MAX;
+        share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 1, 60_000), |r| r.topics.clear()).await;
+        assert!(share_answer(&conn).is_none(), "a turn at decoding first");
+        // All there is comes with that turn, less than it asked to wait for; the error is not kept back for more.
+        let view = d.view();
+        d.clients.after_round(&view, &mut groups).await.unwrap();
+        let r = share_answer(&conn).expect("answered");
+        assert_eq!((part(&r, 1), offsets(&r)), (Some((6, 0)), kept(first, 10)));
     });
 }

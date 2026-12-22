@@ -18,7 +18,7 @@
 //! the stream lacks `UNKNOWN_TOPIC_OR_PARTITION`.
 //!
 //! No partition starves the others: a continued session's partitions are taken in turn, the first one moving on with
-//! every epoch (Kafka's `PartitionRotateStrategy`); one that can hand out nothing, its record locks used up, is not
+//! every fetch (Kafka's `PartitionRotateStrategy`, which goes by the epoch); one that can hand out nothing, its record locks used up, is not
 //! read; and the bytes are divided evenly among those with something to read (Kafka's `UNIFORM`
 //! `PartitionMaxBytesStrategy`; Kafka counts those with nothing to read too).
 //!
@@ -31,10 +31,11 @@
 //! delivery counts. A fetch waits as a native one does, without holding the main loop: until it has `MinBytes` to hand
 //! out, or `MaxWaitMs` runs out, or a partition answers with an error; nothing is acquired while it waits, so what it
 //! has not handed out stays available to other members. A waiting fetch whose connection closed is dropped, and one
-//! whose session ended or whose member left the group meanwhile is refused: what it acquired could not be released.
+//! whose session ended or whose member left the group meanwhile acquires nothing, since that could not be released: it
+//! is refused, or, where it carried acknowledgements, which are written by then, answered with their outcomes alone.
 //!
 //! Offsets without a record to deliver are gaps: control batches, records compaction removed, and, for a read_committed
-//! group, aborted transactions. The leader archives them itself ([`gaps`]): those a fetch would read next before it
+//! group, aborted transactions. The leader archives them itself ([`scan`]): those a fetch would read next before it
 //! decides anything, so that a fetch over gaps alone reads on or waits, and those among what it acquired before it
 //! answers. Kafka hands out all but the aborted ones and has the client acknowledge them as gaps. A client still has
 //! to where one compacted batch has more holes than the answer has room to name ranges.
@@ -322,6 +323,8 @@ pub(crate) struct PendingShareFetch {
     refused_later: Option<i16>,
     /// How long the answer's bytes hold this connection's fetches back (ADR 0148).
     throttle_ms: u32,
+    /// A partition failed in a try before it was deferred: it waits for no more bytes.
+    failed: bool,
     /// Whether its last try ended before it was through.
     deferred: Deferred,
 }
@@ -329,7 +332,7 @@ pub(crate) struct PendingShareFetch {
 /// Why a share fetch is to be tried again in the next round whatever else happens; in the order they are tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Deferred {
-    /// Others used up the round's decoding ([`GapDecode`]) before it had any.
+    /// Others used up the round's decoding ([`GapDecode`]) before it had any, and a partition of it needs some.
     Starved,
     /// It passed as many gaps as one try may and found nothing yet.
     Cut,
@@ -484,12 +487,14 @@ impl Gaps {
 
 /// The bytes share fetches decode in a round of the node to find the holes in compacted batches. Every fetch of a
 /// round shares them, so neither a long backlog, nor many fetches, nor small batches that decode to large ones keep
-/// the node from its elections: a round decodes at most `limit` and one batch more, which may be longer than all of
-/// it, so that a batch of any length is passed. A fetch left without waits for the next round
+/// the node from its elections. The count starts again when the waiting fetches are tried, after the round's requests
+/// were taken: from one such time to the next at most `limit` is decoded and one batch more, which may be longer than
+/// all of it, so that a batch of any length is passed. One turn of the node's loop, whose requests spend what the last
+/// one left, decodes at most twice that. A fetch left without waits for the next round, which starts with it
 /// ([`Clients::share_fetches_deferred`]).
 #[derive(Debug)]
 pub(crate) struct GapDecode {
-    /// Decoded in this round.
+    /// Decoded since the waiting fetches were last tried.
     pub(crate) decoded: usize,
     /// No further batch is decoded in a round once so many bytes were.
     pub(crate) limit: usize,
@@ -553,12 +558,12 @@ struct Scanned {
 ///
 /// Batch by batch, since only its records tell where a compacted batch has holes, and decoding them is work done on
 /// the node's main loop: it ends once `want` records were found that `acquirable` says may be handed out in an offset
-/// range, or before a compacted batch the round has no decoding left for ([`GapDecode`]). Nothing past the last batch
-/// scanned may be acquired.
+/// range, past `reach`, the last offset that may be, or before a compacted batch the round has no decoding left for
+/// ([`GapDecode`]). Nothing past the last batch scanned may be acquired.
 fn scan(
     from: i64,
     records: &Bytes,
-    want: i64,
+    (want, reach): (i64, i64),
     acquirable: impl Fn(i64, i64) -> i64,
     aborted: impl Fn(u64, u64) -> bool,
     decode: &mut GapDecode,
@@ -573,6 +578,9 @@ fn scan(
     while !rest.is_empty() && s.found < want {
         let (b, next) = Batch::parse(&rest)?;
         let r = range_of(&b);
+        if r.first > reach {
+            break;
+        }
         let a = b.attributes();
         let data = a.kind == BatchKind::Data && !a.control;
         let gone = !data || b.is_empty() || (a.transactional && aborted(b.producer_id(), b.base_offset()));
@@ -705,6 +713,7 @@ impl Clients {
             acks: ShareAcks::default(),
             refused_later: None,
             throttle_ms: 0,
+            failed: false,
             deferred: Deferred::No,
         };
         // The partitions of a session it closes, to release what the member holds there.
@@ -715,11 +724,8 @@ impl Clients {
                 pending.within = Some(within);
                 partitions
             }
-            Ok(Context::Subsequent { within, mut partitions }) => {
+            Ok(Context::Subsequent { within, partitions }) => {
                 pending.within = Some(within);
-                // Each fetch of the session starts at the next partition, so none is served last every time.
-                let turn = usize::try_from(call.epoch).unwrap_or(0) % partitions.len().max(1);
-                partitions.rotate_left(turn);
                 partitions
             }
             Ok(Context::Final(tps)) => {
@@ -1001,7 +1007,7 @@ impl Clients {
                 let scanned = scan(
                     from,
                     &records,
-                    share.room(p.max_records - found),
+                    (share.room(p.max_records - found), share.reach()),
                     |first, last| share.acquirable(first, last),
                     |producer, o| r.committed && replica.aborted_at(producer, o),
                     &mut self.share_scan,
@@ -1048,14 +1054,18 @@ impl Clients {
         }
         // Nothing is acquired while the fetch waits, so what it has not handed out stays available to others.
         let enough = total >= p.min_bytes.max(1) || (full && total > 0);
-        // One that others left no decoding has not been tried yet: it is not told that there is nothing.
-        let starved = total == 0 && stopped && self.share_scan.decoded == decoded_before;
+        p.failed |= any_error;
+        // One that others left no decoding is not answered yet, whatever its other partitions have or answer: the
+        // partition that needed some would look empty, and lose its turn with every fetch that comes to a round used
+        // up already. In the next round it comes first and decodes, so this happens to it only while others wait
+        // before it, each of them once.
+        let starved = stopped && self.share_scan.decoded == decoded_before;
         p.deferred = match total == 0 && (stopped || passed) {
             _ if starved => Deferred::Starved,
             true => Deferred::Cut,
             false => Deferred::No,
         };
-        if !enough && !any_error && (starved || (!final_try && !p.no_wait)) {
+        if starved || (!enough && !p.failed && !final_try && !p.no_wait) {
             return Ok(Some(p));
         }
 
@@ -1085,7 +1095,7 @@ impl Clients {
         }
         // Nothing to hand out after all: wait for what comes back or comes new. A partition that can acquire hands
         // out what it read, so this only keeps a member from asking in a loop should one ever not.
-        if handed == 0 && !any_error && !final_try && !p.no_wait {
+        if handed == 0 && !p.failed && !final_try && !p.no_wait {
             return Ok(Some(p));
         }
         if handed > 0 {
@@ -1256,7 +1266,7 @@ mod tests {
         for (want, batches) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)] {
             let mut decode = GapDecode::default();
             let all = |first: i64, last: i64| last - first + 1;
-            let s = scan(0, &records, want, all, |_, _| false, &mut decode).unwrap();
+            let s = scan(0, &records, (want, i64::MAX), all, |_, _| false, &mut decode).unwrap();
             assert_eq!((s.len, s.found, s.stopped), (batches * one.len(), 2 * batches as i64, false), "want {want}");
             assert_eq!(decode.batches, batches);
             let holes = [r(1, 3), r(5, 5), r(7, 9), r(11, 11), r(13, 15), r(17, 17)];

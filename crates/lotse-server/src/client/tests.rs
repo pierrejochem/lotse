@@ -5190,6 +5190,8 @@ struct CoordDriver {
     now: Instant,
     /// The coordinator group: `G`, unless a test keeps it apart.
     coordinator: GroupId,
+    /// Stream 7 has a second partition, `G + 1`.
+    two_partitions: bool,
 }
 
 impl CoordDriver {
@@ -5200,6 +5202,7 @@ impl CoordDriver {
             jobs: Vec::new(),
             now: rt.now(),
             coordinator: G,
+            two_partitions: false,
         }
     }
 
@@ -5207,10 +5210,13 @@ impl CoordDriver {
     fn view(&self) -> ClusterView<'static> {
         static STREAMS: std::sync::LazyLock<[StreamConfig; 1]> =
             std::sync::LazyLock::new(|| [StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G] }]);
+        static TWO: std::sync::LazyLock<[StreamConfig; 1]> = std::sync::LazyLock::new(|| {
+            [StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G, G + 1] }]
+        });
         static ADDRS: BTreeMap<NodeId, String> = BTreeMap::new();
         static VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
         ClusterView {
-            streams: &STREAMS[..],
+            streams: if self.two_partitions { &TWO[..] } else { &STREAMS[..] },
             queues: &[],
             exchanges: &[],
             deleted: &NOTHING_DELETED,
