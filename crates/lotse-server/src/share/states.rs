@@ -104,6 +104,22 @@ impl ShareStates {
         self.states.iter().flat_map(|(g, held)| held.keys().map(move |_| g.as_str()))
     }
 
+    /// Whether a state at these epochs was altered, deleted or claimed by a
+    /// newer leader since it was read. Epochs only rise, so what an older
+    /// state says stays true: a replica that is behind may miss it, but
+    /// never says so of a state that is current.
+    pub(crate) fn outdates(
+        &self,
+        key: &str,
+        resource: u64,
+        partition: u32,
+        leader_epoch: i32,
+        state_epoch: i32,
+    ) -> bool {
+        let at = Settled { start_offset: -1, state_epoch, batches: Vec::new() };
+        self.fences(key, resource, partition, leader_epoch, &at)
+    }
+
     /// Applies a record: a write replaces what is held unless it is fenced
     /// ([`ShareStates::fences`]), and is ignored if it is; an alter sets
     /// start offsets, whatever is held; a delete drops what it names.

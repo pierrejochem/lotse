@@ -718,11 +718,9 @@ impl Clients {
         };
         // The partitions of a session it closes, to release what the member holds there.
         let mut ended = None;
-        let mut opened = false;
         let context = if call.too_many { Err(Refusal::LimitReached) } else { self.share_sessions.context(&key, asked) };
         let partitions = match context {
             Ok(Context::Full { within, partitions }) => {
-                opened = true;
                 pending.within = Some(within);
                 partitions
             }
@@ -751,6 +749,7 @@ impl Clients {
         let partitions = if call.renew_only { Vec::new() } else { partitions };
         let ids = partitions.iter().chain(call.acks.partitions.keys()).map(|(id, _)| *id).collect();
         let topics = self.judge_share_topics(ids, (principal, mechanism), &outbox.peer, &tenant, view);
+        let unchecked = self.share_sessions.unchecked(&key);
         for tp in partitions {
             let (topic_id, index) = tp;
             let mut part =
@@ -763,8 +762,11 @@ impl Clients {
                         part.error = Some(code::UNKNOWN_TOPIC_OR_PARTITION);
                     } else if call.behind {
                         part.error = Some(code::NOT_LEADER_OR_FOLLOWER);
-                    } else if opened && let Ok(partition) = u32::try_from(index) {
+                    } else if unchecked.contains(&tp)
+                        && let Ok(partition) = u32::try_from(index)
+                    {
                         self.shares.check(&(tenant.clone(), key.1.clone(), resource, partition), view, groups);
+                        self.share_sessions.checked(&key, &tp);
                     }
                 }
             }

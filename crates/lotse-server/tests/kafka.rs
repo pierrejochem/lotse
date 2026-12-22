@@ -20921,3 +20921,111 @@ fn describe_offsets_asks_other_leaders_for_the_end() {
         })
     });
 }
+
+/// Records `a`, `b` and `c` in partition 0 of `orders`, a share group `workers` that reads from the start and has
+/// accepted the first `done` of them, its member gone while its share session stays open: the member, that session's
+/// connection and next epoch, the topic id and the first record's offset.
+async fn left_with_an_open_session(
+    rt: &SimRuntime,
+    root: &Client<SimRuntime>,
+    done: i64,
+) -> (ShareMember, SimConn, i32, [u8; 16], i64) {
+    let (mut m, topic) = share_member(rt, "c1", "workers").await;
+    let conn = kafka_as(rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+    share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+    let records = [(1000, None, b"a".as_slice()), (1000, None, b"b"), (1000, None, b"c")];
+    root.produce("orders", 0, native_batch(&records)).await.unwrap();
+    let (tp, mut id) = ((topic, 0), 10);
+    let (r, epoch) = share_fetch_until_acquired(rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+    let (first, last, _) = acquired_of(&r)[0];
+    let mut acks: Vec<(i64, i64, &[i8])> = vec![(first, first + done - 1, &[1])];
+    if first + done <= last {
+        acks.push((first + done, last, &[2]));
+    }
+    let ack = share_ack_of("workers", &m.member_id, epoch, tp, &acks);
+    assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &ack).await), (0, vec![0]));
+    assert_eq!(m.leave().await.error_code, 0);
+    (m, conn, epoch + 1, topic, first)
+}
+
+#[test]
+fn a_partition_added_to_a_session_after_an_alter_starts_where_the_alter_says() {
+    // The next member opens its session with another partition and adds this one, which its leader still holds as it
+    // was: skipped ahead, or back over what was accepted, with nothing new produced.
+    for (done, to, want) in [(1, 2, &["c"][..]), (3, 0, &["a", "b", "c"])] {
+        lotse_sim::check_few_seeds(2, |seed| {
+            Sim::new(seed).run(|rt| async move {
+                let (node, root) = kip848_node(&rt).await;
+                let (_m, _open, _, topic, first) = left_with_an_open_session(&rt, &root, done).await;
+                let conn = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+                let r = alter_share_offsets(&conn, 100, "workers", &[("orders", 0, first + to)]).await;
+                assert_eq!(altered(&r).0, 0, "{r:?}");
+                let (n, _) = share_member(&rt, "c2", "workers").await;
+                let r =
+                    share_fetch_raw(&conn, 101, 1, &share_fetch_of("workers", &n.member_id, 0, &[(topic, 1)], 0)).await;
+                assert_eq!(r.error_code, 0, "{r:?}");
+                let (mut id, member) = (200, ("workers", n.member_id.as_str()));
+                let (r, _) = share_fetch_until_acquired(&rt, &conn, member, 1, &[(topic, 0)], &mut id).await;
+                assert_eq!(acquired_values(&r), want, "{r:?}");
+                stop(node).await;
+            })
+        });
+    }
+}
+
+#[test]
+fn a_member_that_comes_back_to_its_session_after_an_alter_starts_where_the_alter_says() {
+    for (done, to, want) in [(1, 2, &["c"][..]), (3, 0, &["a", "b", "c"])] {
+        lotse_sim::check_few_seeds(2, |seed| {
+            Sim::new(seed).run(|rt| async move {
+                let (node, root) = kip848_node(&rt).await;
+                let (mut m, open, epoch, topic, first) = left_with_an_open_session(&rt, &root, done).await;
+                let conn = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+                let r = alter_share_offsets(&conn, 100, "workers", &[("orders", 0, first + to)]).await;
+                assert_eq!(altered(&r).0, 0, "{r:?}");
+                m.epoch = 0;
+                share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+                let (mut id, member) = (200, ("workers", m.member_id.as_str()));
+                let (r, _) = share_fetch_until_acquired(&rt, &open, member, epoch, &[(topic, 0)], &mut id).await;
+                assert_eq!(acquired_values(&r), want, "{r:?}");
+                stop(node).await;
+            })
+        });
+    }
+}
+
+#[test]
+fn a_viewer_describes_share_offsets_and_changes_none() {
+    // DESCRIBE is not READ: what bob may see and not read he may not alter or delete.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("app-in", 1, 1).await.unwrap();
+            let binding = |r, prefix: &str| RoleBindingData {
+                prefix: prefix.into(),
+                ..user_binding("bob", r, lotse_server::DEFAULT_TENANT)
+            };
+            let bindings = vec![binding(role::VIEWER, ""), binding(role::CONSUMER, "app-")];
+            root.alter_role_bindings(bindings, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let alice = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            for (id, group) in [(1, "other"), (2, "app-g")] {
+                let r = alter_share_offsets(&alice, id, group, &[("orders", 0, 7), ("app-in", 0, 7)]).await;
+                assert_eq!(r.error_code, 0, "{r:?}");
+            }
+            let bob = kafka_as(&rt, "f2", KAFKA_ADDR, "bob", "bob-pw").await;
+            let g = describe_share_offsets(&bob, 1, "other", Some(&[("orders", &[0])])).await;
+            assert_eq!((g.error_code, share_offsets(&g)[0].2), (0, 7), "{g:?}");
+            let r = alter_share_offsets(&bob, 2, "other", &[("app-in", 0, 9)]).await;
+            assert_eq!(altered(&r), (GROUP_AUTHORIZATION_FAILED, vec![]), "{r:?}");
+            assert_eq!(delete_share_offsets(&bob, 3, "other", &["app-in"]).await, (GROUP_AUTHORIZATION_FAILED, vec![]));
+            let r = alter_share_offsets(&bob, 4, "app-g", &[("orders", 0, 9)]).await;
+            assert_eq!(altered(&r), (0, vec![("orders".into(), 0, TOPIC_AUTHORIZATION_FAILED)]), "{r:?}");
+            let refused = vec![("orders".to_string(), TOPIC_AUTHORIZATION_FAILED)];
+            assert_eq!(delete_share_offsets(&bob, 5, "app-g", &["orders"]).await, (0, refused));
+            let g = describe_share_offsets(&bob, 6, "app-g", Some(&[("orders", &[0])])).await;
+            assert_eq!(share_offsets(&g)[0].2, 7, "unchanged: {g:?}");
+            stop(node).await;
+        })
+    });
+}

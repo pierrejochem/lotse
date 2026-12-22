@@ -892,6 +892,35 @@ mod zone_reads {
         )
     }
 
+    /// A partition's end is asked of the resource named by id, never of one that took its name since: a route to an
+    /// older one is looked up again, and an id that is gone is `UNKNOWN_RESOURCE`.
+    #[test]
+    fn the_high_watermark_is_of_the_resource_asked_for() {
+        use lotse_rt::Clock as _;
+        lotse_sim::Sim::new(41).run(|rt| async move {
+            let heard = Heard::default();
+            serve(&rt, "a", &heard, |r| (vec![], common(r)));
+            rt.sleep(Duration::from_millis(1)).await;
+            let c = client(&rt, None);
+            assert_eq!(c.high_watermark(7, 0).await.unwrap(), 0);
+            let asked = |heard: &Heard| heard_of(heard, lotse_proto::ApiKey::LIST_OFFSETS).len();
+            assert_eq!(asked(&heard), 1);
+            // The route was made for an earlier stream of the name.
+            let stale = crate::Route { resource_id: 5, leader: 1, term: 1 };
+            c.routes.lock().unwrap().insert(("s".into(), 0), stale);
+            assert_eq!(c.high_watermark(7, 0).await.unwrap(), 0);
+            assert_eq!(asked(&heard), 2);
+            // The stream asked for is gone, its name another's now.
+            c.names.lock().unwrap().insert(5, "s".into());
+            let gone = c.high_watermark(5, 0).await;
+            assert!(
+                matches!(gone, Err(crate::ClientError::Broker { code: ErrorCode::UNKNOWN_RESOURCE, .. })),
+                "{gone:?}"
+            );
+            assert_eq!(asked(&heard), 2, "the other stream is not asked");
+        });
+    }
+
     /// The requests of kind `key` that were heard, as (host, read_at_least).
     fn heard_of(heard: &Heard, key: lotse_proto::ApiKey) -> Vec<(String, Vec<GroupIndex>)> {
         let heard = heard.lock().unwrap();

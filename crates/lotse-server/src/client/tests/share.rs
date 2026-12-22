@@ -539,18 +539,35 @@ fn a_fenced_write_drops_the_partition_and_answers_not_leader() {
         let p = loaded(&mut d, &mut groups).await;
         let s = p.next_fetch_offset();
         acquire(p, now, "m1", s, s);
-        // A newer leader of the partition claims the state (this node does not know it yet).
+        // A newer leader of the partition claims the state (this node, between two rounds, does not know it yet).
         let term = groups[&G].raft_ref().term() as i32;
-        let claimed = d.ask(&mut groups, Some(share_read_at(term + 1))).await;
-        assert!(matches!(&claimed, Some(Response::ReadShareState(r)) if r.error == ErrorCode::NONE), "{claimed:?}");
         let view = d.view();
+        let Request::ReadShareState(claim) = share_read_at(term + 1) else { unreachable!() };
+        d.clients.read_share_state(d.outbox.clone(), 1, &claim, &view, &mut groups);
+        for _ in 0..3 {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+        }
+        assert_eq!(groups[&G].coordinator().shares().get("g", 7, 0).unwrap().leader_epoch, term + 1);
+        d.clients.busy.clear();
         let ShareAck::Waiting(ticket) = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s)], &view, &groups)
         else {
             panic!()
         };
-        serve(&mut d, &mut groups).await;
+        // The coordinator refuses the write.
+        let jobs = d.clients.take_share_jobs();
+        let [ShareJob { generation, request: ShareRequest::Write(w), .. }] = &jobs[..] else { panic!("{jobs:?}") };
+        let writer = Arc::new(Outbox::default());
+        d.clients.write_share_state(writer.clone(), 1, w.clone(), &view, &mut groups);
+        let refused = match &drain(&writer, ApiKey::WRITE_SHARE_STATE).0[..] {
+            [Response::Outcome(o)] => o.error,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused, ErrorCode::FENCED_STATE_EPOCH);
+        d.clients.share_answered(&key(), *generation, ShareAnswer::Written(refused), &view, &groups);
         assert_eq!(d.clients.shares.take_acks(), vec![(ticket, Err(ErrorCode::NOT_LEADER))]);
         assert!(!d.clients.shares.is_loaded(&key()));
+        d.rounds(&mut groups).await;
+        drain(&d.outbox, ApiKey::READ_SHARE_STATE);
         let state = held(&mut d, &mut groups).await;
         assert_eq!(state.leader_epoch, term + 1, "the newer leader's state stands");
         assert!(state.batches.iter().all(|b| b.state != share_batch_state::ACKNOWLEDGED), "{state:?}");
@@ -1909,11 +1926,11 @@ fn a_partition_held_while_its_group_is_deleted_writes_nothing_and_loads_again() 
     Sim::new(140).run(|rt| async move {
         let (mut d, mut groups, _conn, s) = holding(&rt, 3, &[]).await;
         assert_eq!(delete_group(&mut d, &mut groups).await, ErrorCode::GROUP_NOT_EMPTY);
-        // The members are gone, the session of one is still open: the partition is held here, and what the member gave
+        // The members are gone, the session of one is still open: the partition was held here, and what the member gave
         // back is still to be written.
         put_share_group(&mut groups, &[]).await;
         assert_eq!(delete_group(&mut d, &mut groups).await, ErrorCode::NONE);
-        assert!(d.clients.shares.is_loaded(&key()), "still held");
+        assert!(!d.clients.shares.is_loaded(&key()), "dropped once the replica here shows it gone");
         assert!(!held(&mut d, &mut groups).await.found);
         // The id is used again before that is written.
         put_share_group(&mut groups, &["m1"]).await;
@@ -2229,5 +2246,247 @@ fn an_alter_is_answered_only_once_it_applied() {
         }
         assert!(committed_first, "the record was committed for a round before it applied");
         assert!(groups[&G].applied() >= last);
+    });
+}
+
+/// Where the coordinator group is led when it is not on this node, which then holds no replica of it either.
+const ELSEWHERE: GroupId = G + 5;
+
+/// The one share-state request asked for, a read that claims nothing: its number.
+fn only_check(d: &mut CoordDriver) -> u64 {
+    let jobs = d.clients.take_share_jobs();
+    let reads = jobs.iter().filter_map(|j| match &j.request {
+        ShareRequest::Read(read) => Some((j.generation, read.leader_epoch)),
+        ShareRequest::Write(_) => None,
+    });
+    let [(generation, -1)] = reads.collect::<Vec<_>>()[..] else { panic!("one read that claims nothing: {jobs:?}") };
+    generation
+}
+
+#[test]
+fn a_partition_added_to_an_open_session_is_checked_before_it_is_served() {
+    // A departed member's session keeps the partition loaded here while the offsets are altered; another member adds
+    // it to a session it opened without it.
+    for rewind in [false, true] {
+        Sim::new(150).run(move |rt| async move {
+            let (mut d, mut groups, conn, s) = holding(&rt, 3, &[]).await;
+            // Held as `s + 1`, or as `s + 3` with nothing left to deliver.
+            let done = if rewind { s + 2 } else { s };
+            share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, done, &[1])]).await;
+            serve(&mut d, &mut groups).await;
+            d.clients.shares.release(&key(), "m1");
+            serve(&mut d, &mut groups).await;
+            let p = loaded(&mut d, &mut groups).await;
+            let at = (p.leader_epoch(), p.state_epoch());
+            d.coordinator = ELSEWHERE;
+            let other = kafka_outbox();
+            share_fetch_with(&mut d, &mut groups, &other, 1, ("m2", 0, 0), |r| r.topics.clear()).await;
+            assert_eq!(acquired(&share_answer(&other).unwrap()), []);
+            assert!(d.clients.take_share_jobs().is_empty(), "it names no partition yet");
+            share_fetch(&mut d, &mut groups, &other, 2, ("m2", 1, 1_000)).await;
+            let check = only_check(&mut d);
+            d.rounds(&mut groups).await;
+            assert!(share_answer(&other).is_none(), "nothing is handed out before the answer");
+            let view = d.view();
+            d.clients.share_answered(&key(), check, state_at(at.0, at.1 + 1), &view, &groups);
+            d.rounds(&mut groups).await;
+            // Claimed again: what the alter wrote.
+            let start = if rewind { s } else { s + 2 };
+            let jobs = d.clients.take_share_jobs();
+            let [ShareJob { generation, request: ShareRequest::Read(read), .. }] = &jobs[..] else {
+                panic!("{jobs:?}")
+            };
+            let claimed = ReadShareStateResponse {
+                found: true,
+                leader_epoch: read.leader_epoch,
+                state_epoch: at.1 + 1,
+                start_offset: start,
+                ..Default::default()
+            };
+            d.clients.share_answered(&key(), *generation, ShareAnswer::Read(Ok(claimed)), &view, &groups);
+            past_the_wait(&mut d, &mut groups).await;
+            assert_eq!(acquired(&share_answer(&other).unwrap()), [(start, s + 2, 1)], "rewind {rewind}");
+            // Checked once: the next fetch asks nothing more.
+            share_fetch(&mut d, &mut groups, &other, 3, ("m2", 2, 0)).await;
+            assert!(d.clients.take_share_jobs().iter().all(|j| matches!(j.request, ShareRequest::Write(_))));
+        });
+    }
+}
+
+#[test]
+fn a_partition_a_renewing_fetch_opened_a_session_with_is_checked_by_the_next() {
+    Sim::new(151).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        d.coordinator = ELSEWHERE;
+        let conn = kafka_outbox();
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), |r| {
+            (r.is_renew_ack, r.max_bytes, r.min_bytes, r.max_records, r.max_wait_ms) = (true, 0, 0, 0, 0);
+        })
+        .await;
+        assert_eq!(share_answer(&conn).unwrap().error_code, 0);
+        assert!(d.clients.take_share_jobs().is_empty(), "it fetches nothing");
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
+        only_check(&mut d);
+    });
+}
+
+#[test]
+fn a_node_with_the_coordinator_s_state_drops_what_was_altered_or_deleted() {
+    // Whatever sessions are open: a member that comes back to its own opens none.
+    for alter in [true, false] {
+        Sim::new(152).run(move |rt| async move {
+            let (mut d, mut groups, _conn, s) = holding(&rt, 3, &[]).await;
+            put_share_group(&mut groups, &[]).await;
+            d.rounds(&mut groups).await;
+            serve(&mut d, &mut groups).await;
+            assert!(d.clients.shares.is_loaded(&key()));
+            let code = if alter {
+                alter_to(&mut d, &mut groups, s + 1).await
+            } else {
+                delete_orders(&mut d, &mut groups).await
+            };
+            assert_eq!(code, 0);
+            d.rounds(&mut groups).await;
+            assert!(!d.clients.shares.is_loaded(&key()), "alter {alter}");
+        });
+    }
+}
+
+#[test]
+fn a_node_without_the_coordinator_s_state_asks_for_it_while_sessions_are_open() {
+    Sim::new(153).run(|rt| async move {
+        let (mut d, mut groups, conn, _) = holding(&rt, 3, &[]).await;
+        let p = loaded(&mut d, &mut groups).await;
+        let at = (p.leader_epoch(), p.state_epoch());
+        d.coordinator = ELSEWHERE;
+        let start = d.now;
+        d.now = start + Duration::from_millis(4_999);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.take_share_jobs().is_empty(), "not yet");
+        // The same state, or no answer: it goes on, and is served meanwhile.
+        for (n, answer) in
+            [state_at(at.0, at.1), ShareAnswer::Read(Err(ErrorCode::COORDINATOR_NOT_AVAILABLE))].into_iter().enumerate()
+        {
+            d.now = start + Duration::from_secs(5 * (n as u64 + 1));
+            d.rounds(&mut groups).await;
+            let ask = only_check(&mut d);
+            d.rounds(&mut groups).await;
+            assert!(d.clients.take_share_jobs().is_empty(), "one at a time");
+            assert!(d.clients.shares.is_loaded(&key()));
+            let view = d.view();
+            assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(Some(_))), "served");
+            d.clients.share_answered(&key(), ask, answer, &view, &groups);
+            assert!(d.clients.shares.is_loaded(&key()));
+        }
+        // Altered since.
+        d.now = start + Duration::from_secs(15);
+        d.rounds(&mut groups).await;
+        let ask = only_check(&mut d);
+        d.now = start + Duration::from_secs(20);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.take_share_jobs().is_empty(), "one at a time, however long it takes");
+        let view = d.view();
+        d.clients.share_answered(&key(), ask, state_at(0, at.1 + 1), &view, &groups);
+        assert!(!d.clients.shares.is_loaded(&key()));
+        // Nobody reads it: nothing is asked.
+        d.coordinator = G;
+        loaded(&mut d, &mut groups).await;
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", -1, 0), &[]).await;
+        d.coordinator = ELSEWHERE;
+        d.now = start + Duration::from_secs(30);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.take_share_jobs().is_empty());
+        assert!(d.clients.shares.is_loaded(&key()));
+    });
+}
+
+#[test]
+fn a_partition_whose_last_session_ended_while_it_loaded_is_dropped_after_a_while() {
+    Sim::new(154).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let start = d.now;
+        let view = d.view();
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
+        d.clients.shares.group_idle(DEFAULT_TENANT, "g", start);
+        serve(&mut d, &mut groups).await;
+        assert!(d.clients.shares.is_loaded(&key()));
+        d.now = start + Duration::from_secs(60);
+        d.rounds(&mut groups).await;
+        assert!(!d.clients.shares.is_loaded(&key()));
+    });
+}
+
+#[test]
+fn forgetting_a_tenant_s_group_waits_for_its_share_writes_in_flight() {
+    Sim::new(155).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let mut access = crate::access::Access::default();
+        access.gone.insert("acme".into(), 41);
+        d.access = Box::leak(Box::new(access));
+        let group = crate::client::ids::key("acme", 41, "g");
+        let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+        let writer = Arc::new(Outbox::default());
+        let view = d.view();
+        let w = lotse_proto::WriteShareStateRequest { group: group.clone(), ..w };
+        d.clients.write_share_state(writer.clone(), 1, w.clone(), &view, &mut groups);
+        d.rounds(&mut groups).await;
+        drain(&writer, ApiKey::WRITE_SHARE_STATE);
+        assert!(groups[&G].coordinator().shares().get(&group, 7, 0).is_some());
+        // Another write is on its way when the tenant's keys are to be forgotten.
+        d.now = d.now + Duration::from_secs(2);
+        let view = d.view();
+        let again = lotse_proto::WriteShareStateRequest { start_offset: 11, batches: Vec::new(), ..w };
+        d.clients.write_share_state(writer.clone(), 2, again, &view, &mut groups);
+        let last = groups[&G].raft_ref().last_index();
+        d.clients.after_round(&view, &mut groups).await.unwrap();
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "the removal waits");
+        d.rounds(&mut groups).await;
+        match &drain(&writer, ApiKey::WRITE_SHARE_STATE).0[..] {
+            [Response::Outcome(o)] => assert_eq!(o.error, ErrorCode::NONE, "written, and told so"),
+            other => panic!("{other:?}"),
+        }
+        d.now = d.now + Duration::from_secs(2);
+        d.rounds(&mut groups).await;
+        assert!(groups[&G].coordinator().shares().get(&group, 7, 0).is_none());
+    });
+}
+
+#[test]
+fn a_node_whose_replica_of_the_coordinator_group_lags_asks_its_leader_too() {
+    Sim::new(156).run(|rt| async move {
+        let (mut d, mut groups, _conn, _) = holding(&rt, 1, &[]).await;
+        d.now = d.now + Duration::from_secs(5);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.take_share_jobs().is_empty(), "its own replica tells");
+        d.lagging = Box::leak(Box::new(BTreeSet::from([G])));
+        d.rounds(&mut groups).await;
+        only_check(&mut d);
+    });
+}
+
+#[test]
+fn a_partition_a_node_behind_could_not_check_is_checked_by_the_next_fetch() {
+    Sim::new(157).run(|rt| async move {
+        // The node cannot tell the cluster version when the session opens, and refuses its partition for now.
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+        let mut d = CoordDriver::new(&rt);
+        (d.behind, d.coordinator) = (true, ELSEWHERE);
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 0)).await;
+        assert_eq!(share_answer(&conn).unwrap().responses[0].partitions[0].error_code, 6);
+        // It caught up, and holds the partition.
+        let version = crate::version::KAFKA_SINCE;
+        let r = groups.get_mut(&G).unwrap();
+        r.propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version })).unwrap();
+        put_share_group(&mut groups, &["m1"]).await;
+        (d.behind, d.coordinator) = (false, G);
+        loaded(&mut d, &mut groups).await;
+        d.coordinator = ELSEWHERE;
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
+        only_check(&mut d);
     });
 }

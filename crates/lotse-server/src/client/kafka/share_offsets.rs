@@ -552,6 +552,8 @@ impl Clients {
     ) {
         let coordinator = view.coordinator.and_then(|g| groups.get(&g)).map(|r| r.coordinator());
         let incarnation = view.access.incarnation(tenant);
+        let streams: BTreeMap<u64, &[GroupId]> =
+            view.streams.iter().map(|s| (s.resource_id, &s.partitions[..])).collect();
         let mut asks = Vec::new();
         let mut response = DescribeShareGroupOffsetsResponse::default();
         for g in asked {
@@ -578,15 +580,15 @@ impl Clients {
                 let group = coordinator.groups().groups.get(&key).filter(|g| g.kind == GroupKind::Share);
                 let read: BTreeSet<u64> =
                     group.into_iter().flat_map(|g| g.members.values()).flat_map(|m| m.subscribed.clone()).collect();
-                for s in view.streams.iter().filter(|s| read.contains(&s.resource_id)) {
-                    all.entry(s.resource_id).or_default().extend(0..s.partitions.len() as u32);
+                for (r, partitions) in read.iter().filter_map(|r| Some((*r, streams.get(r)?))) {
+                    all.entry(r).or_default().extend(0..partitions.len() as u32);
                 }
                 let host = acl_host(&outbox.peer);
                 all.into_iter()
                     .filter_map(|(r, partitions)| {
                         let (name, _) =
                             view.access.resources.get(&r).filter(|(n, t)| t == tenant && kafka_name_ok(n))?;
-                        let count = view.streams.iter().find(|s| s.resource_id == r)?.partitions.len();
+                        let count = streams.get(&r)?.len();
                         view.access.may(principal, host, Operation::Describe, tenant, name).then(|| AskedTopic {
                             name: name.clone(),
                             partitions: partitions.into_iter().filter_map(|p| i32::try_from(p).ok()).collect(),
@@ -639,8 +641,7 @@ impl Clients {
         let mut ends = BTreeMap::new();
         let mut elsewhere = Vec::new();
         for tp in asks.iter().map(|a| a.tp).collect::<BTreeSet<_>>() {
-            let group =
-                view.streams.iter().find(|s| s.resource_id == tp.0).and_then(|s| s.partitions.get(tp.1 as usize));
+            let group = streams.get(&tp.0).and_then(|partitions| partitions.get(tp.1 as usize));
             match group.filter(|g| leading_term(groups, **g).is_some()).and_then(|g| groups.get(g)) {
                 Some(replica) => {
                     ends.insert(tp, Ok(replica.readable_end(false)));

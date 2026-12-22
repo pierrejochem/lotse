@@ -5194,6 +5194,12 @@ struct CoordDriver {
     two_partitions: bool,
     /// What the node knows to be deleted.
     deleted: &'static crate::metadata::Deleted,
+    /// Tenants, resources and rights as the node knows them.
+    access: &'static crate::access::Access,
+    /// Groups whose replica here may be behind.
+    lagging: &'static BTreeSet<GroupId>,
+    /// The node's metadata state may be behind.
+    behind: bool,
 }
 
 impl CoordDriver {
@@ -5206,6 +5212,9 @@ impl CoordDriver {
             coordinator: G,
             two_partitions: false,
             deleted: &NOTHING_DELETED,
+            access: &KNOWN,
+            lagging: &NOT_LAGGING,
+            behind: false,
         }
     }
 
@@ -5238,10 +5247,10 @@ impl CoordDriver {
             node: NodeView::default(),
             now: self.now,
             unix_ms: 0,
-            access: &KNOWN,
-            lagging: &NOT_LAGGING,
+            access: self.access,
+            lagging: self.lagging,
             current_voters: &NO_CURRENT,
-            metadata_behind: false,
+            metadata_behind: self.behind,
         }
     }
 

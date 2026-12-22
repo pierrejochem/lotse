@@ -55,6 +55,9 @@ struct Cached {
     order: u64,
     /// Answered in the next answer whatever it holds: added since the last answer, or an error last time.
     requires_update: bool,
+    /// What the node holds of the partition was compared with the coordinator's state since the partition is in the
+    /// session ([`super::share::SharePartitions::check`]).
+    checked: bool,
 }
 
 struct Session {
@@ -84,7 +87,7 @@ impl Session {
         let order = self.next_order;
         self.partitions.entry(tp).or_insert_with(|| {
             self.next_order += 1;
-            Cached { order, requires_update }
+            Cached { order, requires_update, checked: false }
         });
     }
 }
@@ -332,6 +335,20 @@ impl ShareSessions {
                 must
             })
             .collect())
+    }
+
+    /// The partitions of the session of `key` whose state was not compared with the coordinator's yet: those it was
+    /// opened with, added since, or that no fetch of it could check so far.
+    pub(crate) fn unchecked(&self, key: &SessionKey) -> BTreeSet<Tp> {
+        let partitions = self.sessions.get(key).into_iter().flat_map(|s| &s.partitions);
+        partitions.filter(|(_, c)| !c.checked).map(|(tp, _)| *tp).collect()
+    }
+
+    /// The comparison of `tp` is under way: no later fetch of this session asks for it again.
+    pub(crate) fn checked(&mut self, key: &SessionKey, tp: &Tp) {
+        if let Some(c) = self.sessions.get_mut(key).and_then(|s| s.partitions.get_mut(tp)) {
+            c.checked = true;
+        }
     }
 
     /// Whether a member of `group` in `tenant` has a session here.

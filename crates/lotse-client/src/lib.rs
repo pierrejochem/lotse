@@ -1482,14 +1482,18 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// [`OffsetAt::Time`] the first offset of the first batch with a record
     /// at or after that time, or the latest offset if there is none yet.
     pub async fn list_offset(&self, stream: &str, partition: u32, at: OffsetAt) -> Result<u64, ClientError> {
-        self.retrying(|| self.list_offset_once(stream, partition, at, isolation::COMMITTED)).await
+        self.retrying(|| self.list_offset_once(stream, partition, at, isolation::COMMITTED, None)).await
     }
 
     /// Internal, used by a node's group coordinator for a share group's lag
     /// (KIP-932): the high watermark of a partition, asked of its leader.
+    /// The answer is always that resource's: a stream deleted whose name
+    /// another has taken since is [`ErrorCode::UNKNOWN_RESOURCE`].
     pub async fn high_watermark(&self, resource_id: u64, partition: u32) -> Result<u64, ClientError> {
         let name = self.name_of(resource_id).await?;
-        self.retrying(|| self.list_offset_once(&name, partition, OffsetAt::Latest, isolation::UNCOMMITTED)).await
+        let looked_up_again = AtomicBool::new(false);
+        let of = Some((resource_id, &looked_up_again));
+        self.retrying(|| self.list_offset_once(&name, partition, OffsetAt::Latest, isolation::UNCOMMITTED, of)).await
     }
 
     async fn list_offset_once(
@@ -1498,8 +1502,22 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         partition: u32,
         at: OffsetAt,
         isolation: u8,
+        only: Option<(u64, &AtomicBool)>,
     ) -> Result<u64, Attempt> {
         let (route, leader_addr) = self.route(stream, partition).await?;
+        // The route goes by name. One to another incarnation may only be
+        // old: it is made once more before the id counts as gone.
+        if let Some((id, looked_up_again)) = only
+            && route.resource_id != id
+        {
+            self.forget(stream, partition);
+            let why = format!("{stream} is resource {}, not {id}", route.resource_id);
+            if looked_up_again.swap(true, Ordering::Relaxed) {
+                let code = ErrorCode::UNKNOWN_RESOURCE;
+                return Err(Attempt::Fail(ClientError::Broker { code, message: Some(why) }));
+            }
+            return Err(Attempt::Retry(why));
+        }
         // Like a fetch, from the replica in this client's zone, which may
         // lag the leader (ADR 0116); one that fails is left for the leader.
         // (A node's own client has no zone, so it always asks the leader.)
