@@ -127,6 +127,40 @@ async fn new_term(rt: &SimRuntime, groups: &mut Groups) -> u64 {
     groups[&G].raft_ref().term()
 }
 
+/// Appends `raw` to partition 0 of stream 7 and commits it; its first offset.
+async fn put(groups: &mut Groups, raw: Bytes) -> i64 {
+    let r = groups.get_mut(&G).unwrap();
+    let first = r.raft_ref().last_index() as i64;
+    r.propose(raw).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+    assert!(r.raft_ref().commit() as i64 > first);
+    first
+}
+
+/// Appends a batch of six records of which compaction left those at the offsets `keep` names, counted from the
+/// batch's first; its first offset. No producer may write one, so it goes past the replica's checks.
+async fn put_compacted(groups: &mut Groups, keep: fn(u64) -> bool) -> i64 {
+    let (b, _) = Batch::parse(&data(6)).unwrap();
+    let raw = lotse_record::compact(&b, |r| keep(r.offset)).unwrap().unwrap();
+    let r = groups.get_mut(&G).unwrap();
+    let (first, _) = r.raft().propose(6, raw).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+    first as i64 - 1
+}
+
+/// A batch of `n` records.
+fn data(n: usize) -> Bytes {
+    let mut b = BatchBuilder::new(BatchOptions::default());
+    for i in 0..n {
+        b.push(0, None, Some(format!("v{i}").as_bytes()), &[]);
+    }
+    b.finish().unwrap()
+}
+
 fn range(first: i64, last: i64) -> [Range; 1] {
     [Range { first, last }]
 }
@@ -363,7 +397,8 @@ fn a_failover_makes_acquired_records_available_again() {
         let [stale] = &d.clients.take_share_jobs()[..] else { panic!() };
         let stale = stale.clone();
         let term = new_term(&rt, &mut groups).await;
-        d.rounds(&mut groups).await;
+        let view = d.view();
+        d.clients.shares.round(&view, &groups);
         assert!(!d.clients.shares.is_loaded(&key()), "dropped with the term");
         assert_eq!(d.clients.shares.take_acks(), vec![(late, Err(ErrorCode::NOT_LEADER))], "told to retry");
 
@@ -816,6 +851,7 @@ async fn waiting_fetch(rt: &SimRuntime) -> (CoordDriver, Groups, Arc<Outbox>) {
     let mut groups = coordinator_at(rt, crate::version::KAFKA_SINCE).await;
     set_group_configs(&mut groups, &[("share.auto.offset.reset", "earliest")]).await;
     put_share_group(&mut groups, &["m1", "m2"]).await;
+    put(&mut groups, data(1)).await;
     let mut d = CoordDriver::new(rt);
     loaded(&mut d, &mut groups).await;
     let conn = kafka_outbox();
@@ -926,11 +962,8 @@ fn a_read_committed_share_fetch_stops_at_the_last_stable_offset() {
         let configs = [("share.isolation.level", "read_committed"), ("share.auto.offset.reset", "earliest")];
         set_group_configs(&mut groups, &configs).await;
         put_share_group(&mut groups, &["m1"]).await;
-        let r = groups.get_mut(&G).unwrap();
-        r.propose(transactional_batch(5, 0, 0)).unwrap();
-        for _ in 0..3 {
-            r.process().await.unwrap();
-        }
+        put(&mut groups, data(2)).await;
+        put(&mut groups, transactional_batch(5, 0, 0)).await;
         let mut d = CoordDriver::new(&rt);
         loaded(&mut d, &mut groups).await;
         let (lso, hw) = (groups[&G].readable_end(true) as i64, groups[&G].readable_end(false) as i64);
@@ -1104,11 +1137,12 @@ fn min_bytes_above_max_bytes_does_not_keep_a_share_fetch_waiting() {
         let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
         set_group_configs(&mut groups, &[("share.auto.offset.reset", "earliest")]).await;
         put_share_group(&mut groups, &["m1"]).await;
+        put(&mut groups, data(1)).await;
         let mut d = CoordDriver::new(&rt);
         loaded(&mut d, &mut groups).await;
-        // The whole log fits what it may take, and it asks for more than that at least.
+        // The one record there is fits what it may take, and it asks for more than that at least.
         let conn = kafka_outbox();
-        let all = groups[&G].log().read(groups[&G].log_start(), 1 << 20).await.unwrap().len() as i32;
+        let all = data(1).len() as i32;
         share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000), |r| r.max_bytes = all).await;
         let r = share_answer(&conn).expect("answered at once");
         assert_eq!(r.responses[0].partitions[0].acquired_records.len(), 1, "{r:?}");
@@ -1139,22 +1173,36 @@ fn a_renewing_share_fetch_answers_only_its_acknowledgements() {
         share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), |r| r.is_renew_ack = true).await;
         assert_eq!(share_answer(&conn).unwrap().error_code, 42);
         // One that does not is answered with the acknowledgements' outcomes and nothing of its partitions.
+        let s = loaded(&mut d, &mut groups).await.next_fetch_offset();
+        let batch = move |ty: i8| {
+            vec![AcknowledgementBatch {
+                first_offset: s,
+                last_offset: s,
+                acknowledge_types: vec![ty],
+                ..Default::default()
+            }]
+        };
         let renew = |r: &mut lotse_kafka::messages::ShareFetchRequest| {
             (r.is_renew_ack, r.max_bytes, r.min_bytes, r.max_records, r.max_wait_ms) = (true, 0, 0, 0, 0);
-            let batch = AcknowledgementBatch { acknowledge_types: vec![4], ..Default::default() };
-            r.topics[0].partitions[0].acknowledgement_batches = vec![batch];
+            r.topics[0].partitions[0].acknowledgement_batches = batch(4);
         };
         share_fetch_with(&mut d, &mut groups, &conn, 3, ("m1", 1, 0), renew).await;
         let r = share_answer(&conn).unwrap();
-        assert_eq!((r.error_code, codes(&r)), (0, vec![(0, 0, 42)]), "{r:?}");
+        assert_eq!((r.error_code, codes(&r)), (0, vec![(0, 0, 121)]), "nothing is held: {r:?}");
         // An acknowledgement's outcome stands on its partition beside the fetch's own.
         share_fetch_with(&mut d, &mut groups, &conn, 4, ("m1", 2, 0), |r| {
-            let batch = AcknowledgementBatch { acknowledge_types: vec![1], ..Default::default() };
-            r.topics[0].partitions[0].acknowledgement_batches = vec![batch];
+            r.topics[0].partitions[0].acknowledgement_batches = batch(1);
         })
         .await;
         let r = share_answer(&conn).unwrap();
-        assert!(codes(&r).contains(&(0, 0, 42)) && codes(&r).contains(&(9, 3, 0)), "{r:?}");
+        assert!(codes(&r).contains(&(0, 0, 121)) && codes(&r).contains(&(9, 3, 0)), "{r:?}");
+        // A renewal in a fetch that does not say it renews.
+        share_fetch_with(&mut d, &mut groups, &conn, 5, ("m1", 3, 0), |r| {
+            r.topics[0].partitions[0].acknowledgement_batches = batch(4);
+        })
+        .await;
+        let r = share_answer(&conn).unwrap();
+        assert!(codes(&r).contains(&(0, 0, 42)), "{r:?}");
     });
 }
 
@@ -1167,5 +1215,373 @@ fn an_unknown_share_acquire_mode_is_refused() {
         share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), |r| r.share_acquire_mode = 2).await;
         assert_eq!(share_answer(&conn).unwrap().error_code, 42);
         assert_eq!(d.clients.share_sessions.len(), 0);
+    });
+}
+
+/// Kafka's acknowledgement of offsets `first..=last` with `types`.
+type Ack<'a> = (i64, i64, &'a [i8]);
+
+/// Sends a `ShareAcknowledge` (version 2) of `member` at `epoch` for partition `partition` of stream 7.
+async fn share_ack(
+    d: &mut CoordDriver,
+    groups: &mut Groups,
+    outbox: &Arc<Outbox>,
+    id: i32,
+    (member, epoch, partition): (&str, i32, i32),
+    acks: &[Ack<'_>],
+) {
+    use lotse_kafka::frame::{KafkaRequest, RequestHeader as KafkaHeader};
+    use lotse_kafka::messages::{ShareAcknowledgeRequest, share_acknowledge_request as req};
+    let batches = acks.iter().map(|(first, last, types)| req::AcknowledgementBatch {
+        first_offset: *first,
+        last_offset: *last,
+        acknowledge_types: types.to_vec(),
+        ..Default::default()
+    });
+    let r = ShareAcknowledgeRequest {
+        group_id: Some("g".into()),
+        member_id: Some(member.into()),
+        share_session_epoch: epoch,
+        is_renew_ack: acks.iter().any(|a| a.2.contains(&4)),
+        topics: vec![req::AcknowledgeTopic {
+            topic_id: crate::client::kafka::topic_id(7),
+            partitions: vec![req::AcknowledgePartition {
+                partition_index: partition,
+                acknowledgement_batches: batches.collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let header = KafkaHeader { api_key: 79, api_version: 2, correlation_id: id, client_id: None };
+    assert!(outbox.kafka_reserve(id as u32));
+    let call = crate::kafka::KafkaCall { header, request: KafkaRequest::ShareAcknowledge(r), listener: listener() };
+    let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
+    let view = d.view();
+    d.clients.handle(req, &view, groups).await.unwrap();
+}
+
+/// The next answer to a `ShareAcknowledge`, if one is written: its top-level code and its partitions' codes.
+fn ack_answer(outbox: &Outbox) -> Option<(i16, Vec<i16>)> {
+    use lotse_kafka::wire::Decode;
+    let mut frame = outbox.queue.lock().unwrap().pop_front()?.slice(5..);
+    let r = lotse_kafka::messages::ShareAcknowledgeResponse::decode(&mut frame, 2).unwrap();
+    Some((r.error_code, r.responses.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect()))
+}
+
+/// The ranges a share fetch's answer acquired: first, last and delivery count.
+fn acquired(r: &lotse_kafka::messages::ShareFetchResponse) -> Vec<(i64, i64, i16)> {
+    let parts = r.responses.iter().flat_map(|t| &t.partitions);
+    parts.flat_map(|p| p.acquired_records.iter().map(|a| (a.first_offset, a.last_offset, a.delivery_count))).collect()
+}
+
+/// A share group `g` of `m1` and `m2` with `configs`, whose partition starts at `n` records, and `m1`'s session with
+/// all of them acquired on the connection given back, its next epoch 1. The first record's offset.
+async fn holding(rt: &SimRuntime, n: usize, configs: &[(&str, &str)]) -> (CoordDriver, Groups, Arc<Outbox>, i64) {
+    let mut groups = with_group(rt).await;
+    if !configs.is_empty() {
+        set_group_configs(&mut groups, configs).await;
+    }
+    let mut d = CoordDriver::new(rt);
+    loaded(&mut d, &mut groups).await;
+    let s = put(&mut groups, data(n)).await;
+    let conn = kafka_outbox();
+    share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 0)).await;
+    let r = share_answer(&conn).expect("answered");
+    assert_eq!(acquired(&r), [(s, s + n as i64 - 1, 1)], "{r:?}");
+    serve(&mut d, &mut groups).await;
+    (d, groups, conn, s)
+}
+
+#[test]
+fn a_share_acknowledge_is_answered_once_its_write_is_done() {
+    Sim::new(120).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[]).await;
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s, &[1])]).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), None, "not before it is written");
+        assert_eq!(serve(&mut d, &mut groups).await, 1);
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 1, "it is written");
+        // Refused, or nothing to write: answered at once. An empty list of batches is no error.
+        share_ack(&mut d, &mut groups, &conn, 3, ("m1", 2, 0), &[(s + 9, s + 9, &[1])]).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![42])), "past what is in flight");
+        share_ack(&mut d, &mut groups, &conn, 4, ("m1", 3, 0), &[]).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+        share_ack(&mut d, &mut groups, &conn, 5, ("m1", 4, 1), &[(s, s, &[1])]).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![3])), "a partition the stream lacks");
+    });
+}
+
+#[test]
+fn a_failed_write_answers_a_share_acknowledge_with_a_retriable_code() {
+    for (code, answer) in [(ErrorCode::COORDINATOR_NOT_AVAILABLE, 15), (ErrorCode::FENCED_STATE_EPOCH, 6)] {
+        Sim::new(121).run(move |rt| async move {
+            let (mut d, mut groups, conn, s) = holding(&rt, 1, &[]).await;
+            share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s, &[1])]).await;
+            let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
+            let view = d.view();
+            d.clients.share_answered(&job.key, job.generation, ShareAnswer::Written(code), &view, &groups);
+            d.rounds(&mut groups).await;
+            assert_eq!(ack_answer(&conn), Some((0, vec![answer])));
+            assert!(d.clients.share_acks.is_empty());
+        });
+    }
+}
+
+#[test]
+fn a_share_fetch_with_acknowledgements_waits_for_their_write() {
+    use lotse_kafka::messages::share_fetch_request::AcknowledgementBatch;
+    for written in [true, false] {
+        Sim::new(122).run(move |rt| async move {
+            let (mut d, mut groups, conn, s) = holding(&rt, 1, &[]).await;
+            let next = put(&mut groups, data(1)).await;
+            let accept = move |r: &mut lotse_kafka::messages::ShareFetchRequest| {
+                r.topics[0].partitions[0].acknowledgement_batches = vec![AcknowledgementBatch {
+                    first_offset: s,
+                    last_offset: s,
+                    acknowledge_types: vec![1],
+                    ..Default::default()
+                }];
+            };
+            share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), accept).await;
+            d.rounds(&mut groups).await;
+            assert!(share_answer(&conn).is_none(), "the acknowledgement is not written yet");
+            let p = loaded(&mut d, &mut groups).await;
+            assert!(p.holders().is_empty(), "nothing is acquired before it is");
+            if written {
+                serve(&mut d, &mut groups).await;
+            } else {
+                let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
+                let view = d.view();
+                let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+                d.clients.share_answered(&job.key, job.generation, lost, &view, &groups);
+            }
+            d.rounds(&mut groups).await;
+            let r = share_answer(&conn).expect("answered");
+            let p = &r.responses[0].partitions[0];
+            assert_eq!((r.error_code, p.acknowledge_error_code), (0, if written { 0 } else { 15 }), "{r:?}");
+            assert_eq!(acquired(&r), if written { vec![(next, next, 1)] } else { vec![] }, "{r:?}");
+        });
+    }
+}
+
+#[test]
+fn a_closing_request_takes_its_acknowledgements_before_it_releases_the_rest() {
+    Sim::new(123).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[]).await;
+        // The last member's acknowledgement counts although it left the group already.
+        put_share_group(&mut groups, &["m2"]).await;
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", -1, 0), &[(s, s, &[1])]).await;
+        serve(&mut d, &mut groups).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+        assert_eq!(d.clients.share_sessions.len(), 0);
+        let other = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &other, 1, ("m2", 0, 0)).await;
+        assert_eq!(acquired(&share_answer(&other).unwrap()), [(s + 1, s + 2, 2)]);
+        share_ack(&mut d, &mut groups, &conn, 3, ("m1", -1, 0), &[]).await;
+        assert_eq!(ack_answer(&conn), Some((122, vec![])));
+    });
+}
+
+#[test]
+fn a_share_acknowledge_checks_its_session_and_its_member() {
+    Sim::new(124).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 1, &[]).await;
+        let accept: &[Ack<'_>] = &[(s, s, &[1])];
+        let cases = [(2, ("m1", 0), 123), (3, ("m1", 2), 123), (4, ("m2", 1), 122), (7, ("m2", 0), 123)];
+        for (id, (member, epoch), code) in cases {
+            share_ack(&mut d, &mut groups, &conn, id, (member, epoch, 0), accept).await;
+            assert_eq!(ack_answer(&conn), Some((code, vec![])), "{member} {epoch}");
+        }
+        put_share_group(&mut groups, &["m2"]).await;
+        share_ack(&mut d, &mut groups, &conn, 5, ("m1", 1, 0), accept).await;
+        assert_eq!(ack_answer(&conn), Some((25, vec![])));
+        assert!(d.clients.take_share_jobs().is_empty(), "nothing was taken");
+        // Its session is where it was.
+        put_share_group(&mut groups, &["m1", "m2"]).await;
+        share_ack(&mut d, &mut groups, &conn, 6, ("m1", 1, 0), &[(s, s, &[4])]).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])), "a renewal");
+    });
+}
+
+#[test]
+fn a_share_acknowledge_for_a_partition_that_loads_waits_for_it() {
+    Sim::new(125).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 1, &[]).await;
+        // A failover to this node: what m1 held is gone with the term.
+        new_term(&rt, &mut groups).await;
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s, &[1])]).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), None, "loading");
+        serve(&mut d, &mut groups).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![121])), "held no more");
+        // A request whose connection closes does not stay.
+        new_term(&rt, &mut groups).await;
+        share_ack(&mut d, &mut groups, &conn, 3, ("m1", 2, 0), &[(s, s, &[1])]).await;
+        assert_eq!(d.clients.share_acks.len(), 1);
+        conn.closed.store(true, std::sync::atomic::Ordering::Release);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.share_acks.is_empty());
+    });
+}
+
+/// Appends the marker that ends producer 5's transaction of epoch 0, at the epoch it raises; its offset.
+async fn put_marker(groups: &mut Groups, commit: bool) -> i64 {
+    let r = groups.get_mut(&G).unwrap();
+    let at = r.raft_ref().last_index() as i64;
+    r.propose_marker(5, 1, commit, 0, None).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+    at
+}
+
+#[test]
+fn aborted_records_and_markers_are_archived_by_the_leader() {
+    for committed in [true, false] {
+        Sim::new(126).run(move |rt| async move {
+            let level = if committed { "read_committed" } else { "read_uncommitted" };
+            let mut groups = with_group(&rt).await;
+            set_group_configs(&mut groups, &[("share.isolation.level", level)]).await;
+            let mut d = CoordDriver::new(&rt);
+            loaded(&mut d, &mut groups).await;
+            let a = put(&mut groups, data(2)).await;
+            let aborted = put(&mut groups, transactional_batch(5, 0, 0)).await;
+            let marker = put_marker(&mut groups, false).await;
+            let b = put(&mut groups, data(1)).await;
+            assert_eq!((aborted, marker, b), (a + 2, a + 3, a + 4));
+            let conn = kafka_outbox();
+            share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 0)).await;
+            let r = share_answer(&conn).unwrap();
+            let expected = if committed { vec![(a, a + 1, 1), (b, b, 1)] } else { vec![(a, aborted, 1), (b, b, 1)] };
+            assert_eq!(acquired(&r), expected, "{level}");
+            // What nobody may take is not sent either.
+            let mut kafka = r.responses[0].partitions[0].records.clone().unwrap();
+            let mut bases = Vec::new();
+            while !kafka.is_empty() {
+                bases.push(i64::from_be_bytes(kafka[..8].try_into().unwrap()));
+                let len = i32::from_be_bytes(kafka[8..12].try_into().unwrap()) as usize;
+                kafka = kafka.slice(12 + len..);
+            }
+            assert_eq!(bases, if committed { vec![a, b] } else { vec![a, aborted, b] }, "{level}");
+            // Once the member accepted what it got, the start passes all of it.
+            serve(&mut d, &mut groups).await;
+            let acks: Vec<Ack<'_>> = expected.iter().map(|&(first, last, _)| (first, last, &[1i8][..])).collect();
+            share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &acks).await;
+            serve(&mut d, &mut groups).await;
+            d.rounds(&mut groups).await;
+            assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+            assert_eq!(held(&mut d, &mut groups).await.start_offset, b + 1, "{level}");
+        });
+    }
+}
+
+#[test]
+fn holes_compaction_left_are_archived_by_the_leader() {
+    Sim::new(127).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        let first = put_compacted(&mut groups, |o| o == 2 || o == 4).await;
+        let empty = put_compacted(&mut groups, |_| false).await;
+        let last = put(&mut groups, data(1)).await;
+        assert_eq!((empty, last), (first + 6, first + 12));
+        let conn = kafka_outbox();
+        // In record-limit mode a hole must not count as the one record asked for.
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), |r| {
+            (r.share_acquire_mode, r.max_records) = (1, 1);
+        })
+        .await;
+        assert_eq!(acquired(&share_answer(&conn).unwrap()), [(first + 2, first + 2, 1)]);
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
+        assert_eq!(acquired(&share_answer(&conn).unwrap()), [(first + 4, first + 4, 1), (last, last, 1)]);
+        serve(&mut d, &mut groups).await;
+        let accept: Vec<Ack<'_>> = [first + 2, first + 4, last].map(|o| (o, o, &[1i8][..])).to_vec();
+        share_ack(&mut d, &mut groups, &conn, 3, ("m1", 2, 0), &accept).await;
+        serve(&mut d, &mut groups).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, last + 1);
+    });
+}
+
+#[test]
+fn a_share_fetch_reads_past_gaps_that_fill_what_it_may_read() {
+    // More aborted data than one read takes, and more gaps than one try reads.
+    for batches in [10u64, 200] {
+        Sim::new(128).run(move |rt| async move {
+            let mut groups = with_group(&rt).await;
+            set_group_configs(&mut groups, &[("share.isolation.level", "read_committed")]).await;
+            let mut d = CoordDriver::new(&rt);
+            loaded(&mut d, &mut groups).await;
+            for seq in 0..batches {
+                put(&mut groups, transactional_batch(5, 0, seq as i32)).await;
+            }
+            put_marker(&mut groups, false).await;
+            let conn = kafka_outbox();
+            let narrow = |r: &mut lotse_kafka::messages::ShareFetchRequest| (r.max_bytes, r.min_bytes) = (100, 1);
+            let at = put(&mut groups, data(1)).await;
+            share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 60_000), narrow).await;
+            let mut answer = share_answer(&conn);
+            // Without new data and long before its wait is over, each round goes on from where the last one was.
+            for _ in 0..batches / 60 + 1 {
+                if answer.is_none() {
+                    d.rounds(&mut groups).await;
+                    answer = share_answer(&conn);
+                }
+            }
+            assert_eq!(acquired(&answer.expect("answered")), [(at, at, 1)], "{batches} batches");
+        });
+    }
+}
+
+#[test]
+fn a_share_fetch_goes_on_once_its_acknowledgements_are_written() {
+    use lotse_kafka::messages::share_fetch_request::AcknowledgementBatch;
+    Sim::new(129).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 1, &[]).await;
+        let next = put(&mut groups, data(1)).await;
+        share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 1, 60_000), |r| {
+            r.min_bytes = 1;
+            r.topics[0].partitions[0].acknowledgement_batches = vec![AcknowledgementBatch {
+                first_offset: s,
+                last_offset: s,
+                acknowledge_types: vec![1],
+                ..Default::default()
+            }];
+        })
+        .await;
+        d.rounds(&mut groups).await;
+        assert!(share_answer(&conn).is_none());
+        // Only the answer to the write: nothing is committed here, and its wait is far from over.
+        let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let view = d.view();
+        d.clients.share_answered(&job.key, job.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups);
+        d.rounds(&mut groups).await;
+        assert_eq!(acquired(&share_answer(&conn).expect("answered")), [(next, next, 1)]);
+    });
+}
+
+#[test]
+fn what_a_share_fetch_over_gaps_alone_passed_is_written() {
+    Sim::new(130).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let s = loaded(&mut d, &mut groups).await.next_fetch_offset();
+        assert!(groups[&G].raft_ref().commit() as i64 > s, "the log goes on with control batches");
+        let conn = kafka_outbox();
+        // It may not wait: here the write of what it passed is a control batch of the same log, which a waiting fetch
+        // would pass and write in turn, for ever. The coordinator group is never a stream's.
+        share_fetch_with(&mut d, &mut groups, &conn, 1, ("m1", 0, 0), |r| r.min_bytes = 1).await;
+        assert_eq!(acquired(&share_answer(&conn).unwrap()), [], "there is nothing to hand out");
+        let passed = loaded(&mut d, &mut groups).await.next_fetch_offset();
+        assert!(passed > s);
+        assert_eq!(serve(&mut d, &mut groups).await, 1);
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, passed);
     });
 }

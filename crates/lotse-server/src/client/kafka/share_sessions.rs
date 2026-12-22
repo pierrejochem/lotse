@@ -272,6 +272,25 @@ impl ShareSessions {
         }
     }
 
+    /// A `ShareAcknowledge` of `owner` at `epoch` in the session of `key`, Kafka's `acknowledgeSessionUpdate`: the
+    /// session's next epoch, which it then moves on from, or −1, which ends it and gives its partitions, for the
+    /// member's records there to be released once the acknowledgements were taken. It cannot open one
+    /// (`INVALID_SHARE_SESSION_EPOCH` for epoch 0).
+    pub(crate) fn acknowledge(&mut self, key: &SessionKey, owner: &Owner, epoch: i32) -> Result<Option<Vec<Tp>>, i16> {
+        if epoch == INITIAL_EPOCH {
+            return Err(INVALID_SHARE_SESSION_EPOCH);
+        }
+        let s = self.sessions.get_mut(key).filter(|s| s.owner == *owner).ok_or(SHARE_SESSION_NOT_FOUND)?;
+        if epoch == FINAL_EPOCH {
+            return Ok(self.remove(key).map(|s| s.named()));
+        }
+        if s.epoch != epoch {
+            return Err(INVALID_SHARE_SESSION_EPOCH);
+        }
+        s.epoch = next_epoch(epoch);
+        Ok(None)
+    }
+
     /// The session of a fetch that waited, if it is still there to acquire records for and to answer within:
     /// `SHARE_SESSION_NOT_FOUND` once it ended, also when the member opened another since, and
     /// `INVALID_SHARE_SESSION_EPOCH` when a later fetch moved it past the epoch a continuing fetch named.

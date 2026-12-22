@@ -54,7 +54,7 @@ use crate::groups::GroupKind;
 use crate::kafka_configs::group::{self, GroupConfigs, ShareReset};
 use crate::metadata::MetadataState;
 use crate::replica::{Replica, StateMachine};
-use crate::share::{AckBatch, AckOutcome, Settled, ShareConfig, SharePartition, merge_adjacent};
+use crate::share::{AckBatch, AckOutcome, Acquired, Range, Settled, ShareConfig, SharePartition, merge_adjacent};
 use crate::wire::GroupId;
 
 type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
@@ -98,8 +98,6 @@ pub(crate) enum ShareAnswer {
 }
 
 /// What became of an acknowledgement.
-// `ShareAcknowledge` and a `ShareFetch`'s acknowledgements (the next change) use it; until then only the tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShareAck {
     /// The partition is loading: ask again once it is.
@@ -155,7 +153,6 @@ enum Slot {
 pub(crate) struct SharePartitions {
     slots: BTreeMap<ShareKey, Slot>,
     next_generation: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     next_ticket: u64,
     jobs: Vec<ShareJob>,
     acks: Vec<(u64, Result<Vec<AckOutcome>, ErrorCode>)>,
@@ -210,11 +207,9 @@ fn configs_of<'a>(state: Option<&'a MetadataState>, key: &ShareKey, empty: &'a G
 }
 
 impl SharePartitions {
-    /// The share partition of `key`, once loaded: `Ok(None)` while it loads
-    /// (the load starts now if it had not), `Err` where it is not served:
-    /// `NOT_LEADER` if this node does not lead the data partition or has not
-    /// applied an entry of its term, `UNKNOWN_RESOURCE` for a partition the
-    /// node does not know, and the code of a load that just failed.
+    /// [`SharePartitions::partition_in`] for the partition's group as `view` has it.
+    // Requests know the partition's group (`partition_in`); the tests let it be looked up.
+    #[cfg(test)]
     pub(crate) fn partition<R: Runtime, S: StateMachine>(
         &mut self,
         key: &ShareKey,
@@ -224,8 +219,11 @@ impl SharePartitions {
         self.partition_in(key, data_group(view, key.2, key.3), view, groups)
     }
 
-    /// [`SharePartitions::partition`] for a caller that knows the partition's group, `None` if there is none: a fetch
-    /// of many partitions looks its streams up once.
+    /// The share partition of `key`, whose partition's group is `group`, `None` if there is none (a request for many
+    /// partitions looks its streams up once): `Ok(None)` while it loads (the load starts now if it had not), `Err`
+    /// where it is not served: `NOT_LEADER` if this node does not lead the data partition or has not applied an entry
+    /// of its term, `UNKNOWN_RESOURCE` for a partition the node does not know, and the code of a load that just
+    /// failed.
     pub(crate) fn partition_in<R: Runtime, S: StateMachine>(
         &mut self,
         key: &ShareKey,
@@ -253,10 +251,8 @@ impl SharePartitions {
         }
     }
 
-    /// Acknowledges for `member` (Kafka's `ShareAcknowledge`, and the
-    /// acknowledgements a `ShareFetch` carries): applied at once, answered
-    /// once the state that holds it is written. See [`ShareAck`].
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// [`SharePartitions::acknowledge_in`] for the partition's group as `view` has it.
+    #[cfg(test)]
     pub(crate) fn acknowledge<R: Runtime, S: StateMachine>(
         &mut self,
         key: &ShareKey,
@@ -265,8 +261,24 @@ impl SharePartitions {
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,
     ) -> ShareAck {
+        self.acknowledge_in(key, data_group(view, key.2, key.3), member, acks, view, groups)
+    }
+
+    /// Acknowledges for `member` (Kafka's `ShareAcknowledge`, and the
+    /// acknowledgements a `ShareFetch` carries) on the partition whose group
+    /// is `group`: applied at once, answered once the state that holds it is
+    /// written. See [`ShareAck`].
+    pub(crate) fn acknowledge_in<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        group: Option<GroupId>,
+        member: &str,
+        acks: &[AckBatch],
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) -> ShareAck {
         let now_ms = crate::throttle::millis(view.now);
-        let outcomes = match self.partition(key, view, groups) {
+        let outcomes = match self.partition_in(key, group, view, groups) {
             Err(code) => return ShareAck::Refused(code),
             Ok(None) => return ShareAck::Loading,
             Ok(Some(p)) => p.acknowledge(now_ms, member, acks),
@@ -304,6 +316,37 @@ impl SharePartitions {
         }
     }
 
+    /// Archives the offsets of `gaps` a fetch would read next ([`SharePartition::skip_gaps`]), written in the
+    /// background. Returns whether anything changed.
+    pub(crate) fn skip_gaps(&mut self, key: &ShareKey, gaps: &[Range]) -> bool {
+        let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { return false };
+        let skipped = l.partition.skip_gaps(gaps);
+        if skipped {
+            write_if_due(key, l, &mut self.jobs);
+        }
+        skipped
+    }
+
+    /// Archives the offsets of `gaps` among what `member` just `acquired` and returns the rest
+    /// ([`SharePartition::archive_gaps`]), written in the background.
+    pub(crate) fn archive_gaps(
+        &mut self,
+        key: &ShareKey,
+        member: &str,
+        acquired: Vec<Acquired>,
+        gaps: &[Range],
+    ) -> Vec<Acquired> {
+        let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { return acquired };
+        let left = l.partition.archive_gaps(member, acquired, gaps);
+        write_if_due(key, l, &mut self.jobs);
+        left
+    }
+
+    /// A waiting fetch is to be tried again in the next round, whatever else happens.
+    pub(crate) fn try_again(&mut self) {
+        self.changed = true;
+    }
+
     /// Whether something changed that a waiting fetch may find ([`SharePartitions::changed`]); cleared.
     pub(crate) fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
@@ -316,7 +359,6 @@ impl SharePartitions {
 
     /// Acknowledgements decided since the last call, by ticket: their
     /// outcomes once written, or the retriable code to answer.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_acks(&mut self) -> Vec<(u64, Result<Vec<AckOutcome>, ErrorCode>)> {
         std::mem::take(&mut self.acks)
     }

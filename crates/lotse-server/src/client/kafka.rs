@@ -114,6 +114,7 @@ mod code {
     pub(super) const UNACCEPTABLE_CREDENTIAL: i16 = 93;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 115;
     pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
+    pub(super) const INVALID_RECORD_STATE: i16 = 121;
     pub(super) const SHARE_SESSION_NOT_FOUND: i16 = 122;
     pub(super) const INVALID_SHARE_SESSION_EPOCH: i16 = 123;
     pub(super) const SHARE_SESSION_LIMIT_REACHED: i16 = 133;
@@ -480,6 +481,8 @@ enum Then {
     Describe(Box<describe::DescribeCall>),
     /// A `ShareFetch` for the node's share sessions and share partitions ([`share_fetch`]).
     ShareFetch(Box<share_fetch::ShareFetchCall>),
+    /// A `ShareAcknowledge` for the same ([`share_acks`]).
+    ShareAcknowledge(Box<share_acks::ShareAckCall>),
 }
 
 /// What a translation reads.
@@ -594,6 +597,7 @@ impl Clients {
             KafkaRequest::ShareGroupHeartbeat(r) => share_groups::share_group_heartbeat(at, r),
             KafkaRequest::ShareGroupDescribe(r) => group_admin::share_group_describe(at, r),
             KafkaRequest::ShareFetch(r) => share_fetch::share_fetch(at, r),
+            KafkaRequest::ShareAcknowledge(r) => share_acks::share_acknowledge(at, r),
             KafkaRequest::DeleteGroups(r) => group_admin::delete_groups(at, r),
             KafkaRequest::OffsetDelete(r) => group_admin::offset_delete(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
@@ -716,6 +720,10 @@ impl Clients {
                 Ok(())
             }
             Then::ShareFetch(call) => self.share_fetch(outbox, *call, (&principal, mechanism), view, groups).await,
+            Then::ShareAcknowledge(call) => {
+                self.share_acknowledge(outbox, *call, (&principal, mechanism), view, groups);
+                Ok(())
+            }
             Then::GroupAdmin(call) => {
                 self.kafka_group_admin(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
@@ -1308,6 +1316,7 @@ mod quotas;
 mod records;
 pub(crate) mod sessions;
 pub(crate) mod share;
+pub(crate) mod share_acks;
 pub(crate) mod share_fetch;
 mod share_groups;
 pub(crate) mod share_sessions;

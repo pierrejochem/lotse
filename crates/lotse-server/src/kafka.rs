@@ -432,6 +432,7 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::ConsumerGroupDescribe(_)
         | KafkaRequest::ShareGroupHeartbeat(_)
         | KafkaRequest::ShareGroupDescribe(_)
+        | KafkaRequest::ShareAcknowledge(_)
         | KafkaRequest::DeleteGroups(_)
         | KafkaRequest::OffsetDelete(_)
         | KafkaRequest::DescribeAcls(_)

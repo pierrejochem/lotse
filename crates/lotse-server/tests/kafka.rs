@@ -17655,8 +17655,8 @@ fn describe_apis_are_in_the_api_versions_table() {
 fn unanswered_requests_are_not_in_api_versions() {
     let table = lotse_kafka::frame::api_versions_table();
     // WriteTxnMarkers, AlterReplicaLogDirs, DescribeQuorum, UpdateFeatures, UnregisterBroker, and the share requests
-    // after `ShareFetch` (79 to 94: acknowledge, the share state and offsets, streams groups).
-    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(79..=94).collect();
+    // after `ShareAcknowledge` (80 to 94: the share state and offsets, streams groups).
+    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(80..=94).collect();
     for key in unanswered {
         assert!(table.iter().all(|a| a.api_key != key), "API key {key} is not answered, so not offered");
     }
@@ -19413,10 +19413,11 @@ async fn share_fetch_until_acquired(
 }
 
 #[test]
-fn share_fetch_is_in_the_api_versions_table() {
+fn share_fetch_and_share_acknowledge_are_in_the_api_versions_table() {
     let table = lotse_kafka::frame::api_versions_table();
     let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
     assert_eq!(range(ShareFetchRequest::API_KEY), Some((1, 2)), "ShareFetch");
+    assert_eq!(range(ShareAcknowledgeRequest::API_KEY), Some((1, 2)), "ShareAcknowledge");
 }
 
 #[test]
@@ -19444,9 +19445,9 @@ fn a_share_fetch_acquires_records_and_reports_delivery_counts() {
             let parts = share_parts(&r);
             assert_eq!(parts.len(), 1, "{r:?}");
             assert_eq!(parts[0].4, ["a", "b", "c", "d", "e"]);
-            // Everything from the start, the leader's first entry, which holds no record, too: delivered once.
+            // Everything from the start but the leader's first entry, which holds no record: delivered once.
             let last = *parts[0].5.last().unwrap();
-            assert_eq!((parts[0].2, parts[0].3.clone()), (0, vec![(0, last, 1)]), "both batches, delivered once");
+            assert_eq!((parts[0].2, parts[0].3.clone()), (0, vec![(1, last, 1)]), "both batches, delivered once");
             // Version 2 with a record limit: nothing more is there until the locks run out.
             rt.sleep(Duration::from_millis(15_200)).await;
             let mut req = share_fetch_of("workers", &m.member_id, epoch, &tps, 2_000);
@@ -19455,7 +19456,7 @@ fn a_share_fetch_acquires_records_and_reports_delivery_counts() {
             let r = share_fetch_raw(&conn, id, 2, &req).await;
             assert_eq!(r.error_code, 0, "{r:?}");
             // The locks ran out: delivered a second time, and only two of them in record-limit mode.
-            assert_eq!(acquired_of(&r), vec![(0, 1, 2)], "{r:?}");
+            assert_eq!(acquired_of(&r), vec![(1, 2, 2)], "{r:?}");
             stop(node).await;
         })
     });
@@ -19680,7 +19681,7 @@ fn a_second_fetch_does_not_return_acquired_records() {
             let (r, epoch_a) =
                 share_fetch_until_acquired(&rt, &conn_a, ("workers", &a.member_id), 0, &tps, &mut id).await;
             let last = *share_parts(&r)[0].5.last().unwrap();
-            assert_eq!(acquired_of(&r), vec![(0, last, 1)]);
+            assert_eq!(acquired_of(&r), vec![(1, last, 1)], "all but the leader's first entry, which holds no record");
             // Another member, and the same member again, get nothing of what is acquired.
             id += 1;
             let r = share_fetch_raw(&conn_b, id, 1, &share_fetch_of("workers", &b.member_id, 0, &tps, 0)).await;
@@ -19934,7 +19935,7 @@ fn a_closed_session_releases_what_it_holds() {
             let (r, epoch) =
                 share_fetch_until_acquired(&rt, &conn_a, ("workers", &a.member_id), 0, &tps, &mut id).await;
             let last = *share_parts(&r)[0].5.last().unwrap();
-            assert_eq!(acquired_of(&r), vec![(0, last, 1)]);
+            assert_eq!(acquired_of(&r), vec![(1, last, 1)], "all but the leader's first entry, which holds no record");
             id += 1;
             // Well before the locks run out (30 s).
             let closed = rt.now();
@@ -19942,7 +19943,7 @@ fn a_closed_session_releases_what_it_holds() {
             assert_eq!((r.error_code, r.responses.len()), (0, 0), "{r:?}");
             let (r, epoch_b) =
                 share_fetch_until_acquired(&rt, &conn_b, ("workers", &b.member_id), 0, &tps, &mut id).await;
-            assert_eq!(acquired_of(&r), vec![(0, last, 2)]);
+            assert_eq!(acquired_of(&r), vec![(1, last, 2)]);
             assert!(rt.now() - closed < Duration::from_secs(10), "released, not timed out");
             let _ = epoch;
 
@@ -19957,6 +19958,17 @@ fn a_closed_session_releases_what_it_holds() {
                 share_fetch_until_acquired(&rt, &conn_b, ("workers", &b.member_id), epoch_b, &[], &mut id).await;
             assert_eq!(acquired_of(&r), vec![(last + 1, last + 1, 2)]);
             assert!(rt.now() - closed < Duration::from_secs(10), "released, not timed out");
+
+            // Closed by a ShareAcknowledge of epoch −1: what it accepts stays accepted, the rest is given back.
+            root.produce("orders", 0, native_batch(&[(1002, None, b"d"), (1002, None, b"e")])).await.unwrap();
+            let conn_a = kafka_as(&rt, "f4", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (r, _) = share_fetch_until_acquired(&rt, &conn_a, ("workers", &a.member_id), 0, &tps, &mut id).await;
+            assert_eq!(acquired_of(&r), vec![(last + 2, last + 3, 1)]);
+            let accept = share_ack_of("workers", &a.member_id, -1, (topic, 0), &[(last + 2, last + 2, &[1])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn_a, 50, 1, &accept).await), (0, vec![0]));
+            assert_eq!(share_ack_raw(&conn_a, 51, 1, &accept).await.error_code, SHARE_SESSION_NOT_FOUND);
+            let (r, _) = share_fetch_until_acquired(&rt, &conn_b, ("workers", &b.member_id), 0, &tps, &mut id).await;
+            assert_eq!(acquired_of(&r), vec![(last + 3, last + 3, 2)]);
             stop(node).await;
         })
     });
@@ -19979,9 +19991,450 @@ fn share_fetch_below_cluster_version_0_5_is_unsupported_version_35() {
             let topic = topic(&metadata(&conn, 1, 12, Some(&["orders"]), false).await, "orders").topic_id;
             let r = share_fetch_raw(&conn, 2, 1, &share_fetch_of("workers", "m1", 0, &[(topic, 0)], 0)).await;
             assert_eq!((r.error_code, r.responses.len()), (UNSUPPORTED_VERSION, 0), "{r:?}");
+            let accept = share_ack_of("workers", "m1", 1, (topic, 0), &[(0, 0, &[1])]);
+            let r = share_ack_raw(&conn, 3, 1, &accept).await;
+            assert_eq!(share_ack_codes(&r), (UNSUPPORTED_VERSION, vec![]), "{r:?}");
             rt.sleep(TICK * 50).await;
             let after = node.handle().status(COORDINATOR_GROUP).unwrap();
             assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+// Kafka's `ShareAcknowledge` (KIP-932), the acknowledgements a `ShareFetch` carries, and what a share group does not
+// deliver.
+
+use lotse_kafka::messages::share_acknowledge_request::{
+    AcknowledgePartition, AcknowledgeTopic, AcknowledgementBatch as ShareAckBatch,
+};
+use lotse_kafka::messages::{ShareAcknowledgeRequest, ShareAcknowledgeResponse};
+
+const INVALID_RECORD_STATE: i16 = 121;
+
+/// A raw `ShareAcknowledge` at `version`: the answer.
+async fn share_ack_raw(
+    conn: &SimConn,
+    id: i32,
+    version: i16,
+    req: &ShareAcknowledgeRequest,
+) -> ShareAcknowledgeResponse {
+    send(conn, ShareAcknowledgeRequest::API_KEY, version, id, 0, req).await;
+    answer(conn, id, version, true).await
+}
+
+/// A `ShareAcknowledge` of `group` for `member` at `epoch` on partition `tp`: `(first, last, types)` each.
+fn share_ack_of(
+    group: &str,
+    member: &str,
+    epoch: i32,
+    tp: ([u8; 16], i32),
+    acks: &[(i64, i64, &[i8])],
+) -> ShareAcknowledgeRequest {
+    let batches = acks.iter().map(|&(first_offset, last_offset, types)| ShareAckBatch {
+        first_offset,
+        last_offset,
+        acknowledge_types: types.to_vec(),
+        ..Default::default()
+    });
+    ShareAcknowledgeRequest {
+        group_id: Some(group.into()),
+        member_id: Some(member.into()),
+        share_session_epoch: epoch,
+        is_renew_ack: acks.iter().any(|a| a.2.contains(&4)),
+        topics: vec![AcknowledgeTopic {
+            topic_id: tp.0,
+            partitions: vec![AcknowledgePartition {
+                partition_index: tp.1,
+                acknowledgement_batches: batches.collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// The answer's code and its partitions' codes.
+fn share_ack_codes(r: &ShareAcknowledgeResponse) -> (i16, Vec<i16>) {
+    (r.error_code, r.responses.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect())
+}
+
+/// The values of the records an answer acquired.
+fn acquired_values(r: &ShareFetchResponse) -> Vec<String> {
+    let parts = share_parts(r);
+    let held = |p: &SharePart, o: i64| p.3.iter().any(|(first, last, _)| (*first..=*last).contains(&o));
+    parts
+        .iter()
+        .flat_map(|p| p.4.iter().zip(&p.5).filter(|(_, o)| held(p, **o)).map(|(v, _)| v.clone()).collect::<Vec<_>>())
+        .collect()
+}
+
+#[test]
+fn accept_is_persisted_before_the_answer() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, Default::default()).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"a"), (1000, None, b"b"), (1000, None, b"c")]))
+                .await
+                .unwrap();
+            let (tp, mut id) = ((topic, 0), 10);
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+            assert_eq!(acquired_values(&r), ["a", "b", "c"]);
+            let (first, last, _) = acquired_of(&r)[0];
+            let accept = share_ack_of("workers", &m.member_id, epoch, tp, &[(first, first, &[1]), (last, last, &[1])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &accept).await), (0, vec![0]));
+            // The node loses its power with the answer: what was accepted is not delivered again, the rest is.
+            node.handle().stop();
+            let _ = node.join().await;
+            host.crash();
+            let node = node_at(&rt, &host, Default::default()).await;
+            let conn = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (r, _) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+            assert_eq!(acquired_values(&r), ["b"], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn release_makes_a_record_available_to_another_member() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (a, topic) = share_member(&rt, "c1", "workers").await;
+            let (b, _) = share_member(&rt, "c2", "workers").await;
+            let conn_a = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let conn_b = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn_a, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"a"), (1000, None, b"b"), (1000, None, b"c")]))
+                .await
+                .unwrap();
+            let (tp, mut id) = ((topic, 0), 10);
+            let (r, epoch) =
+                share_fetch_until_acquired(&rt, &conn_a, ("workers", &a.member_id), 0, &[tp], &mut id).await;
+            let (first, last, _) = acquired_of(&r)[0];
+            // The other member waits for something to come back.
+            let wait = share_fetch_of("workers", &b.member_id, 0, &[tp], 20_000);
+            send(&conn_b, ShareFetchRequest::API_KEY, 1, 1, 0, &wait).await;
+            rt.sleep(TICK * 20).await;
+            let started = rt.now();
+            // One type per offset: accepted, released, rejected.
+            let acks = share_ack_of("workers", &a.member_id, epoch, tp, &[(first, last, &[1, 2, 3])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn_a, 90, 1, &acks).await), (0, vec![0]));
+            let r: ShareFetchResponse = answer(&conn_b, 1, 1, true).await;
+            assert_eq!(acquired_of(&r), vec![(first + 1, first + 1, 2)], "delivered a second time: {r:?}");
+            assert!(rt.now() - started < Duration::from_secs(10), "at once, not when a lock or the wait ran out");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_unheld_offset_is_121_per_offset() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (a, topic) = share_member(&rt, "c1", "workers").await;
+            let (b, _) = share_member(&rt, "c2", "workers").await;
+            let conn_a = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let conn_b = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn_a, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            let (tp, mut id) = ((topic, 0), 10);
+            let mut held = Vec::new();
+            let mut epochs = Vec::new();
+            for (m, conn) in [(&a, &conn_a), (&b, &conn_b)] {
+                root.produce("orders", 0, native_batch(&[(1000, None, b"x")])).await.unwrap();
+                let (r, epoch) =
+                    share_fetch_until_acquired(&rt, conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+                held.push(acquired_of(&r)[0].0);
+                epochs.push(epoch);
+            }
+            // The other member's record is refused, and with it, as in Kafka, the whole partition's acknowledgements.
+            let both = [(held[0], held[0], &[1i8][..]), (held[1], held[1], &[1])];
+            let r = share_ack_raw(&conn_a, 90, 1, &share_ack_of("workers", &a.member_id, epochs[0], tp, &both)).await;
+            assert_eq!(share_ack_codes(&r), (0, vec![INVALID_RECORD_STATE]), "{r:?}");
+            // Nothing was changed: each still holds its own and may accept it, once.
+            let own = |e: i32| share_ack_of("workers", &a.member_id, e, tp, &both[..1]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn_a, 91, 1, &own(epochs[0] + 1)).await), (0, vec![0]));
+            let theirs = share_ack_of("workers", &b.member_id, epochs[1], tp, &both[1..]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn_b, 92, 1, &theirs).await), (0, vec![0]));
+            // Epoch 0 opens no session here, and an epoch out of order is refused.
+            assert_eq!(share_ack_raw(&conn_a, 93, 1, &own(0)).await.error_code, INVALID_SHARE_SESSION_EPOCH);
+            assert_eq!(share_ack_raw(&conn_a, 94, 1, &own(epochs[0])).await.error_code, INVALID_SHARE_SESSION_EPOCH);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_share_fetch_acknowledges_before_it_fetches() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"a"), (1000, None, b"b")])).await.unwrap();
+            let (tp, mut id) = ((topic, 0), 10);
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+            let (first, last, _) = acquired_of(&r)[0];
+            // The record it releases comes back with the same fetch, though that one does not wait.
+            let mut req = share_fetch_of("workers", &m.member_id, epoch, &[tp], 0);
+            let batch =
+                |first_offset, last_offset, ty| lotse_kafka::messages::share_fetch_request::AcknowledgementBatch {
+                    first_offset,
+                    last_offset,
+                    acknowledge_types: vec![ty],
+                    ..Default::default()
+                };
+            req.topics[0].partitions[0].acknowledgement_batches = vec![batch(first, first, 1), batch(last, last, 2)];
+            let r = share_fetch_raw(&conn, 90, 1, &req).await;
+            let p = &r.responses[0].partitions[0];
+            assert_eq!((r.error_code, p.error_code, p.acknowledge_error_code), (0, 0, 0), "{r:?}");
+            assert_eq!((acquired_of(&r), acquired_values(&r)), (vec![(last, last, 2)], vec!["b".to_string()]));
+            // Refused acknowledgements are named on their partition, which had no news otherwise.
+            let mut req = share_fetch_of("workers", &m.member_id, epoch + 1, &[tp], 0);
+            req.topics[0].partitions[0].acknowledgement_batches = vec![batch(first, last, 9)];
+            let r = share_fetch_raw(&conn, 91, 1, &req).await;
+            assert_eq!(r.responses[0].partitions[0].acknowledge_error_code, INVALID_REQUEST, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn read_committed_skips_aborted_transactions_and_stops_at_the_last_stable_offset() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let configs = [("share.auto.offset.reset", "earliest"), ("share.isolation.level", "read_committed")];
+            share_configs(&conn, 1, "workers", &configs).await;
+            let plain = |v: &'static [u8]| native_batch(&[(1000, None, v)]);
+            let mut txn = txn_producer(&rt, "p1", "tx", 1).await;
+            root.produce("orders", 0, plain(b"a")).await.unwrap();
+            txn.produce("orders", 0, &[Bytes::from_static(b"aborted")]).await.unwrap();
+            root.produce("orders", 0, plain(b"b")).await.unwrap();
+            txn.abort().await.unwrap();
+            txn.produce("orders", 0, &[Bytes::from_static(b"committed")]).await.unwrap();
+            txn.commit().await.unwrap();
+            rt.sleep(TICK * 50).await;
+            txn.produce("orders", 0, &[Bytes::from_static(b"open")]).await.unwrap();
+            root.produce("orders", 0, plain(b"c")).await.unwrap();
+
+            let (tp, mut id, mut epoch, mut seen) = ((topic, 0), 100, 0, Vec::new());
+            let member = m.member_id.clone();
+            let mut take = async |until: usize, seen: &mut Vec<String>| {
+                for _ in 0..200 {
+                    id += 1;
+                    let r = share_fetch_raw(&conn, id, 1, &share_fetch_of("workers", &member, epoch, &[tp], 100)).await;
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    epoch += 1;
+                    seen.extend(acquired_values(&r));
+                    let parts = share_parts(&r);
+                    assert!(parts.iter().all(|p| !p.4.contains(&"aborted".to_string())), "nor is it sent: {r:?}");
+                    let acks: Vec<(i64, i64, &[i8])> =
+                        acquired_of(&r).iter().map(|&(first, last, _)| (first, last, &[1i8][..])).collect();
+                    if !acks.is_empty() {
+                        id += 1;
+                        let a = share_ack_raw(&conn, id, 1, &share_ack_of("workers", &member, epoch, tp, &acks)).await;
+                        assert_eq!(share_ack_codes(&a), (0, vec![0]));
+                        epoch += 1;
+                    }
+                    if seen.len() >= until {
+                        return;
+                    }
+                }
+                panic!("only {seen:?}");
+            };
+            take(3, &mut seen).await;
+            assert_eq!(seen, ["a", "b", "committed"], "nothing at or past the open transaction's first record");
+            id = 1_000;
+            let r = share_fetch_raw(&conn, id, 1, &share_fetch_of("workers", &member, epoch, &[tp], 500)).await;
+            epoch += 1;
+            assert_eq!((r.error_code, acquired_of(&r)), (0, vec![]), "{r:?}");
+            // Once it is decided, both come.
+            txn.commit().await.unwrap();
+            let mut seen = Vec::new();
+            for _ in 0..200 {
+                id += 1;
+                let r = share_fetch_raw(&conn, id, 1, &share_fetch_of("workers", &member, epoch, &[tp], 100)).await;
+                epoch += 1;
+                seen.extend(acquired_values(&r));
+                if seen.len() >= 2 {
+                    break;
+                }
+            }
+            assert_eq!(seen, ["open", "c"]);
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_gap_in_the_log_does_not_stall_the_partition() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // So few locks that gaps counted as in flight would use them up.
+            let configs = [("share.auto.offset.reset", "earliest"), ("share.partition.max.record.locks", "100")];
+            share_configs(&conn, 1, "workers", &configs).await;
+            let mut txn = txn_producer(&rt, "p1", "tx", 1).await;
+            let (tp, mut epoch) = ((topic, 0), 0);
+            // Each transaction leaves a marker behind its record; more of them than there are locks. A client that
+            // acknowledges only the ranges it was given, and never a gap, still gets every record once.
+            let mut seen = Vec::new();
+            for i in 0..130 {
+                txn.produce("orders", 0, &[Bytes::from(format!("r{i}"))]).await.unwrap();
+                txn.commit().await.unwrap();
+                for id in 0..100 {
+                    let id = 1_000 + i * 200 + id * 2;
+                    let r = share_fetch_raw(&conn, id, 1, &share_fetch_of("workers", &m.member_id, epoch, &[tp], 500))
+                        .await;
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    epoch += 1;
+                    let got = acquired_of(&r);
+                    if got.is_empty() {
+                        continue;
+                    }
+                    assert!(got.iter().all(|(first, last, count)| first == last && *count == 1), "{got:?}");
+                    seen.extend(acquired_values(&r));
+                    let acks: Vec<(i64, i64, &[i8])> =
+                        got.iter().map(|&(first, last, _)| (first, last, &[1i8][..])).collect();
+                    let a = share_ack_of("workers", &m.member_id, epoch, tp, &acks);
+                    assert_eq!(share_ack_codes(&share_ack_raw(&conn, id + 1, 1, &a).await), (0, vec![0]));
+                    epoch += 1;
+                    break;
+                }
+            }
+            assert_eq!(seen, (0..130).map(|i| format!("r{i}")).collect::<Vec<_>>());
+            // Only markers and nothing else to read: a fetch waits its time instead of answering at once.
+            let started = rt.now();
+            let r = share_fetch_raw(&conn, 90_000, 1, &share_fetch_of("workers", &m.member_id, epoch, &[], 500)).await;
+            assert_eq!((r.error_code, acquired_of(&r)), (0, vec![]), "{r:?}");
+            assert!(rt.now() - started >= Duration::from_millis(500), "it waited");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn renew_is_refused_when_the_group_disables_it() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let configs = [("share.auto.offset.reset", "earliest"), ("share.record.lock.duration.ms", "15000")];
+            share_configs(&conn, 1, "workers", &configs).await;
+            root.produce("orders", 0, native_batch(&[(1000, None, b"a")])).await.unwrap();
+            let (tp, mut id) = ((topic, 0), 10);
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+            let (at, _, _) = acquired_of(&r)[0];
+            let renew = |epoch: i32| share_ack_of("workers", &m.member_id, epoch, tp, &[(at, at, &[4])]);
+            // Version 1 knows no renewal, and version 2 wants the request to say so.
+            let unsaid = |epoch: i32| ShareAcknowledgeRequest { is_renew_ack: false, ..renew(epoch) };
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &unsaid(epoch)).await), (0, vec![INVALID_REQUEST]));
+            let unsaid = unsaid(epoch + 1);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 91, 2, &unsaid).await), (0, vec![INVALID_REQUEST]));
+            // Allowed by default: the lock starts again, so the record is still held when the first would be over.
+            rt.sleep(Duration::from_secs(10)).await;
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 92, 2, &renew(epoch + 2)).await), (0, vec![0]));
+            rt.sleep(Duration::from_secs(10)).await;
+            share_configs(&conn, 93, "workers", &[("share.renew.acknowledge.enable", "false")]).await;
+            rt.sleep(TICK * 20).await;
+            let r = share_ack_raw(&conn, 94, 2, &renew(epoch + 3)).await;
+            assert_eq!(share_ack_codes(&r), (0, vec![INVALID_RECORD_STATE]), "{r:?}");
+            // Refused, not lost: it may still accept the record.
+            let accept = share_ack_of("workers", &m.member_id, epoch + 4, tp, &[(at, at, &[1])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 95, 2, &accept).await), (0, vec![0]));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn acknowledgements_need_read_on_the_group_and_on_each_topic() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            audit_on(&rt, &root).await;
+            root.create_stream("app-in", 1, 1).await.unwrap();
+            root.create_stream("view-only", 1, 1).await.unwrap();
+            root.create_stream("view-too", 1, 1).await.unwrap();
+            let bind = |prefix: &str, r| RoleBindingData {
+                prefix: prefix.into(),
+                ..user_binding("bob", r, lotse_server::DEFAULT_TENANT)
+            };
+            let add = vec![bind("app-", role::CONSUMER), bind("view-", role::VIEWER)];
+            root.alter_role_bindings(add, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let mut m = ShareMember::new(&rt, "c1", ("bob", "bob-pw"), "app-g", &["app-in"]).await;
+            share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+            let app_in = m.assignment.iter().next().unwrap().0;
+            let probe = kafka_as(&rt, "probe", KAFKA_ADDR, "alice", "alice-pw").await;
+            let all = metadata(&probe, 1, 12, Some(&["orders", "view-only", "view-too"]), false).await;
+            let [orders, view_only, view_too] = ["orders", "view-only", "view-too"].map(|t| topic(&all, t).topic_id);
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "bob", "bob-pw").await;
+            let r = share_fetch_raw(&conn, 1, 1, &share_fetch_of("app-g", &m.member_id, 0, &[(app_in, 0)], 0)).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+
+            let accept: &[(i64, i64, &[i8])] = &[(0, 0, &[1])];
+            let r = share_ack_raw(&conn, 2, 1, &share_ack_of("other", &m.member_id, 1, (app_in, 0), accept)).await;
+            assert_eq!(share_ack_codes(&r), (GROUP_AUTHORIZATION_FAILED, vec![]), "{r:?}");
+            let code = |r: &ShareAcknowledgeResponse| share_ack_codes(r);
+            for (i, (tp, expected)) in [
+                ((view_only, 0), TOPIC_AUTHORIZATION_FAILED),
+                ((orders, 0), UNKNOWN_TOPIC_ID),
+                (([9; 16], 0), UNKNOWN_TOPIC_ID),
+                ((app_in, 7), UNKNOWN_TOPIC_OR_PARTITION),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let i = i as i32;
+                let r = share_ack_raw(&conn, 3 + i, 1, &share_ack_of("app-g", &m.member_id, 1 + i, tp, accept)).await;
+                assert_eq!(code(&r), (0, vec![expected]), "{r:?}");
+            }
+            // The same for those a fetch carries.
+            let mut req = share_fetch_of("app-g", &m.member_id, 5, &[(view_too, 0), (orders, 0)], 0);
+            for t in &mut req.topics {
+                t.partitions[0].acknowledgement_batches =
+                    vec![lotse_kafka::messages::share_fetch_request::AcknowledgementBatch {
+                        acknowledge_types: vec![1],
+                        ..Default::default()
+                    }];
+            }
+            let r = share_fetch_raw(&conn, 20, 1, &req).await;
+            let codes: BTreeMap<[u8; 16], i16> =
+                r.responses.iter().map(|t| (t.topic_id, t.partitions[0].acknowledge_error_code)).collect();
+            assert_eq!(codes.get(&view_too), Some(&TOPIC_AUTHORIZATION_FAILED), "{r:?}");
+            assert_eq!(codes.get(&orders), Some(&UNKNOWN_TOPIC_ID), "{r:?}");
+            let denied = |log: &[lotse_proto::AuditRecord], resource: &str| {
+                log.iter().any(|r| r.kind == "denied" && r.principal == "user:bob" && r.resource == resource)
+            };
+            let mut log = Vec::new();
+            for _ in 0..300 {
+                log = audit_log(&root).await;
+                if ["other", "view-only", "view-too"].iter().all(|r| denied(&log, r)) {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert!(["other", "view-only", "view-too"].iter().all(|r| denied(&log, r)), "{log:?}");
+            assert!(!denied(&log, "orders"), "a stream it may not see is not named");
             stop(node).await;
         })
     });

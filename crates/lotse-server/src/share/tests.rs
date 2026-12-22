@@ -841,3 +841,94 @@ fn no_more_ranges_are_acquired_than_the_answer_can_name() {
     let two = Ask { max_ranges: 2, ..ask(500, 1, AcquireMode::BatchOptimized) };
     assert_eq!(p.acquire_in_batches(NOW, "m1", &fetched, two), vec![got(0, 2, 1), got(3, 8, 1)]);
 }
+
+#[test]
+fn gaps_that_come_next_are_archived_and_nothing_past_them() {
+    let mut p = SharePartition::new(config(100), settled(10, vec![]), 1);
+    // Not next: skipped over, the records before it would be lost.
+    assert!(!p.skip_gaps(&[r(12, 14)]));
+    assert!(!p.dirty());
+    assert!(p.skip_gaps(&[r(5, 11), r(14, 15)]), "from the next offset, wherever the gap began");
+    assert_eq!((p.next_fetch_offset(), p.settled().start_offset), (12, 12), "the start passes it at once");
+    assert!(p.dirty());
+    p.mark_persisted();
+
+    // Behind a held record the start waits, and the next fetch goes on past the gap.
+    assert_eq!(p.acquire(0, "m1", &[r(12, 13)], 10, AcquireMode::BatchOptimized), [got(12, 13, 1)]);
+    assert!(p.skip_gaps(&[r(14, 15)]));
+    assert_eq!((p.next_fetch_offset(), p.settled().start_offset), (16, 12));
+    assert!(!p.skip_gaps(&[r(12, 15)]), "what a member holds is its own");
+    assert!(p.acknowledge(0, "m1", &[ack(12, 13, vec![AckType::Accept])]).iter().all(|o| o.error.is_none()));
+    assert_eq!(p.settled().start_offset, 16);
+}
+
+#[test]
+fn gaps_in_what_came_back_or_was_never_settled_are_archived() {
+    // 10 to 14 came back, 15 to 17 were never named, 18 and 19 are done.
+    let state = vec![batch(10, 14, 2, BatchState::Available), batch(18, 19, 1, BatchState::Acknowledged)];
+    let mut p = SharePartition::new(config(100), settled(10, state), 1);
+    assert!(p.skip_gaps(&[r(10, 11), r(13, 16)]));
+    assert_eq!(p.next_fetch_offset(), 12);
+    assert_eq!(p.acquire(0, "m1", &[r(10, 14)], 1, AcquireMode::RecordLimit), [got(12, 12, 3)]);
+    // 13 and 14 are gaps too, then the unnamed ones.
+    assert!(p.skip_gaps(&[r(13, 16)]));
+    assert_eq!(p.next_fetch_offset(), 17);
+    assert_eq!(p.acquire(0, "m1", &[r(15, 17), r(18, 19)], 10, AcquireMode::BatchOptimized), [got(17, 17, 1)]);
+    let all = [ack(12, 12, vec![AckType::Accept]), ack(17, 17, vec![AckType::Accept])];
+    assert!(p.acknowledge(0, "m1", &all).iter().all(|o| o.error.is_none()));
+    assert_eq!(p.settled().start_offset, 18, "past what was named, once the end moves on, as in Kafka");
+    assert_eq!(p.next_fetch_offset(), 20);
+    assert!(p.skip_gaps(&[r(20, 20)]));
+    assert_eq!((p.settled().start_offset, p.settled().batches), (21, vec![]));
+}
+
+#[test]
+fn gaps_among_what_was_acquired_are_archived_and_the_rest_stays() {
+    let mut p = SharePartition::new(with_dlq(), settled(0, vec![]), 1);
+    let acquired = p.acquire(0, "m1", &[r(0, 9)], 10, AcquireMode::BatchOptimized);
+    let left = p.archive_gaps("m1", acquired, &[r(0, 1), r(4, 5), r(9, 12)]);
+    assert_eq!(left, [got(2, 3, 1), got(6, 8, 1)]);
+    assert!(p.dirty());
+    assert!(p.take_archiving().is_empty(), "a gap is no record for the dead-letter topic");
+    assert_eq!(p.settled().start_offset, 2);
+    let acks = [ack(2, 3, vec![AckType::Accept]), ack(6, 8, vec![AckType::Accept])];
+    assert!(p.acknowledge(0, "m1", &acks).iter().all(|o| o.error.is_none()));
+    assert_eq!(p.settled().start_offset, 10);
+    let acquired = p.acquire(0, "m1", &[r(10, 19)], 10, AcquireMode::BatchOptimized);
+    assert_eq!(p.archive_gaps("m1", acquired, &[r(10, 19)]), []);
+    assert_eq!(p.settled().start_offset, 20);
+}
+
+#[test]
+fn a_gap_that_a_member_holds_or_that_is_settled_stays_as_it_is() {
+    // 12 and 13 were accepted before.
+    let state = vec![batch(12, 13, 1, BatchState::Acknowledged)];
+    let mut p = SharePartition::new(config(100), settled(10, state), 1);
+    assert_eq!(p.acquire(0, "m1", &[r(10, 10)], 10, AcquireMode::BatchOptimized), [got(10, 10, 1)]);
+    // Compaction took 11 to 14 since: the accepted ones stay accepted, and no offset is named twice.
+    assert!(p.skip_gaps(&[r(11, 14)]));
+    let batches = vec![
+        batch(10, 10, 1, BatchState::Available),
+        batch(11, 11, 0, BatchState::Archived),
+        batch(12, 13, 1, BatchState::Acknowledged),
+        batch(14, 14, 0, BatchState::Archived),
+    ];
+    assert_eq!((p.settled().batches, p.next_fetch_offset()), (batches, 15));
+
+    // Of a batch, only what came back is archived; the member may still acknowledge what it holds.
+    let mut p = SharePartition::new(config(100), settled(0, vec![]), 1);
+    assert_eq!(p.acquire(0, "m1", &[r(0, 2)], 10, AcquireMode::BatchOptimized), [got(0, 2, 1)]);
+    p.acknowledge(0, "m1", &[ack(0, 0, vec![AckType::Release])]);
+    assert!(p.skip_gaps(&[r(0, 2)]));
+    assert_eq!((p.settled().start_offset, p.holders().len()), (1, 1));
+    assert!(p.acknowledge(0, "m1", &[ack(1, 2, vec![AckType::Accept])]).iter().all(|o| o.error.is_none()));
+    assert_eq!(p.settled().start_offset, 3);
+}
+
+#[test]
+fn the_start_passes_a_gap_the_settled_state_did_not_name() {
+    let state = vec![batch(15, 16, 1, BatchState::Available)];
+    let mut p = SharePartition::new(config(100), settled(10, state), 1);
+    assert!(p.skip_gaps(&[r(10, 14)]));
+    assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 15));
+}

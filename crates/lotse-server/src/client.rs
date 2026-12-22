@@ -1011,6 +1011,8 @@ pub(crate) struct Clients {
     share_sessions: kafka::share_sessions::ShareSessions,
     /// Share fetches waiting for data, their wait or their partitions' loads.
     share_fetches: Vec<kafka::share_fetch::PendingShareFetch>,
+    /// Share acknowledgements waiting for their partitions' loads or writes.
+    share_acks: Vec<kafka::share_acks::PendingShareAck>,
 }
 
 impl Clients {
@@ -1547,7 +1549,10 @@ impl Clients {
                 self.fetches.push(f);
             }
         }
-        self.retry_share_fetches(committed, view, groups).await?;
+        // Acknowledgements whose writes ended. What is left over belonged to requests whose connections closed.
+        let mut decided = self.shares.take_acks().into_iter().collect();
+        self.settle_share_acks(&mut decided, view, groups);
+        self.retry_share_fetches(committed, &mut decided, view, groups).await?;
         Ok(jobs)
     }
 }

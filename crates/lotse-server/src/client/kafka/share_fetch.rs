@@ -33,7 +33,15 @@
 //! has not handed out stays available to other members. A waiting fetch whose connection closed is dropped, and one
 //! whose session ended or whose member left the group meanwhile is refused: what it acquired could not be released.
 //!
-//! Acknowledgements a fetch carries are `ShareAcknowledge`'s work and come first ([`Clients::fetch_acknowledgements`]).
+//! Offsets without a record to deliver are gaps: control batches, records compaction removed, and, for a read_committed
+//! group, aborted transactions. The leader archives them itself ([`gaps`]): those a fetch would read next before it
+//! decides anything, so that a fetch over gaps alone reads on or waits, and those among what it acquired before it
+//! answers. Kafka hands out all but the aborted ones and has the client acknowledge them as gaps. A client still has
+//! to where one compacted batch has more holes than the answer has room to name ranges.
+//!
+//! Acknowledgements a fetch carries come first and are taken as a `ShareAcknowledge`'s are
+//! ([`share_acks`](super::share_acks)); a fetch reads and acquires only once each of them is decided, which for those
+//! taken means written, and carries their outcomes in `AcknowledgeErrorCode`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -42,7 +50,6 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use lotse_kafka::frame::{self, KafkaResponse, RequestHeader};
-use lotse_kafka::messages::share_fetch_request::AcknowledgementBatch;
 use lotse_kafka::messages::share_fetch_response::{
     AcquiredRecords, LeaderIdAndEpoch, NodeEndpoint, PartitionData, ShareFetchableTopicResponse,
 };
@@ -50,12 +57,13 @@ use lotse_kafka::messages::{ShareFetchRequest, ShareFetchResponse};
 use lotse_kafka::wire;
 use lotse_proto::{ErrorCode, FetchResource, GroupHeartbeatRequest, Request};
 use lotse_raft::NodeId;
-use lotse_record::Batch;
+use lotse_record::{Batch, BatchKind};
 use lotse_rt::{Instant, Runtime};
 
 use super::sessions::MAX_SESSION_PARTITIONS;
 use super::sessions::Owner;
 use super::share::ShareKey;
+use super::share_acks::{AskedAcks, Decided, ShareAcks};
 use super::share_sessions::{Asked, Context, FINAL_EPOCH, Refusal, SessionKey, Tp, Within};
 use super::{Plan, Reply, Then, Translating, advertised, code, kafka_name_ok, node_id, topic_id};
 use crate::auth::Principal;
@@ -69,7 +77,7 @@ use crate::replica::{Error, Replica, StateMachine};
 use crate::share::{AcquireMode, Acquired, Ask, Isolation, Range};
 use crate::wire::GroupId;
 
-type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
+pub(super) type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
 
 /// The longest member id Kafka's broker takes (`KafkaApis.isMemberIdValid`).
 const MAX_MEMBER_ID_CHARS: usize = 36;
@@ -79,6 +87,10 @@ const ACQUIRED_RANGE_LEN: usize = 8 + 8 + 2 + 1;
 
 /// The acquired ranges an answer names whatever its records take, well within the frame's headroom.
 const MIN_ACQUIRED_RANGES: usize = 1000;
+
+/// Reads of gaps alone one try of a share fetch makes, over all its partitions, before it lets the node go on with
+/// its round and reads on in the next; their bytes are bounded by [`FETCH_RECORDS_MAX`] too.
+const MAX_GAP_READS: usize = 64;
 
 /// A `ShareFetch` that passed the checks of the whole request, for the node to run against its sessions and share
 /// partitions ([`Clients::share_fetch`]).
@@ -92,8 +104,8 @@ pub(crate) struct ShareFetchCall {
     forgotten: Vec<Tp>,
     /// It names more partitions than a session may hold: none of them was taken over, and it is refused.
     too_many: bool,
-    /// The acknowledgements the fetch carries, by partition.
-    acks: Vec<(Tp, Vec<AcknowledgementBatch>)>,
+    /// The acknowledgements the fetch carries.
+    acks: AskedAcks,
     /// A version 2 fetch that only renews locks: nothing is fetched.
     renew_only: bool,
     /// This node cannot tell whether cluster version 0.5 is in force: every partition is answered
@@ -114,7 +126,7 @@ fn refusal(header: &RequestHeader, error_code: i16, message: Option<String>) -> 
 }
 
 /// What the audit log records of a refusal on the group: the native request that needs the same right.
-fn group_probe(tenant: &str, group: &str, member: &str) -> Request {
+pub(super) fn group_probe(tenant: &str, group: &str, member: &str) -> Request {
     Request::GroupHeartbeat(GroupHeartbeatRequest {
         group_id: group.to_string(),
         tenant: tenant.to_string(),
@@ -141,6 +153,11 @@ fn topic_probe(resource_id: u64) -> Request {
     })
 }
 
+/// Kafka's `KafkaApis.isMemberIdValid`.
+pub(super) fn member_id_ok(member: &str) -> bool {
+    !member.is_empty() && member.chars().count() <= MAX_MEMBER_ID_CHARS
+}
+
 /// Kafka's check of a renewing fetch (KIP-1222): it asks for no data.
 fn renew_problem(r: &ShareFetchRequest) -> Option<String> {
     let mut why = String::new();
@@ -159,7 +176,7 @@ fn renew_problem(r: &ShareFetchRequest) -> Option<String> {
 
 /// Whether `member` is a member of the share group `group` of `tenant`: only the coordinator group's leader can tell,
 /// once it applied an entry of its term. `None` on any other node, whose replica, if it has one, may be behind.
-fn is_share_member<R: Runtime, S: StateMachine>(
+pub(super) fn is_share_member<R: Runtime, S: StateMachine>(
     view: &ClusterView<'_>,
     groups: &Groups<R, S>,
     tenant: &str,
@@ -189,7 +206,7 @@ pub(super) fn share_fetch<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>
     if at.view.access.check_group_id(at.principal, at.host, &tenant, &group).is_err() {
         return refuse(code::GROUP_AUTHORIZATION_FAILED, None, vec![group_probe(&tenant, &group, &member)]);
     }
-    if member.is_empty() || member.chars().count() > MAX_MEMBER_ID_CHARS {
+    if !member_id_ok(&member) {
         return refuse(code::INVALID_REQUEST, Some("Invalid member id in the request."), Vec::new());
     }
     let version = at.header.api_version;
@@ -227,16 +244,17 @@ pub(super) fn share_fetch<R: Runtime, S: StateMachine>(at: Translating<'_, R, S>
     let wanted = r.topics.iter().flat_map(|t| t.partitions.iter().map(|p| (t.topic_id, p.partition_index))).collect();
     let forgotten =
         r.forgotten_topics_data.iter().flat_map(|t| t.partitions.iter().map(|&p| (t.topic_id, p))).collect();
-    let acks = r
-        .topics
-        .iter()
-        .flat_map(|t| {
-            t.partitions
-                .iter()
-                .filter(|p| !p.acknowledgement_batches.is_empty())
-                .map(|p| ((t.topic_id, p.partition_index), p.acknowledgement_batches.clone()))
-        })
-        .collect();
+    let mut acks = AskedAcks { knows_renew: version >= 2, renews: renew_only, ..Default::default() };
+    for t in r.topics {
+        // A partition named without acknowledgements has no outcome to name.
+        for p in t.partitions.into_iter().filter(|p| !p.acknowledgement_batches.is_empty()) {
+            let batches = p.acknowledgement_batches.into_iter();
+            acks.add(
+                (t.topic_id, p.partition_index),
+                batches.map(|b| (b.first_offset, b.last_offset, b.acknowledge_types)),
+            );
+        }
+    }
     let call = ShareFetchCall {
         header: at.header.clone(),
         listener: at.listener.clone(),
@@ -294,8 +312,8 @@ pub(crate) struct PendingShareFetch {
     /// Nothing to fetch: answered at once with the partitions' own errors.
     fetch_nothing: bool,
     parts: Vec<Part>,
-    /// The acknowledgements' outcome by partition: Kafka's `AcknowledgeErrorCode` and message.
-    acks: BTreeMap<Tp, (i16, Option<String>)>,
+    /// The acknowledgements it carried: nothing is fetched before all of them are decided.
+    acks: ShareAcks,
     /// A refusal answered once the wait is over: `SHARE_SESSION_LIMIT_REACHED`, as Kafka answers it after
     /// `MaxWaitMs` so its consumer does not ask again at once.
     refused_later: Option<i16>,
@@ -310,11 +328,19 @@ struct Read {
     key: ShareKey,
     offset: u64,
     limit: u64,
+    /// For a read_committed group: without aborted transactions.
+    committed: bool,
 }
 
-/// The streams of `tenant` with these topic ids, which Kafka can spell: resource id and number of partitions. One
-/// pass over the node's streams however many ids are asked for, since each costs a hash.
-fn streams_of(view: &ClusterView<'_>, tenant: &str, ids: &BTreeSet<[u8; 16]>) -> BTreeMap<[u8; 16], (u64, usize)> {
+/// A stream a request names by its topic id: its resource id and its partitions' groups.
+type Stream<'a> = (u64, &'a [GroupId]);
+
+/// Each topic id a request names, judged once: its stream, or the code of its partitions.
+pub(super) type Topics<'a> = BTreeMap<[u8; 16], Result<Stream<'a>, i16>>;
+
+/// The streams of `tenant` with these topic ids, which Kafka can spell. One pass over the node's streams however many
+/// ids are asked for, since each costs a hash.
+fn streams_of<'a>(view: &'a ClusterView<'_>, tenant: &str, ids: &BTreeSet<[u8; 16]>) -> BTreeMap<[u8; 16], Stream<'a>> {
     let mut found = BTreeMap::new();
     for s in view.streams {
         if found.len() == ids.len() {
@@ -325,7 +351,7 @@ fn streams_of(view: &ClusterView<'_>, tenant: &str, ids: &BTreeSet<[u8; 16]>) ->
             && kafka_name_ok(&s.name)
             && view.access.resources.get(&s.resource_id).is_some_and(|(_, t)| t == tenant)
         {
-            found.insert(id, (s.resource_id, s.partitions.len()));
+            found.insert(id, (s.resource_id, &s.partitions[..]));
         }
     }
     found
@@ -336,24 +362,162 @@ fn topic_ids(tps: &[Tp]) -> BTreeSet<[u8; 16]> {
     tps.iter().map(|(id, _)| *id).collect()
 }
 
-/// The batches of `records` that hold any of `acquired`, Kafka's `maybeSliceFetchRecords`: from the batch that holds
-/// the first acquired offset to the one that holds the last.
-fn holding(records: &Bytes, acquired: &[Acquired]) -> Result<Bytes, Error> {
-    let (Some(first), Some(last)) = (acquired.first().map(|a| a.first), acquired.last().map(|a| a.last)) else {
-        return Ok(Bytes::new());
+/// The leader of partition group `g` as this node knows it, and its term: what `NOT_LEADER_OR_FOLLOWER` names.
+pub(super) fn share_leader<R: Runtime, S: StateMachine>(
+    leaders: &crate::leaders::Leaders,
+    g: GroupId,
+    view: &ClusterView<'_>,
+    groups: &Groups<R, S>,
+) -> Option<(NodeId, u64)> {
+    let leader = match groups.get(&g) {
+        Some(r) => r.raft_ref().leader().map(|l| (l, r.raft_ref().term())),
+        None => leaders.leader(g, view.now),
     };
+    leader.filter(|(node, _)| *node != 0)
+}
+
+/// Where the nodes `leaders` are reached through `listener`: node id, host, port and rack.
+pub(super) fn endpoints<R: Runtime, S: StateMachine>(
+    leaders: &BTreeSet<NodeId>,
+    listener: &KafkaListener,
+    (principal, peer): (&Principal, &str),
+    view: &ClusterView<'_>,
+    groups: &Groups<R, S>,
+) -> Vec<(i32, String, i32, Option<String>)> {
+    if leaders.is_empty() {
+        return Vec::new();
+    }
+    let brokers = lotse_proto::MetadataRequest { names: vec![String::new()] };
+    let known = crate::client::metadata(&brokers, view, groups, (principal, crate::access::acl_host(peer)));
+    let named: Vec<lotse_proto::Broker> =
+        known.brokers.into_iter().filter(|b| leaders.contains(&NodeId::from(b.node_id))).collect();
+    advertised(listener, &named)
+}
+
+/// Kafka's code for a partition whose share partition is not served here, or whose write failed.
+pub(super) fn partition_code(code: ErrorCode) -> i16 {
+    match code {
+        ErrorCode::NOT_LEADER => code::NOT_LEADER_OR_FOLLOWER,
+        // The load or the write failed: Kafka answers the partition with the persister's error,
+        // `COORDINATOR_NOT_AVAILABLE`, after the persister's own retries (`lotse-client` retried too); the next
+        // request loads again.
+        ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_NOT_AVAILABLE,
+        // The coordinator knows no such share group with members, so nothing was claimed. Kafka's code for a share
+        // partition whose state was never initialised; its consumer fetches again, and by then the group may be
+        // there. (It gives up on `GROUP_ID_NOT_FOUND` in a partition.)
+        ErrorCode::GROUP_NOT_FOUND => code::UNKNOWN_SERVER_ERROR,
+        _ => code::UNKNOWN_TOPIC_OR_PARTITION,
+    }
+}
+
+/// The batches of `records` that hold any of `acquired`, in order. Kafka's `maybeSliceFetchRecords` sends what lies
+/// between them too, which no member may take; its client passes over it, and over what is missing.
+fn holding(records: &Bytes, acquired: &[Acquired]) -> Result<Bytes, Error> {
     let mut out = BytesMut::new();
     let mut rest = records.clone();
-    while !rest.is_empty() {
+    let mut at = 0;
+    while !rest.is_empty() && at < acquired.len() {
         let (b, next) = Batch::parse(&rest)?;
-        let (base, end) = (i64::try_from(b.base_offset()).unwrap_or(i64::MAX), b.next_offset());
-        let end = i64::try_from(end).unwrap_or(i64::MAX);
-        if end > first && base <= last {
+        let Range { first, last } = range_of(&b);
+        while acquired.get(at).is_some_and(|a| a.last < first) {
+            at += 1;
+        }
+        if acquired.get(at).is_some_and(|a| a.first <= last) {
             out.extend_from_slice(&rest[..b.len()]);
         }
         rest = next;
     }
     Ok(out.freeze())
+}
+
+/// The offsets `b` spans.
+fn range_of(b: &Batch) -> Range {
+    Range {
+        first: i64::try_from(b.base_offset()).unwrap_or(i64::MAX),
+        last: i64::try_from(b.last_offset()).unwrap_or(i64::MAX),
+    }
+}
+
+/// The offsets of `records`, read from offset `from` on, that hold no record to deliver.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Gaps {
+    /// Every one of them, in order, neighbours joined.
+    all: Vec<Range>,
+    /// Those that are whole batches, or lie between two: nothing of them is sent, so the ranges around them fit in
+    /// the room they leave. The others are holes in a compacted batch.
+    batches: Vec<Range>,
+}
+
+impl Gaps {
+    /// Those to take out of what was acquired where the answer has room for `room` more ranges. Every hole splits a
+    /// range in two; with more holes than room they stay in the ranges, and the member acknowledges them as gaps, as
+    /// Kafka has it do. Whole batches always go: a member never gets a record of an aborted transaction.
+    fn within(&self, room: usize) -> &[Range] {
+        let holes = self.all.len().saturating_sub(self.batches.len());
+        if holes > room { &self.batches } else { &self.all }
+    }
+}
+
+/// Adds `r` to `to`, joined with the last range where it follows it.
+fn join(to: &mut Vec<Range>, r: Range) {
+    match to.last_mut() {
+        Some(l) if l.last + 1 == r.first => l.last = r.last,
+        _ => to.push(r),
+    }
+}
+
+/// The gaps of `records`, read from offset `from` on: batches that are not data (Raft's and Lotse's control batches,
+/// transaction markers), records compaction removed, offsets the log has no batch for, and data `aborted` names by
+/// producer id and offset.
+fn gaps(from: i64, records: &Bytes, aborted: impl Fn(u64, u64) -> bool) -> Result<Gaps, Error> {
+    let mut gaps = Gaps::default();
+    let whole = |gaps: &mut Gaps, r: Range| {
+        join(&mut gaps.all, r);
+        join(&mut gaps.batches, r);
+    };
+    let mut expected = from;
+    let mut rest = records.clone();
+    while !rest.is_empty() {
+        let (b, next) = Batch::parse(&rest)?;
+        let r = range_of(&b);
+        if r.first > expected {
+            whole(&mut gaps, Range { first: expected, last: r.first - 1 });
+        }
+        expected = expected.max(r.last + 1);
+        let a = b.attributes();
+        let data = a.kind == BatchKind::Data && !a.control;
+        if !data || b.is_empty() || (a.transactional && aborted(b.producer_id(), b.base_offset())) {
+            whole(&mut gaps, r);
+        } else if b.record_count() != b.span() {
+            // Only compaction leaves a batch with fewer records than offsets.
+            let mut hole = r.first;
+            for record in b.records()? {
+                let offset = i64::try_from(record.offset).unwrap_or(i64::MAX);
+                if offset > hole {
+                    join(&mut gaps.all, Range { first: hole, last: offset - 1 });
+                }
+                hole = offset + 1;
+            }
+            if hole <= r.last {
+                join(&mut gaps.all, Range { first: hole, last: r.last });
+            }
+        }
+        rest = next;
+    }
+    Ok(gaps)
+}
+
+/// `records` without the batches that end before `offset`.
+fn from_offset(records: Bytes, offset: i64) -> Result<Bytes, Error> {
+    let mut rest = records;
+    while !rest.is_empty() {
+        let (b, next) = Batch::parse(&rest)?;
+        if range_of(&b).last >= offset {
+            break;
+        }
+        rest = next;
+    }
+    Ok(rest)
 }
 
 /// The batches of `records` as share acquisition sees them: first and last offset each.
@@ -362,9 +526,7 @@ fn ranges(records: &Bytes) -> Result<Vec<Range>, Error> {
     let mut rest = records.clone();
     while !rest.is_empty() {
         let (b, next) = Batch::parse(&rest)?;
-        let first = i64::try_from(b.base_offset()).unwrap_or(i64::MAX);
-        let last = i64::try_from(b.next_offset()).unwrap_or(i64::MAX) - 1;
-        out.push(Range { first, last });
+        out.push(range_of(&b));
         rest = next;
     }
     Ok(out)
@@ -389,7 +551,7 @@ impl Clients {
             epoch: call.epoch,
             wanted: &call.wanted,
             forgotten: &call.forgotten,
-            acknowledges: !call.acks.is_empty(),
+            acknowledges: !call.acks.partitions.is_empty(),
             conn: &outbox,
         };
         let deadline = view.now + Duration::from_millis(u64::from(call.max_wait_ms));
@@ -410,10 +572,12 @@ impl Clients {
             mode: call.mode,
             fetch_nothing: call.renew_only || call.max_records <= 0 || call.max_bytes == 0,
             parts: Vec::new(),
-            acks: BTreeMap::new(),
+            acks: ShareAcks::default(),
             refused_later: None,
             throttle_ms: 0,
         };
+        // The partitions of a session it closes, to release what the member holds there.
+        let mut ended = None;
         let context = if call.too_many { Err(Refusal::LimitReached) } else { self.share_sessions.context(&key, asked) };
         let partitions = match context {
             Ok(Context::Full { within, partitions }) => {
@@ -428,10 +592,7 @@ impl Clients {
                 partitions
             }
             Ok(Context::Final(tps)) => {
-                // Acknowledgements first, then what the member still holds is released, as Kafka's `releaseSession`
-                // runs once the answer is made.
-                pending.acks = self.fetch_acknowledgements(&key, &call.acks);
-                self.release_member(&key, &tps, view);
+                ended = Some(tps);
                 pending.fetch_nothing = true;
                 Vec::new()
             }
@@ -447,30 +608,10 @@ impl Clients {
                 return Ok(());
             }
         };
-        let host = crate::access::acl_host(&outbox.peer);
-        let mut denied = Vec::new();
         // A renewing fetch answers nothing of its partitions but the acknowledgements' outcomes, as in Kafka.
         let partitions = if call.renew_only { Vec::new() } else { partitions };
-        // Each topic is looked up and judged once: its stream and number of partitions, or its partitions' code.
-        let ids = topic_ids(&partitions);
-        let streams = streams_of(view, &tenant, &ids);
-        let mut topics: BTreeMap<[u8; 16], Result<(u64, usize), i16>> = BTreeMap::new();
-        for id in ids {
-            let stream = streams.get(&id).copied().filter(|(resource, _)| {
-                view.access.resources.get(resource).is_some_and(|(name, _)| {
-                    view.access.may(principal, host, lotse_auth::roles::Operation::Describe, &tenant, name)
-                })
-            });
-            let judged = match stream {
-                None => Err(code::UNKNOWN_TOPIC_ID),
-                Some((resource, _)) if view.access.check(principal, host, &topic_probe(resource)).is_err() => {
-                    denied.push(topic_probe(resource));
-                    Err(code::TOPIC_AUTHORIZATION_FAILED)
-                }
-                Some(stream) => Ok(stream),
-            };
-            topics.insert(id, judged);
-        }
+        let ids = partitions.iter().chain(call.acks.partitions.keys()).map(|(id, _)| *id).collect();
+        let topics = self.judge_share_topics(ids, (principal, mechanism), &outbox.peer, &tenant, view);
         for tp in partitions {
             let (topic_id, index) = tp;
             let mut part =
@@ -479,7 +620,7 @@ impl Clients {
                 Err(code) => part.error = Some(code),
                 Ok((resource, partitions)) => {
                     part.resource = Some(resource);
-                    if usize::try_from(index).map_or(true, |i| i >= partitions) {
+                    if usize::try_from(index).map_or(true, |i| i >= partitions.len()) {
                         part.error = Some(code::UNKNOWN_TOPIC_OR_PARTITION);
                     } else if call.behind {
                         part.error = Some(code::NOT_LEADER_OR_FOLLOWER);
@@ -488,12 +629,11 @@ impl Clients {
             }
             pending.parts.push(part);
         }
-        for request in &denied {
-            self.record_denied(principal, mechanism, view, &outbox.peer, request, Some(&tenant));
-        }
-        // The acknowledgements of an open session come before its fetch.
-        if !call.acks.is_empty() {
-            pending.acks = self.fetch_acknowledgements(&key, &call.acks);
+        // Acknowledgements first, then what the member of an ended session still holds is released, as Kafka's
+        // `releaseSession` runs once the answer is made.
+        pending.acks = self.acknowledge_shares(&key, &call.acks, &topics, call.behind, view, groups);
+        if let Some(tps) = ended {
+            self.release_member(&key, &tps, view);
         }
         let final_try = pending.no_wait || pending.fetch_nothing;
         if let Some(p) = self.try_share_fetch(pending, final_try, view, groups).await? {
@@ -502,22 +642,41 @@ impl Clients {
         Ok(())
     }
 
-    /// The acknowledgements a `ShareFetch` carries, by partition: Kafka's `AcknowledgeErrorCode` and message for
-    /// each. They are `ShareAcknowledge`'s work, which this node does not take yet: each partition that carries some
-    /// is answered `INVALID_REQUEST` and nothing changes, so its records stay with the member until their locks run
-    /// out and are delivered again, as an acknowledgement that failed leaves them.
-    pub(super) fn fetch_acknowledgements(
+    /// Looks up and judges each topic a share request names once: its stream, `UNKNOWN_TOPIC_ID` for one the tenant
+    /// lacks or the principal may not see, and `TOPIC_AUTHORIZATION_FAILED`, audited, for one it may not read.
+    pub(super) fn judge_share_topics<'a>(
         &mut self,
-        _key: &SessionKey,
-        acks: &[(Tp, Vec<AcknowledgementBatch>)],
-    ) -> BTreeMap<Tp, (i16, Option<String>)> {
-        let why = "Acknowledgements are not taken in a ShareFetch by this node; send them with ShareAcknowledge.";
-        acks.iter().map(|(tp, _)| (*tp, (code::INVALID_REQUEST, Some(why.to_string())))).collect()
+        ids: BTreeSet<[u8; 16]>,
+        (principal, mechanism): (&Principal, u8),
+        peer: &str,
+        tenant: &str,
+        view: &'a ClusterView<'_>,
+    ) -> Topics<'a> {
+        let host = crate::access::acl_host(peer);
+        let streams = streams_of(view, tenant, &ids);
+        let mut topics = Topics::new();
+        for id in ids {
+            let stream = streams.get(&id).copied().filter(|(resource, _)| {
+                view.access.resources.get(resource).is_some_and(|(name, _)| {
+                    view.access.may(principal, host, lotse_auth::roles::Operation::Describe, tenant, name)
+                })
+            });
+            let judged = match stream {
+                None => Err(code::UNKNOWN_TOPIC_ID),
+                Some((resource, _)) if view.access.check(principal, host, &topic_probe(resource)).is_err() => {
+                    self.record_denied(principal, mechanism, view, peer, &topic_probe(resource), Some(tenant));
+                    Err(code::TOPIC_AUTHORIZATION_FAILED)
+                }
+                Some(stream) => Ok(stream),
+            };
+            topics.insert(id, judged);
+        }
+        topics
     }
 
     /// Releases what `member` holds in the partitions of its ended session that this node has loaded: available
     /// again, delivery counts kept, written in the background.
-    fn release_member(&mut self, key: &SessionKey, tps: &[Tp], view: &ClusterView<'_>) {
+    pub(super) fn release_member(&mut self, key: &SessionKey, tps: &[Tp], view: &ClusterView<'_>) {
         let streams = streams_of(view, &key.0, &topic_ids(tps));
         self.release_in(key, tps, &streams);
     }
@@ -526,7 +685,7 @@ impl Clients {
         &mut self,
         (tenant, group, member): &SessionKey,
         tps: &[Tp],
-        streams: &BTreeMap<[u8; 16], (u64, usize)>,
+        streams: &BTreeMap<[u8; 16], Stream<'_>>,
     ) {
         for (topic_id, index) in tps {
             if let (Some(&(resource, _)), Ok(partition)) = (streams.get(topic_id), u32::try_from(*index)) {
@@ -553,21 +712,23 @@ impl Clients {
     }
 
     /// Tries the waiting share fetches again: after a commit, when a share partition changed (loaded, released,
-    /// acknowledged, a lock ran out), and at their deadlines.
+    /// acknowledged, a lock ran out), once the acknowledgements they carried are `decided`, and at their deadlines.
     pub(crate) async fn retry_share_fetches<R: Runtime, S: StateMachine>(
         &mut self,
         committed: bool,
+        decided: &mut Decided,
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,
     ) -> Result<(), Error> {
         let changed = self.shares.take_changed();
-        for p in std::mem::take(&mut self.share_fetches) {
+        for mut p in std::mem::take(&mut self.share_fetches) {
             // No one is left to answer; what it acquired would stay locked.
             if p.outbox.closed.load(Ordering::Acquire) {
                 continue;
             }
+            let settled = self.settle_acks(&mut p.acks, decided, view, groups);
             let final_try = view.now >= p.deadline;
-            if committed || changed || final_try {
+            if committed || changed || settled || final_try {
                 if let Some(p) = self.try_share_fetch(p, final_try, view, groups).await? {
                     self.share_fetches.push(p);
                 }
@@ -592,6 +753,10 @@ impl Clients {
                 p.outbox.kafka_fulfil(id, refusal(&p.header, code, None));
                 return Ok(None);
             }
+            return Ok(Some(p));
+        }
+        // An acknowledgement is answered only once it is written, and what it changes comes before the fetch.
+        if !p.acks.settled() {
             return Ok(Some(p));
         }
         // Nothing to fetch, or no partition left to fetch from: answered at once, as Kafka completes a fetch whose
@@ -644,34 +809,14 @@ impl Clients {
                         && offset >= replica.log_start()
                         && offset < limit
                     {
-                        reads.push(Read { part: i, group, key, offset, limit });
+                        reads.push(Read { part: i, group, key, offset, limit, committed });
                     }
                 }
                 // Loading: the fetch waits for it, as Kafka's waits in its purgatory.
                 Ok(None) => {}
-                // The load failed: Kafka answers the partition with the persister's error, `COORDINATOR_NOT_AVAILABLE`,
-                // after the persister's own retries (`lotse-client` retried too); the next fetch loads again.
-                Err(ErrorCode::COORDINATOR_NOT_AVAILABLE) => {
-                    part.error = Some(code::COORDINATOR_NOT_AVAILABLE);
-                    any_error = true;
-                }
-                // The coordinator knows no such share group with members, so nothing was claimed. Kafka's code for a
-                // share partition whose state was never initialised; its consumer fetches again, and by then the
-                // group may be there. (It gives up on `GROUP_ID_NOT_FOUND` in a partition.)
-                Err(ErrorCode::GROUP_NOT_FOUND) => {
-                    part.error = Some(code::UNKNOWN_SERVER_ERROR);
-                    any_error = true;
-                }
-                Err(ErrorCode::NOT_LEADER) => {
-                    part.error = Some(code::NOT_LEADER_OR_FOLLOWER);
-                    part.leader = g.and_then(|g| match groups.get(&g) {
-                        Some(r) => r.raft_ref().leader().map(|l| (l, r.raft_ref().term())),
-                        None => self.leaders.leader(g, view.now),
-                    });
-                    any_error = true;
-                }
-                Err(_) => {
-                    part.error = Some(code::UNKNOWN_TOPIC_OR_PARTITION);
+                Err(refused) => {
+                    part.error = Some(partition_code(refused));
+                    part.leader = g.and_then(|g| share_leader(&self.leaders, g, view, groups));
                     any_error = true;
                 }
             }
@@ -686,23 +831,56 @@ impl Clients {
         let mut total = 0usize;
         // Whether some partition has more than its share: waiting would not bring more bytes.
         let mut full = false;
-        let mut read: Vec<(Read, Bytes)> = Vec::new();
-        for (n, r) in reads.into_iter().enumerate() {
+        let mut read: Vec<(Read, Bytes, Gaps)> = Vec::new();
+        // What gaps alone may still cost this try.
+        let (mut gap_reads, mut gap_bytes) = (MAX_GAP_READS, FETCH_RECORDS_MAX);
+        for (n, mut r) in reads.into_iter().enumerate() {
             if budget == 0 {
                 break;
             }
             let replica = groups.get(&r.group).expect("read only from a replica here");
             let mine = if n == 0 { share + over } else { share };
-            let data = replica.log().read(r.offset, mine.min(budget)).await?;
-            let mut records = committed_prefix(data, r.limit)?;
-            if total > 0 {
-                records = whole_batches_within(records, budget)?;
-            }
+            let (records, gaps) = loop {
+                let data = replica.log().read(r.offset, mine.min(budget)).await?;
+                let mut records = committed_prefix(data, r.limit)?;
+                if total > 0 {
+                    records = whole_batches_within(records, budget)?;
+                }
+                let from = i64::try_from(r.offset).unwrap_or(i64::MAX);
+                let gaps = gaps(from, &records, |producer, o| r.committed && replica.aborted_at(producer, o))?;
+                // Gaps that come next are nobody's: past them, before it is judged whether there is enough.
+                if !self.shares.skip_gaps(&r.key, &gaps.all) {
+                    break (records, gaps);
+                }
+                let Ok(Some(share)) = self.shares.partition_in(&r.key, Some(r.group), view, groups) else {
+                    break (Bytes::new(), Gaps::default());
+                };
+                let next = share.next_fetch_offset();
+                let left = from_offset(records.clone(), next)?;
+                if !left.is_empty() {
+                    break (left, gaps);
+                }
+                // Nothing left of what was read: read on.
+                r.offset = u64::try_from(next).unwrap_or(u64::MAX);
+                if r.offset >= r.limit || !share.can_acquire() {
+                    break (Bytes::new(), Gaps::default());
+                }
+                gap_reads = gap_reads.saturating_sub(1);
+                gap_bytes = gap_bytes.saturating_sub(records.len());
+                if gap_reads == 0 || gap_bytes == 0 {
+                    // Enough for one round; the write of what was skipped brings the next.
+                    self.shares.try_again();
+                    break (Bytes::new(), Gaps::default());
+                }
+            };
             budget = budget.saturating_sub(records.len());
             total += records.len();
-            full |= ranges(&records)?.last().is_none_or(|b| b.last + 1 < i64::try_from(r.limit).unwrap_or(i64::MAX));
+            // Nothing read, though there is something: a batch longer than what is left of the room, or gaps to go on
+            // with.
+            let end = ranges(&records)?.last().map_or(i64::try_from(r.offset).unwrap_or(i64::MAX), |b| b.last + 1);
+            full |= end < i64::try_from(r.limit).unwrap_or(i64::MAX);
             if !records.is_empty() {
-                read.push((r, records));
+                read.push((r, records, gaps));
             }
         }
         // Nothing is acquired while the fetch waits, so what it has not handed out stays available to others.
@@ -716,7 +894,7 @@ impl Clients {
         let mut handed = 0usize;
         // The ranges are named in the answer too: what the records leave of its room.
         let mut max_ranges = (fits.saturating_sub(total) / ACQUIRED_RANGE_LEN).max(MIN_ACQUIRED_RANGES);
-        for (r, records) in read {
+        for (r, records, gaps) in read {
             if remaining <= 0 || max_ranges == 0 {
                 break;
             }
@@ -724,6 +902,8 @@ impl Clients {
             let max_records = u32::try_from(remaining).unwrap_or(u32::MAX);
             let ask = Ask { max_records, batch_size: p.batch_size, max_ranges, mode: p.mode };
             let acquired = share.acquire_in_batches(now_ms, &p.key.2, &ranges(&records)?, ask);
+            let gaps = gaps.within(max_ranges - acquired.len());
+            let acquired = self.shares.archive_gaps(&r.key, &p.key.2, acquired, gaps);
             let count: i64 = acquired.iter().map(|a| a.last - a.first + 1).sum();
             remaining -= count;
             max_ranges = max_ranges.saturating_sub(acquired.len());
@@ -790,7 +970,7 @@ impl Clients {
                     .collect();
             }
             if o.error_code == code::NOT_LEADER_OR_FOLLOWER
-                && let Some((node, term)) = part.leader.filter(|(n, _)| *n != 0)
+                && let Some((node, term)) = part.leader
             {
                 o.current_leader = LeaderIdAndEpoch {
                     leader_id: node_id(node),
@@ -819,7 +999,7 @@ impl Clients {
             }
         }
         // The acknowledgements' outcomes, on their partitions, or as partitions of their own.
-        let mut acks = p.acks;
+        let mut acks = p.acks.codes();
         for (tp, o) in &mut answered {
             if let Some((code, message)) = acks.remove(tp) {
                 (o.acknowledge_error_code, o.acknowledge_error_message) = (code, message);
@@ -844,19 +1024,10 @@ impl Clients {
             });
             responses[at].partitions.push(o);
         }
-        let node_endpoints = if leaders.is_empty() {
-            Vec::new()
-        } else {
-            let host = crate::access::acl_host(&p.outbox.peer);
-            let brokers = lotse_proto::MetadataRequest { names: vec![String::new()] };
-            let known = crate::client::metadata(&brokers, view, groups, (&p.principal, host));
-            let named: Vec<lotse_proto::Broker> =
-                known.brokers.into_iter().filter(|b| leaders.contains(&NodeId::from(b.node_id))).collect();
-            advertised(&p.listener, &named)
-                .into_iter()
-                .map(|(node_id, host, port, rack)| NodeEndpoint { node_id, host, port, rack, ..Default::default() })
-                .collect()
-        };
+        let node_endpoints = endpoints(&leaders, &p.listener, (&p.principal, &p.outbox.peer), view, groups)
+            .into_iter()
+            .map(|(node_id, host, port, rack)| NodeEndpoint { node_id, host, port, rack, ..Default::default() })
+            .collect();
         let response = ShareFetchResponse {
             throttle_time_ms: i32::try_from(p.throttle_ms).unwrap_or(i32::MAX),
             acquisition_lock_timeout_ms: i32::try_from(lock_ms).unwrap_or(i32::MAX),
@@ -866,5 +1037,18 @@ impl Clients {
         };
         p.outbox
             .kafka_fulfil(id, Reply::Frame(frame::encode_response(&p.header, &KafkaResponse::ShareFetch(response))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holes_the_answer_has_no_room_for_stay_and_whole_batches_go() {
+        let r = |first, last| Range { first, last };
+        let gaps = Gaps { all: vec![r(1, 1), r(3, 3), r(5, 9)], batches: vec![r(5, 9)] };
+        assert_eq!(gaps.within(2), gaps.all);
+        assert_eq!(gaps.within(1), [r(5, 9)]);
     }
 }

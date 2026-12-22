@@ -67,7 +67,8 @@ fn view(now: Instant, behind: bool) -> ClusterView<'static> {
 /// The body of the Kafka answer to `request`, asked of the node in `groups`
 /// at version `api_version` of `api_key`, its header cut (a flexible one with
 /// its empty tags).
-async fn kafka(
+async fn kafka_on(
+    clients: &mut Clients,
     rt: &SimRuntime,
     groups: &mut Groups,
     behind: bool,
@@ -85,11 +86,21 @@ async fn kafka(
     let header = KafkaHeader { api_key, api_version, correlation_id: 7, client_id: Some("c".into()) };
     assert!(outbox.kafka_reserve(7));
     let call = KafkaCall { header, request, listener };
-    let mut clients = Clients::default();
     let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
     clients.handle(req, &view(rt.now(), behind), groups).await.unwrap();
     let frame = outbox.queue.lock().unwrap().pop_front().expect("an answer");
     frame.slice(if flexible { 5 } else { 4 }..)
+}
+
+/// [`kafka_on`] with a node's first request.
+async fn kafka(
+    rt: &SimRuntime,
+    groups: &mut Groups,
+    behind: bool,
+    about: (i16, i16, bool),
+    request: KafkaRequest,
+) -> Bytes {
+    kafka_on(&mut Clients::default(), rt, groups, behind, about, request).await
 }
 
 /// Kafka's group and transaction requests: `COORDINATOR_LOAD_IN_PROGRESS`
@@ -180,6 +191,73 @@ fn kafka_coordinator_requests_on_a_node_behind_are_retried() {
             } else {
                 assert_eq!((got.error_code, got.responses.len()), (UNSUPPORTED_VERSION, 0), "ShareFetch");
             }
+        });
+    }
+}
+
+/// Acknowledgements of a share group would be written to the coordinator group: refused for good below 0.5, and while
+/// the node cannot tell each partition `NOT_LEADER_OR_FOLLOWER`, which Kafka's share consumer sends again; nothing is
+/// loaded or written.
+#[test]
+fn share_acknowledgements_on_a_node_behind_are_retried() {
+    use lotse_kafka::messages::*;
+    for behind in [false, true] {
+        Sim::new(13).run(move |rt| async move {
+            let mut groups = unversioned(&rt).await;
+            let before = groups[&G].raft_ref().last_index();
+            let mut clients = Clients::default();
+            let topic_id = crate::client::kafka::topic_id(7);
+            let fetch = |epoch: i32, acknowledgement_batches| {
+                let partition = share_fetch_request::FetchPartition { acknowledgement_batches, ..Default::default() };
+                KafkaRequest::ShareFetch(ShareFetchRequest {
+                    group_id: Some("g".into()),
+                    member_id: Some("m".into()),
+                    share_session_epoch: epoch,
+                    topics: vec![share_fetch_request::FetchTopic {
+                        topic_id,
+                        partitions: vec![partition],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            };
+            kafka_on(&mut clients, &rt, &mut groups, behind, (78, 1, true), fetch(0, Vec::new())).await;
+            let batch = share_fetch_request::AcknowledgementBatch { acknowledge_types: vec![1], ..Default::default() };
+            let mut b = kafka_on(&mut clients, &rt, &mut groups, behind, (78, 1, true), fetch(1, vec![batch])).await;
+            let got = ShareFetchResponse::decode(&mut b, 1).unwrap();
+            let codes: Vec<i16> =
+                got.responses.iter().flat_map(|t| t.partitions.iter().map(|p| p.acknowledge_error_code)).collect();
+
+            let batch =
+                share_acknowledge_request::AcknowledgementBatch { acknowledge_types: vec![1], ..Default::default() };
+            let r = ShareAcknowledgeRequest {
+                group_id: Some("g".into()),
+                member_id: Some("m".into()),
+                share_session_epoch: 2,
+                topics: vec![share_acknowledge_request::AcknowledgeTopic {
+                    topic_id,
+                    partitions: vec![share_acknowledge_request::AcknowledgePartition {
+                        acknowledgement_batches: vec![batch],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let request = KafkaRequest::ShareAcknowledge(r);
+            let mut b = kafka_on(&mut clients, &rt, &mut groups, behind, (79, 1, true), request).await;
+            let ack = ShareAcknowledgeResponse::decode(&mut b, 1).unwrap();
+            let acked: Vec<i16> =
+                ack.responses.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect();
+            if behind {
+                assert_eq!((got.error_code, codes), (0, vec![NOT_LEADER_OR_FOLLOWER]));
+                assert_eq!((ack.error_code, acked), (0, vec![NOT_LEADER_OR_FOLLOWER]));
+            } else {
+                assert_eq!((got.error_code, codes), (UNSUPPORTED_VERSION, vec![]));
+                assert_eq!((ack.error_code, acked), (UNSUPPORTED_VERSION, vec![]));
+            }
+            assert!(clients.take_share_jobs().is_empty());
+            assert_eq!(groups[&G].raft_ref().last_index(), before, "nothing written");
         });
     }
 }

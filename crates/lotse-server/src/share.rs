@@ -165,8 +165,6 @@ pub(crate) struct Ask {
 }
 
 /// An acknowledge type, Kafka's `AcknowledgeType` with 0 for a gap.
-// Driven by `ShareAcknowledge` and a `ShareFetch`'s acknowledgements (the next change); until then only tests use it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AckType {
     /// 0: no record at the offset (a control batch, a compacted or aborted
@@ -180,6 +178,20 @@ pub(crate) enum AckType {
     Reject,
     /// 4: still being processed: the lock starts again, nothing else changes.
     Renew,
+}
+
+impl AckType {
+    /// The type of Kafka's number for it.
+    pub(crate) fn of(id: i8) -> Option<AckType> {
+        Some(match id {
+            0 => AckType::Gap,
+            1 => AckType::Accept,
+            2 => AckType::Release,
+            3 => AckType::Reject,
+            4 => AckType::Renew,
+            _ => return None,
+        })
+    }
 }
 
 /// Acknowledgements of offsets `first..=last`, Kafka's
@@ -218,7 +230,6 @@ pub(crate) enum ShareError {
 
 impl ShareError {
     /// Kafka's error code.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn code(self) -> i16 {
         match self {
             ShareError::InvalidRecordState => 121,

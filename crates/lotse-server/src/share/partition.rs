@@ -486,6 +486,91 @@ impl SharePartition {
         result
     }
 
+    /// Archives the offsets of `gaps` (in order, not overlapping) that a
+    /// fetch would read next: those the log holds no record at that may be
+    /// delivered (control batches, compacted records, aborted transactions
+    /// of a read_committed group). Without it a fetch that reads only such
+    /// offsets hands out nothing and reads them again for ever, and the
+    /// start offset stops before them. Kafka hands most of them out and lets
+    /// the client acknowledge them as gaps; its `maybeArchiveStaleBatches`
+    /// archives those the log no longer has.
+    ///
+    /// Only what comes next is taken, offset by offset from the next fetch
+    /// offset on: past a record not in flight yet, an archived offset would
+    /// move the end offset over that record, and nobody would get it.
+    /// Offsets a member holds or that are settled stay as they are. Returns
+    /// whether anything changed, which makes the state dirty.
+    pub(crate) fn skip_gaps(&mut self, gaps: &[Range]) -> bool {
+        let mut skipped = false;
+        loop {
+            let next = self.next_fetch_offset();
+            let at = gaps.partition_point(|g| g.last < next);
+            let Some(gap) = gaps.get(at).filter(|g| g.first <= next) else { break };
+            let in_flight = self.batches.range(..=next).next_back().filter(|(_, b)| b.last >= next).map(|(&k, _)| k);
+            if let Some(key) = in_flight {
+                let batch = self.batches.get_mut(&key).expect("key from the map");
+                let last = gap.last.min(batch.last);
+                if next > batch.first || last < batch.last {
+                    batch.split();
+                }
+                match &mut batch.states {
+                    States::Whole(r) => *r = Record::settled(BatchState::Archived, r.delivery_count),
+                    States::PerOffset(offsets) => {
+                        for (_, r) in offsets.range_mut(next..=last).filter(|(_, r)| r.is_available()) {
+                            *r = Record::settled(BatchState::Archived, r.delivery_count);
+                        }
+                    }
+                }
+            } else {
+                let until = self.batches.range(next..).next().map_or(gap.last, |(&k, _)| gap.last.min(k - 1));
+                let states = States::Whole(Record::settled(BatchState::Archived, 0));
+                self.batches.insert(next, Batch { first: next, last: until, states });
+                if self.batches.first_key_value().is_some_and(|(&k, _)| k == next) {
+                    self.start = next;
+                }
+                self.end = self.end.max(until);
+                self.update_gap(until + 1);
+            }
+            self.dirty = true;
+            self.advance_start();
+            skipped = true;
+        }
+        skipped
+    }
+
+    /// Archives the offsets of `gaps` (in order, not overlapping) among what
+    /// `member` just `acquired`, and returns what is left of it, Kafka's
+    /// `maybeFilterAbortedTransactionalAcquiredRecords`: nobody gets them,
+    /// and the start offset can pass them.
+    pub(crate) fn archive_gaps(&mut self, member: &str, acquired: Vec<Acquired>, gaps: &[Range]) -> Vec<Acquired> {
+        let mut left = Vec::with_capacity(acquired.len());
+        let mut acks = Vec::new();
+        for a in &acquired {
+            let mut from = a.first;
+            let at = gaps.partition_point(|g| g.last < a.first);
+            for g in gaps[at..].iter().take_while(|g| g.first <= a.last) {
+                let (first, last) = (g.first.max(a.first), g.last.min(a.last));
+                if from < first {
+                    left.push(Acquired { first: from, last: first - 1, ..*a });
+                }
+                acks.push(AckBatch { first, last, types: vec![AckType::Gap] });
+                from = last + 1;
+            }
+            if from <= a.last {
+                left.push(Acquired { first: from, ..*a });
+            }
+        }
+        if acks.is_empty() {
+            return acquired;
+        }
+        // The locks do not matter to a gap, so neither does the time.
+        if let Err(error) = self.try_acknowledge(0, member, &acks) {
+            // They stay locked until the locks run out, and nobody gets them now.
+            debug_assert!(false, "gaps in what was just acquired were refused: {error:?}");
+        }
+        left
+    }
+
     /// What is written down: the start offset, the state epoch and every
     /// offset in flight at or above the start, each acquisition as if its
     /// lock had run out (see `Record::settled_state`). Runs of offsets

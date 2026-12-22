@@ -203,6 +203,7 @@ apis! {
     ShareGroupHeartbeat(ShareGroupHeartbeatRequest, ShareGroupHeartbeatResponse),
     ShareGroupDescribe(ShareGroupDescribeRequest, ShareGroupDescribeResponse),
     ShareFetch(ShareFetchRequest, ShareFetchResponse),
+    ShareAcknowledge(ShareAcknowledgeRequest, ShareAcknowledgeResponse),
     DeleteGroups(DeleteGroupsRequest, DeleteGroupsResponse),
     OffsetDelete(OffsetDeleteRequest, OffsetDeleteResponse),
     // Version 0 knows no pattern types and is no longer stable in Kafka 4.4.0: not offered.

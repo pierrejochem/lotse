@@ -178,3 +178,21 @@ fn all_sessions_together_hold_at_most_their_limit_of_partitions() {
     s.closed();
     assert_eq!((s.len(), s.cached), (0, 0));
 }
+
+#[test]
+fn an_acknowledgement_moves_its_owners_session_on_or_ends_it() {
+    let conn = Arc::new(Outbox::default());
+    let mut s = ShareSessions::default();
+    let (alice, mallory) = (owner("alice"), owner("mallory"));
+    assert_eq!(s.acknowledge(&key("m"), &alice, 1), Err(SHARE_SESSION_NOT_FOUND));
+    assert_eq!(s.acknowledge(&key("m"), &alice, 0), Err(INVALID_SHARE_SESSION_EPOCH), "it opens none");
+    let opened = within(s.context(&key("m"), ask(0, &[(T, 0)], &[], &conn)));
+    assert_eq!(s.acknowledge(&key("m"), &alice, 2), Err(INVALID_SHARE_SESSION_EPOCH));
+    assert_eq!(s.acknowledge(&key("m"), &mallory, 1), Err(SHARE_SESSION_NOT_FOUND));
+    assert_eq!(s.acknowledge(&key("m"), &mallory, -1), Err(SHARE_SESSION_NOT_FOUND));
+    assert_eq!(s.acknowledge(&key("m"), &alice, 1), Ok(None));
+    assert_eq!(s.check(&key("m"), opened), Ok(()));
+    assert!(s.context(&key("m"), ask(2, &[], &[], &conn)).is_ok(), "a fetch goes on from the acknowledgement");
+    assert_eq!(s.acknowledge(&key("m"), &alice, -1), Ok(Some(vec![(T, 0)])));
+    assert_eq!((s.len(), s.cached), (0, 0));
+}
