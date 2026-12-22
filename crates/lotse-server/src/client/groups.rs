@@ -1044,20 +1044,20 @@ impl Subscribed {
 }
 
 /// What the coordinator knows of the group under `key` for deleting it or its offsets (ADR 0154).
-enum Standing {
+pub(super) enum Standing {
     /// Neither members, nor a classic record, nor committed offsets.
     Unknown,
     /// Native, KIP-848 or classic members, in the state or, during a classic group's first rebalance, only in this
     /// leader's machine.
     Members,
-    /// No members, but a classic record or committed offsets.
+    /// No members, but a classic record or committed offsets, or an empty share group.
     Empty,
 }
 
 impl Clients {
     /// Whether the group under `key` exists and has members, from the coordinator's applied state and this leader's
     /// classic machines, which must be those of its term.
-    fn standing(&self, state: &GroupsState, key: &str) -> Standing {
+    pub(super) fn standing(&self, state: &GroupsState, key: &str) -> Standing {
         let native = state.groups.get(key).is_some_and(|g| !g.members.is_empty());
         let classic = state.classic.get(key).is_some_and(|g| !g.members.is_empty()) || self.classic.has_members(key);
         if native || classic {
@@ -1073,12 +1073,12 @@ impl Clients {
 
     /// Whether a change to the group under `key` is on its way or waits: a native change, a classic record, a
     /// deletion.
-    fn group_busy(&self, key: &str) -> bool {
+    pub(super) fn group_busy(&self, key: &str) -> bool {
         self.busy.contains(&Busy::Group(key.to_string())) || self.classic.queued(key)
     }
 
     /// `DeleteGroups` (ADR 0154), on the coordinator's leader: each group without members is deleted with its
-    /// committed offsets by one record (`group_delete_record`, from cluster version 0.5), whatever its kind; a group
+    /// committed offsets and share states by one record (`group_delete_record`, from cluster version 0.5), whatever its kind; a group
     /// with members is `GROUP_NOT_EMPTY`, one with neither members nor a classic record nor offsets
     /// `GROUP_NOT_FOUND`, one with a change on its way `CONCURRENT_GROUP_CHANGE`. The records are proposed in the
     /// request's order and the answer goes out once the last is written, which commits after the others.
@@ -1123,7 +1123,9 @@ impl Clients {
             let error = if doomed.iter().any(|(_, k)| k == key) {
                 // Named twice: gone with its first mention, as Kafka answers.
                 ErrorCode::GROUP_NOT_FOUND
-            } else if self.group_busy(key) {
+            } else if self.group_busy(key) || self.share_busy(key) {
+                // A share write in flight is answered by the state it leaves, which the deletion must not take away
+                // before.
                 ErrorCode::CONCURRENT_GROUP_CHANGE
             } else {
                 match self.standing(replica.coordinator().groups(), key) {

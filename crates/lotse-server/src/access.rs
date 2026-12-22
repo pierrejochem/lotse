@@ -684,6 +684,8 @@ impl Access {
             // A lagging node asks for the node list (ADR 0050); the metadata
             // leader asks for the nodes' metrics to weigh moves (ADR 0052).
             (Principal::Node(_), Request::DescribeNodes(_) | Request::DescribeMetrics(_)) => Ok(()),
+            // The coordinator asks a partition's leader where it ends, for a share group's lag (KIP-932).
+            (Principal::Node(_), Request::ListOffsets(_)) => Ok(()),
             // `lotse upgrade status` on a node's machine, with its
             // certificate (ADR 0127).
             (Principal::Node(_), Request::DescribeUpgrade(_)) => Ok(()),
@@ -711,7 +713,7 @@ impl Access {
             // may (ADR 0152).
             (_, Request::Forward(_)) => Err("only broker nodes forward admin writes".into()),
             (Principal::Node(id), _) => Err(format!(
-                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, read and write share states, check partitions for a delete, write what it publishes and write audit events"
+                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, read and write share states, check partitions for a delete, ask where partitions end, write what it publishes and write audit events"
             )),
             _ => return None,
         };

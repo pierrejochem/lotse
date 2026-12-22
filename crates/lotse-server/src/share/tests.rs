@@ -606,6 +606,8 @@ mod record_tests {
             write("", vec![]),
             ShareRecord::Delete { group: "g".into(), resource: Some(9) },
             ShareRecord::Delete { group: "g".into(), resource: None },
+            ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 12), (9, 1, -1)] },
+            ShareRecord::Gone { resources: vec![9, 12] },
         ] {
             assert_eq!(parse_share(&payload(&share_batch(&r).unwrap())).unwrap(), r);
         }
@@ -680,6 +682,29 @@ mod record_tests {
             p[start_at..start_at + 8].copy_from_slice(&start.to_le_bytes());
             assert!(parse_share(&p).is_err(), "start {start}");
         }
+    }
+
+    #[test]
+    fn a_damaged_alter_or_gone_does_not_parse() {
+        let below = ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, -2)] };
+        assert!(matches!(share_batch(&below), Err(RecordError::BadBatches)));
+        for r in [
+            ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 12)] },
+            ShareRecord::Gone { resources: vec![9] },
+        ] {
+            let bytes = payload(&share_batch(&r).unwrap());
+            for cut in 0..bytes.len() {
+                assert!(parse_share(&bytes[..cut]).is_err(), "{r:?} cut at {cut}");
+            }
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert!(parse_share(&longer).is_err(), "trailing bytes");
+        }
+        let mut below =
+            payload(&share_batch(&ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 0)] }).unwrap());
+        let at = below.len() - 8;
+        below[at..].copy_from_slice(&(-2i64).to_le_bytes());
+        assert!(matches!(parse_share(&below), Err(RecordError::BadBatches)));
     }
 
     #[test]

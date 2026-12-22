@@ -654,3 +654,47 @@ fn a_leader_behind_refuses_a_long_produce_retriably() {
         });
     }
 }
+
+/// An alter or a deletion of a share group's offsets writes records of cluster version 0.5, and a description reads
+/// what only they made: a node that cannot tell whether 0.5 is in force answers `COORDINATOR_LOAD_IN_PROGRESS`, which
+/// Kafka's admin client sends again, and one that can tell `UNSUPPORTED_VERSION`; neither writes anything.
+#[test]
+fn share_group_offsets_requests_on_a_node_behind_are_retried() {
+    use lotse_kafka::messages::*;
+    for behind in [false, true] {
+        Sim::new(18).run(move |rt| async move {
+            let mut groups = unversioned(&rt).await;
+            let last = groups[&G].raft_ref().last_index();
+            let mut clients = Clients::default();
+            let describe = KafkaRequest::DescribeShareGroupOffsets(DescribeShareGroupOffsetsRequest {
+                groups: vec![describe_share_group_offsets_request::DescribeShareGroupOffsetsRequestGroup {
+                    group_id: "g".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let mut b = kafka_on(&mut clients, &rt, &mut groups, behind, (90, 1, true), describe).await;
+            let described = DescribeShareGroupOffsetsResponse::decode(&mut b, 1).unwrap().groups[0].error_code;
+            let topic = alter_share_group_offsets_request::AlterShareGroupOffsetsRequestTopic {
+                topic_name: "orders".into(),
+                partitions: vec![Default::default()],
+                ..Default::default()
+            };
+            let alter = KafkaRequest::AlterShareGroupOffsets(AlterShareGroupOffsetsRequest {
+                group_id: "g".into(),
+                topics: vec![topic],
+                ..Default::default()
+            });
+            let mut b = kafka_on(&mut clients, &rt, &mut groups, behind, (91, 0, true), alter).await;
+            let altered = AlterShareGroupOffsetsResponse::decode(&mut b, 0).unwrap().error_code;
+            let delete = KafkaRequest::DeleteShareGroupOffsets(DeleteShareGroupOffsetsRequest {
+                group_id: "g".into(),
+                ..Default::default()
+            });
+            let mut b = kafka_on(&mut clients, &rt, &mut groups, behind, (92, 0, true), delete).await;
+            let deleted = DeleteShareGroupOffsetsResponse::decode(&mut b, 0).unwrap().error_code;
+            assert_eq!([described, altered, deleted], [if behind { 14 } else { 35 }; 3], "behind {behind}");
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written, behind {behind}");
+        });
+    }
+}

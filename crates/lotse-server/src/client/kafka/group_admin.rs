@@ -147,7 +147,7 @@ pub(super) fn share_group_describe<R: Runtime, S: StateMachine>(
 /// Kafka's code for a native one in an answer of the coordinator: `NOT_COORDINATOR` for a node that does not lead it,
 /// `COORDINATOR_NOT_AVAILABLE` for one that could not write in time, and a change on its way as
 /// `COORDINATOR_LOAD_IN_PROGRESS`, which Kafka's clients retry.
-fn coordinator_code(native: ErrorCode) -> i16 {
+pub(super) fn coordinator_code(native: ErrorCode) -> i16 {
     match native {
         ErrorCode::NOT_LEADER => code::NOT_COORDINATOR,
         ErrorCode::REQUEST_TIMED_OUT | ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_NOT_AVAILABLE,
@@ -366,9 +366,14 @@ fn classic_state(state: ClassicState) -> &'static str {
 
 /// Kafka's name of a consumer group's state: `Reconciling` while a member has partitions to take or give up,
 /// `Stable` otherwise. A group of the native state always has members, and its targets are computed with each
-/// change, so it is never `Empty` or `Assigning`.
+/// change, so it is never `Empty` or `Assigning`; only a share group stays when its last member goes ([`share_state`]).
 fn consumer_state(g: &GroupMeta) -> &'static str {
     if g.members.values().any(|m| m.assigned != m.target || !m.revoking.is_empty()) { "Reconciling" } else { "Stable" }
+}
+
+/// Kafka's name of a share group's state: every assignment is its target at once, so only the members decide.
+pub(super) fn share_state(g: &GroupMeta) -> &'static str {
+    if g.members.is_empty() { "Empty" } else { "Stable" }
 }
 
 impl Clients {
@@ -377,9 +382,8 @@ impl Clients {
     /// of committed offsets only, an empty classic group. `None` for no group.
     fn kafka_kind(&self, state: &GroupsState, key: &str) -> Option<Kind> {
         if let Some(g) = state.groups.get(key) {
-            // A group of the native state always has members: a share group is Kafka's `Stable` one.
             if g.kind == GroupKind::Share {
-                return Some(Kind { kind: "share", protocol_type: "share".into(), state: "Stable" });
+                return Some(Kind { kind: "share", protocol_type: "share".into(), state: share_state(g) });
             }
             return Some(Kind { kind: "consumer", protocol_type: "consumer".into(), state: consumer_state(g) });
         }

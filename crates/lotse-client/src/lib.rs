@@ -1482,13 +1482,27 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// [`OffsetAt::Time`] the first offset of the first batch with a record
     /// at or after that time, or the latest offset if there is none yet.
     pub async fn list_offset(&self, stream: &str, partition: u32, at: OffsetAt) -> Result<u64, ClientError> {
-        self.retrying(|| self.list_offset_once(stream, partition, at)).await
+        self.retrying(|| self.list_offset_once(stream, partition, at, isolation::COMMITTED)).await
     }
 
-    async fn list_offset_once(&self, stream: &str, partition: u32, at: OffsetAt) -> Result<u64, Attempt> {
+    /// Internal, used by a node's group coordinator for a share group's lag
+    /// (KIP-932): the high watermark of a partition, asked of its leader.
+    pub async fn high_watermark(&self, resource_id: u64, partition: u32) -> Result<u64, ClientError> {
+        let name = self.name_of(resource_id).await?;
+        self.retrying(|| self.list_offset_once(&name, partition, OffsetAt::Latest, isolation::UNCOMMITTED)).await
+    }
+
+    async fn list_offset_once(
+        &self,
+        stream: &str,
+        partition: u32,
+        at: OffsetAt,
+        isolation: u8,
+    ) -> Result<u64, Attempt> {
         let (route, leader_addr) = self.route(stream, partition).await?;
         // Like a fetch, from the replica in this client's zone, which may
         // lag the leader (ADR 0116); one that fails is left for the leader.
+        // (A node's own client has no zone, so it always asks the leader.)
         let replica = self.replica_in_zone(stream, partition, route.leader);
         let allow_follower = replica.is_some();
         let addr = replica.unwrap_or(leader_addr);
@@ -1502,7 +1516,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             OffsetAt::Time(ms) => ms.max(0),
         };
         let req = Request::ListOffsets(lotse_proto::ListOffsetsRequest {
-            isolation: isolation::COMMITTED,
+            isolation,
             resources: vec![lotse_proto::ListOffsetsResource {
                 resource_id: route.resource_id,
                 partitions: vec![lotse_proto::ListOffsetsPartition { partition, timestamp }],

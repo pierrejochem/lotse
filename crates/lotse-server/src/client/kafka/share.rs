@@ -32,6 +32,18 @@
 //! write means a newer leader claimed the state: this node was deposed and
 //! answers `NOT_LEADER`.
 //!
+//! The group's offsets may be altered or deleted, or the group itself, while
+//! this node holds its partitions, but only while the group has no members.
+//! Whoever is a member after that opens a share session first, so a session
+//! that opens has each of its partitions held here compared with the state
+//! the coordinator holds ([`SharePartitions::check`], a read that claims
+//! nothing); one whose epochs differ, or that is gone, is dropped and loaded
+//! again before it serves anything. What such a partition would still write
+//! meanwhile is fenced. A partition whose group has no share session left on
+//! this node for a minute is dropped once it has nothing held and nothing to
+//! write, as Kafka's `onGroupEmpty` drops it, so a deleted group leaves
+//! nothing.
+//!
 //! Every round, on the runtime's clock ([`SharePartitions::round`]): a
 //! partition whose data partition this node no longer leads in the term it
 //! was loaded in is dropped, which leaves its acquired records to the new
@@ -67,12 +79,16 @@ pub(crate) type ShareKey = (String, String, u64, u32);
 /// request tries again.
 const LOAD_RETRY: Duration = Duration::from_millis(100);
 
+/// How long a partition stays loaded after its group's last share session on this node ended: long enough for a
+/// consumer that starts again, which then costs the coordinator no record.
+const IDLE_FOR: Duration = Duration::from_secs(60);
+
 /// A request for the node to send to the coordinator's leader.
 #[derive(Debug, Clone)]
 pub(crate) struct ShareJob {
     /// The partition it is for.
     pub(crate) key: ShareKey,
-    /// The load it belongs to: an answer for an older one is dropped.
+    /// The load or check it belongs to: an answer for an older one is dropped.
     pub(crate) generation: u64,
     /// What to send.
     pub(crate) request: ShareRequest,
@@ -139,12 +155,26 @@ struct Loaded {
     /// Holders this node has seen as members of the group: one that is no
     /// longer a member gives its records back.
     members: BTreeSet<String>,
+    /// The number of the last read that checks the state is still the coordinator's; nothing is served until its
+    /// answer came.
+    check: Option<u64>,
+    /// Since when the group has no share session here: dropped [`IDLE_FOR`] later, once settled.
+    idle: Option<Instant>,
 }
 
 #[derive(Debug)]
 enum Slot {
-    Loading { group: GroupId, term: u64, generation: u64 },
-    Failed { until: Instant, code: ErrorCode },
+    /// `check`: a session opened meanwhile, so what the claim finds may be from before it.
+    Loading {
+        group: GroupId,
+        term: u64,
+        generation: u64,
+        check: bool,
+    },
+    Failed {
+        until: Instant,
+        code: ErrorCode,
+    },
     Ready(Box<Loaded>),
 }
 
@@ -235,7 +265,9 @@ impl SharePartitions {
         let term = leading_term(groups, g).ok_or(ErrorCode::NOT_LEADER)?;
         match self.slots.get(key) {
             // A start resolved here is served only once written, so a failover finds the same one.
-            Some(Slot::Ready(l)) if l.group == g && l.term == term && l.start_unwritten => return Ok(None),
+            Some(Slot::Ready(l)) if l.group == g && l.term == term && (l.start_unwritten || l.check.is_some()) => {
+                return Ok(None);
+            }
             Some(Slot::Ready(l)) if l.group == g && l.term == term => {}
             Some(Slot::Loading { group, term: t, .. }) if *group == g && *t == term => return Ok(None),
             Some(Slot::Failed { until, code }) if view.now < *until => return Err(*code),
@@ -306,6 +338,45 @@ impl SharePartitions {
         ShareAck::Waiting(ticket)
     }
 
+    /// A share session that names the partition of `key` opened: if it is held here, the state it was loaded with is
+    /// compared with the coordinator's before it serves anything more (see the module docs): at once where this node
+    /// leads the coordinator group and applied an entry of its term, else once its leader answered.
+    pub(crate) fn check<R: Runtime, S: StateMachine>(
+        &mut self,
+        key: &ShareKey,
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) {
+        let l = match self.slots.get_mut(key) {
+            Some(Slot::Loading { check, .. }) => {
+                *check = true;
+                return;
+            }
+            Some(Slot::Ready(l)) => l,
+            _ => return,
+        };
+        l.idle = None;
+        let Some(coordinator) = view.coordinator.filter(|g| leading_term(groups, *g).is_some()) else {
+            return check_state(key, l, &mut self.next_generation, &mut self.jobs);
+        };
+        l.check = None;
+        let id = ids::key(&key.0, view.access.incarnation(&key.0), &key.1);
+        let held = groups[&coordinator].coordinator().shares().get(&id, key.2, key.3);
+        if !held.is_some_and(|h| l.at(h.leader_epoch, h.settled.state_epoch)) {
+            self.drop_slot(key, ErrorCode::NOT_LEADER);
+        }
+    }
+
+    /// The last share session of `group` in `tenant` on this node ended: its partitions held here go later ([`IDLE_FOR`]).
+    pub(crate) fn group_idle(&mut self, tenant: &str, group: &str, now: Instant) {
+        let of = |r, p| (tenant.to_string(), group.to_string(), r, p);
+        for (_, slot) in self.slots.range_mut(of(0, 0)..=of(u64::MAX, u32::MAX)) {
+            if let Slot::Ready(l) = slot {
+                l.idle = Some(now);
+            }
+        }
+    }
+
     /// Gives back what `member` holds of the share partition of `key`, if it is loaded here: its share session
     /// ended. Written in the background with the next changes.
     pub(crate) fn release(&mut self, key: &ShareKey, member: &str) {
@@ -369,7 +440,29 @@ impl SharePartitions {
     ) {
         match answer {
             ShareAnswer::Read(read) => {
-                let Some(&Slot::Loading { group, term, generation: g }) = self.slots.get(key) else { return };
+                if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
+                    if l.check != Some(generation) {
+                        return;
+                    }
+                    self.changed = true;
+                    let answer = match read {
+                        Ok(r) if r.found && l.at(r.leader_epoch, r.state_epoch) => {
+                            l.check = None;
+                            return;
+                        }
+                        // Altered, deleted or claimed by a newer leader: the next request loads what is there now.
+                        Ok(_) => return self.drop_slot(key, ErrorCode::NOT_LEADER),
+                        Err(code) => {
+                            tracing::debug!(?key, %code, "a share partition's state could not be checked");
+                            ErrorCode::COORDINATOR_NOT_AVAILABLE
+                        }
+                    };
+                    // As after a failed write: what memory holds may no longer be what the coordinator does.
+                    self.drop_slot(key, answer);
+                    self.slots.insert(key.clone(), Slot::Failed { until: view.now + LOAD_RETRY, code: answer });
+                    return;
+                }
+                let Some(&Slot::Loading { group, term, generation: g, check }) = self.slots.get(key) else { return };
                 if g != generation {
                     return;
                 }
@@ -403,6 +496,9 @@ impl SharePartitions {
                 self.changed = true;
                 if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
                     write_if_due(key, l, &mut self.jobs);
+                }
+                if check {
+                    self.check(key, view, groups);
                 }
             }
             ShareAnswer::Written(code) => {
@@ -448,6 +544,10 @@ impl SharePartitions {
                 Some(Slot::Failed { until, .. }) if view.now >= *until => {
                     self.slots.remove(key);
                     self.changed = true;
+                }
+                // Nothing is lost: what it holds is written, and whoever needs it next loads it.
+                Some(Slot::Ready(l)) if l.idle.is_some_and(|at| view.now >= at + IDLE_FOR) && l.settled() => {
+                    self.slots.remove(key);
                 }
                 _ => {}
             }
@@ -518,7 +618,7 @@ impl SharePartitions {
             leader_epoch: epoch(term),
         };
         self.jobs.push(ShareJob { key: key.clone(), generation, request: ShareRequest::Read(request) });
-        self.slots.insert(key.clone(), Slot::Loading { group, term, generation });
+        self.slots.insert(key.clone(), Slot::Loading { group, term, generation, check: false });
     }
 
     /// Whether `key` is loaded, for tests.
@@ -576,7 +676,40 @@ fn loaded<R: Runtime, S: StateMachine>(
         writing: None,
         waiting: Vec::new(),
         members: BTreeSet::new(),
+        check: None,
+        idle: None,
     })
+}
+
+impl Loaded {
+    /// Whether these are the epochs of the state it was loaded with.
+    fn at(&self, leader_epoch: i32, state_epoch: i32) -> bool {
+        (leader_epoch, state_epoch) == (self.partition.leader_epoch(), self.partition.state_epoch())
+    }
+
+    /// Whether nothing is held by a member and everything is written.
+    fn settled(&self) -> bool {
+        self.writing.is_none()
+            && !self.start_unwritten
+            && !self.partition.dirty()
+            && self.partition.holders().is_empty()
+    }
+}
+
+/// Reads the state of `l` as the coordinator holds it, claiming nothing; the answer to an earlier check no longer
+/// counts, as it may be from before the session that asks for this one.
+fn check_state(key: &ShareKey, l: &mut Loaded, next_generation: &mut u64, jobs: &mut Vec<ShareJob>) {
+    let generation = *next_generation;
+    *next_generation += 1;
+    l.check = Some(generation);
+    let request = ReadShareStateRequest {
+        group: key.1.clone(),
+        tenant: key.0.clone(),
+        resource: key.2,
+        partition: key.3,
+        leader_epoch: -1,
+    };
+    jobs.push(ShareJob { key: key.clone(), generation, request: ShareRequest::Read(request) });
 }
 
 /// Sends the whole settled state of `l` when it changed and no write is in

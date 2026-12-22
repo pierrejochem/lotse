@@ -88,7 +88,6 @@ async fn put_share_group(groups: &mut Groups, members: &[&str]) {
     for _ in 0..3 {
         r.process().await.unwrap();
     }
-    // A group without members or offsets is no longer kept.
     let held = r.coordinator().groups().groups.get("g").map_or(0, |g| g.members.len());
     assert_eq!(held, members.len());
 }
@@ -1893,5 +1892,342 @@ fn a_partition_s_error_still_ends_the_wait_of_a_deferred_share_fetch() {
         d.clients.after_round(&view, &mut groups).await.unwrap();
         let r = share_answer(&conn).expect("answered");
         assert_eq!((part(&r, 1), offsets(&r)), (Some((6, 0)), kept(first, 10)));
+    });
+}
+
+/// `DeleteGroups` of `g`: its code.
+async fn delete_group(d: &mut CoordDriver, groups: &mut Groups) -> ErrorCode {
+    let request = lotse_proto::DeleteGroupsRequest { group_ids: vec!["g".into()], tenant: DEFAULT_TENANT.into() };
+    match d.ask(groups, Some(Request::DeleteGroups(request))).await {
+        Some(Response::DeleteGroups(r)) => r.results[0].error,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_partition_held_while_its_group_is_deleted_writes_nothing_and_loads_again() {
+    Sim::new(140).run(|rt| async move {
+        let (mut d, mut groups, _conn, s) = holding(&rt, 3, &[]).await;
+        assert_eq!(delete_group(&mut d, &mut groups).await, ErrorCode::GROUP_NOT_EMPTY);
+        // The members are gone, the session of one is still open: the partition is held here, and what the member gave
+        // back is still to be written.
+        put_share_group(&mut groups, &[]).await;
+        assert_eq!(delete_group(&mut d, &mut groups).await, ErrorCode::NONE);
+        assert!(d.clients.shares.is_loaded(&key()), "still held");
+        assert!(!held(&mut d, &mut groups).await.found);
+        // The id is used again before that is written.
+        put_share_group(&mut groups, &["m1"]).await;
+        assert_eq!(serve(&mut d, &mut groups).await, 1, "the write of what came back");
+        assert!(!held(&mut d, &mut groups).await.found, "it is fenced, and nothing came back");
+        assert!(!d.clients.shares.is_loaded(&key()));
+        d.now = d.now + Duration::from_millis(101);
+        d.rounds(&mut groups).await;
+        assert!(loaded(&mut d, &mut groups).await.settled().start_offset > s, "a new group: at the end");
+        assert!(held(&mut d, &mut groups).await.state_epoch > 0, "above the deleted state's epoch");
+    });
+}
+
+#[test]
+fn a_deletion_waits_for_the_share_writes_in_flight() {
+    // Applied after a write and before its answer, the deletion would have the write answered fenced though it was
+    // written.
+    Sim::new(141).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        put_share_group(&mut groups, &[]).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+        let writer = Arc::new(Outbox::default());
+        d.clients.write_share_state(writer.clone(), 1, w, &view, &mut groups);
+        assert_eq!(delete_group(&mut d, &mut groups).await, ErrorCode::CONCURRENT_GROUP_CHANGE);
+        match &drain(&writer, ApiKey::WRITE_SHARE_STATE).0[..] {
+            [Response::Outcome(o)] => assert_eq!(o.error, ErrorCode::NONE),
+            other => panic!("{other:?}"),
+        }
+        assert!(held(&mut d, &mut groups).await.found);
+        assert_eq!(delete_group(&mut d, &mut groups).await, ErrorCode::NONE);
+        assert!(d.clients.busy.is_empty());
+    });
+}
+
+/// The coordinator's answer to a read of a state at these epochs.
+fn state_at(leader_epoch: i32, state_epoch: i32) -> ShareAnswer {
+    ShareAnswer::Read(Ok(ReadShareStateResponse { found: true, leader_epoch, state_epoch, ..Default::default() }))
+}
+
+#[test]
+fn a_session_that_opens_has_the_state_compared_with_the_coordinator_s() {
+    // This node leads the partition; the coordinator group is led elsewhere, so its leader is asked.
+    const ELSEWHERE: GroupId = G + 5;
+    let answers = [
+        (Some((0, 0)), Ok(true)),
+        (Some((0, 1)), Ok(false)),
+        (Some((1, 0)), Ok(false)),
+        (None, Err(ErrorCode::COORDINATOR_NOT_AVAILABLE)),
+    ];
+    for (ahead, expected) in answers {
+        Sim::new(142).run(move |rt| async move {
+            let mut groups = with_group(&rt).await;
+            let mut d = CoordDriver::new(&rt);
+            let p = loaded(&mut d, &mut groups).await;
+            let at = (p.leader_epoch(), p.state_epoch());
+            d.coordinator = ELSEWHERE;
+            let view = d.view();
+            d.clients.shares.check(&key(), &view, &groups);
+            // A second session: only the answer to its own check counts.
+            d.clients.shares.check(&key(), &view, &groups);
+            let jobs = d.clients.take_share_jobs();
+            assert_eq!(jobs.len(), 2);
+            for job in &jobs {
+                let ShareRequest::Read(r) = &job.request else { panic!("{job:?}") };
+                assert_eq!(r.leader_epoch, -1, "it claims nothing");
+            }
+            d.clients.share_answered(&key(), jobs[0].generation, state_at(at.0, at.1), &view, &groups);
+            assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)), "nothing served yet");
+            let answer = match ahead {
+                Some((leader, state)) => state_at(at.0 + leader, at.1 + state),
+                None => ShareAnswer::Read(Err(ErrorCode::COORDINATOR_NOT_AVAILABLE)),
+            };
+            d.clients.share_answered(&key(), jobs[1].generation, answer, &view, &groups);
+            let got = d.clients.shares.partition(&key(), &view, &groups).map(|p| p.is_some());
+            assert_eq!(got, expected, "ahead by {ahead:?}");
+            assert_eq!(d.clients.take_share_jobs().len(), usize::from(expected == Ok(false)), "loaded again");
+        });
+    }
+}
+
+#[test]
+fn a_state_deleted_while_a_session_was_away_is_not_served() {
+    Sim::new(143).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        d.coordinator = G + 5;
+        let view = d.view();
+        d.clients.shares.check(&key(), &view, &groups);
+        let job = d.clients.take_share_jobs().remove(0);
+        let none = ShareAnswer::Read(Ok(ReadShareStateResponse::default()));
+        d.clients.share_answered(&key(), job.generation, none, &view, &groups);
+        assert!(!d.clients.shares.is_loaded(&key()));
+    });
+}
+
+#[test]
+fn a_session_that_opens_while_the_partition_loads_has_what_was_loaded_checked() {
+    Sim::new(144).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let view = d.view();
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
+        let job = d.clients.take_share_jobs().remove(0);
+        let claimed = answer_of(&mut d, &mut groups, &job).await;
+        d.clients.shares.check(&key(), &view, &groups);
+        // The offsets are altered after the claim and before its answer came here.
+        let r = groups.get_mut(&G).unwrap();
+        let alter = crate::share::record::ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 1)] };
+        r.propose_internal(crate::share::record::share_batch(&alter).unwrap()).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        d.clients.share_answered(&key(), job.generation, claimed, &view, &groups);
+        assert_eq!(loaded(&mut d, &mut groups).await.settled().start_offset, 1);
+    });
+}
+
+#[test]
+fn a_partition_without_sessions_is_dropped_after_a_while() {
+    Sim::new(145).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[]).await;
+        let start = d.now;
+        d.now = start + Duration::from_secs(70);
+        d.rounds(&mut groups).await;
+        serve(&mut d, &mut groups).await;
+        assert!(d.clients.shares.is_loaded(&key()), "its session is open");
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", -1, 0), &[]).await;
+        serve(&mut d, &mut groups).await;
+        d.now = start + Duration::from_secs(129);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.shares.is_loaded(&key()), "a consumer that starts again finds it");
+        d.now = start + Duration::from_secs(130);
+        d.rounds(&mut groups).await;
+        assert!(!d.clients.shares.is_loaded(&key()));
+        // The members timed out meanwhile.
+        put_share_group(&mut groups, &["m1"]).await;
+        assert_eq!(loaded(&mut d, &mut groups).await.settled().start_offset, s, "what it held is written");
+    });
+}
+
+#[test]
+fn the_states_of_a_deleted_stream_are_removed_by_a_record() {
+    Sim::new(146).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(3, 1, 10)).await, ErrorCode::NONE);
+        d.now = d.now + Duration::from_secs(2);
+        d.rounds(&mut groups).await;
+        assert!(held(&mut d, &mut groups).await.found, "the stream is there");
+        d.deleted = Box::leak(Box::new(crate::metadata::Deleted {
+            tombstones: BTreeSet::from([7]),
+            ..crate::metadata::Deleted::NONE
+        }));
+        // Not while a write of it is in flight: it would be answered fenced though it was written.
+        d.now = d.now + Duration::from_secs(2);
+        let view = d.view();
+        let Request::WriteShareState(w) = share_write(3, 1, 11) else { unreachable!() };
+        let writer = Arc::new(Outbox::default());
+        d.clients.write_share_state(writer.clone(), 1, w, &view, &mut groups);
+        let last = groups[&G].raft_ref().last_index();
+        d.clients.after_round(&view, &mut groups).await.unwrap();
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "the removal waits");
+        d.rounds(&mut groups).await;
+        match &drain(&writer, ApiKey::WRITE_SHARE_STATE).0[..] {
+            [Response::Outcome(o)] => assert_eq!(o.error, ErrorCode::NONE),
+            other => panic!("{other:?}"),
+        }
+        d.now = d.now + Duration::from_secs(2);
+        d.rounds(&mut groups).await;
+        assert!(groups[&G].coordinator().shares().resources().is_empty());
+        // What a leader that has not heard of it still writes does not bring it back.
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(3, 1, 12)).await, ErrorCode::FENCED_STATE_EPOCH);
+        let last = groups[&G].raft_ref().last_index();
+        d.now = d.now + Duration::from_secs(2);
+        d.rounds(&mut groups).await;
+        assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing more to remove");
+    });
+}
+
+/// Sends a Kafka request at version 0 and correlation id 1 on a new connection, run through the rounds after it; the
+/// answer's body, past its header.
+async fn kafka_request(
+    d: &mut CoordDriver,
+    groups: &mut Groups,
+    api_key: i16,
+    request: lotse_kafka::frame::KafkaRequest,
+) -> Bytes {
+    let conn = kafka_outbox();
+    assert!(conn.kafka_reserve(1));
+    let header = lotse_kafka::frame::RequestHeader { api_key, api_version: 0, correlation_id: 1, client_id: None };
+    let call = crate::kafka::KafkaCall { header, request, listener: listener() };
+    let view = d.view();
+    d.clients.handle(ClientRequest::kafka(conn.clone(), call, Principal::Anonymous, 0), &view, groups).await.unwrap();
+    d.rounds(groups).await;
+    conn.queue.lock().unwrap().pop_front().expect("answered").slice(5..)
+}
+
+/// `AlterShareGroupOffsets` of `g` to `start` on partition 0 of `orders`: the answer's code.
+async fn alter_to(d: &mut CoordDriver, groups: &mut Groups, start_offset: i64) -> i16 {
+    use lotse_kafka::messages::*;
+    use lotse_kafka::wire::Decode;
+    let partition = alter_share_group_offsets_request::AlterShareGroupOffsetsRequestPartition {
+        start_offset,
+        ..Default::default()
+    };
+    let topic = alter_share_group_offsets_request::AlterShareGroupOffsetsRequestTopic {
+        topic_name: "orders".into(),
+        partitions: vec![partition],
+        ..Default::default()
+    };
+    let r = AlterShareGroupOffsetsRequest { group_id: "g".into(), topics: vec![topic], ..Default::default() };
+    let request = lotse_kafka::frame::KafkaRequest::AlterShareGroupOffsets(r);
+    let mut body = kafka_request(d, groups, 91, request).await;
+    AlterShareGroupOffsetsResponse::decode(&mut body, 0).unwrap().error_code
+}
+
+/// `DeleteShareGroupOffsets` of `g` on `orders`: the answer's code.
+async fn delete_orders(d: &mut CoordDriver, groups: &mut Groups) -> i16 {
+    use lotse_kafka::messages::*;
+    use lotse_kafka::wire::Decode;
+    let topic = delete_share_group_offsets_request::DeleteShareGroupOffsetsRequestTopic {
+        topic_name: "orders".into(),
+        ..Default::default()
+    };
+    let r = DeleteShareGroupOffsetsRequest { group_id: "g".into(), topics: vec![topic], ..Default::default() };
+    let request = lotse_kafka::frame::KafkaRequest::DeleteShareGroupOffsets(r);
+    let mut body = kafka_request(d, groups, 92, request).await;
+    DeleteShareGroupOffsetsResponse::decode(&mut body, 0).unwrap().error_code
+}
+
+#[test]
+fn an_alter_and_an_offset_deletion_wait_for_the_share_writes_in_flight() {
+    for alter in [true, false] {
+        Sim::new(147).run(move |rt| async move {
+            let mut groups = with_group(&rt).await;
+            put_share_group(&mut groups, &[]).await;
+            let mut d = CoordDriver::new(&rt);
+            let view = d.view();
+            let Request::WriteShareState(w) = share_write(3, 1, 10) else { unreachable!() };
+            let writer = Arc::new(Outbox::default());
+            d.clients.write_share_state(writer.clone(), 1, w, &view, &mut groups);
+            let change = async |d: &mut CoordDriver, groups: &mut Groups| {
+                if alter { alter_to(d, groups, 20).await } else { delete_orders(d, groups).await }
+            };
+            assert_eq!(change(&mut d, &mut groups).await, 14, "asked again by Kafka's clients");
+            match &drain(&writer, ApiKey::WRITE_SHARE_STATE).0[..] {
+                [Response::Outcome(o)] => assert_eq!(o.error, ErrorCode::NONE, "written, and told so"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(held(&mut d, &mut groups).await.start_offset, 10);
+            assert_eq!(change(&mut d, &mut groups).await, 0);
+            let after = held(&mut d, &mut groups).await;
+            assert_eq!((after.found, after.start_offset), if alter { (true, 20) } else { (false, 0) });
+            // The writer, which still holds what was there, is fenced.
+            let late = share_write_code(&mut d, &mut groups, share_write(3, 1, 11)).await;
+            assert_eq!(late, ErrorCode::FENCED_STATE_EPOCH);
+            assert!(d.clients.busy.is_empty());
+        });
+    }
+}
+
+#[test]
+fn a_partition_without_sessions_stays_until_what_it_holds_is_written() {
+    Sim::new(148).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[]).await;
+        // The closing acknowledgement's write does not come back.
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", -1, 0), &[(s, s, &[1])]).await;
+        d.now = d.now + Duration::from_secs(70);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.shares.is_loaded(&key()));
+        assert_eq!(ack_answer(&conn), None);
+        serve(&mut d, &mut groups).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])), "answered with what became of it");
+        d.rounds(&mut groups).await;
+        assert!(!d.clients.shares.is_loaded(&key()), "then dropped");
+    });
+}
+
+#[test]
+fn an_alter_is_answered_only_once_it_applied() {
+    use lotse_kafka::messages::*;
+    Sim::new(149).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let conn = kafka_outbox();
+        assert!(conn.kafka_reserve(1));
+        let topic = alter_share_group_offsets_request::AlterShareGroupOffsetsRequestTopic {
+            topic_name: "orders".into(),
+            partitions: vec![Default::default()],
+            ..Default::default()
+        };
+        let r = AlterShareGroupOffsetsRequest { group_id: "g".into(), topics: vec![topic], ..Default::default() };
+        let request = lotse_kafka::frame::KafkaRequest::AlterShareGroupOffsets(r);
+        let header =
+            lotse_kafka::frame::RequestHeader { api_key: 91, api_version: 0, correlation_id: 1, client_id: None };
+        let call = crate::kafka::KafkaCall { header, request, listener: listener() };
+        let view = d.view();
+        let req = ClientRequest::kafka(conn.clone(), call, Principal::Anonymous, 0);
+        d.clients.handle(req, &view, &mut groups).await.unwrap();
+        let last = groups[&G].raft_ref().last_index();
+        let mut committed_first = false;
+        for _ in 0..5 {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+            d.clients.after_round(&view, &mut groups).await.unwrap();
+            let applied = groups[&G].applied() >= last;
+            committed_first |= groups[&G].raft_ref().commit() >= last && !applied;
+            assert_eq!(!conn.queue.lock().unwrap().is_empty(), applied, "answered when it applied, not before");
+            assert_eq!(groups[&G].coordinator().shares().get("g", 7, 0).is_some(), applied);
+        }
+        assert!(committed_first, "the record was committed for a round before it applied");
+        assert!(groups[&G].applied() >= last);
     });
 }

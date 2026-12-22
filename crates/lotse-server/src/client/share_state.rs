@@ -23,6 +23,11 @@
 //! first write and be answered as written, and the new leader would deliver
 //! again what a member had accepted.
 //!
+//! A write of a state that was deleted since its writer loaded it (its group
+//! or stream was deleted, or its offsets) is fenced as well, whether nothing
+//! took its place or a new state did: new states start above the epochs of
+//! all deleted ones ([`crate::share::states`]).
+//!
 //! A claim is refused with `GROUP_NOT_FOUND`, nothing written, unless the
 //! group is a share group with members. Only this leader can tell: the
 //! partition's leader may hold no replica of the coordinator group, or one
@@ -43,7 +48,7 @@ use super::coord::{Busy, Then};
 use super::{Clients, ClusterView, Outbox, VERSION_UNKNOWN};
 use crate::groups::GroupKind;
 use crate::replica::{Replica, StateMachine};
-use crate::share::record::{RecordError, ShareRecord, share_batch, supersedes};
+use crate::share::record::{RecordError, ShareRecord, share_batch};
 use crate::share::states::{Held, ShareStates};
 use crate::share::{BatchState, Settled, StateBatch};
 use crate::wire::GroupId;
@@ -205,7 +210,10 @@ impl Clients {
             }
             Some(held) => held.settled.clone(),
             // Not initialised: the reader resolves its start and writes it.
-            None => Settled { start_offset: -1, state_epoch: 0, batches: Vec::new() },
+            None => {
+                let state_epoch = replica.coordinator().shares().floor();
+                Settled { start_offset: -1, state_epoch, batches: Vec::new() }
+            }
         };
         if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
             if code == ErrorCode::COORDINATOR_NOT_AVAILABLE {
@@ -267,9 +275,8 @@ impl Clients {
             return outbox.push(id, &refuse(ErrorCode::INVALID_REQUEST));
         };
         // The same rule apply follows, on the state applied: a fenced writer is told so with nothing written.
-        if let Some(held) = replica.coordinator().shares().get(&req.group, req.resource, req.partition)
-            && !supersedes(held.leader_epoch, &held.settled, req.leader_epoch, &settled)
-        {
+        let states = replica.coordinator().shares();
+        if states.fences(&req.group, req.resource, req.partition, req.leader_epoch, &settled) {
             return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
         }
         let record = ShareRecord::Write {

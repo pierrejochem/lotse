@@ -387,6 +387,8 @@ pub(crate) enum KafkaCtx {
     ConsumerGroupHeartbeat(groups::ConsumerHeartbeatCtx),
     /// `ShareGroupHeartbeat`.
     ShareGroupHeartbeat(share_groups::ShareHeartbeatCtx),
+    /// `AlterShareGroupOffsets` or `DeleteShareGroupOffsets`.
+    ShareOffsets(share_offsets::ShareOffsetsCtx),
     /// `DeleteGroups`.
     DeleteGroups(group_admin::DeleteGroupsCtx),
     /// `OffsetDelete`.
@@ -415,6 +417,7 @@ impl KafkaCtx {
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
             KafkaCtx::ShareGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::ShareOffsets(c) => return c.answer(response),
             KafkaCtx::Txn(c) => return c.answer(response),
             KafkaCtx::DeleteRecords(c) => return c.answer(response),
             KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
@@ -483,6 +486,8 @@ enum Then {
     ShareFetch(Box<share_fetch::ShareFetchCall>),
     /// A `ShareAcknowledge` for the same ([`share_acks`]).
     ShareAcknowledge(Box<share_acks::ShareAckCall>),
+    /// A share group offsets request for the coordinator's leader ([`share_offsets`]).
+    ShareOffsets(Box<share_offsets::ShareOffsetsCall>),
 }
 
 /// What a translation reads.
@@ -598,6 +603,9 @@ impl Clients {
             KafkaRequest::ShareGroupDescribe(r) => group_admin::share_group_describe(at, r),
             KafkaRequest::ShareFetch(r) => share_fetch::share_fetch(at, r),
             KafkaRequest::ShareAcknowledge(r) => share_acks::share_acknowledge(at, r),
+            KafkaRequest::DescribeShareGroupOffsets(r) => share_offsets::describe(at, r),
+            KafkaRequest::AlterShareGroupOffsets(r) => share_offsets::alter(at, r),
+            KafkaRequest::DeleteShareGroupOffsets(r) => share_offsets::delete(at, r),
             KafkaRequest::DeleteGroups(r) => group_admin::delete_groups(at, r),
             KafkaRequest::OffsetDelete(r) => group_admin::offset_delete(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
@@ -722,6 +730,10 @@ impl Clients {
             Then::ShareFetch(call) => self.share_fetch(outbox, *call, (&principal, mechanism), view, groups).await,
             Then::ShareAcknowledge(call) => {
                 self.share_acknowledge(outbox, *call, (&principal, mechanism), view, groups);
+                Ok(())
+            }
+            Then::ShareOffsets(call) => {
+                self.share_offsets(outbox, *call, &principal, view, groups);
                 Ok(())
             }
             Then::GroupAdmin(call) => {
@@ -1319,6 +1331,7 @@ pub(crate) mod share;
 pub(crate) mod share_acks;
 pub(crate) mod share_fetch;
 mod share_groups;
+pub(crate) mod share_offsets;
 pub(crate) mod share_sessions;
 pub(crate) mod tokens;
 pub(super) mod topics;

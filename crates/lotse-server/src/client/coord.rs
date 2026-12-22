@@ -34,6 +34,8 @@ use super::{Clients, ClusterView, Outbox, Version, hint, ids, outcome, write_app
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::Unwritten;
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
+use crate::share::record::{ShareRecord, share_batch};
+use crate::share::states::ShareStates;
 use crate::signal::Signal;
 use crate::wire::GroupId;
 
@@ -386,6 +388,9 @@ pub(super) enum Then {
     /// `WriteShareState`: `NONE` once applied if the state then held is the one written, else
     /// `FENCED_STATE_EPOCH`: apply ignored it.
     ShareWritten(super::share_state::ShareWrite),
+    /// Kafka's `AlterShareGroupOffsets` or `DeleteShareGroupOffsets`: `NONE` once applied. Its group is busy until
+    /// then and no share write was in flight when it was proposed, so applying it did what it says.
+    ShareOffsets,
     /// `ReadShareState` with a leader epoch: the state as claimed once applied, else `FENCED_STATE_EPOCH`.
     ShareClaimed(super::share_state::ShareWrite),
     /// The coordinator's own record (completion, timeout): nobody waits.
@@ -401,11 +406,12 @@ pub(super) enum Busy {
     Group(String),
     /// Nothing that needs serialising (committed offsets).
     Free,
-    /// Forgetting keys of tenant incarnations that are gone (ADR 0069): one
-    /// such record at a time.
+    /// Forgetting keys of tenant incarnations that are gone (ADR 0069), or
+    /// share states of streams that are: one such record at a time.
     Forget,
     /// A share group's state on a partition: one write at a time, so the state applied when its answer is
-    /// given is its own or the one it was fenced by.
+    /// given is its own or the one it was fenced by. What changes the states of a whole group or stream (a deletion,
+    /// an alter) waits for the writes in flight ([`Clients::share_busy`]); a write proposed after it is fenced.
     Share(String, u64, u32),
 }
 
@@ -453,7 +459,9 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             Response::AddPartitionsToTxn(resp)
         }
         Then::End { .. } => Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 }),
-        Then::Verified | Then::ShareWritten(_) => Response::Outcome(OutcomeResponse { error, leader_hint }),
+        Then::Verified | Then::ShareWritten(_) | Then::ShareOffsets => {
+            Response::Outcome(OutcomeResponse { error, leader_hint })
+        }
         Then::ShareClaimed(_) => {
             Response::ReadShareState(lotse_proto::ReadShareStateResponse { error, leader_hint, ..Default::default() })
         }
@@ -862,7 +870,7 @@ impl Clients {
             let code = match outcome(raft, w.last, w.term) {
                 // A share write is answered by what applying it did, so it waits for that.
                 Some(ErrorCode::NONE)
-                    if matches!(w.then, Then::ShareWritten(_) | Then::ShareClaimed(_))
+                    if matches!(w.then, Then::ShareWritten(_) | Then::ShareClaimed(_) | Then::ShareOffsets)
                         && replica.applied() < w.last =>
                 {
                     self.writes.push(w);
@@ -891,7 +899,9 @@ impl Clients {
                         producer_id: producer_id.unwrap_or(w.last),
                         producer_epoch: epoch,
                     }),
-                    Then::Verified => Response::Outcome(OutcomeResponse { error: ErrorCode::NONE, leader_hint: None }),
+                    Then::Verified | Then::ShareOffsets => {
+                        Response::Outcome(OutcomeResponse { error: ErrorCode::NONE, leader_hint: None })
+                    }
                     Then::ShareWritten(w) => {
                         let error = super::share_state::written_code(replica.coordinator().shares(), &w);
                         Response::Outcome(OutcomeResponse { error, leader_hint: None })
@@ -1000,6 +1010,15 @@ impl Clients {
             if !keys.is_empty() {
                 let record = crate::coordinator::forget_record(&keys);
                 self.propose_record(replica, view.now, record, Busy::Forget, None, Then::Nothing);
+            } else if version.in_force() {
+                let resources = self.gone_shares(view, replica.coordinator().shares());
+                let record = ShareRecord::Gone { resources };
+                if let ShareRecord::Gone { resources } = &record
+                    && !resources.is_empty()
+                    && let Ok(record) = share_batch(&record)
+                {
+                    self.propose_record(replica, view.now, record, Busy::Forget, None, Then::Nothing);
+                }
             }
         }
         jobs
@@ -1019,8 +1038,9 @@ impl Clients {
             let running = state
                 .get(key)
                 .is_some_and(|m| matches!(m.phase, Phase::Ongoing | Phase::PrepareCommit | Phase::PrepareAbort));
-            let busy =
-                self.busy.contains(&Busy::Txn(key.to_string())) || self.busy.contains(&Busy::Group(key.to_string()));
+            let busy = self.busy.contains(&Busy::Txn(key.to_string()))
+                || self.busy.contains(&Busy::Group(key.to_string()))
+                || self.share_busy(key);
             if running || busy {
                 continue;
             }
@@ -1031,6 +1051,22 @@ impl Clients {
             out.push(key.to_string());
         }
         out
+    }
+
+    /// The deleted streams share states are still held of, as many as one record takes: Kafka's
+    /// `maybeCleanupShareGroupState`. Resource ids are never reused (ADR 0100), so such a state serves no one. A
+    /// stream with a share write in flight waits.
+    fn gone_shares(&self, view: &ClusterView<'_>, states: &ShareStates) -> Vec<u64> {
+        let writing: BTreeSet<u64> =
+            self.busy.iter().filter_map(|b| if let Busy::Share(_, r, _) = b { Some(*r) } else { None }).collect();
+        let gone = |r: &u64| view.deleted.contains(r) && !writing.contains(r);
+        states.resources().into_iter().filter(gone).take(FORGET_BYTES / 8).collect()
+    }
+
+    /// Whether a write of some share state of the group under `key` is in flight.
+    pub(super) fn share_busy(&self, key: &str) -> bool {
+        let of = |r, p| Busy::Share(key.to_string(), r, p);
+        self.busy.range(of(0, 0)..=of(u64::MAX, u32::MAX)).next().is_some()
     }
 
     /// Every marker of `txn_id`'s decision in `term` is written: complete it.

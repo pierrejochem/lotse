@@ -334,6 +334,12 @@ impl ShareSessions {
             .collect())
     }
 
+    /// Whether a member of `group` in `tenant` has a session here.
+    pub(crate) fn has_group(&self, tenant: &str, group: &str) -> bool {
+        let from = (tenant.to_string(), group.to_string(), String::new());
+        self.sessions.range(from..).next().is_some_and(|((t, g, _), _)| t == tenant && g == group)
+    }
+
     /// Ends the sessions whose connections closed: their keys and partitions, for the members' records to be
     /// released.
     pub(crate) fn closed(&mut self) -> Vec<(SessionKey, Vec<Tp>)> {

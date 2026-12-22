@@ -28,14 +28,16 @@
 //! with every transaction in the fields of transaction record version 4;
 //! version 6 begins with [`SNAPSHOT_MARK`] and [`SNAPSHOT_SHARES`] and is
 //! version 5's layout followed by the share groups' settled states
-//! ([`ShareStates`]), written whenever any is held. Versions 3 to 6 are
+//! ([`ShareStates`]), written whenever any is held or was deleted. Versions 3 to 6 are
 //! written only when the state holds what records of cluster version 0.5
 //! made, so never before 0.5 is in force; all five are read.
 //!
 //! Share groups' settled states (Kafka's share-group state, KIP-932) are
 //! records of their own (internal control type 13, [`crate::share::record`]),
 //! applied into [`ShareStates`]: a write with a lower leader or state epoch
-//! than the state held changes nothing on any replica.
+//! than the state held changes nothing on any replica. They belong to the
+//! share group: the record that deletes it, or that lets another kind of
+//! group take its id, drops them with it.
 //!
 //! A transaction record has three versions: 2, the native fields; 3
 //! ([`VERSION_KAFKA`]), which adds the fields Kafka's transactions need
@@ -50,8 +52,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lotse_record::{Batch, Control, InternalControl};
 
-use crate::groups::{Committed, GroupKind, GroupsState, OffsetKey, get_offset, put_offset};
-use crate::share::record::parse_share;
+use crate::groups::{Committed, GroupKind, GroupMeta, GroupsState, OffsetKey, get_offset, put_offset};
+use crate::share::record::{ShareRecord, parse_share};
 use crate::share::states::ShareStates;
 
 const VERSION: u8 = 2;
@@ -434,16 +436,25 @@ impl CoordinatorState {
         let payload = match lotse_record::control(batch) {
             Ok(Some(Control::Internal(InternalControl::TxnState, payload))) => payload,
             Ok(Some(Control::Internal(InternalControl::GroupState, payload))) => {
-                return self.groups.apply_group(&payload);
+                let id = self.groups.apply_group(&payload)?;
+                self.shares_of_share_groups_only(&id);
+                return Ok(());
             }
             Ok(Some(Control::Internal(InternalControl::GroupOffsets, payload))) => {
                 return self.groups.apply_offsets(&payload);
             }
             Ok(Some(Control::Internal(InternalControl::ClassicGroup, payload))) => {
-                return self.groups.apply_classic(&payload);
+                let id = self.groups.apply_classic(&payload)?;
+                self.shares_of_share_groups_only(&id);
+                return Ok(());
             }
             Ok(Some(Control::Internal(InternalControl::ShareState, payload))) => {
                 let record = parse_share(&payload).map_err(|e| e.to_string())?;
+                if let ShareRecord::Alter { group, .. } = &record {
+                    // Kafka's alter creates the group it names, without members.
+                    let share = || GroupMeta { kind: GroupKind::Share, ..GroupMeta::default() };
+                    self.groups.groups.entry(group.clone()).or_insert_with(share);
+                }
                 self.shares.apply(record);
                 return Ok(());
             }
@@ -479,6 +490,14 @@ impl CoordinatorState {
         }
         self.txns.insert(txn_id, meta);
         Ok(())
+    }
+
+    /// Drops the share states under `key` once no share group is there: it was
+    /// deleted, or, empty, gave its id up to a group of another kind.
+    fn shares_of_share_groups_only(&mut self, key: &str) {
+        if self.groups.groups.get(key).is_none_or(|g| g.kind != GroupKind::Share) {
+            self.shares.drop_group(key);
+        }
     }
 
     /// Drops everything under `key`: the transactional id or the group of
@@ -1067,6 +1086,55 @@ mod tests {
         apply(&mut s, 4, &forget_record(&["g".into()]));
         assert!(s.shares().get("g", 7, 0).is_none() && s.shares().get("g", 8, 0).is_none());
         assert_eq!(s.keys(), BTreeSet::from(["h"]));
+    }
+
+    /// The record that brings group `id` from `before` to `after`.
+    fn group_record(id: &str, before: Option<&GroupMeta>, after: &GroupMeta) -> Bytes {
+        crate::groups::group_change_record(id, before, after, true).unwrap()
+    }
+
+    fn of_kind(kind: GroupKind, members: &[&str]) -> GroupMeta {
+        let members = members.iter().map(|m| (m.to_string(), crate::groups::MemberMeta::default())).collect();
+        GroupMeta { epoch: 1, kind, members }
+    }
+
+    #[test]
+    fn a_share_group_stays_without_members_and_its_states_go_with_it() {
+        let mut s = CoordinatorState::default();
+        let one = of_kind(GroupKind::Share, &["m"]);
+        apply(&mut s, 1, &group_record("g", None, &one));
+        apply(&mut s, 2, &share_record("g", 7, 1, 0, 0));
+        apply(&mut s, 3, &group_record("g", Some(&one), &of_kind(GroupKind::Share, &[])));
+        assert!(s.groups().groups["g"].is_empty_share() && s.shares().get("g", 7, 0).is_some());
+        let mut back = CoordinatorState::default();
+        back.restore(&s.encode()).unwrap();
+        assert_eq!(back, s, "also in a snapshot");
+        // Deleted: one record takes the group and its states.
+        let mut deleted = s.clone();
+        apply(&mut deleted, 4, &crate::groups::group_delete_record("g", true).unwrap());
+        assert!(deleted.groups().groups.is_empty() && deleted.shares().get("g", 7, 0).is_none());
+        // Its id taken by a group of another kind: the states are not that one's.
+        let empty = of_kind(GroupKind::Share, &[]);
+        let mut consumer = s.clone();
+        apply(&mut consumer, 4, &group_record("g", Some(&empty), &of_kind(GroupKind::Kafka, &["c"])));
+        assert_eq!(consumer.groups().groups["g"].kind, GroupKind::Kafka);
+        assert!(consumer.shares().get("g", 7, 0).is_none());
+        let classic = with_kafka_groups().groups.classic["classic"].clone();
+        let mut old = s.clone();
+        apply(&mut old, 4, &crate::classic::classic_record("g", &classic, true).unwrap());
+        assert!(old.groups().groups.is_empty() && old.shares().get("g", 7, 0).is_none());
+        // Another group's records leave it alone.
+        apply(&mut s, 4, &group_record("h", None, &one));
+        assert!(s.shares().get("g", 7, 0).is_some());
+    }
+
+    #[test]
+    fn an_alter_creates_the_share_group_it_names() {
+        use crate::share::record::share_batch;
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &share_batch(&ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 5)] }).unwrap());
+        assert!(s.groups().groups["g"].is_empty_share());
+        assert_eq!(s.shares().get("g", 7, 0).unwrap().settled.start_offset, 5);
     }
 
     #[test]

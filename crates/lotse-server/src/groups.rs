@@ -126,6 +126,12 @@ pub(crate) struct GroupMeta {
 pub(crate) const ASSIGNORS: [&str; 2] = ["uniform", "range"];
 
 impl GroupMeta {
+    /// Whether this is a share group without members, which only waits for
+    /// some, or to be deleted, or for another kind of group to take its id.
+    pub(crate) fn is_empty_share(&self) -> bool {
+        self.kind == GroupKind::Share && self.members.is_empty()
+    }
+
     /// The assignor the group uses: the one most of its members name, as Kafka's
     /// `computePreferredServerAssignor` chooses, a tie going to the one first in [`ASSIGNORS`]; `uniform`, the
     /// default, when none names one. Native members name none. A share group's is always Kafka's `simple`, which its
@@ -739,8 +745,12 @@ pub(crate) fn offsets_delete_record(id: &str, tps: &[Tp], writes_kafka: bool) ->
 }
 
 impl GroupsState {
-    /// Applies a `GroupState` record.
-    pub(crate) fn apply_group(&mut self, mut b: &[u8]) -> Result<(), String> {
+    /// Applies a `GroupState` record; the id of the group it was for.
+    ///
+    /// A group without members is dropped, but for a share group, which
+    /// stays, empty, until it is deleted, as in Kafka: its share states
+    /// outlive its members.
+    pub(crate) fn apply_group(&mut self, mut b: &[u8]) -> Result<String, String> {
         let version = if b.has_remaining() { b.get_u8() } else { 0 };
         if version == VERSION_DELTA || version == VERSION_KAFKA {
             return self.apply_change(b, version == VERSION_KAFKA);
@@ -758,14 +768,14 @@ impl GroupsState {
         if g.members.is_empty() {
             self.groups.remove(&id);
         } else {
-            self.groups.insert(id, g);
+            self.groups.insert(id.clone(), g);
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Applies a record of what changed in a group (ADR 0125), of version 5
     /// if `kafka` (ADR 0154).
-    fn apply_change(&mut self, mut b: &[u8], kafka: bool) -> Result<(), String> {
+    fn apply_change(&mut self, mut b: &[u8], kafka: bool) -> Result<String, String> {
         let id = get_str(&mut b)?;
         let (flags, kind) = if kafka {
             need(&b, 2)?;
@@ -797,13 +807,13 @@ impl GroupsState {
             self.groups.remove(&id);
             self.classic.remove(&id);
             self.offsets.retain(|(g, _, _), _| *g != id);
-            return Ok(());
+            return Ok(id);
         }
         // Computed against a group that has since been forgotten with its
         // tenant (ADR 0069): it stays forgotten, rather than coming back
         // with only the members this record names.
         if existed && !self.groups.contains_key(&id) {
-            return Ok(());
+            return Ok(id);
         }
         let g = self.groups.entry(id.clone()).or_default();
         g.epoch = epoch;
@@ -812,10 +822,10 @@ impl GroupsState {
             g.members.remove(&mid);
         }
         g.members.extend(changed);
-        if g.members.is_empty() {
+        if g.members.is_empty() && kind != GroupKind::Share {
             self.groups.remove(&id);
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Applies a `GroupOffsets` record.

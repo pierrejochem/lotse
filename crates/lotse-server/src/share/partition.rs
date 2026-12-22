@@ -212,6 +212,12 @@ impl SharePartition {
         self.leader_epoch
     }
 
+    /// The state epoch this state was loaded with: another one held by the
+    /// coordinator means it was altered or deleted since.
+    pub(crate) fn state_epoch(&self) -> i32 {
+        self.state_epoch
+    }
+
     /// The group's settings in force here.
     pub(crate) fn config(&self) -> &ShareConfig {
         &self.config

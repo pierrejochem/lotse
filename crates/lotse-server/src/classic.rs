@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::groups::{GroupsState, Unwritten, get_opt, get_str, need, put_opt, put_str};
+use crate::groups::{GroupMeta, GroupsState, Unwritten, get_opt, get_str, need, put_opt, put_str};
 
 pub(crate) mod group;
 
@@ -153,7 +153,9 @@ pub(crate) fn classic_fits(id: &str, g: &ClassicStable) -> bool {
 
 impl GroupsState {
     /// Applies a `ClassicGroup` record.
-    pub(crate) fn apply_classic(&mut self, mut b: &[u8]) -> Result<(), String> {
+    /// Returns the id of the group it was for. An empty share group gives
+    /// its id up to a classic group with members.
+    pub(crate) fn apply_classic(&mut self, mut b: &[u8]) -> Result<String, String> {
         if b.remaining() < 1 || b.get_u8() != VERSION {
             return Err("classic group record has an unknown version".into());
         }
@@ -164,9 +166,12 @@ impl GroupsState {
         if g.members.is_empty() && g.generation == -1 {
             self.classic.remove(&id);
         } else {
-            self.classic.insert(id, g);
+            if !g.members.is_empty() && self.groups.get(&id).is_some_and(GroupMeta::is_empty_share) {
+                self.groups.remove(&id);
+            }
+            self.classic.insert(id.clone(), g);
         }
-        Ok(())
+        Ok(id)
     }
 }
 

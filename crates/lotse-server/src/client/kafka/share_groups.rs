@@ -295,8 +295,7 @@ pub(super) fn describe_share(
         .collect();
     ShareGroup {
         group_id,
-        // A group of the native state always has members: Kafka's `Stable`.
-        group_state: "Stable".into(),
+        group_state: super::group_admin::share_state(g).into(),
         group_epoch: g.epoch,
         assignment_epoch: g.epoch,
         assignor_name: g.assignor().into(),

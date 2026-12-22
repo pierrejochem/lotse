@@ -7,13 +7,22 @@
 //! epoch is lower than the one held ([`supersedes`]) is ignored, on every
 //! replica alike, and the coordinator's leader answers the writer
 //! `FENCED_STATE_EPOCH` from the state after the record applied.
+//!
+//! A deleted state leaves nothing behind but the floor: one state epoch for
+//! all of them, above that of every state deleted so far. A state that is
+//! not held is written only at the floor or above, and a new one starts
+//! there. So whoever still holds a deleted state in memory (a partition's
+//! leader that has not heard of the deletion) is fenced, both while the
+//! state is gone and after another took its place, without a tombstone per
+//! state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::{Buf, BufMut, BytesMut};
 
 use super::Settled;
 use super::record::{ShareRecord, get_write, put_write, supersedes};
+use super::{BatchState, StateBatch};
 
 /// One partition's state and the leader epoch it was written with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +33,26 @@ pub(crate) struct Held {
     pub(crate) settled: Settled,
 }
 
+impl Held {
+    /// How many offsets at or above the start offset are done with
+    /// (acknowledged or archived): Kafka's `deliveryCompleteCount`. `None`
+    /// while the start offset is not resolved.
+    pub(crate) fn delivery_complete(&self) -> Option<i64> {
+        let start = self.settled.start_offset;
+        let done = |b: &&StateBatch| matches!(b.state, BatchState::Acknowledged | BatchState::Archived);
+        (start >= 0).then(|| self.settled.batches.iter().filter(done).map(|b| b.last - b.first.max(start) + 1).sum())
+    }
+}
+
 /// See the module docs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ShareStates {
     /// By group, then stream and partition: a lookup by a borrowed group key
     /// allocates nothing. No group is held without a state.
     states: BTreeMap<String, BTreeMap<(u64, u32), Held>>,
+    /// Above the state epoch of every state deleted so far; see the module
+    /// docs.
+    floor: i32,
 }
 
 impl ShareStates {
@@ -38,9 +61,42 @@ impl ShareStates {
         self.states.get(key)?.get(&(resource, partition))
     }
 
-    /// Whether no state is held.
+    /// Whether there is nothing to keep in a snapshot: no state is held and
+    /// none was ever deleted.
     pub(crate) fn is_empty(&self) -> bool {
-        self.states.is_empty()
+        self.states.is_empty() && self.floor == 0
+    }
+
+    /// The state epoch a state that is not held starts with.
+    pub(crate) fn floor(&self) -> i32 {
+        self.floor
+    }
+
+    /// The states of group `key`: stream, partition and state.
+    pub(crate) fn of_group(&self, key: &str) -> impl Iterator<Item = ((u64, u32), &Held)> {
+        self.states.get(key).into_iter().flatten().map(|(tp, held)| (*tp, held))
+    }
+
+    /// The streams some state is held of.
+    pub(crate) fn resources(&self) -> BTreeSet<u64> {
+        self.states.values().flat_map(|held| held.keys().map(|(r, _)| *r)).collect()
+    }
+
+    /// Whether a write of `settled` by a leader of `leader_epoch` changes
+    /// nothing: it does not supersede the state held, or the state it was
+    /// made from was deleted.
+    pub(crate) fn fences(
+        &self,
+        key: &str,
+        resource: u64,
+        partition: u32,
+        leader_epoch: i32,
+        settled: &Settled,
+    ) -> bool {
+        match self.get(key, resource, partition) {
+            Some(held) => !supersedes(held.leader_epoch, &held.settled, leader_epoch, settled),
+            None => settled.state_epoch < self.floor,
+        }
     }
 
     /// The groups that hold a state, once per state.
@@ -48,49 +104,75 @@ impl ShareStates {
         self.states.iter().flat_map(|(g, held)| held.keys().map(move |_| g.as_str()))
     }
 
-    /// Applies a record: a write that [`supersedes`] what is held replaces
-    /// it, any other is ignored; a delete drops what it names.
+    /// Applies a record: a write replaces what is held unless it is fenced
+    /// ([`ShareStates::fences`]), and is ignored if it is; an alter sets
+    /// start offsets, whatever is held; a delete drops what it names.
     pub(crate) fn apply(&mut self, record: ShareRecord) {
         match record {
             ShareRecord::Write { group, resource, partition, leader_epoch, settled } => {
-                if let Some(held) = self.get(&group, resource, partition)
-                    && !supersedes(held.leader_epoch, &held.settled, leader_epoch, &settled)
-                {
+                if self.fences(&group, resource, partition, leader_epoch, &settled) {
                     return;
                 }
                 self.states.entry(group).or_default().insert((resource, partition), Held { leader_epoch, settled });
             }
             ShareRecord::Delete { group, resource: None } => self.drop_group(&group),
             ShareRecord::Delete { group, resource: Some(r) } => {
-                if let Some(held) = self.states.get_mut(&group) {
-                    held.retain(|(res, _), _| *res != r);
-                    if held.is_empty() {
-                        self.states.remove(&group);
+                if let Some(mut held) = self.states.remove(&group) {
+                    held.retain(|(res, _), h| *res != r || !self.raise(h));
+                    if !held.is_empty() {
+                        self.states.insert(group, held);
                     }
                 }
             }
+            ShareRecord::Alter { group, starts } => {
+                let floor = self.floor;
+                let states = self.states.entry(group.clone()).or_default();
+                for (resource, partition, start_offset) in starts {
+                    // Above the epoch held, so a leader that still holds the state as it was is fenced; decided
+                    // here and not where the record is made, so nothing that applies between can make it stale.
+                    // The leader epoch starts over, as Kafka's share coordinator initialises a state.
+                    let state_epoch = states
+                        .get(&(resource, partition))
+                        .map_or(floor, |held| held.settled.state_epoch.saturating_add(1));
+                    let settled = Settled { start_offset, state_epoch, batches: Vec::new() };
+                    states.insert((resource, partition), Held { leader_epoch: 0, settled });
+                }
+                if states.is_empty() {
+                    self.states.remove(&group);
+                }
+            }
+            ShareRecord::Gone { resources } => resources.into_iter().for_each(|r| self.drop_resource(r)),
         }
+    }
+
+    /// Raises the floor above `held`, which is deleted. Always true, for a
+    /// `retain` that drops it.
+    fn raise(&mut self, held: &Held) -> bool {
+        self.floor = self.floor.max(held.settled.state_epoch.saturating_add(1));
+        true
     }
 
     /// Drops every state of group `key`: the group was deleted, or its
     /// tenant incarnation is gone (ADR 0069).
     pub(crate) fn drop_group(&mut self, key: &str) {
-        self.states.remove(key);
+        for held in self.states.remove(key).unwrap_or_default().values() {
+            self.raise(held);
+        }
     }
 
     /// Drops every group's states on `resource`: the stream was deleted.
-    // Driven by deleting a stream (a later change); until then only tests use it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn drop_resource(&mut self, resource: u64) {
-        for held in self.states.values_mut() {
-            held.retain(|(r, _), _| *r != resource);
-        }
-        self.states.retain(|_, held| !held.is_empty());
+        let mut states = std::mem::take(&mut self.states);
+        states.retain(|_, held| {
+            held.retain(|(r, _), h| *r != resource || !self.raise(h));
+            !held.is_empty()
+        });
+        self.states = states;
     }
 
     /// Appends the states for a snapshot: a `u32` count, then each in the
     /// form of a write record's body, in order of group, stream and
-    /// partition.
+    /// partition, then the floor as an `i32`.
     pub(crate) fn encode(&self, b: &mut BytesMut) {
         let count: usize = self.states.values().map(BTreeMap::len).sum();
         b.put_u32_le(count as u32);
@@ -102,6 +184,7 @@ impl ShareStates {
                     .expect("a state held was written by a record");
             }
         }
+        b.put_i32_le(self.floor);
     }
 
     /// Reads what [`ShareStates::encode`] wrote.
@@ -118,10 +201,17 @@ impl ShareStates {
                         return Err("a share state is named twice".into());
                     }
                 }
-                ShareRecord::Delete { .. } => unreachable!("get_write reads writes"),
+                _ => unreachable!("get_write reads writes"),
             }
         }
-        Ok(ShareStates { states })
+        if b.remaining() < 4 {
+            return Err("share states are truncated".into());
+        }
+        let floor = b.get_i32_le();
+        if floor < 0 {
+            return Err("the share states' floor is negative".into());
+        }
+        Ok(ShareStates { states, floor })
     }
 }
 

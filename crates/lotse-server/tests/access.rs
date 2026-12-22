@@ -560,6 +560,13 @@ fn only_nodes_write_markers_and_nodes_do_nothing_else() {
                 Response::Refused { code: ErrorCode::UNAUTHORIZED, .. }
             ));
             assert!(matches!(raw_call(&rt, Some(PeerIdentity::Node(2)), &check).await, Response::Outcome(_)));
+            // And where a partition ends, for a share group's lag (KIP-932).
+            let ends = Request::ListOffsets(lotse_proto::ListOffsetsRequest {
+                isolation: lotse_proto::isolation::UNCOMMITTED,
+                resources: Vec::new(),
+                allow_follower: false,
+            });
+            assert!(matches!(raw_call(&rt, Some(PeerIdentity::Node(2)), &ends).await, Response::ListOffsets(_)));
             // A node produces outside a transaction, to write what it
             // publishes (ADR 0079), but never within one, and does not
             // administer.

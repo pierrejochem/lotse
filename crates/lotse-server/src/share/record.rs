@@ -9,12 +9,14 @@
 //! carries no tenant fields of its own.
 //!
 //! Layout, little endian, after a version byte of 1 and a tag byte (0 write,
-//! 1 delete): a string is a `u16` length and UTF-8 bytes. A write holds the
+//! 1 delete, 2 alter, 3 gone): a string is a `u16` length and UTF-8 bytes. A write holds the
 //! group, resource (`u64`), partition (`u32`), leader epoch (`i32`), start
 //! offset (`i64`), state epoch (`i32`) and a `u32` count of batches, each
 //! first (`i64`), last (`i64`), delivery count (`u16`) and state (`u8`). A
 //! delete holds the group and a flag, then the resource (`u64`) if the flag
-//! is set.
+//! is set. An alter holds the group and a `u32` count of start offsets, each
+//! resource (`u64`), partition (`u32`) and offset (`i64`). A gone holds a
+//! `u32` count of resources (`u64`).
 //!
 //! The start offset is −1 (not initialised, as Kafka's persister has it) or
 //! an offset; batches name offsets (never negative) and none lies wholly
@@ -31,6 +33,10 @@ use super::{BatchState, Settled, StateBatch};
 const VERSION: u8 = 1;
 const WRITE: u8 = 0;
 const DELETE: u8 = 1;
+const ALTER: u8 = 2;
+const GONE: u8 = 3;
+/// Bytes one start offset takes in an alter.
+const START_LEN: usize = 8 + 4 + 8;
 /// Bytes one batch takes in the record.
 const BATCH_LEN: usize = 8 + 8 + 2 + 1;
 
@@ -57,6 +63,22 @@ pub(crate) enum ShareRecord {
         /// The resource, or `None` for every state of the group.
         resource: Option<u64>,
     },
+    /// Starts partitions of a group anew at the offsets named (Kafka's
+    /// `AlterShareGroupOffsets`), −1 where `share.auto.offset.reset` says,
+    /// each at a state epoch above the one held.
+    Alter {
+        /// The group, as the coordinator keys it.
+        group: String,
+        /// Resource, partition and start offset; a partition named twice
+        /// gets the last one.
+        starts: Vec<(u64, u32, i64)>,
+    },
+    /// Removes every group's states of these resources: the streams were
+    /// deleted.
+    Gone {
+        /// The streams' resource ids.
+        resources: Vec<u64>,
+    },
 }
 
 /// Why a share-state record was not written or did not parse.
@@ -72,7 +94,7 @@ pub(crate) enum RecordError {
     #[error("a batch is in a state that is not settled")]
     NotSettled,
     /// Batches overlap, are out of order or run backwards.
-    #[error("the batches are not in order, or overlap, or run backwards")]
+    #[error("the batches are not in order, or overlap, or run backwards, or a start offset is below -1")]
     BadBatches,
     /// The payload is cut short, longer than it says, of another version
     /// or otherwise not what [`share_batch`] writes.
@@ -98,6 +120,14 @@ fn get_str(b: &mut &[u8]) -> Result<String, RecordError> {
     let s = String::from_utf8(b[..n].to_vec()).map_err(|_| RecordError::Malformed("a string is not UTF-8"))?;
     b.advance(n);
     Ok(s)
+}
+
+/// A `u32` count of items of `len` bytes, checked against the bytes left
+/// before anything is reserved for them.
+fn get_count(b: &mut &[u8], len: usize) -> Result<usize, RecordError> {
+    need(b, 4)?;
+    let n = b.get_u32_le() as usize;
+    if b.remaining() / len < n { Err(RecordError::Malformed("truncated")) } else { Ok(n) }
 }
 
 fn state_code(s: BatchState) -> Result<u8, RecordError> {
@@ -157,6 +187,24 @@ pub(crate) fn share_batch(r: &ShareRecord) -> Result<Bytes, RecordError> {
             if let Some(r) = resource {
                 b.put_u64_le(*r);
             }
+        }
+        ShareRecord::Alter { group, starts } => {
+            if starts.iter().any(|(_, _, start)| *start < -1) {
+                return Err(RecordError::BadBatches);
+            }
+            b.put_u8(ALTER);
+            put_str(&mut b, group)?;
+            b.put_u32_le(u32::try_from(starts.len()).map_err(|_| RecordError::TooLarge)?);
+            for (resource, partition, start) in starts {
+                b.put_u64_le(*resource);
+                b.put_u32_le(*partition);
+                b.put_i64_le(*start);
+            }
+        }
+        ShareRecord::Gone { resources } => {
+            b.put_u8(GONE);
+            b.put_u32_le(u32::try_from(resources.len()).map_err(|_| RecordError::TooLarge)?);
+            resources.iter().for_each(|r| b.put_u64_le(*r));
         }
     }
     lotse_record::internal_control_batch(lotse_record::InternalControl::ShareState, &b)
@@ -245,6 +293,19 @@ pub(crate) fn parse_share(payload: &[u8]) -> Result<ShareRecord, RecordError> {
                 _ => return Err(RecordError::Malformed("bad flag")),
             };
             ShareRecord::Delete { group, resource }
+        }
+        ALTER => {
+            let group = get_str(&mut b)?;
+            let n = get_count(&mut b, START_LEN)?;
+            let starts: Vec<_> = (0..n).map(|_| (b.get_u64_le(), b.get_u32_le(), b.get_i64_le())).collect();
+            if starts.iter().any(|(_, _, start)| *start < -1) {
+                return Err(RecordError::BadBatches);
+            }
+            ShareRecord::Alter { group, starts }
+        }
+        GONE => {
+            let n = get_count(&mut b, 8)?;
+            ShareRecord::Gone { resources: (0..n).map(|_| b.get_u64_le()).collect() }
         }
         _ => return Err(RecordError::Malformed("unknown tag")),
     };

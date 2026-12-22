@@ -80,6 +80,7 @@ mod ids;
 mod kafka;
 pub(crate) use kafka::ProducerIdJob;
 pub(crate) use kafka::share::{ShareAnswer, ShareJob, ShareKey, ShareRequest};
+pub(crate) use kafka::share_offsets::{SHARE_ENDS_TIMEOUT, ShareEndsJob};
 mod length;
 mod limits;
 mod nodes;
@@ -1009,6 +1010,8 @@ pub(crate) struct Clients {
     shares: kafka::share::SharePartitions,
     /// Kafka's share sessions on this node (KIP-932).
     share_sessions: kafka::share_sessions::ShareSessions,
+    /// Descriptions of share groups' offsets waiting for partitions' end offsets.
+    share_descriptions: kafka::share_offsets::ShareDescriptions,
     /// Share fetches waiting for data, their wait or their partitions' loads.
     share_fetches: Vec<kafka::share_fetch::PendingShareFetch>,
     /// Share acknowledgements waiting for their partitions' loads or writes.

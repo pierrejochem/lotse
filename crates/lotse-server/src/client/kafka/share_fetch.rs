@@ -145,7 +145,7 @@ pub(super) fn group_probe(tenant: &str, group: &str, member: &str) -> Request {
 }
 
 /// What the audit log records of a refusal on a topic: the native fetch that needs the same right.
-fn topic_probe(resource_id: u64) -> Request {
+pub(super) fn topic_probe(resource_id: u64) -> Request {
     Request::Fetch(lotse_proto::FetchRequest {
         max_wait_ms: 0,
         min_bytes: 0,
@@ -718,9 +718,11 @@ impl Clients {
         };
         // The partitions of a session it closes, to release what the member holds there.
         let mut ended = None;
+        let mut opened = false;
         let context = if call.too_many { Err(Refusal::LimitReached) } else { self.share_sessions.context(&key, asked) };
         let partitions = match context {
             Ok(Context::Full { within, partitions }) => {
+                opened = true;
                 pending.within = Some(within);
                 partitions
             }
@@ -761,6 +763,8 @@ impl Clients {
                         part.error = Some(code::UNKNOWN_TOPIC_OR_PARTITION);
                     } else if call.behind {
                         part.error = Some(code::NOT_LEADER_OR_FOLLOWER);
+                    } else if opened && let Ok(partition) = u32::try_from(index) {
+                        self.shares.check(&(tenant.clone(), key.1.clone(), resource, partition), view, groups);
                     }
                 }
             }
@@ -815,7 +819,7 @@ impl Clients {
     /// again, delivery counts kept, written in the background.
     pub(super) fn release_member(&mut self, key: &SessionKey, tps: &[Tp], view: &ClusterView<'_>) {
         let streams = streams_of(view, &key.0, &topic_ids(tps));
-        self.release_in(key, tps, &streams);
+        self.release_in(key, tps, &streams, view.now);
     }
 
     fn release_in(
@@ -823,11 +827,15 @@ impl Clients {
         (tenant, group, member): &SessionKey,
         tps: &[Tp],
         streams: &BTreeMap<[u8; 16], Stream<'_>>,
+        now: Instant,
     ) {
         for (topic_id, index) in tps {
             if let (Some(&(resource, _)), Ok(partition)) = (streams.get(topic_id), u32::try_from(*index)) {
                 self.shares.release(&(tenant.clone(), group.clone(), resource, partition), member);
             }
+        }
+        if !self.share_sessions.has_group(tenant, group) {
+            self.shares.group_idle(tenant, group, now);
         }
     }
 
@@ -848,7 +856,7 @@ impl Clients {
             let ids = sessions.iter().flat_map(|(_, tps)| topic_ids(tps)).collect();
             let streams = streams_of(view, &tenant, &ids);
             for (key, tps) in &sessions {
-                self.release_in(key, tps, &streams);
+                self.release_in(key, tps, &streams, view.now);
             }
         }
     }

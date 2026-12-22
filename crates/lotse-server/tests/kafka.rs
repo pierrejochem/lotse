@@ -17655,8 +17655,8 @@ fn describe_apis_are_in_the_api_versions_table() {
 fn unanswered_requests_are_not_in_api_versions() {
     let table = lotse_kafka::frame::api_versions_table();
     // WriteTxnMarkers, AlterReplicaLogDirs, DescribeQuorum, UpdateFeatures, UnregisterBroker, and the share requests
-    // after `ShareAcknowledge` (80 to 94: the share state and offsets, streams groups).
-    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(80..=94).collect();
+    // brokers send each other or that serve streams groups (80 to 89, 93 and 94).
+    let unanswered: Vec<i16> = [27, 34, 55, 57, 64].into_iter().chain(80..=89).chain([93, 94]).collect();
     for key in unanswered {
         assert!(table.iter().all(|a| a.api_key != key), "API key {key} is not answered, so not offered");
     }
@@ -20436,6 +20436,488 @@ fn acknowledgements_need_read_on_the_group_and_on_each_topic() {
             assert!(["other", "view-only", "view-too"].iter().all(|r| denied(&log, r)), "{log:?}");
             assert!(!denied(&log, "orders"), "a stream it may not see is not named");
             stop(node).await;
+        })
+    });
+}
+
+// Kafka's share group offsets requests (KIP-932), and `DeleteGroups` of a share group.
+
+use lotse_kafka::messages::alter_share_group_offsets_request::{
+    AlterShareGroupOffsetsRequestPartition, AlterShareGroupOffsetsRequestTopic,
+};
+use lotse_kafka::messages::delete_share_group_offsets_request::DeleteShareGroupOffsetsRequestTopic;
+use lotse_kafka::messages::describe_share_group_offsets_request::{
+    DescribeShareGroupOffsetsRequestGroup, DescribeShareGroupOffsetsRequestTopic,
+};
+use lotse_kafka::messages::describe_share_group_offsets_response::DescribeShareGroupOffsetsResponseGroup;
+use lotse_kafka::messages::{
+    AlterShareGroupOffsetsRequest, AlterShareGroupOffsetsResponse, DeleteShareGroupOffsetsRequest,
+    DeleteShareGroupOffsetsResponse, DescribeShareGroupOffsetsRequest, DescribeShareGroupOffsetsResponse,
+};
+
+/// A raw `DescribeShareGroupOffsets` v1 of one group, `None` for every partition it has offsets for.
+async fn describe_share_offsets(
+    conn: &SimConn,
+    id: i32,
+    group: &str,
+    topics: Option<&[(&str, &[i32])]>,
+) -> DescribeShareGroupOffsetsResponseGroup {
+    let topics = topics.map(|t| {
+        t.iter()
+            .map(|(name, partitions)| DescribeShareGroupOffsetsRequestTopic {
+                topic_name: name.to_string(),
+                partitions: partitions.to_vec(),
+                ..Default::default()
+            })
+            .collect()
+    });
+    let group = DescribeShareGroupOffsetsRequestGroup { group_id: group.into(), topics, ..Default::default() };
+    let req = DescribeShareGroupOffsetsRequest { groups: vec![group], ..Default::default() };
+    send(conn, DescribeShareGroupOffsetsRequest::API_KEY, 1, id, 0, &req).await;
+    let mut r: DescribeShareGroupOffsetsResponse = answer(conn, id, 1, true).await;
+    assert_eq!(r.groups.len(), 1, "{r:?}");
+    r.groups.remove(0)
+}
+
+/// `(topic, partition, start offset, lag, code)` of each partition described.
+fn share_offsets(g: &DescribeShareGroupOffsetsResponseGroup) -> Vec<(String, i32, i64, i64, i16)> {
+    g.topics
+        .iter()
+        .flat_map(|t| {
+            t.partitions.iter().map(|p| (t.topic_name.clone(), p.partition_index, p.start_offset, p.lag, p.error_code))
+        })
+        .collect()
+}
+
+/// A raw `AlterShareGroupOffsets` v0: `(topic, partition, start offset)` each.
+async fn alter_share_offsets(
+    conn: &SimConn,
+    id: i32,
+    group: &str,
+    to: &[(&str, i32, i64)],
+) -> AlterShareGroupOffsetsResponse {
+    let mut topics: Vec<AlterShareGroupOffsetsRequestTopic> = Vec::new();
+    for &(name, partition_index, start_offset) in to {
+        let p = AlterShareGroupOffsetsRequestPartition { partition_index, start_offset, ..Default::default() };
+        match topics.iter_mut().find(|t| t.topic_name == name) {
+            Some(t) => t.partitions.push(p),
+            None => topics.push(AlterShareGroupOffsetsRequestTopic {
+                topic_name: name.into(),
+                partitions: vec![p],
+                ..Default::default()
+            }),
+        }
+    }
+    let req = AlterShareGroupOffsetsRequest { group_id: group.into(), topics, ..Default::default() };
+    send(conn, AlterShareGroupOffsetsRequest::API_KEY, 0, id, 0, &req).await;
+    answer(conn, id, 0, true).await
+}
+
+/// The answer's code and each partition's `(topic, partition, code)`.
+fn altered(r: &AlterShareGroupOffsetsResponse) -> (i16, Vec<(String, i32, i16)>) {
+    let parts = r.responses.iter().flat_map(|t| {
+        t.partitions.iter().map(move |p| (t.topic_name.clone(), p.partition_index, p.error_code)).collect::<Vec<_>>()
+    });
+    (r.error_code, parts.collect())
+}
+
+/// A raw `DeleteShareGroupOffsets` v0: the answer's code and each topic's `(topic, code)`.
+async fn delete_share_offsets(conn: &SimConn, id: i32, group: &str, topics: &[&str]) -> (i16, Vec<(String, i16)>) {
+    let topics = topics
+        .iter()
+        .map(|t| DeleteShareGroupOffsetsRequestTopic { topic_name: t.to_string(), ..Default::default() })
+        .collect();
+    let req = DeleteShareGroupOffsetsRequest { group_id: group.into(), topics, ..Default::default() };
+    send(conn, DeleteShareGroupOffsetsRequest::API_KEY, 0, id, 0, &req).await;
+    let r: DeleteShareGroupOffsetsResponse = answer(conn, id, 0, true).await;
+    (r.error_code, r.responses.into_iter().map(|t| (t.topic_name, t.error_code)).collect())
+}
+
+/// Three records in partition 0 of `orders`, a share group `workers` that reads from the start and whose member took
+/// the first record and gave the others back, its connection closed: the member, still in the group, the topic id, an
+/// admin's connection and the offset of the first record.
+async fn one_accepted(rt: &SimRuntime, root: &Client<SimRuntime>) -> (ShareMember, [u8; 16], SimConn, i64) {
+    let (m, topic) = share_member(rt, "c1", "workers").await;
+    let conn = kafka_as(rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+    share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+    let records = [(1000, None, b"a".as_slice()), (1000, None, b"b"), (1000, None, b"c")];
+    root.produce("orders", 0, native_batch(&records)).await.unwrap();
+    let (tp, mut id) = ((topic, 0), 10);
+    let (r, epoch) = share_fetch_until_acquired(rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+    assert_eq!(acquired_values(&r), ["a", "b", "c"]);
+    let first = acquired_of(&r)[0].0;
+    let accept = share_ack_of("workers", &m.member_id, epoch, tp, &[(first, first, &[1])]);
+    assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &accept).await), (0, vec![0]));
+    let closing = share_fetch_raw(&conn, 91, 1, &share_fetch_of("workers", &m.member_id, -1, &[], 0)).await;
+    assert_eq!(closing.error_code, 0, "{closing:?}");
+    // What it gave back is written in the background.
+    rt.sleep(TICK * 20).await;
+    (m, topic, conn, first)
+}
+
+#[test]
+fn share_group_offsets_apis_are_in_the_api_versions_table() {
+    let table = lotse_kafka::frame::api_versions_table();
+    let range = |key: i16| table.iter().find(|a| a.api_key == key).map(|a| (a.min_version, a.max_version));
+    assert_eq!(range(DescribeShareGroupOffsetsRequest::API_KEY), Some((0, 1)), "DescribeShareGroupOffsets");
+    assert_eq!(range(AlterShareGroupOffsetsRequest::API_KEY), Some((0, 0)), "AlterShareGroupOffsets");
+    assert_eq!(range(DeleteShareGroupOffsetsRequest::API_KEY), Some((0, 0)), "DeleteShareGroupOffsets");
+}
+
+#[test]
+fn describe_offsets_shows_the_start_and_the_lag_also_of_an_empty_group() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, _, conn, first) = one_accepted(&rt, &root).await;
+            let row = |start, lag| ("orders".to_string(), 0, start, lag, 0);
+            let g = describe_share_offsets(&conn, 100, "workers", Some(&[("orders", &[0])])).await;
+            assert_eq!((g.error_code, share_offsets(&g)), (0, vec![row(first + 1, 2)]), "{g:?}");
+            assert!(g.topics[0].partitions[0].leader_epoch > 0, "the leader that wrote it: {g:?}");
+            assert_eq!(m.leave().await.error_code, 0);
+            // Empty, the group keeps its offsets.
+            let g = describe_share_offsets(&conn, 101, "workers", None).await;
+            assert_eq!((g.error_code, share_offsets(&g)), (0, vec![row(first + 1, 2)]), "{g:?}");
+            root.produce("orders", 0, native_batch(&[(1000, None, b"d")])).await.unwrap();
+            let g = describe_share_offsets(&conn, 102, "workers", None).await;
+            assert_eq!(share_offsets(&g), vec![row(first + 1, 3)], "{g:?}");
+            // No topics asked for, none answered.
+            let g = describe_share_offsets(&conn, 103, "workers", Some(&[])).await;
+            assert_eq!((g.error_code, g.topics.len()), (0, 0));
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_offsets_of_an_unused_partition_is_minus_one() {
+    // The plan says the position of `share.auto.offset.reset`. Kafka 4.4.0 answers −1 with no error for a partition
+    // whose state is not initialised or not there, for a topic it does not know, and for a group it does not know
+    // ("treated as absence of data, rather than an error", `GroupCoordinatorService.describeShareGroupOffsets`).
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let (_m, _) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let row = |t: &str, p| (t.to_string(), p, -1, -1, 0);
+            let asked: &[(&str, &[i32])] = &[("nope", &[0]), ("orders", &[1, 9])];
+            for (id, group) in [(1, "workers"), (2, "unknown")] {
+                let g = describe_share_offsets(&conn, id, group, Some(asked)).await;
+                // The topics it knows come first, as in Kafka.
+                let want = vec![row("orders", 1), row("orders", 9), row("nope", 0)];
+                assert_eq!((g.error_code, share_offsets(&g)), (0, want), "{g:?}");
+                assert_eq!(g.topics[1].topic_id, [0; 16], "{g:?}");
+            }
+            // Every partition the group's members read, though none was fetched yet.
+            let g = describe_share_offsets(&conn, 3, "workers", None).await;
+            assert_eq!(share_offsets(&g), (0..6).map(|p| row("orders", p)).collect::<Vec<_>>(), "{g:?}");
+            let g = describe_share_offsets(&conn, 4, "unknown", None).await;
+            assert_eq!((g.error_code, g.topics.len()), (0, 0), "{g:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn alter_offsets_needs_an_empty_group() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, topic, conn, first) = one_accepted(&rt, &root).await;
+            let r = alter_share_offsets(&conn, 100, "workers", &[("orders", 0, first)]).await;
+            assert_eq!(altered(&r), (NON_EMPTY_GROUP, vec![]), "{r:?}");
+            let g = describe_share_offsets(&conn, 101, "workers", None).await;
+            assert_eq!(share_offsets(&g)[0].2, first + 1, "nothing changed");
+            assert_eq!(m.leave().await.error_code, 0);
+            let to = [("orders", 0, first), ("orders", 9, 0), ("orders", 1, 5), ("nope", 0, 0)];
+            let r = alter_share_offsets(&conn, 102, "workers", &to).await;
+            let row = |t: &str, p, code| (t.to_string(), p, code);
+            let want = vec![row("nope", 0, 3), row("orders", 0, 0), row("orders", 9, 3), row("orders", 1, 0)];
+            assert_eq!(altered(&r), (0, want), "{r:?}");
+            let g = describe_share_offsets(&conn, 103, "workers", Some(&[("orders", &[0, 1])])).await;
+            let starts: Vec<i64> = share_offsets(&g).iter().map(|p| p.2).collect();
+            assert_eq!((starts, share_offsets(&g)[0].3), (vec![first, 5], 3), "{g:?}");
+            // The next member starts there: the record accepted before is delivered again, its count anew.
+            m.epoch = 0;
+            share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+            let mut id = 200;
+            let (r, _) =
+                share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[(topic, 0)], &mut id).await;
+            assert_eq!(acquired_values(&r), ["a", "b", "c"]);
+            assert_eq!(acquired_of(&r), vec![(first, first + 2, 1)], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn an_altered_group_does_not_go_on_where_an_open_session_s_leader_stood() {
+    // The member leaves the group with its share session still open, so the partition's leader still holds the share
+    // partition in memory as it was. The offsets are altered; the next member gets them, not what memory holds.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            let records = [(1000, None, b"a".as_slice()), (1000, None, b"b"), (1000, None, b"c")];
+            root.produce("orders", 0, native_batch(&records)).await.unwrap();
+            let (tp, mut id) = ((topic, 0), 10);
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+            let (first, last, _) = acquired_of(&r)[0];
+            let accept = share_ack_of("workers", &m.member_id, epoch, tp, &[(first, last, &[1])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &accept).await), (0, vec![0]));
+            assert_eq!(m.leave().await.error_code, 0);
+            let r = alter_share_offsets(&conn, 100, "workers", &[("orders", 0, last)]).await;
+            assert_eq!(altered(&r).0, 0, "{r:?}");
+            let (n, _) = share_member(&rt, "c2", "workers").await;
+            let other = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (r, _) = share_fetch_until_acquired(&rt, &other, ("workers", &n.member_id), 0, &[tp], &mut id).await;
+            assert_eq!(acquired_values(&r), ["c"], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_offsets_forgets_state() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, topic, conn, first) = one_accepted(&rt, &root).await;
+            assert_eq!(delete_share_offsets(&conn, 100, "workers", &["orders"]).await, (NON_EMPTY_GROUP, vec![]));
+            assert_eq!(m.leave().await.error_code, 0);
+            assert_eq!(
+                delete_share_offsets(&conn, 101, "unknown", &["orders"]).await,
+                (GROUP_ID_NOT_FOUND_CODE, vec![])
+            );
+            let row = |t: &str, code| (t.to_string(), code);
+            assert_eq!(
+                delete_share_offsets(&conn, 102, "workers", &["nope", "orders"]).await,
+                (0, vec![row("orders", 0), row("nope", 3)])
+            );
+            let g = describe_share_offsets(&conn, 103, "workers", Some(&[("orders", &[0])])).await;
+            assert_eq!(share_offsets(&g), vec![("orders".to_string(), 0, -1, -1, 0)], "{g:?}");
+            // The group stays, empty, when its last offsets go: only DeleteGroups removes it, as in Kafka.
+            let d = share_group_describe(&conn, 104, &["workers"]).await;
+            assert_eq!((d.groups[0].error_code, d.groups[0].group_state.as_str()), (0, "Empty"), "{d:?}");
+            assert_eq!(delete_share_offsets(&conn, 105, "workers", &["orders"]).await, (0, vec![row("orders", 3)]));
+            // The next member starts where the group's reset says, here the beginning.
+            m.epoch = 0;
+            share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+            let mut id = 200;
+            let (r, _) =
+                share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[(topic, 0)], &mut id).await;
+            assert_eq!(acquired_values(&r), ["a", "b", "c"]);
+            assert_eq!(acquired_of(&r), vec![(first, first + 2, 1)], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn delete_groups_removes_a_share_group_with_its_state_and_keeps_its_configs() {
+    // The plan says its configs go too. Kafka 4.4.0 keeps a deleted group's configs: they are set per group id
+    // before any group is there, and only the config requests remove them.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, topic, conn, first) = one_accepted(&rt, &root).await;
+            let gone = |code| vec![("workers".to_string(), code)];
+            assert_eq!(delete_groups_kafka(&conn, 100, &["workers"]).await, gone(NON_EMPTY_GROUP));
+            assert_eq!(m.leave().await.error_code, 0);
+            let share = |state: &str| vec![("workers".into(), "share".into(), state.into(), "share".into())];
+            assert_eq!(list_groups(&conn, 101, 5, &[], &["share"]).await, (0, share("Empty")));
+            assert_eq!(delete_groups_kafka(&conn, 102, &["workers"]).await, gone(0));
+            assert_eq!(list_groups(&conn, 103, 5, &[], &[]).await, (0, vec![]));
+            let g = describe_share_offsets(&conn, 104, "workers", None).await;
+            assert_eq!((g.error_code, g.topics.len()), (0, 0), "{g:?}");
+            assert_eq!(delete_groups_kafka(&conn, 105, &["workers"]).await, gone(GROUP_ID_NOT_FOUND_CODE));
+            let configs = describe_group_with_synonyms(&conn, 106, "workers").await;
+            assert_eq!(shown(&configs, "share.auto.offset.reset").0.as_deref(), Some("earliest"));
+            // The same id again is a new group.
+            m.epoch = 0;
+            share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+            let mut id = 200;
+            let (r, _) =
+                share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[(topic, 0)], &mut id).await;
+            assert_eq!(acquired_of(&r), vec![(first, first + 2, 1)], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_stream_deleted_and_created_again_starts_afresh() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, _, conn, _) = one_accepted(&rt, &root).await;
+            root.delete("orders").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            // A client that knew the old stream would write to that one.
+            let root = native(&rt, "admin2", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.produce("orders", 0, native_batch(&[(1000, None, b"x"), (1000, None, b"y")])).await.unwrap();
+            let topic = topic(&metadata(&conn, 100, 12, Some(&["orders"]), false).await, "orders").topic_id;
+            share_rounds(&rt, &mut [&mut m], |m| m[0].assignment.iter().any(|(t, _)| *t == topic)).await;
+            let g = describe_share_offsets(&conn, 101, "workers", None).await;
+            assert_eq!(share_offsets(&g), vec![("orders".to_string(), 0, -1, -1, 0)], "{g:?}");
+            let mut id = 200;
+            let (r, _) =
+                share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[(topic, 0)], &mut id).await;
+            assert_eq!(acquired_values(&r), ["x", "y"], "{r:?}");
+            assert_eq!(acquired_of(&r)[0].2, 1, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn share_group_offsets_requests_are_checked_as_kafka_checks_them() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("app-in", 2, 1).await.unwrap();
+            let binding =
+                |r| RoleBindingData { prefix: "app-".into(), ..user_binding("bob", r, lotse_server::DEFAULT_TENANT) };
+            root.alter_role_bindings(vec![binding(role::CONSUMER)], Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let bob = kafka_as(&rt, "f1", KAFKA_ADDR, "bob", "bob-pw").await;
+            // The group: DESCRIBE, READ, DELETE.
+            let g = describe_share_offsets(&bob, 1, "other", None).await;
+            assert_eq!(g.error_code, GROUP_AUTHORIZATION_FAILED, "{g:?}");
+            let r = alter_share_offsets(&bob, 2, "other", &[("app-in", 0, 0)]).await;
+            assert_eq!(altered(&r), (GROUP_AUTHORIZATION_FAILED, vec![]), "{r:?}");
+            assert_eq!(delete_share_offsets(&bob, 3, "other", &["app-in"]).await, (GROUP_AUTHORIZATION_FAILED, vec![]));
+            // Each topic: one it may not see is 29 whether it is there or not (ADR 0165).
+            let r = alter_share_offsets(&bob, 4, "app-g", &[("orders", 0, 7), ("nope", 0, 7), ("app-in", 0, 7)]).await;
+            let row = |t: &str, code| (t.to_string(), 0, code);
+            let want = vec![
+                row("orders", TOPIC_AUTHORIZATION_FAILED),
+                row("nope", TOPIC_AUTHORIZATION_FAILED),
+                row("app-in", 0),
+            ];
+            assert_eq!(altered(&r), (0, want), "{r:?}");
+            assert!(r.responses[..2].iter().all(|t| t.topic_id == [0; 16]), "{r:?}");
+            let g = describe_share_offsets(&bob, 5, "app-g", Some(&[("orders", &[0]), ("app-in", &[0])])).await;
+            let want = vec![("app-in".to_string(), 0, 7), ("orders".to_string(), 0, -1)];
+            let got: Vec<_> = share_offsets(&g).into_iter().map(|(t, p, start, _, _)| (t, p, start)).collect();
+            assert_eq!(got, want, "{g:?}");
+            assert_eq!(g.topics[1].partitions[0].error_code, TOPIC_AUTHORIZATION_FAILED, "{g:?}");
+            let got = delete_share_offsets(&bob, 6, "app-g", &["orders", "app-in"]).await;
+            assert_eq!(got, (0, vec![("orders".into(), TOPIC_AUTHORIZATION_FAILED), ("app-in".into(), 0)]));
+            // An alter created the group, and a description of every offset leaves out topics bob may not see.
+            let alice = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = alter_share_offsets(&alice, 7, "app-g", &[("orders", 0, 7), ("app-in", 1, 3)]).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            let g = describe_share_offsets(&bob, 8, "app-g", None).await;
+            assert_eq!(g.topics.iter().map(|t| t.topic_name.as_str()).collect::<Vec<_>>(), ["app-in"], "{g:?}");
+            // Ids no group can have, and an offset no partition can have.
+            assert_eq!(altered(&alter_share_offsets(&alice, 9, "", &[("orders", 0, 7)]).await), (24, vec![]));
+            assert_eq!(delete_share_offsets(&alice, 10, "", &["orders"]).await, (24, vec![]));
+            let r = alter_share_offsets(&alice, 11, "app-g", &[("orders", 0, -2), ("orders", -1, 0)]).await;
+            assert_eq!(altered(&r), (0, vec![row("orders", 42), ("orders".into(), -1, 3)]), "{r:?}");
+            // A group of another kind is not found.
+            let mut c = classic_member(&rt, "c6", "old", 1);
+            assert_eq!(c.join().await.unwrap().error_code, 0);
+            let r = alter_share_offsets(&alice, 12, "old", &[("orders", 0, 7)]).await;
+            assert_eq!(altered(&r), (GROUP_ID_NOT_FOUND_CODE, vec![]), "{r:?}");
+            assert_eq!(delete_share_offsets(&alice, 13, "old", &["orders"]).await, (GROUP_ID_NOT_FOUND_CODE, vec![]));
+            assert!(denied_on(&rt, &root, "user:bob", "other").await);
+            assert!(denied_on(&rt, &root, "user:bob", "orders").await);
+            stop(node).await;
+        })
+    });
+}
+
+/// Whether the audit log has a denial of `who` on `resource`, waiting for it.
+async fn denied_on(rt: &SimRuntime, root: &Client<SimRuntime>, who: &str, resource: &str) -> bool {
+    for _ in 0..300 {
+        let log = audit_log(root).await;
+        if log.iter().any(|r| r.kind == "denied" && r.principal == who && r.resource == resource) {
+            return true;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    false
+}
+
+#[test]
+fn share_group_offsets_requests_below_cluster_version_0_5_are_unsupported_version_35() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            use lotse_proto::cluster_version::of;
+            let old = lotse_server::version::Versions { release: "0.4.2".into(), oldest: of(0, 3), newest: of(0, 4) };
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let node = node_at(&rt, &host, old).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            cluster_version_is(&rt, &root, of(0, 4)).await;
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let before = node.handle().status(COORDINATOR_GROUP).unwrap();
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let g = describe_share_offsets(&conn, 1, "workers", None).await;
+            assert_eq!(g.error_code, UNSUPPORTED_VERSION, "{g:?}");
+            let r = alter_share_offsets(&conn, 2, "workers", &[("orders", 0, 0)]).await;
+            assert_eq!(altered(&r), (UNSUPPORTED_VERSION, vec![]), "{r:?}");
+            assert_eq!(delete_share_offsets(&conn, 3, "workers", &["orders"]).await, (UNSUPPORTED_VERSION, vec![]));
+            rt.sleep(TICK * 50).await;
+            let after = node.handle().status(COORDINATOR_GROUP).unwrap();
+            assert_eq!((after.commit, after.applied), (before.commit, before.applied), "nothing was written");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn describe_offsets_asks_other_leaders_for_the_end() {
+    // The coordinator's leader need not lead the partition: the lag comes from the partition's leader.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (nodes, root) = classic_cluster(&rt).await;
+            for i in 0..6 {
+                let name = format!("spread{i}");
+                root.create_stream(&name, 1, 3).await.unwrap();
+                root.produce(&name, 0, native_batch(&[(1000, None, b"a"), (1000, None, b"b")])).await.unwrap();
+            }
+            rt.sleep(TICK * 50).await;
+            let names: Vec<String> = (0..6).map(|i| format!("spread{i}")).collect();
+            let to: Vec<(&str, i32, i64)> = names.iter().map(|n| (n.as_str(), 0, 1)).collect();
+            let mut id = 0;
+            // Whichever node leads the coordinator answers; the others say NOT_COORDINATOR.
+            for _ in 0..100 {
+                for n in 1..=3 {
+                    let conn = kafka_as(&rt, "f1", &format!("n{n}:9092"), "alice", "alice-pw").await;
+                    id += 1;
+                    let r = alter_share_offsets(&conn, id, "workers", &to).await;
+                    if r.error_code == NOT_COORDINATOR {
+                        let g = describe_share_offsets(&conn, 1_000 + id, "workers", None).await;
+                        assert_ne!(g.error_code, 0, "{g:?}");
+                        continue;
+                    }
+                    if retriable(r.error_code) {
+                        continue;
+                    }
+                    assert_eq!(r.error_code, 0, "{r:?}");
+                    let g = describe_share_offsets(&conn, 1_000 + id, "workers", None).await;
+                    let offsets = share_offsets(&g);
+                    assert_eq!(offsets.len(), 6, "{g:?}");
+                    assert!(
+                        offsets.iter().all(|&(_, _, start, lag, code)| (start, code) == (1, 0) && lag >= 2),
+                        "{g:?}"
+                    );
+                    let mut leaders = BTreeSet::new();
+                    for (i, name) in names.iter().enumerate() {
+                        leaders.insert(kafka_leader(&conn, 2_000 + i as i32, name).await.1);
+                    }
+                    assert!(leaders.len() > 1, "led by one node, the test asks no other: {leaders:?}");
+                    return stop_all(nodes).await;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            panic!("the coordinator answers");
         })
     });
 }

@@ -5192,6 +5192,8 @@ struct CoordDriver {
     coordinator: GroupId,
     /// Stream 7 has a second partition, `G + 1`.
     two_partitions: bool,
+    /// What the node knows to be deleted.
+    deleted: &'static crate::metadata::Deleted,
 }
 
 impl CoordDriver {
@@ -5203,6 +5205,7 @@ impl CoordDriver {
             now: rt.now(),
             coordinator: G,
             two_partitions: false,
+            deleted: &NOTHING_DELETED,
         }
     }
 
@@ -5219,7 +5222,7 @@ impl CoordDriver {
             streams: if self.two_partitions { &TWO[..] } else { &STREAMS[..] },
             queues: &[],
             exchanges: &[],
-            deleted: &NOTHING_DELETED,
+            deleted: self.deleted,
             group_session: Duration::from_secs(45),
             group_heartbeat: Duration::from_secs(5),
             admin: AdminView {

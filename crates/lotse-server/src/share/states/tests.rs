@@ -92,3 +92,91 @@ fn states_round_trip_and_damaged_bytes_are_errors() {
     twice.extend_from_slice(&body);
     assert!(ShareStates::decode(&mut &twice[..]).is_err());
 }
+
+#[test]
+fn a_write_of_a_state_deleted_since_is_ignored() {
+    // Its writer still holds what was deleted, at the epochs it had: written again, it would bring the state back.
+    let deletes = [
+        ShareRecord::Delete { group: "g".into(), resource: None },
+        ShareRecord::Delete { group: "g".into(), resource: Some(7) },
+    ];
+    for delete in deletes {
+        let mut s = ShareStates::default();
+        s.apply(write("g", 7, 0, 3, settled(4, 10)));
+        s.apply(delete);
+        s.apply(write("g", 7, 0, 3, settled(4, 12)));
+        s.apply(write("g", 7, 0, 9, settled(4, 12)));
+        assert!(s.get("g", 7, 0).is_none());
+    }
+    let mut s = ShareStates::default();
+    s.apply(write("g", 7, 0, 3, settled(4, 10)));
+    s.drop_group("g");
+    s.apply(write("g", 7, 0, 3, settled(4, 12)));
+    assert!(s.get("g", 7, 0).is_none(), "nor after the tenant's Forget");
+}
+
+#[test]
+fn a_state_made_after_a_deletion_fences_who_still_holds_the_deleted_one() {
+    let mut s = ShareStates::default();
+    s.apply(write("g", 7, 0, 3, settled(4, 10)));
+    s.apply(ShareRecord::Delete { group: "g".into(), resource: Some(7) });
+    assert_eq!(s.floor(), 5);
+    s.apply(ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 50)] });
+    let altered = s.get("g", 7, 0).unwrap().clone();
+    assert_eq!((altered.leader_epoch, altered.settled.state_epoch, altered.settled.start_offset), (0, 5, 50));
+    s.apply(write("g", 7, 0, 3, settled(4, 12)));
+    assert_eq!(s.get("g", 7, 0), Some(&altered), "the leader of the deleted state, still in its term");
+    // A leader that claimed the new state writes.
+    s.apply(write("g", 7, 0, 3, settled(5, 52)));
+    assert_eq!(s.get("g", 7, 0).unwrap().settled.start_offset, 52);
+}
+
+#[test]
+fn an_alter_starts_a_state_anew_above_the_epoch_held() {
+    let mut s = ShareStates::default();
+    s.apply(write("g", 7, 0, 3, settled(4, 10)));
+    s.apply(ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 2), (7, 1, 9), (7, 0, 3)] });
+    let held = s.get("g", 7, 0).unwrap();
+    assert_eq!((held.settled.start_offset, held.settled.batches.len()), (3, 0), "the last one named holds");
+    assert!(held.settled.state_epoch > 4);
+    assert_eq!(s.get("g", 7, 1).unwrap().settled.start_offset, 9);
+    let before = s.clone();
+    s.apply(write("g", 7, 0, 3, settled(4, 12)));
+    assert_eq!(s, before, "a write from before the alter");
+}
+
+#[test]
+fn gone_streams_leave_no_state_in_any_group() {
+    let mut s = ShareStates::default();
+    for (g, r) in [("g", 7), ("g", 8), ("h", 7), ("h", 9)] {
+        s.apply(write(g, r, 0, 1, settled(2, 0)));
+    }
+    assert_eq!(s.resources(), [7, 8, 9].into());
+    s.apply(ShareRecord::Gone { resources: vec![7, 9] });
+    assert_eq!((s.resources(), s.keys().collect::<Vec<_>>()), ([8].into(), vec!["g"]));
+    assert_eq!(s.floor(), 3);
+    // The floor alone is kept in a snapshot: a write from before it stays fenced after a restart.
+    s.apply(ShareRecord::Delete { group: "g".into(), resource: None });
+    assert!(!s.is_empty());
+    let mut b = BytesMut::new();
+    s.encode(&mut b);
+    let mut back = ShareStates::decode(&mut &b[..]).unwrap();
+    assert_eq!(back, s);
+    back.apply(write("h", 7, 0, 9, settled(2, 0)));
+    assert!(back.get("h", 7, 0).is_none());
+}
+
+#[test]
+fn what_is_done_past_the_start_is_counted() {
+    let b = |first, last, state| StateBatch { first, last, delivery_count: 1, state };
+    let batches = vec![
+        b(8, 11, BatchState::Acknowledged),
+        b(12, 12, BatchState::Available),
+        b(13, 14, BatchState::Archived),
+        b(15, 15, BatchState::Archiving),
+    ];
+    let held =
+        |start_offset, batches| Held { leader_epoch: 1, settled: Settled { start_offset, state_epoch: 0, batches } };
+    assert_eq!(held(10, batches).delivery_complete(), Some(4), "10, 11, 13 and 14");
+    assert_eq!(held(-1, vec![]).delivery_complete(), None);
+}
