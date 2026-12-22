@@ -771,3 +771,27 @@ fn a_changed_config_holds_for_what_comes_after() {
     p.tick(NOW + 30_000);
     assert_eq!(p.next_fetch_offset(), 0);
 }
+
+#[test]
+fn new_records_are_acquired_in_pieces_of_the_batch_size_cut_at_log_batches() {
+    // Log batches 0..=2, 3..=5, 6..=8, 9..=9; a batch size of 4 cuts once a
+    // piece holds 4 offsets or more, at the next log batch start: 0..=5, 6..=9.
+    let fetched = [r(0, 2), r(3, 5), r(6, 8), r(9, 9)];
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    let acquired = p.acquire_in_batches(NOW, "m1", &fetched, 500, 4, AcquireMode::BatchOptimized);
+    assert_eq!(acquired, vec![got(0, 5, 1), got(6, 9, 1)]);
+    // Each piece is acknowledged on its own: accepting the first leaves the second acquired.
+    let accept = AckBatch { first: 0, last: 5, types: vec![AckType::Accept] };
+    assert!(p.acknowledge(NOW, "m1", &[accept]).iter().all(|o| o.error.is_none()));
+    assert_eq!(p.settled().start_offset, 6);
+
+    // A batch size above what is fetched, or record-limit mode, cuts nothing.
+    let mut q = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    assert_eq!(q.acquire_in_batches(NOW, "m1", &fetched, 500, 10, AcquireMode::BatchOptimized), vec![got(0, 9, 1)]);
+    let mut q = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    assert_eq!(q.acquire_in_batches(NOW, "m1", &fetched, 500, 1, AcquireMode::RecordLimit), vec![got(0, 9, 1)]);
+    // A batch size of 1 cuts at every log batch.
+    let mut q = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 0);
+    let acquired = q.acquire_in_batches(NOW, "m1", &fetched, 500, 1, AcquireMode::BatchOptimized);
+    assert_eq!(acquired, vec![got(0, 2, 1), got(3, 5, 1), got(6, 8, 1), got(9, 9, 1)]);
+}

@@ -79,6 +79,8 @@ impl ShareStates {
     }
 
     /// Drops every group's states on `resource`: the stream was deleted.
+    // Driven by deleting a stream (a later change); until then only tests use it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn drop_resource(&mut self, resource: u64) {
         for held in self.states.values_mut() {
             held.retain(|(r, _), _| *r != resource);

@@ -37,11 +37,6 @@
 //! group (they left, or their session ran out) give them back; locks that
 //! ran out end; and what changed is written in the background.
 
-// `ShareFetch` and `ShareAcknowledge` (the next changes) call
-// `SharePartitions::partition` and `acknowledge`; until then only the
-// tests do, and the loading they start.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -100,6 +95,8 @@ pub(crate) enum ShareAnswer {
 }
 
 /// What became of an acknowledgement.
+// `ShareAcknowledge` and a `ShareFetch`'s acknowledgements (the next change) use it; until then only the tests do.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShareAck {
     /// The partition is loading: ask again once it is.
@@ -155,11 +152,15 @@ enum Slot {
 pub(crate) struct SharePartitions {
     slots: BTreeMap<ShareKey, Slot>,
     next_generation: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     next_ticket: u64,
     jobs: Vec<ShareJob>,
     acks: Vec<(u64, Result<Vec<AckOutcome>, ErrorCode>)>,
     /// The metadata state's applied index when the configs were last read.
     configs_at: Option<u64>,
+    /// Something a waiting fetch may now find changed: a partition loaded or written, records released or
+    /// acknowledged, a lock that ran out, a failed load that may be tried again.
+    changed: bool,
 }
 
 /// The group that replicates `partition` of `resource`.
@@ -186,6 +187,19 @@ fn metadata<'a, R: Runtime, S: StateMachine>(
     groups: &'a Groups<R, S>,
 ) -> Option<&'a Replica<R, S>> {
     view.admin.metadata.and_then(|g| groups.get(&g))
+}
+
+/// The share settings of `group` in `tenant` as this node's metadata state has them.
+pub(crate) fn share_config_of<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &Groups<R, S>,
+    tenant: &str,
+    group: &str,
+) -> ShareConfig {
+    let empty = GroupConfigs::new();
+    let state = metadata(view, groups).map(|m| m.metadata());
+    let configs = state.map_or(&empty, |s| s.group_config(tenant, group));
+    group::share_config(configs, &view.node.kafka_group_defaults)
 }
 
 fn configs_of<'a>(state: Option<&'a MetadataState>, key: &ShareKey, empty: &'a GroupConfigs) -> &'a GroupConfigs {
@@ -227,6 +241,7 @@ impl SharePartitions {
     /// Acknowledges for `member` (Kafka's `ShareAcknowledge`, and the
     /// acknowledgements a `ShareFetch` carries): applied at once, answered
     /// once the state that holds it is written. See [`ShareAck`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn acknowledge<R: Runtime, S: StateMachine>(
         &mut self,
         key: &ShareKey,
@@ -246,6 +261,7 @@ impl SharePartitions {
         if outcomes.iter().any(|o| o.error.is_some()) {
             return ShareAck::Answered(outcomes);
         }
+        self.changed = true;
         let ticket = self.next_ticket;
         if l.partition.dirty() {
             // Changed since the last write was taken: the next one holds it.
@@ -263,6 +279,21 @@ impl SharePartitions {
         ShareAck::Waiting(ticket)
     }
 
+    /// Gives back what `member` holds of the share partition of `key`, if it is loaded here: its share session
+    /// ended. Written in the background with the next changes.
+    pub(crate) fn release(&mut self, key: &ShareKey, member: &str) {
+        if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
+            l.partition.release_member(member);
+            self.changed = true;
+            write_if_due(key, l, &mut self.jobs);
+        }
+    }
+
+    /// Whether something changed that a waiting fetch may find ([`SharePartitions::changed`]); cleared.
+    pub(crate) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
     /// The requests for the node to send.
     pub(crate) fn take_jobs(&mut self) -> Vec<ShareJob> {
         std::mem::take(&mut self.jobs)
@@ -270,6 +301,7 @@ impl SharePartitions {
 
     /// Acknowledgements decided since the last call, by ticket: their
     /// outcomes once written, or the retriable code to answer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_acks(&mut self) -> Vec<(u64, Result<Vec<AckOutcome>, ErrorCode>)> {
         std::mem::take(&mut self.acks)
     }
@@ -311,6 +343,7 @@ impl SharePartitions {
                     }
                 };
                 self.slots.insert(key.clone(), slot);
+                self.changed = true;
                 if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
                     write_if_due(key, l, &mut self.jobs);
                 }
@@ -322,6 +355,7 @@ impl SharePartitions {
                 }
                 if code == ErrorCode::NONE {
                     // Every write holds the start: a resolved one is written now.
+                    self.changed |= l.start_unwritten;
                     l.start_unwritten = false;
                     let done = l.writing.take().expect("checked");
                     self.acks.extend(done.into_iter().map(|w| (w.ticket, Ok(w.outcomes))));
@@ -355,6 +389,7 @@ impl SharePartitions {
                 Some(Slot::Ready(l)) if led != Some((l.group, l.term)) => self.drop_slot(key, ErrorCode::NOT_LEADER),
                 Some(Slot::Failed { until, .. }) if view.now >= *until => {
                     self.slots.remove(key);
+                    self.changed = true;
                 }
                 _ => {}
             }
@@ -390,11 +425,12 @@ impl SharePartitions {
                         l.members.insert(holder);
                     } else if l.members.remove(&holder) {
                         l.partition.release_member(&holder);
+                        self.changed = true;
                     }
                 }
                 l.members.retain(|m| present(m));
             }
-            l.partition.tick(now_ms);
+            self.changed |= !l.partition.tick(now_ms).is_empty();
             write_if_due(key, l, &mut self.jobs);
         }
     }

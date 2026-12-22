@@ -11,12 +11,6 @@
 //! Everything here is free of I/O; time arrives as milliseconds from the
 //! caller's clock.
 
-// The partition leader holds these (`client/kafka/share.rs`); its acquiring
-// side and the acknowledge types are driven by `ShareFetch` and
-// `ShareAcknowledge`, and `ShareStates::drop_resource` by deleting a
-// stream, which come in later changes. Until then only tests use those.
-#![cfg_attr(not(test), allow(dead_code))]
-
 mod partition;
 pub(crate) mod record;
 pub(crate) mod states;
@@ -158,6 +152,8 @@ pub(crate) enum AcquireMode {
 }
 
 /// An acknowledge type, Kafka's `AcknowledgeType` with 0 for a gap.
+// Driven by `ShareAcknowledge` and a `ShareFetch`'s acknowledgements (the next change); until then only tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AckType {
     /// 0: no record at the offset (a control batch, a compacted or aborted
@@ -209,6 +205,7 @@ pub(crate) enum ShareError {
 
 impl ShareError {
     /// Kafka's error code.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn code(self) -> i16 {
         match self {
             ShareError::InvalidRecordState => 121,

@@ -1007,6 +1007,10 @@ pub(crate) struct Clients {
     classic: kafka::classic::ClassicGroups,
     /// Kafka's share partitions this node leads (KIP-932).
     shares: kafka::share::SharePartitions,
+    /// Kafka's share sessions on this node (KIP-932).
+    share_sessions: kafka::share_sessions::ShareSessions,
+    /// Share fetches waiting for data, their wait or their partitions' loads.
+    share_fetches: Vec<kafka::share_fetch::PendingShareFetch>,
 }
 
 impl Clients {
@@ -1525,6 +1529,8 @@ impl Clients {
         self.settle_queue_writes(view.now, groups);
         self.serve_queues(view, groups).await?;
         self.replay_nacks(view, groups);
+        // A closed connection's share sessions end first, so what their members held is written with the round.
+        self.end_closed_share_sessions(view);
         self.shares.round(view, groups);
 
         // Commits bring new data, applying moves the last stable offset.
@@ -1541,6 +1547,7 @@ impl Clients {
                 self.fetches.push(f);
             }
         }
+        self.retry_share_fetches(committed, view, groups).await?;
         Ok(jobs)
     }
 }

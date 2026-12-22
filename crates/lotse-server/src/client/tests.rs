@@ -23,6 +23,12 @@ static OPEN: std::sync::LazyLock<crate::access::Access> = std::sync::LazyLock::n
     crate::access::Access::build(&crate::AuthConfig::none(), &[], &crate::metadata::MetadataState::default())
 });
 
+/// Everyone may do everything, and stream 7 `orders` of the default tenant is known: a Kafka request may name it.
+static KNOWN: std::sync::LazyLock<crate::access::Access> = std::sync::LazyLock::new(|| {
+    let configured = [(7, "orders".to_string())];
+    crate::access::Access::build(&crate::AuthConfig::none(), &configured, &crate::metadata::MetadataState::default())
+});
+
 static NOTHING_DELETED: crate::metadata::Deleted = crate::metadata::Deleted::NONE;
 static NO_ZONES: BTreeMap<NodeId, String> = BTreeMap::new();
 
@@ -5220,7 +5226,7 @@ impl CoordDriver {
             node: NodeView::default(),
             now: self.now,
             unix_ms: 0,
-            access: &OPEN,
+            access: &KNOWN,
             lagging: &NOT_LAGGING,
             current_voters: &NO_CURRENT,
             metadata_behind: false,

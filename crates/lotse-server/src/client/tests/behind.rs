@@ -19,6 +19,7 @@ use crate::kafka::{DEFAULT_ADVERTISE, KafkaCall, KafkaListener};
 const UNSUPPORTED_VERSION: i16 = 35;
 const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14;
 const LEADER_NOT_AVAILABLE: i16 = 5;
+const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 
 /// `G` is both the metadata and the coordinator group: one replica that
 /// leads and has applied an entry of its term, and no cluster version set.
@@ -56,7 +57,7 @@ fn view(now: Instant, behind: bool) -> ClusterView<'static> {
         node: NodeView::default(),
         now,
         unix_ms: 0,
-        access: &OPEN,
+        access: &KNOWN,
         lagging: &NOT_LAGGING,
         current_voters: &NO_CURRENT,
         metadata_behind: behind,
@@ -153,6 +154,32 @@ fn kafka_coordinator_requests_on_a_node_behind_are_retried() {
             };
             let mut b = kafka(&rt, &mut groups, behind, (26, 2, false), KafkaRequest::EndTxn(r)).await;
             assert_eq!(EndTxnResponse::decode(&mut b, 2).unwrap().error_code, expected, "EndTxn, behind {behind}");
+
+            // A share fetch would claim share state in the coordinator group: nothing is loaded.
+            let r = ShareFetchRequest {
+                group_id: Some("g".into()),
+                member_id: Some("m".into()),
+                share_session_epoch: 0,
+                max_records: 500,
+                batch_size: 500,
+                max_bytes: 1 << 20,
+                topics: vec![share_fetch_request::FetchTopic {
+                    topic_id: crate::client::kafka::topic_id(7),
+                    partitions: vec![share_fetch_request::FetchPartition::default()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut b = kafka(&rt, &mut groups, behind, (78, 1, true), KafkaRequest::ShareFetch(r)).await;
+            let got = ShareFetchResponse::decode(&mut b, 1).unwrap();
+            if behind {
+                // The session goes on; each partition is retried elsewhere after metadata, nothing loaded.
+                let codes: Vec<i16> =
+                    got.responses.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect();
+                assert_eq!((got.error_code, codes), (0, vec![NOT_LEADER_OR_FOLLOWER]), "ShareFetch, behind");
+            } else {
+                assert_eq!((got.error_code, got.responses.len()), (UNSUPPORTED_VERSION, 0), "ShareFetch");
+            }
         });
     }
 }

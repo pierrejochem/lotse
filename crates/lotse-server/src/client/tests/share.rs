@@ -730,3 +730,191 @@ fn latest_is_the_high_watermark_for_a_read_committed_group() {
         assert!(start <= groups[&G].readable_end(false) as i64);
     });
 }
+
+/// The Kafka listener of the default tenant.
+fn listener() -> Arc<crate::kafka::KafkaListener> {
+    Arc::new(crate::kafka::KafkaListener {
+        tenant: DEFAULT_TENANT.into(),
+        port: Some(9092),
+        server_names: Vec::new(),
+        advertise: crate::kafka::DEFAULT_ADVERTISE.into(),
+        auto_create_topics: false,
+    })
+}
+
+/// A Kafka connection's outbox.
+fn kafka_outbox() -> Arc<Outbox> {
+    Arc::new(Outbox::kafka(listener()))
+}
+
+/// Sends a `ShareFetch` of `member` in group `g` at `epoch` for partition 0 of stream 7: up to `max_wait_ms` for
+/// more bytes than there are, so it waits its time and then takes what there is.
+async fn share_fetch(
+    d: &mut CoordDriver,
+    groups: &mut Groups,
+    outbox: &Arc<Outbox>,
+    id: i32,
+    (member, epoch, max_wait_ms): (&str, i32, i32),
+) {
+    use lotse_kafka::frame::{KafkaRequest, RequestHeader as KafkaHeader};
+    use lotse_kafka::messages::{ShareFetchRequest, share_fetch_request};
+    let r = ShareFetchRequest {
+        group_id: Some("g".into()),
+        member_id: Some(member.into()),
+        share_session_epoch: epoch,
+        max_wait_ms,
+        min_bytes: 1 << 20,
+        max_bytes: 1 << 20,
+        max_records: 500,
+        batch_size: 500,
+        topics: vec![share_fetch_request::FetchTopic {
+            topic_id: crate::client::kafka::topic_id(7),
+            partitions: vec![share_fetch_request::FetchPartition::default()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let header = KafkaHeader { api_key: 78, api_version: 1, correlation_id: id, client_id: None };
+    assert!(outbox.kafka_reserve(id as u32));
+    let call = crate::kafka::KafkaCall { header, request: KafkaRequest::ShareFetch(r), listener: listener() };
+    let req = ClientRequest::kafka(outbox.clone(), call, Principal::Anonymous, 0);
+    let view = d.view();
+    d.clients.handle(req, &view, groups).await.unwrap();
+}
+
+/// The next answer to a `ShareFetch` on `outbox`, if one is written.
+fn share_answer(outbox: &Outbox) -> Option<lotse_kafka::messages::ShareFetchResponse> {
+    use lotse_kafka::wire::Decode;
+    let mut frame = outbox.queue.lock().unwrap().pop_front()?.slice(5..);
+    Some(lotse_kafka::messages::ShareFetchResponse::decode(&mut frame, 1).unwrap())
+}
+
+/// A share group `g` of `m1` and `m2` whose partition is loaded and has data, and `m1`'s fetch waiting for more.
+async fn waiting_fetch(rt: &SimRuntime) -> (CoordDriver, Groups, Arc<Outbox>) {
+    let mut groups = coordinator_at(rt, crate::version::KAFKA_SINCE).await;
+    set_group_configs(&mut groups, &[("share.auto.offset.reset", "earliest")]).await;
+    put_share_group(&mut groups, &["m1", "m2"]).await;
+    let mut d = CoordDriver::new(rt);
+    loaded(&mut d, &mut groups).await;
+    let conn = kafka_outbox();
+    share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000)).await;
+    d.rounds(&mut groups).await;
+    assert!(share_answer(&conn).is_none(), "it waits");
+    (d, groups, conn)
+}
+
+/// Runs past the waiting fetch's deadline.
+async fn past_the_wait(d: &mut CoordDriver, groups: &mut Groups) {
+    d.now = d.now + Duration::from_millis(1_001);
+    d.rounds(groups).await;
+}
+
+#[test]
+fn a_waiting_share_fetch_acquires_when_its_wait_is_over() {
+    Sim::new(101).run(|rt| async move {
+        let (mut d, mut groups, conn) = waiting_fetch(&rt).await;
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty(), "nothing is acquired while it waits");
+        past_the_wait(&mut d, &mut groups).await;
+        let r = share_answer(&conn).expect("answered");
+        assert_eq!((r.error_code, r.responses[0].partitions[0].acquired_records.len()), (0, 1), "{r:?}");
+        assert_eq!(loaded(&mut d, &mut groups).await.holders(), BTreeSet::from(["m1".to_string()]));
+    });
+}
+
+#[test]
+fn a_waiting_share_fetch_of_a_closed_connection_acquires_nothing() {
+    Sim::new(102).run(|rt| async move {
+        let (mut d, mut groups, conn) = waiting_fetch(&rt).await;
+        conn.closed.store(true, std::sync::atomic::Ordering::Release);
+        past_the_wait(&mut d, &mut groups).await;
+        assert!(d.clients.share_fetches.is_empty(), "it is gone");
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty(), "no lock no one can end");
+    });
+}
+
+#[test]
+fn a_waiting_share_fetch_whose_session_was_closed_acquires_nothing() {
+    Sim::new(103).run(|rt| async move {
+        let (mut d, mut groups, conn) = waiting_fetch(&rt).await;
+        // The member closes its session while its fetch waits: what it holds was released with that.
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", -1, 0)).await;
+        past_the_wait(&mut d, &mut groups).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 122);
+        assert_eq!(share_answer(&conn).expect("the closing fetch").error_code, 0);
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty());
+    });
+}
+
+#[test]
+fn a_waiting_share_fetch_of_a_member_that_left_acquires_nothing() {
+    Sim::new(104).run(|rt| async move {
+        let (mut d, mut groups, conn) = waiting_fetch(&rt).await;
+        put_share_group(&mut groups, &["m2"]).await;
+        past_the_wait(&mut d, &mut groups).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 25);
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty());
+    });
+}
+
+#[test]
+fn a_share_session_over_the_limit_is_refused_133_after_the_wait() {
+    Sim::new(105).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_share_group(&mut groups, &["m1"]).await;
+        let mut d = CoordDriver::new(&rt);
+        d.clients.share_sessions = crate::client::kafka::share_sessions::ShareSessions::with_limit(0);
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000)).await;
+        d.rounds(&mut groups).await;
+        assert!(share_answer(&conn).is_none(), "refused only once the wait is over, so the client does not spin");
+        past_the_wait(&mut d, &mut groups).await;
+        let r = share_answer(&conn).expect("answered");
+        assert_eq!((r.error_code, r.responses.len()), (133, 0));
+        assert!(!d.clients.shares.is_loaded(&key()), "nothing is loaded for it");
+
+        // One whose connection closes meanwhile does not stay for its wait.
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 0, i32::MAX)).await;
+        assert_eq!(d.clients.share_fetches.len(), 1);
+        conn.closed.store(true, std::sync::atomic::Ordering::Release);
+        d.rounds(&mut groups).await;
+        assert!(d.clients.share_fetches.is_empty());
+    });
+}
+
+#[test]
+fn a_share_fetch_of_someone_who_is_no_member_opens_no_session_and_claims_nothing() {
+    Sim::new(106).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        put_share_group(&mut groups, &["m2"]).await;
+        let mut d = CoordDriver::new(&rt);
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 0)).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 25);
+        assert_eq!(d.clients.share_sessions.len(), 0);
+        assert!(d.clients.take_share_jobs().is_empty(), "no share state is claimed");
+    });
+}
+
+#[test]
+fn a_read_committed_share_fetch_stops_at_the_last_stable_offset() {
+    Sim::new(107).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let configs = [("share.isolation.level", "read_committed"), ("share.auto.offset.reset", "earliest")];
+        set_group_configs(&mut groups, &configs).await;
+        put_share_group(&mut groups, &["m1"]).await;
+        let r = groups.get_mut(&G).unwrap();
+        r.propose(transactional_batch(5, 0, 0)).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
+        let mut d = CoordDriver::new(&rt);
+        loaded(&mut d, &mut groups).await;
+        let (lso, hw) = (groups[&G].readable_end(true) as i64, groups[&G].readable_end(false) as i64);
+        assert!(lso < hw, "an open transaction holds the last stable offset back: {lso} < {hw}");
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 0)).await;
+        let r = share_answer(&conn).expect("answered");
+        let acquired = &r.responses[0].partitions[0].acquired_records;
+        assert_eq!(acquired.last().map(|a| a.last_offset), Some(lso - 1), "{r:?}");
+    });
+}

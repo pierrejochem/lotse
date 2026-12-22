@@ -267,7 +267,7 @@ pub(super) fn fetch<R: lotse_rt::Runtime, S: StateMachine>(at: Translating<'_, R
 }
 
 /// The native records as Kafka's: every batch through [`batch::to_kafka`].
-fn kafka_records(native: &Bytes) -> Result<Bytes, String> {
+pub(super) fn kafka_records(native: &Bytes) -> Result<Bytes, String> {
     let mut out = BytesMut::with_capacity(native.len());
     let mut rest = native.clone();
     while !rest.is_empty() {

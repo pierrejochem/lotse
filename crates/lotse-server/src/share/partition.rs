@@ -287,6 +287,8 @@ impl SharePartition {
     /// Each acquisition's lock runs out `lock_duration_ms` after `now_ms`
     /// (see [`tick`](Self::tick)). Acquiring does not make the state dirty:
     /// Kafka writes nothing for it either.
+    // A fetch always names its batch size (`acquire_in_batches`); the tests acquire without one.
+    #[cfg(test)]
     pub(crate) fn acquire(
         &mut self,
         now_ms: u64,
@@ -295,7 +297,24 @@ impl SharePartition {
         max_records: u32,
         mode: AcquireMode,
     ) -> Vec<Acquired> {
-        let acquired = self.acquire_locked(now_ms, member, fetched, max_records, mode);
+        self.acquire_in_batches(now_ms, member, fetched, max_records, i64::MAX, mode)
+    }
+
+    /// [`acquire`](Self::acquire) with the fetch's `BatchSize`: in
+    /// batch-optimized mode, new records beyond `batch_size` are acquired as
+    /// several batches, each cut where a log batch starts once it holds
+    /// `batch_size` offsets or more, as Kafka's `createBatches` cuts them, so
+    /// a member acknowledges them in pieces of about that size.
+    pub(crate) fn acquire_in_batches(
+        &mut self,
+        now_ms: u64,
+        member: &str,
+        fetched: &[Range],
+        max_records: u32,
+        batch_size: i64,
+        mode: AcquireMode,
+    ) -> Vec<Acquired> {
+        let acquired = self.acquire_locked(now_ms, member, fetched, max_records, batch_size, mode);
         let deadline = now_ms.saturating_add(u64::from(self.config.lock_duration_ms));
         self.timers.extend(acquired.iter().map(|a| (deadline, a.first, a.last)));
         acquired
@@ -308,6 +327,7 @@ impl SharePartition {
         member: &str,
         fetched: &[Range],
         max_records: u32,
+        batch_size: i64,
         mode: AcquireMode,
     ) -> Vec<Acquired> {
         // The log's batches are in order and each first <= last. Should a
@@ -347,7 +367,9 @@ impl SharePartition {
         }
         let keys: Vec<i64> = self.batches.range(low..=last_to_acquire).map(|(&k, _)| k).collect();
         if keys.is_empty() {
-            return self.acquire_new(member, fetched, record_limit, base, last_to_acquire, max, deadline).0;
+            return self
+                .acquire_new(member, fetched, (record_limit, batch_size), base, last_to_acquire, max, deadline)
+                .0;
         }
         let sub_last = self.batches[keys.last().expect("not empty")].last;
 
@@ -360,8 +382,15 @@ impl SharePartition {
             }
             if self.gap_active() {
                 if gap_start < key {
-                    let (got, n) =
-                        self.acquire_new(member, fetched, record_limit, gap_start, key - 1, max - count, deadline);
+                    let (got, n) = self.acquire_new(
+                        member,
+                        fetched,
+                        (record_limit, batch_size),
+                        gap_start,
+                        key - 1,
+                        max - count,
+                        deadline,
+                    );
                     result.extend(got);
                     count += n;
                 }
@@ -421,8 +450,15 @@ impl SharePartition {
 
         // What the fetch holds past the batches in flight is new.
         if count < max && sub_last < last_to_acquire {
-            let (got, _) =
-                self.acquire_new(member, fetched, record_limit, sub_last + 1, last_to_acquire, max - count, deadline);
+            let (got, _) = self.acquire_new(
+                member,
+                fetched,
+                (record_limit, batch_size),
+                sub_last + 1,
+                last_to_acquire,
+                max - count,
+                deadline,
+            );
             result.extend(got);
         }
         if let Some(last) = result.last() {
@@ -661,6 +697,8 @@ impl SharePartition {
     /// be written to the dead-letter topic. Each is handed out once per
     /// partition built; they stay archiving, and keep the start offset
     /// before them, until a later change archives them.
+    // Taken by the dead-letter topic's writer (a later change); until then only tests do.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_archiving(&mut self) -> Vec<Archive> {
         std::mem::take(&mut self.archiving)
     }
@@ -722,14 +760,15 @@ impl SharePartition {
     /// Acquires offsets `first..=last` that are not in flight yet as one new
     /// batch, at most `max` records (a whole log batch beyond it in
     /// batch-optimized mode). Returns what was acquired and how many
-    /// offsets. Kafka's `acquireNewBatchRecords` and `createBatches`, with
-    /// no splitting by the request's batch size.
+    /// offsets. Kafka's `acquireNewBatchRecords` and `createBatches`: in
+    /// batch-optimized mode more than `batch_size` new offsets become
+    /// several batches, cut at log batch starts.
     #[allow(clippy::too_many_arguments)]
     fn acquire_new(
         &mut self,
         member: &str,
         fetched: &[Range],
-        record_limit: bool,
+        (record_limit, batch_size): (bool, i64),
         first: i64,
         last: i64,
         max: i64,
@@ -758,7 +797,9 @@ impl SharePartition {
         }
 
         let len = last_acquired - first_acquired + 1;
-        let (states, acquired_last) = if record_limit && len > max {
+        // Each new batch: its offsets, its states, and the last offset it hands out.
+        let mut batches: Vec<(i64, i64, States, i64)> = Vec::new();
+        if record_limit && len > max {
             // Only `max` records go out; the rest of the log batch stays in
             // the same batch, available and not yet delivered.
             let cut = first_acquired + max - 1;
@@ -772,11 +813,29 @@ impl SharePartition {
                     (o, r)
                 })
                 .collect();
-            (States::PerOffset(offsets), cut)
+            batches.push((first_acquired, last_acquired, States::PerOffset(offsets), cut));
         } else {
-            (States::Whole(Record::acquired(1, member, deadline)), last_acquired)
-        };
-        self.batches.insert(first_acquired, Batch { first: first_acquired, last: last_acquired, states });
+            // In batch-optimized mode, cut where a log batch starts once a
+            // piece holds `batch_size` offsets; each piece is a batch of its own.
+            let mut from = first_acquired;
+            if !record_limit && len > batch_size {
+                for b in fetched.iter().filter(|b| b.first > first_acquired && b.first <= last_acquired) {
+                    if b.first - from >= batch_size {
+                        let whole = States::Whole(Record::acquired(1, member, deadline));
+                        batches.push((from, b.first - 1, whole, b.first - 1));
+                        from = b.first;
+                    }
+                }
+            }
+            let whole = States::Whole(Record::acquired(1, member, deadline));
+            batches.push((from, last_acquired, whole, last_acquired));
+        }
+        let acquired_last = batches.last().map_or(last_acquired, |b| b.3);
+        let mut acquired = Vec::with_capacity(batches.len());
+        for (first, last, states, handed) in batches {
+            self.batches.insert(first, Batch { first, last, states });
+            acquired.push(Acquired { first, last: handed, delivery_count: 1 });
+        }
         if self.batches.first_key_value().is_some_and(|(&k, _)| k == first_acquired) {
             self.start = first_acquired;
         }
@@ -785,10 +844,7 @@ impl SharePartition {
             self.end = last_acquired;
         }
         self.update_gap(acquired_last + 1);
-        (
-            vec![Acquired { first: first_acquired, last: acquired_last, delivery_count: 1 }],
-            acquired_last - first_acquired + 1,
-        )
+        (acquired, acquired_last - first_acquired + 1)
     }
 
     /// Moves the start offset past every offset at its head that is done,
