@@ -92,6 +92,9 @@ const MIN_ACQUIRED_RANGES: usize = 1000;
 /// its round and reads on in the next; their bytes are bounded by [`FETCH_RECORDS_MAX`] too.
 const MAX_GAP_READS: usize = 64;
 
+/// The decoded bytes after which a round decodes no further compacted batch for share fetches ([`GapDecode`]).
+const MAX_DECODED: usize = 4 << 20;
+
 /// A `ShareFetch` that passed the checks of the whole request, for the node to run against its sessions and share
 /// partitions ([`Clients::share_fetch`]).
 pub(crate) struct ShareFetchCall {
@@ -319,6 +322,19 @@ pub(crate) struct PendingShareFetch {
     refused_later: Option<i16>,
     /// How long the answer's bytes hold this connection's fetches back (ADR 0148).
     throttle_ms: u32,
+    /// Whether its last try ended before it was through.
+    deferred: Deferred,
+}
+
+/// Why a share fetch is to be tried again in the next round whatever else happens; in the order they are tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Deferred {
+    /// Others used up the round's decoding ([`GapDecode`]) before it had any.
+    Starved,
+    /// It passed as many gaps as one try may and found nothing yet.
+    Cut,
+    /// It is not.
+    No,
 }
 
 /// A read a share fetch makes: which of its parts, the partition's group and share key, and the offsets.
@@ -449,12 +465,66 @@ struct Gaps {
 }
 
 impl Gaps {
-    /// Those to take out of what was acquired where the answer has room for `room` more ranges. Every hole splits a
-    /// range in two; with more holes than room they stay in the ranges, and the member acknowledges them as gaps, as
-    /// Kafka has it do. Whole batches always go: a member never gets a record of an aborted transaction.
-    fn within(&self, room: usize) -> &[Range] {
-        let holes = self.all.len().saturating_sub(self.batches.len());
+    /// Those to take out of what was `acquired` where the answer has room for `room` more ranges. Every hole in it
+    /// splits a range in two; with more holes than room they stay in the ranges, and the member acknowledges them as
+    /// gaps, as Kafka has it do. Whole batches always go: a member never gets a record of an aborted transaction.
+    fn within(&self, acquired: &[Acquired], room: usize) -> &[Range] {
+        // What was not acquired splits nothing, however much of it was read.
+        let split = |gaps: &[Range]| {
+            let hit = |g: &&Range| {
+                let at = acquired.partition_point(|a| a.last < g.first);
+                acquired.get(at).is_some_and(|a| a.first <= g.last)
+            };
+            gaps.iter().filter(hit).count()
+        };
+        let holes = split(&self.all).saturating_sub(split(&self.batches));
         if holes > room { &self.batches } else { &self.all }
+    }
+}
+
+/// The bytes share fetches decode in a round of the node to find the holes in compacted batches. Every fetch of a
+/// round shares them, so neither a long backlog, nor many fetches, nor small batches that decode to large ones keep
+/// the node from its elections: a round decodes at most `limit` and one batch more, which may be longer than all of
+/// it, so that a batch of any length is passed. A fetch left without waits for the next round
+/// ([`Clients::share_fetches_deferred`]).
+#[derive(Debug)]
+pub(crate) struct GapDecode {
+    /// Decoded in this round.
+    pub(crate) decoded: usize,
+    /// No further batch is decoded in a round once so many bytes were.
+    pub(crate) limit: usize,
+    /// The batches decoded since the node started.
+    #[cfg(test)]
+    pub(crate) batches: usize,
+}
+
+impl Default for GapDecode {
+    fn default() -> GapDecode {
+        GapDecode {
+            decoded: 0,
+            limit: MAX_DECODED,
+            #[cfg(test)]
+            batches: 0,
+        }
+    }
+}
+
+impl GapDecode {
+    /// Whether the round decodes another batch.
+    fn may(&self) -> bool {
+        self.decoded < self.limit
+    }
+
+    /// The offsets of the records `b` holds.
+    fn offsets(&mut self, b: &Batch) -> Result<Vec<i64>, Error> {
+        #[cfg(test)]
+        {
+            self.batches += 1;
+        }
+        let block = b.record_block()?;
+        self.decoded += block.len().max(1);
+        let records = b.records_in(block)?;
+        Ok(records.into_iter().map(|r| i64::try_from(r.offset).unwrap_or(i64::MAX)).collect())
     }
 }
 
@@ -466,45 +536,79 @@ fn join(to: &mut Vec<Range>, r: Range) {
     }
 }
 
-/// The gaps of `records`, read from offset `from` on: batches that are not data (Raft's and Lotse's control batches,
-/// transaction markers), records compaction removed, offsets the log has no batch for, and data `aborted` names by
-/// producer id and offset.
-fn gaps(from: i64, records: &Bytes, aborted: impl Fn(u64, u64) -> bool) -> Result<Gaps, Error> {
-    let mut gaps = Gaps::default();
+/// What a scan of read batches found.
+struct Scanned {
+    gaps: Gaps,
+    /// The bytes of the batches scanned; the others are read again when their turn comes.
+    len: usize,
+    /// The records found that may be handed out.
+    found: i64,
+    /// The round had no decoding left for the next batch.
+    stopped: bool,
+}
+
+/// Scans `records`, read from offset `from` on, for gaps: batches that are not data (Raft's and Lotse's control
+/// batches, transaction markers), records compaction removed, offsets the log has no batch for, and data `aborted`
+/// names by producer id and offset.
+///
+/// Batch by batch, since only its records tell where a compacted batch has holes, and decoding them is work done on
+/// the node's main loop: it ends once `want` records were found that `acquirable` says may be handed out in an offset
+/// range, or before a compacted batch the round has no decoding left for ([`GapDecode`]). Nothing past the last batch
+/// scanned may be acquired.
+fn scan(
+    from: i64,
+    records: &Bytes,
+    want: i64,
+    acquirable: impl Fn(i64, i64) -> i64,
+    aborted: impl Fn(u64, u64) -> bool,
+    decode: &mut GapDecode,
+) -> Result<Scanned, Error> {
+    let mut s = Scanned { gaps: Gaps::default(), len: 0, found: 0, stopped: false };
     let whole = |gaps: &mut Gaps, r: Range| {
         join(&mut gaps.all, r);
         join(&mut gaps.batches, r);
     };
     let mut expected = from;
     let mut rest = records.clone();
-    while !rest.is_empty() {
+    while !rest.is_empty() && s.found < want {
         let (b, next) = Batch::parse(&rest)?;
         let r = range_of(&b);
-        if r.first > expected {
-            whole(&mut gaps, Range { first: expected, last: r.first - 1 });
-        }
-        expected = expected.max(r.last + 1);
         let a = b.attributes();
         let data = a.kind == BatchKind::Data && !a.control;
-        if !data || b.is_empty() || (a.transactional && aborted(b.producer_id(), b.base_offset())) {
-            whole(&mut gaps, r);
-        } else if b.record_count() != b.span() {
-            // Only compaction leaves a batch with fewer records than offsets.
+        let gone = !data || b.is_empty() || (a.transactional && aborted(b.producer_id(), b.base_offset()));
+        // Only compaction leaves a batch with fewer records than offsets.
+        let holed = !gone && b.record_count() != b.span();
+        if holed && !decode.may() {
+            s.stopped = true;
+            break;
+        }
+        if r.first > expected {
+            whole(&mut s.gaps, Range { first: expected, last: r.first - 1 });
+        }
+        if gone {
+            whole(&mut s.gaps, r);
+        } else {
+            s.found += acquirable(r.first.max(expected), r.last);
+        }
+        if holed {
             let mut hole = r.first;
-            for record in b.records()? {
-                let offset = i64::try_from(record.offset).unwrap_or(i64::MAX);
-                if offset > hole {
-                    join(&mut gaps.all, Range { first: hole, last: offset - 1 });
+            let mut close = |hole: i64, before: i64| {
+                if hole < before {
+                    join(&mut s.gaps.all, Range { first: hole, last: before - 1 });
+                    s.found -= acquirable(hole.max(expected), before - 1);
                 }
+            };
+            for offset in decode.offsets(&b)? {
+                close(hole, offset);
                 hole = offset + 1;
             }
-            if hole <= r.last {
-                join(&mut gaps.all, Range { first: hole, last: r.last });
-            }
+            close(hole, r.last + 1);
         }
+        expected = expected.max(r.last + 1);
+        s.len += b.len();
         rest = next;
     }
-    Ok(gaps)
+    Ok(s)
 }
 
 /// `records` without the batches that end before `offset`.
@@ -518,6 +622,32 @@ fn from_offset(records: Bytes, offset: i64) -> Result<Bytes, Error> {
         rest = next;
     }
     Ok(rest)
+}
+
+/// A partition named in an answer for its acknowledgements' outcome alone.
+fn only_acknowledged((tp, (code, message)): (Tp, (i16, Option<String>))) -> (Tp, PartitionData) {
+    let o = PartitionData {
+        partition_index: tp.1,
+        acknowledge_error_code: code,
+        acknowledge_error_message: message,
+        records: Some(Bytes::new()),
+        ..Default::default()
+    };
+    (tp, o)
+}
+
+/// An answer's partitions under their topics, both in the order they first came in.
+fn by_topic(partitions: impl IntoIterator<Item = (Tp, PartitionData)>) -> Vec<ShareFetchableTopicResponse> {
+    let mut responses: Vec<ShareFetchableTopicResponse> = Vec::new();
+    let mut place: BTreeMap<[u8; 16], usize> = BTreeMap::new();
+    for ((topic_id, _), o) in partitions {
+        let at = *place.entry(topic_id).or_insert_with(|| {
+            responses.push(ShareFetchableTopicResponse { topic_id, ..Default::default() });
+            responses.len() - 1
+        });
+        responses[at].partitions.push(o);
+    }
+    responses
 }
 
 /// The batches of `records` as share acquisition sees them: first and last offset each.
@@ -575,6 +705,7 @@ impl Clients {
             acks: ShareAcks::default(),
             refused_later: None,
             throttle_ms: 0,
+            deferred: Deferred::No,
         };
         // The partitions of a session it closes, to release what the member holds there.
         let mut ended = None;
@@ -694,6 +825,11 @@ impl Clients {
         }
     }
 
+    /// Whether a share fetch waits for nothing but the node's next round, which is then to come at once.
+    pub(crate) fn share_fetches_deferred(&self) -> bool {
+        self.share_fetches.iter().any(|p| p.deferred != Deferred::No)
+    }
+
     /// Ends the share sessions of closed connections, releasing what their members held, as Kafka's broker does
     /// when a share consumer's connection drops.
     pub(crate) fn end_closed_share_sessions(&mut self, view: &ClusterView<'_>) {
@@ -712,7 +848,8 @@ impl Clients {
     }
 
     /// Tries the waiting share fetches again: after a commit, when a share partition changed (loaded, released,
-    /// acknowledged, a lock ran out), once the acknowledgements they carried are `decided`, and at their deadlines.
+    /// acknowledged, a lock ran out), once the acknowledgements they carried are `decided`, when the last round
+    /// deferred them, and at their deadlines.
     pub(crate) async fn retry_share_fetches<R: Runtime, S: StateMachine>(
         &mut self,
         committed: bool,
@@ -721,14 +858,18 @@ impl Clients {
         groups: &Groups<R, S>,
     ) -> Result<(), Error> {
         let changed = self.shares.take_changed();
-        for mut p in std::mem::take(&mut self.share_fetches) {
+        self.share_scan.decoded = 0;
+        // Those the last round had no decoding left for come first, so each has its turn.
+        let mut waiting = std::mem::take(&mut self.share_fetches);
+        waiting.sort_by_key(|p| p.deferred);
+        for mut p in waiting {
             // No one is left to answer; what it acquired would stay locked.
             if p.outbox.closed.load(Ordering::Acquire) {
                 continue;
             }
             let settled = self.settle_acks(&mut p.acks, decided, view, groups);
             let final_try = view.now >= p.deadline;
-            if committed || changed || settled || final_try {
+            if committed || changed || settled || final_try || p.deferred != Deferred::No {
                 if let Some(p) = self.try_share_fetch(p, final_try, view, groups).await? {
                     self.share_fetches.push(p);
                 }
@@ -774,7 +915,7 @@ impl Clients {
             p.within.and_then(|within| self.share_sessions.check(&p.key, within).err())
         };
         if let Some(code) = gone {
-            p.outbox.kafka_fulfil(p.header.correlation_id as u32, refusal(&p.header, code, None));
+            self.refuse_share_fetch(p, code, view, groups);
             return Ok(None);
         }
         // Where each partition stands; what to read for those whose share partition is loaded here and can hand
@@ -832,10 +973,17 @@ impl Clients {
         // Whether some partition has more than its share: waiting would not bring more bytes.
         let mut full = false;
         let mut read: Vec<(Read, Bytes, Gaps)> = Vec::new();
+        // The records found so far: once there are as many as asked for, the other partitions wait for their turn.
+        let mut found = 0i64;
+        let (decoded_before, mut stopped, mut passed) = (self.share_scan.decoded, false, false);
         // What gaps alone may still cost this try.
         let (mut gap_reads, mut gap_bytes) = (MAX_GAP_READS, FETCH_RECORDS_MAX);
         for (n, mut r) in reads.into_iter().enumerate() {
             if budget == 0 {
+                break;
+            }
+            if found >= p.max_records {
+                full = true;
                 break;
             }
             let replica = groups.get(&r.group).expect("read only from a replica here");
@@ -847,9 +995,23 @@ impl Clients {
                     records = whole_batches_within(records, budget)?;
                 }
                 let from = i64::try_from(r.offset).unwrap_or(i64::MAX);
-                let gaps = gaps(from, &records, |producer, o| r.committed && replica.aborted_at(producer, o))?;
+                let Ok(Some(share)) = self.shares.partition_in(&r.key, Some(r.group), view, groups) else {
+                    break (Bytes::new(), Gaps::default());
+                };
+                let scanned = scan(
+                    from,
+                    &records,
+                    share.room(p.max_records - found),
+                    |first, last| share.acquirable(first, last),
+                    |producer, o| r.committed && replica.aborted_at(producer, o),
+                    &mut self.share_scan,
+                )?;
+                records.truncate(scanned.len);
+                stopped |= scanned.stopped;
+                let gaps = scanned.gaps;
                 // Gaps that come next are nobody's: past them, before it is judged whether there is enough.
                 if !self.shares.skip_gaps(&r.key, &gaps.all) {
+                    found += scanned.found;
                     break (records, gaps);
                 }
                 let Ok(Some(share)) = self.shares.partition_in(&r.key, Some(r.group), view, groups) else {
@@ -858,6 +1020,7 @@ impl Clients {
                 let next = share.next_fetch_offset();
                 let left = from_offset(records.clone(), next)?;
                 if !left.is_empty() {
+                    found += scanned.found;
                     break (left, gaps);
                 }
                 // Nothing left of what was read: read on.
@@ -868,8 +1031,8 @@ impl Clients {
                 gap_reads = gap_reads.saturating_sub(1);
                 gap_bytes = gap_bytes.saturating_sub(records.len());
                 if gap_reads == 0 || gap_bytes == 0 {
-                    // Enough for one round; the write of what was skipped brings the next.
-                    self.shares.try_again();
+                    // Enough for one round: the next goes on.
+                    passed = true;
                     break (Bytes::new(), Gaps::default());
                 }
             };
@@ -885,7 +1048,14 @@ impl Clients {
         }
         // Nothing is acquired while the fetch waits, so what it has not handed out stays available to others.
         let enough = total >= p.min_bytes.max(1) || (full && total > 0);
-        if !enough && !any_error && !final_try && !p.no_wait {
+        // One that others left no decoding has not been tried yet: it is not told that there is nothing.
+        let starved = total == 0 && stopped && self.share_scan.decoded == decoded_before;
+        p.deferred = match total == 0 && (stopped || passed) {
+            _ if starved => Deferred::Starved,
+            true => Deferred::Cut,
+            false => Deferred::No,
+        };
+        if !enough && !any_error && (starved || (!final_try && !p.no_wait)) {
             return Ok(Some(p));
         }
 
@@ -902,7 +1072,7 @@ impl Clients {
             let max_records = u32::try_from(remaining).unwrap_or(u32::MAX);
             let ask = Ask { max_records, batch_size: p.batch_size, max_ranges, mode: p.mode };
             let acquired = share.acquire_in_batches(now_ms, &p.key.2, &ranges(&records)?, ask);
-            let gaps = gaps.within(max_ranges - acquired.len());
+            let gaps = gaps.within(&acquired, max_ranges - acquired.len());
             let acquired = self.shares.archive_gaps(&r.key, &p.key.2, acquired, gaps);
             let count: i64 = acquired.iter().map(|a| a.last - a.first + 1).sum();
             remaining -= count;
@@ -929,10 +1099,39 @@ impl Clients {
         Ok(None)
     }
 
+    /// Refuses `p`, whose member or session went away while it waited: with `code`, and nothing acquired. The
+    /// acknowledgements it carried were taken and written all the same, so their outcomes are answered as Kafka
+    /// answers them, beside the code when the session moved on (Kafka's `ShareSessionContext`, 123) and without one
+    /// when it ended or the member left, which Kafka does not check here: a refusal would have the member send again
+    /// what was taken.
+    fn refuse_share_fetch<R: Runtime, S: StateMachine>(
+        &self,
+        p: PendingShareFetch,
+        code: i16,
+        view: &ClusterView<'_>,
+        groups: &Groups<R, S>,
+    ) {
+        let id = p.header.correlation_id as u32;
+        let acks = p.acks.codes();
+        if acks.is_empty() {
+            p.outbox.kafka_fulfil(id, refusal(&p.header, code, None));
+            return;
+        }
+        let lock_ms = super::share::share_config_of(view, groups, &p.key.0, &p.key.1).lock_duration_ms;
+        let response = ShareFetchResponse {
+            error_code: if code == code::INVALID_SHARE_SESSION_EPOCH { code } else { code::NONE },
+            acquisition_lock_timeout_ms: i32::try_from(lock_ms).unwrap_or(i32::MAX),
+            responses: by_topic(acks.into_iter().map(only_acknowledged)),
+            ..Default::default()
+        };
+        p.outbox
+            .kafka_fulfil(id, Reply::Frame(frame::encode_response(&p.header, &KafkaResponse::ShareFetch(response))));
+    }
+
     /// Writes Kafka's answer to `p`.
     fn answer_share_fetch<R: Runtime, S: StateMachine>(
         &mut self,
-        p: PendingShareFetch,
+        mut p: PendingShareFetch,
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,
     ) {
@@ -941,7 +1140,7 @@ impl Clients {
         let mut leaders: BTreeSet<NodeId> = BTreeSet::new();
         // The partitions in the answer, each with what the session judges it by.
         let mut answered: Vec<(Tp, PartitionData)> = Vec::new();
-        for part in p.parts.into_iter().filter(|part| !p.fetch_nothing || part.error.is_some()) {
+        for part in std::mem::take(&mut p.parts).into_iter().filter(|part| !p.fetch_nothing || part.error.is_some()) {
             let mut o = PartitionData {
                 partition_index: part.tp.1,
                 error_code: part.error.unwrap_or(code::NONE),
@@ -993,7 +1192,7 @@ impl Clients {
                     answered.retain(|_| include.next().unwrap_or(false));
                 }
                 Err(code) => {
-                    p.outbox.kafka_fulfil(id, refusal(&p.header, code, None));
+                    self.refuse_share_fetch(p, code, view, groups);
                     return;
                 }
             }
@@ -1005,25 +1204,8 @@ impl Clients {
                 (o.acknowledge_error_code, o.acknowledge_error_message) = (code, message);
             }
         }
-        answered.extend(acks.into_iter().map(|(tp, (code, message))| {
-            let o = PartitionData {
-                partition_index: tp.1,
-                acknowledge_error_code: code,
-                acknowledge_error_message: message,
-                records: Some(Bytes::new()),
-                ..Default::default()
-            };
-            (tp, o)
-        }));
-        let mut responses: Vec<ShareFetchableTopicResponse> = Vec::new();
-        let mut place: BTreeMap<[u8; 16], usize> = BTreeMap::new();
-        for ((topic_id, _), o) in answered {
-            let at = *place.entry(topic_id).or_insert_with(|| {
-                responses.push(ShareFetchableTopicResponse { topic_id, ..Default::default() });
-                responses.len() - 1
-            });
-            responses[at].partitions.push(o);
-        }
+        answered.extend(acks.into_iter().map(only_acknowledged));
+        let responses = by_topic(answered);
         let node_endpoints = endpoints(&leaders, &p.listener, (&p.principal, &p.outbox.peer), view, groups)
             .into_iter()
             .map(|(node_id, host, port, rack)| NodeEndpoint { node_id, host, port, rack, ..Default::default() })
@@ -1048,7 +1230,37 @@ mod tests {
     fn holes_the_answer_has_no_room_for_stay_and_whole_batches_go() {
         let r = |first, last| Range { first, last };
         let gaps = Gaps { all: vec![r(1, 1), r(3, 3), r(5, 9)], batches: vec![r(5, 9)] };
-        assert_eq!(gaps.within(2), gaps.all);
-        assert_eq!(gaps.within(1), [r(5, 9)]);
+        let got = |first, last| [Acquired { first, last, delivery_count: 1 }];
+        assert_eq!(gaps.within(&got(0, 9), 2), gaps.all);
+        assert_eq!(gaps.within(&got(0, 9), 1), [r(5, 9)]);
+        assert_eq!(gaps.within(&got(0, 2), 1), gaps.all, "holes outside what was acquired take no room");
+        assert_eq!(gaps.within(&got(3, 3), 0), [r(5, 9)], "one inside does");
+    }
+
+    /// Six offsets with records at 0 and 4, compaction having taken the others.
+    fn holed(base: u64) -> Bytes {
+        let mut b = lotse_record::BatchBuilder::new(lotse_record::BatchOptions::default());
+        (0..6).for_each(|_| b.push(0, None, Some(b"v"), &[]));
+        let (b, _) = Batch::parse(&b.finish().unwrap()).unwrap();
+        let mut raw = lotse_record::compact(&b, |r| r.offset % 4 == 0).unwrap().unwrap().to_vec();
+        lotse_record::stamp(&mut raw, base, 1).unwrap();
+        raw.into()
+    }
+
+    #[test]
+    fn a_scan_ends_with_the_batch_that_holds_the_last_record_wanted() {
+        let one = holed(0);
+        let records = Bytes::from([&one[..], &holed(6), &holed(12)].concat());
+        let r = |first, last| Range { first, last };
+        // Holes are no records: three wanted are in the first two batches, four too, five only with the third.
+        for (want, batches) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)] {
+            let mut decode = GapDecode::default();
+            let all = |first: i64, last: i64| last - first + 1;
+            let s = scan(0, &records, want, all, |_, _| false, &mut decode).unwrap();
+            assert_eq!((s.len, s.found, s.stopped), (batches * one.len(), 2 * batches as i64, false), "want {want}");
+            assert_eq!(decode.batches, batches);
+            let holes = [r(1, 3), r(5, 5), r(7, 9), r(11, 11), r(13, 15), r(17, 17)];
+            assert_eq!((s.gaps.all, s.gaps.batches), (holes[..2 * batches].to_vec(), vec![]));
+        }
     }
 }

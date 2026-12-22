@@ -788,7 +788,7 @@ impl Batch {
     }
 
     /// Decodes the records of `block`, this batch's record block.
-    fn records_in(&self, block: Bytes) -> Result<Vec<Record>, Error> {
+    pub fn records_in(&self, block: Bytes) -> Result<Vec<Record>, Error> {
         let base_offset = self.base_offset();
         let base_ts = self.base_timestamp();
         let mut rest = &block[..];

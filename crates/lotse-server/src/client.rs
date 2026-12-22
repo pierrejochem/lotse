@@ -1013,6 +1013,8 @@ pub(crate) struct Clients {
     share_fetches: Vec<kafka::share_fetch::PendingShareFetch>,
     /// Share acknowledgements waiting for their partitions' loads or writes.
     share_acks: Vec<kafka::share_acks::PendingShareAck>,
+    /// What this round's share fetches decoded to find holes compaction left.
+    share_scan: kafka::share_fetch::GapDecode,
 }
 
 impl Clients {

@@ -342,11 +342,6 @@ impl SharePartitions {
         left
     }
 
-    /// A waiting fetch is to be tried again in the next round, whatever else happens.
-    pub(crate) fn try_again(&mut self) {
-        self.changed = true;
-    }
-
     /// Whether something changed that a waiting fetch may find ([`SharePartitions::changed`]); cleared.
     pub(crate) fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)

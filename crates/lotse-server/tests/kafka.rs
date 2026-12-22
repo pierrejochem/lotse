@@ -20139,7 +20139,7 @@ fn release_makes_a_record_available_to_another_member() {
 }
 
 #[test]
-fn an_unheld_offset_is_121_per_offset() {
+fn an_unheld_offset_is_121_for_its_partition() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {
             let (node, root) = kip848_node(&rt).await;

@@ -2209,6 +2209,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         for job in clients.take_producer_id_jobs() {
             jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));
         }
+        if clients.share_fetches_deferred() {
+            // They have used up this round's share of the loop's time: on with the next, elections and all.
+            shared.work.set();
+        }
         for job in clients.take_share_jobs() {
             jobs.spawn(rt, share_state(marker_client.clone(), job, shared.clone()));
         }

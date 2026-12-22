@@ -287,6 +287,41 @@ impl SharePartition {
         self.next_fetch_offset() != self.end + 1 || self.in_flight() < i64::from(self.config.max_record_locks)
     }
 
+    /// How many records one acquisition of at most `max_records` hands out at most, by the locks that are free
+    /// ([`limits`](Self::limits)); with none free, only what came back can go out, whatever its number.
+    pub(crate) fn room(&self, max_records: i64) -> i64 {
+        let free = i64::from(self.config.max_record_locks) - self.in_flight();
+        if free > 0 { max_records.min(free) } else { max_records }
+    }
+
+    /// How many of the offsets `first..=last`, at or after the next fetch
+    /// offset, a fetch may acquire: those that came back, those the settled
+    /// state left out while its gaps are still open, and new ones while
+    /// there are locks for them.
+    pub(crate) fn acquirable(&self, first: i64, last: i64) -> i64 {
+        if first > last {
+            return 0;
+        }
+        let new = in_range(self.end + i64::from(!self.batches.is_empty()), i64::MAX, first, last);
+        let locks = self.in_flight() < i64::from(self.config.max_record_locks);
+        let mut n = if locks { new } else { 0 };
+        let floor = self.batches.range(..=first).next_back().map_or(first, |(&k, _)| k);
+        let mut covered = new;
+        for b in self.batches.range(floor..=last).map(|(_, b)| b) {
+            let within = in_range(b.first, b.last, first, last);
+            covered += within;
+            n += match &b.states {
+                States::Whole(r) if r.is_available() => within,
+                States::Whole(_) => 0,
+                States::PerOffset(_) if within == 0 => 0,
+                States::PerOffset(offsets) => {
+                    offsets.range(first..=last).filter(|(_, r)| r.is_available()).count() as i64
+                }
+            };
+        }
+        if self.gap_active() { n + (last - first + 1 - covered).max(0) } else { n }
+    }
+
     /// The offsets from the start to the end, Kafka's `numInFlightRecords`.
     fn in_flight(&self) -> i64 {
         if self.batches.is_empty() { 0 } else { self.end - self.start + 1 }
@@ -1167,6 +1202,11 @@ fn ack_batch(
         ack_record(config, r, ty, o, o, deadline, step)?;
     }
     Ok(())
+}
+
+/// How many offsets `a..=b` and `first..=last` share.
+fn in_range(a: i64, b: i64, first: i64, last: i64) -> i64 {
+    (b.min(last) - a.max(first) + 1).max(0)
 }
 
 /// The fetched ranges that are well formed: each first <= last and after the

@@ -932,3 +932,20 @@ fn the_start_passes_a_gap_the_settled_state_did_not_name() {
     assert!(p.skip_gaps(&[r(10, 14)]));
     assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 15));
 }
+
+#[test]
+fn acquirable_offsets_are_those_an_acquisition_would_take() {
+    let mut p = SharePartition::new(config(10), settled(0, vec![]), 1);
+    assert_eq!((p.acquirable(0, 9), p.acquirable(4, 3), p.room(500), p.room(3)), (10, 0, 10, 3));
+    p.acquire(0, "m1", &[r(0, 3), r(4, 7)], 8, AcquireMode::BatchOptimized);
+    p.acknowledge(0, "m1", &[ack(2, 3, vec![AckType::Release]), ack(6, 6, vec![AckType::Accept])]);
+    // 0, 1, 4, 5 and 7 are held, 2 and 3 came back, 6 is done, 8 and on are new.
+    assert_eq!((p.acquirable(2, 7), p.acquirable(2, 9), p.acquirable(8, 9), p.room(500)), (2, 4, 2, 2));
+    // With every lock used only what came back goes out.
+    p.acquire(0, "m1", &[r(8, 9)], 2, AcquireMode::BatchOptimized);
+    assert_eq!((p.acquirable(2, 20), p.room(500)), (2, 500));
+    // Offsets a settled state left out count while they may still be fetched.
+    let state = vec![batch(3, 4, 1, BatchState::Acknowledged), batch(7, 8, 1, BatchState::Available)];
+    let p = SharePartition::new(config(100), settled(0, state), 1);
+    assert_eq!((p.acquirable(0, 8), p.acquirable(0, 10)), (7, 9));
+}
