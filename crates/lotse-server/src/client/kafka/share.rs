@@ -58,8 +58,13 @@
 //! state changed; members that held records here and are no longer in the
 //! group (they left, or their session ran out) give them back; locks that
 //! ran out end; and what changed is written in the background.
+//!
+//! What a group with a dead-letter topic gives up is archiving first: only
+//! once that is written are the records written to the topic
+//! (`client/kafka/share_dlq.rs`), and only then are they archived and that
+//! written in turn, as Kafka's two phases.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use lotse_proto::{ErrorCode, ReadShareStateRequest, ReadShareStateResponse, WriteShareStateRequest};
@@ -74,7 +79,9 @@ use crate::groups::GroupKind;
 use crate::kafka_configs::group::{self, GroupConfigs, ShareReset};
 use crate::metadata::MetadataState;
 use crate::replica::{Error, Replica, StateMachine};
-use crate::share::{AckBatch, AckOutcome, Acquired, Range, Settled, ShareConfig, SharePartition, merge_adjacent};
+use crate::share::{
+    AckBatch, AckOutcome, Acquired, Archive, DlqConfig, Range, Settled, ShareConfig, SharePartition, merge_adjacent,
+};
 use crate::wire::GroupId;
 
 type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
@@ -148,6 +155,66 @@ struct Waiter {
     outcomes: Vec<AckOutcome>,
 }
 
+/// How often a write to the dead-letter topic is tried before its records are archived without, Kafka's
+/// `MAX_REQUEST_ATTEMPTS`.
+const LETTER_ATTEMPTS: u32 = 5;
+
+/// Records on their way to the dead-letter topic.
+#[derive(Debug, Default)]
+struct DeadLetters {
+    /// They went into archiving in the write in flight: until it succeeded a failover would deliver them again.
+    unwritten: Vec<Archive>,
+    /// Written as archiving, in the order they came: the first is what is sent, or is next.
+    ready: VecDeque<Archive>,
+    /// A write of the first is on its way.
+    sent: bool,
+    /// How often the first was tried, and when it may be again.
+    attempts: u32,
+    not_before: Option<Instant>,
+}
+
+impl DeadLetters {
+    fn is_empty(&self) -> bool {
+        self.unwritten.is_empty() && self.ready.is_empty()
+    }
+
+    /// `archives` are written as archiving. A run joins the one before it, so one write to the topic holds both.
+    fn add(&mut self, archives: Vec<Archive>) {
+        for a in archives {
+            let joinable = self.ready.len() > usize::from(self.sent);
+            match self.ready.back_mut().filter(|_| joinable) {
+                Some(b) if b.last + 1 == a.first && b.delivery_count == a.delivery_count && b.cause == a.cause => {
+                    b.last = a.last;
+                }
+                _ => self.ready.push_back(a),
+            }
+        }
+    }
+}
+
+/// Records to write to a group's dead-letter topic now ([`SharePartitions::due_letters`]).
+#[derive(Debug)]
+pub(super) struct DueLetters {
+    pub(super) key: ShareKey,
+    pub(super) generation: u64,
+    /// The data partition's group.
+    pub(super) group: GroupId,
+    pub(super) archive: Archive,
+    /// The group's dead-letter topic as it is configured now, if it still has one.
+    pub(super) dlq: Option<DlqConfig>,
+}
+
+/// What became of a write to a dead-letter topic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LetterOutcome {
+    /// Written up to and with this offset.
+    Written(i64),
+    /// Not written, or nobody knows: worth another try.
+    Retry(String),
+    /// Refused for good.
+    Refused(String),
+}
+
 /// A loaded share partition.
 #[derive(Debug)]
 struct Loaded {
@@ -176,6 +243,7 @@ struct Loaded {
     asked_at: Instant,
     /// Since when the group has no share session here: dropped [`IDLE_FOR`] later, once settled.
     idle: Option<Instant>,
+    dead: DeadLetters,
 }
 
 #[derive(Debug)]
@@ -209,6 +277,10 @@ pub(crate) struct SharePartitions {
     /// Something a waiting fetch may now find changed: a partition loaded or written, records released or
     /// acknowledged, a lock that ran out, a failed load that may be tried again, a partition no longer led here.
     changed: bool,
+    /// Writes to dead-letter topics on their way from this node, those of partitions dropped since included.
+    letters_sent: usize,
+    /// The partition whose dead letters went last: the others come before it again.
+    letters_after: Option<ShareKey>,
 }
 
 /// The group that replicates `partition` of `resource`.
@@ -545,6 +617,8 @@ impl SharePartitions {
                     // Every write holds the start: a resolved one is written now.
                     self.changed |= l.start_unwritten;
                     l.start_unwritten = false;
+                    let archives = std::mem::take(&mut l.dead.unwritten);
+                    l.dead.add(archives);
                     let done = l.writing.take().expect("checked");
                     self.acks.extend(done.into_iter().map(|w| (w.ticket, Ok(w.outcomes))));
                     write_if_due(key, l, &mut self.jobs);
@@ -649,6 +723,99 @@ impl SharePartitions {
         }
     }
 
+    /// The dead letters to write now, at most `room` partitions', with the partition after the one served last first.
+    /// Each is one write at a time; the caller says what became of it: [`SharePartitions::letters_on_their_way`], or
+    /// [`SharePartitions::letters_decided`] at once.
+    pub(super) fn due_letters(&mut self, room: usize, now: Instant) -> Vec<DueLetters> {
+        let mut due: Vec<DueLetters> = Vec::new();
+        for (key, slot) in &self.slots {
+            // One being compared with the coordinator's state may be altered since: what it gives up may be another's
+            // to deliver.
+            let Slot::Ready(l) = slot else { continue };
+            if l.dead.sent || l.check.is_some() || l.dead.not_before.is_some_and(|at| now < at) {
+                continue;
+            }
+            if let Some(archive) = l.dead.ready.front() {
+                due.push(DueLetters {
+                    key: key.clone(),
+                    generation: l.generation,
+                    group: l.group,
+                    archive: *archive,
+                    dlq: l.partition.config().dlq.clone(),
+                });
+            }
+        }
+        if let Some(after) = &self.letters_after {
+            let first = due.iter().position(|d| d.key > *after).unwrap_or(0);
+            due.rotate_left(first);
+        }
+        due.truncate(room);
+        if let Some(last) = due.last() {
+            self.letters_after = Some(last.key.clone());
+        }
+        due
+    }
+
+    /// How many writes to dead-letter topics are on their way.
+    pub(super) fn letters_sent(&self) -> usize {
+        self.letters_sent
+    }
+
+    /// The first dead letters of `key` are being written.
+    pub(super) fn letters_on_their_way(&mut self, key: &ShareKey) {
+        if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
+            l.dead.sent = true;
+            self.letters_sent += 1;
+        }
+    }
+
+    /// A write on its way ended with `outcome`; one of an earlier load changes nothing here, the records it was for
+    /// were found archiving again.
+    pub(super) fn letters_answered(&mut self, key: &ShareKey, generation: u64, outcome: LetterOutcome, now: Instant) {
+        self.letters_sent = self.letters_sent.saturating_sub(1);
+        if matches!(self.slots.get(key), Some(Slot::Ready(l)) if l.dead.sent) {
+            self.letters_decided(key, generation, outcome, now);
+        }
+    }
+
+    /// The first dead letters of `key` have `outcome`: archived once written, tried again later, or, refused or tried
+    /// [`LETTER_ATTEMPTS`] times, archived without: Kafka's "Failed to write to DLQ, proceeding to ARCHIVED
+    /// regardless". They would otherwise hold back the start offset, and with it the whole group, for ever.
+    pub(super) fn letters_decided(&mut self, key: &ShareKey, generation: u64, outcome: LetterOutcome, now: Instant) {
+        let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { return };
+        if l.generation != generation {
+            return;
+        }
+        let Some(a) = l.dead.ready.front().copied() else { return };
+        l.dead.sent = false;
+        let through = match outcome {
+            LetterOutcome::Written(through) => through.min(a.last),
+            LetterOutcome::Retry(why) if l.dead.attempts + 1 < LETTER_ATTEMPTS => {
+                l.dead.attempts += 1;
+                // Kafka's backoff: doubled from 2 s, at most 30 s.
+                l.dead.not_before = Some(now + Duration::from_secs((1 << l.dead.attempts).min(30)));
+                tracing::debug!(?key, %why, "a share group's dead letters are tried again");
+                return;
+            }
+            LetterOutcome::Retry(why) | LetterOutcome::Refused(why) => {
+                tracing::warn!(
+                    ?key, first = a.first, last = a.last, %why,
+                    "records a share group gave up are archived without a copy in its dead-letter topic"
+                );
+                a.last
+            }
+        };
+        (l.dead.attempts, l.dead.not_before) = (0, None);
+        if through < a.last {
+            l.dead.ready[0].first = through + 1;
+        } else {
+            l.dead.ready.pop_front();
+        }
+        l.partition.archive_done(a.first, through);
+        self.changed = true;
+        write_if_due(key, l, &mut self.jobs);
+    }
+
     /// Drops the partition of `key`, answering what waits for its writes
     /// with `code`. Its acquisitions are gone: whoever loads it next finds
     /// those records available. A fetch that waits for it here is told where
@@ -731,7 +898,10 @@ async fn loaded<R: Runtime, S: StateMachine>(
             b.first = b.first.max(start);
         }
     }
-    let partition = SharePartition::new(config, settled, epoch(term));
+    let mut partition = SharePartition::new(config, settled, epoch(term));
+    // What the state holds as archiving is written so already: it goes on from there.
+    let mut dead = DeadLetters::default();
+    dead.add(partition.take_archiving());
     Ok(Ok(Loaded {
         group,
         term,
@@ -745,6 +915,7 @@ async fn loaded<R: Runtime, S: StateMachine>(
         background: None,
         asked_at: view.now,
         idle: None,
+        dead,
     }))
 }
 
@@ -754,12 +925,13 @@ impl Loaded {
         (leader_epoch, state_epoch) == (self.partition.leader_epoch(), self.partition.state_epoch())
     }
 
-    /// Whether nothing is held by a member and everything is written.
+    /// Whether nothing is held by a member and everything is written, the dead letters too.
     fn settled(&self) -> bool {
         self.writing.is_none()
             && !self.start_unwritten
             && !self.partition.dirty()
             && self.partition.holders().is_empty()
+            && self.dead.is_empty()
     }
 }
 
@@ -802,6 +974,7 @@ fn write_if_due(key: &ShareKey, l: &mut Loaded, jobs: &mut Vec<ShareJob>) {
         batches: batches_of(&settled),
     };
     l.partition.mark_persisted();
+    l.dead.unwritten = l.partition.take_archiving();
     l.writing = Some(std::mem::take(&mut l.waiting));
     jobs.push(ShareJob { key: key.clone(), generation: l.generation, request: ShareRequest::Write(request) });
 }
@@ -824,3 +997,6 @@ impl super::super::Clients {
         self.shares.answered(key, generation, answer, view, groups).await
     }
 }
+
+#[cfg(test)]
+mod tests;

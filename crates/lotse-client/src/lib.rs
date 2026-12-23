@@ -721,8 +721,32 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// a partition. Returns the offset of its first record once the batch is
     /// committed.
     pub async fn produce(&self, stream: &str, partition: u32, batch: Bytes) -> Result<u64, ClientError> {
+        self.produce_pinned(stream, None, partition, batch).await
+    }
+
+    /// [`Client::produce`] to `stream` only while that name is the resource
+    /// `resource_id`: if it was deleted and created again, perhaps by
+    /// another tenant, the produce ends with [`ClientError::UnknownStream`]
+    /// and nothing is written.
+    pub async fn produce_to(
+        &self,
+        stream: &str,
+        resource_id: u64,
+        partition: u32,
+        batch: Bytes,
+    ) -> Result<u64, ClientError> {
+        self.produce_pinned(stream, Some(resource_id), partition, batch).await
+    }
+
+    async fn produce_pinned(
+        &self,
+        stream: &str,
+        pin: Option<u64>,
+        partition: u32,
+        batch: Bytes,
+    ) -> Result<u64, ClientError> {
         if !self.cfg.idempotent {
-            return self.retrying(|| self.produce_once(stream, partition, batch.clone(), false, None)).await;
+            return self.retrying(|| self.produce_once_to(stream, partition, batch.clone(), false, None, pin)).await;
         }
         let records = lotse_record::Batch::parse(&batch)
             .map_err(|e| ClientError::Broker { code: ErrorCode::CORRUPT_BATCH, message: Some(e.to_string()) })?
@@ -734,6 +758,11 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         // The sequence belongs to the incarnation the stream has now; the
         // produce stays with it (ADR 0107).
         let resource_id = self.retrying(|| async { Ok(self.route(stream, partition).await?.0.resource_id) }).await?;
+        if pin.is_some_and(|p| p != resource_id) {
+            // What this client remembers may be the older one: it asks again next time.
+            self.forget(stream, partition);
+            return Err(ClientError::UnknownStream(stream.into(), partition));
+        }
         let key = (resource_id, partition);
         let (producer_id, epoch, seq) = self.next_sequence(&key).await?;
         let mut stamped = bytes::BytesMut::from(&batch[..]);

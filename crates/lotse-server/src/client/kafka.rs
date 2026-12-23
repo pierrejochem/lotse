@@ -1329,6 +1329,7 @@ mod records;
 pub(crate) mod sessions;
 pub(crate) mod share;
 pub(crate) mod share_acks;
+pub(crate) mod share_dlq;
 pub(crate) mod share_fetch;
 mod share_groups;
 pub(crate) mod share_offsets;

@@ -79,7 +79,8 @@ pub(crate) mod hold;
 mod ids;
 mod kafka;
 pub(crate) use kafka::ProducerIdJob;
-pub(crate) use kafka::share::{ShareAnswer, ShareJob, ShareKey, ShareRequest};
+pub(crate) use kafka::share::{LetterOutcome, ShareAnswer, ShareJob, ShareKey, ShareRequest};
+pub(crate) use kafka::share_dlq::{LetterJob, outcome_of};
 pub(crate) use kafka::share_offsets::{SHARE_ENDS_TIMEOUT, ShareEndsJob};
 mod length;
 mod limits;
@@ -1008,6 +1009,8 @@ pub(crate) struct Clients {
     classic: kafka::classic::ClassicGroups,
     /// Kafka's share partitions this node leads (KIP-932).
     shares: kafka::share::SharePartitions,
+    /// Writes to share groups' dead-letter topics for the node to make.
+    letter_jobs: Vec<LetterJob>,
     /// Kafka's share sessions on this node (KIP-932).
     share_sessions: kafka::share_sessions::ShareSessions,
     /// Descriptions of share groups' offsets waiting for partitions' end offsets.
@@ -1539,6 +1542,7 @@ impl Clients {
         // A closed connection's share sessions end first, so what their members held is written with the round.
         self.end_closed_share_sessions(view);
         self.shares.round(view, groups);
+        self.dead_letters(view, groups).await?;
 
         // Commits bring new data, applying moves the last stable offset.
         let commits: u64 = groups.values().map(|g| g.raft_ref().commit() + g.applied()).sum();

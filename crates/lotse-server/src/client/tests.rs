@@ -5202,6 +5202,8 @@ struct CoordDriver {
     behind: bool,
     /// The wall clock.
     unix_ms: u64,
+    /// The streams, where a test makes its own.
+    streams: Option<&'static [StreamConfig]>,
 }
 
 impl CoordDriver {
@@ -5218,6 +5220,7 @@ impl CoordDriver {
             lagging: &NOT_LAGGING,
             behind: false,
             unix_ms: 0,
+            streams: None,
         }
     }
 
@@ -5231,7 +5234,7 @@ impl CoordDriver {
         static ADDRS: BTreeMap<NodeId, String> = BTreeMap::new();
         static VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
         ClusterView {
-            streams: if self.two_partitions { &TWO[..] } else { &STREAMS[..] },
+            streams: self.streams.unwrap_or(if self.two_partitions { &TWO[..] } else { &STREAMS[..] }),
             queues: &[],
             exchanges: &[],
             deleted: self.deleted,

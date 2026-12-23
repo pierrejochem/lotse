@@ -11,6 +11,7 @@
 //! Everything here is free of I/O; time arrives as milliseconds from the
 //! caller's clock.
 
+pub(crate) mod dlq;
 mod partition;
 pub(crate) mod record;
 pub(crate) mod states;

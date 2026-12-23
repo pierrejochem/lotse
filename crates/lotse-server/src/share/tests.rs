@@ -1110,3 +1110,63 @@ fn a_moving_log_start_keeps_the_rules_under_random_changes() {
         }
     }
 }
+
+/// Offsets 0 to 9 rejected by a member of a group with a dead-letter topic, in two batches.
+fn archiving() -> SharePartition {
+    let mut p = SharePartition::new(with_dlq(), settled(0, vec![]), 0);
+    p.acquire(NOW, "m1", &[r(0, 4)], 500, AcquireMode::BatchOptimized);
+    p.acquire(NOW, "m1", &[r(5, 9)], 500, AcquireMode::BatchOptimized);
+    p.acknowledge(NOW, "m1", &[ack(0, 4, vec![AckType::Reject]), ack(5, 9, vec![AckType::Reject])]);
+    p.mark_persisted();
+    p
+}
+
+#[test]
+fn letters_done_are_archived_and_free_their_locks() {
+    let mut p = archiving();
+    p.archive_done(0, 9);
+    assert!(p.dirty());
+    assert_eq!(p.settled(), settled(10, vec![]));
+    // A part, across two batches: the start follows what is done, the rest stays.
+    let mut p = archiving();
+    p.archive_done(3, 6);
+    assert_eq!(
+        p.settled().batches,
+        [
+            batch(0, 2, 1, BatchState::Archiving),
+            batch(3, 4, 1, BatchState::Archived),
+            batch(5, 6, 1, BatchState::Archived),
+            batch(7, 9, 1, BatchState::Archiving)
+        ]
+    );
+    p.archive_done(0, 2);
+    assert_eq!(p.settled(), settled(7, vec![batch(7, 9, 1, BatchState::Archiving)]));
+    p.archive_done(7, 9);
+    assert_eq!(p.settled(), settled(10, vec![]));
+}
+
+#[test]
+fn letters_done_change_no_record_in_another_state() {
+    let mut p = SharePartition::new(with_dlq(), settled(0, vec![]), 0);
+    p.acquire(NOW, "m1", &[r(0, 4)], 500, AcquireMode::BatchOptimized);
+    p.acknowledge(NOW, "m1", &[ack(1, 1, vec![AckType::Release]), ack(2, 2, vec![AckType::Reject])]);
+    p.mark_persisted();
+    let before = p.settled();
+    p.archive_done(10, 20);
+    p.archive_done(0, 1);
+    p.archive_done(3, 4);
+    assert!(!p.dirty());
+    assert_eq!(p.settled(), before);
+    p.archive_done(0, 4);
+    assert_eq!(p.holders().len(), 1, "still held: {:?}", p.settled());
+    assert_eq!(p.next_fetch_offset(), 1, "still available");
+}
+
+#[test]
+fn letters_the_log_start_passed_do_not_hold_the_group_back() {
+    let mut p = archiving();
+    p.move_start(7);
+    p.archive_done(0, 9);
+    assert_eq!(p.settled(), settled(10, vec![]));
+    assert_eq!(p.acquire(NOW, "m1", &[r(10, 10)], 500, AcquireMode::BatchOptimized), vec![got(10, 10, 1)]);
+}

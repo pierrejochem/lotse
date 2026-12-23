@@ -2686,3 +2686,341 @@ fn a_coordinator_whose_metadata_may_be_behind_initialises_no_stream() {
         assert_eq!(claimed(&mut d, &mut groups, 1).await, (ErrorCode::NONE, -1), "held: as the others");
     });
 }
+
+// The dead-letter topic (`client/kafka/share_dlq.rs`): what the node's tasks write is only taken here, and the outcome
+// handed back as they would.
+
+use crate::client::{LetterJob, LetterOutcome};
+use crate::share::ArchiveCause;
+
+const DLQ_TOPIC: (&str, &str) = ("errors.deadletterqueue.topic.name", "dlq.open");
+const DLQ_COPY: (&str, &str) = ("errors.deadletterqueue.copy.record.enable", "true");
+
+/// Applies a change to the metadata state.
+async fn change(groups: &mut Groups, change: crate::metadata::Change) {
+    let r = groups.get_mut(&G).unwrap();
+    r.propose_internal(crate::metadata::record(&change)).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+}
+
+/// Creates topics, `(tenant, name, takes dead letters)`, and has the node know them beside `orders`.
+async fn with_topics(d: &mut CoordDriver, groups: &mut Groups, topics: &[(&str, &str, bool)]) {
+    for &(tenant, name, open) in topics {
+        if tenant != DEFAULT_TENANT {
+            change(groups, crate::metadata::Change::CreateTenant { name: tenant.into(), incarnated: true }).await;
+        }
+        let enable = ("errors.deadletterqueue.group.enable".to_string(), open.to_string());
+        let create = crate::metadata::Change::CreateTopic {
+            name: name.into(),
+            tenant: tenant.into(),
+            partitions: vec![vec![1], vec![1]],
+            settings: Default::default(),
+            segment_ms: 0,
+            kafka_configs: BTreeMap::from([enable]),
+        };
+        change(groups, create).await;
+    }
+    let state = groups[&G].metadata();
+    let mut streams = vec![StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G] }];
+    streams.extend(state.streams.values().map(|s| StreamConfig {
+        name: s.name.clone(),
+        resource_id: s.resource_id,
+        partitions: s.partitions.iter().map(|p| p.0).collect(),
+    }));
+    assert_eq!(streams.len(), topics.len() + 1);
+    let configured = [(7, "orders".to_string())];
+    d.access = Box::leak(Box::new(crate::access::Access::build(&crate::AuthConfig::none(), &configured, state)));
+    d.streams = Some(streams.leak());
+}
+
+/// [`holding`] three records in a group whose dead-letter topic is `dlq.open`, which exists and takes them.
+async fn holding_with_dlq(rt: &SimRuntime, configs: &[(&str, &str)]) -> (CoordDriver, Groups, Arc<Outbox>, i64) {
+    let (mut d, mut groups, conn, s) = holding(rt, 3, &[&[DLQ_TOPIC], configs].concat()).await;
+    with_topics(&mut d, &mut groups, &[(DEFAULT_TENANT, "dlq.open", true)]).await;
+    (d, groups, conn, s)
+}
+
+/// `m1` rejects offsets `first..=last`.
+async fn reject(d: &mut CoordDriver, groups: &mut Groups, conn: &Arc<Outbox>, epoch: i32, first: i64, last: i64) {
+    share_ack(d, groups, conn, 100 + epoch, ("m1", epoch, 0), &[(first, last, &[3])]).await;
+}
+
+/// The letters to write once the states changed are written, as the node's rounds go.
+async fn letter_jobs(d: &mut CoordDriver, groups: &mut Groups) -> Vec<LetterJob> {
+    serve(d, groups).await;
+    d.rounds(groups).await;
+    d.clients.take_letter_jobs()
+}
+
+/// Hands back what became of `job`, and writes the state it changes.
+async fn letters_end(d: &mut CoordDriver, groups: &mut Groups, job: &LetterJob, outcome: LetterOutcome) {
+    let view = d.view();
+    d.clients.letters_written(&job.key, job.generation, outcome, &view);
+    serve(d, groups).await;
+}
+
+fn retry() -> LetterOutcome {
+    LetterOutcome::Retry("no leader".into())
+}
+
+/// The state the coordinator holds offset `o` in, `None` if it names none.
+async fn state_of(d: &mut CoordDriver, groups: &mut Groups, o: i64) -> Option<u8> {
+    held(d, groups).await.batches.iter().find(|b| (b.first..=b.last).contains(&o)).map(|b| b.state)
+}
+
+#[test]
+fn a_dlq_write_that_fails_is_retried_and_the_record_stays_archiving() {
+    Sim::new(150).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        assert_eq!((job.stream.as_str(), job.partition), ("dlq.open", 0));
+        let a = job.letters.archive;
+        assert_eq!((a.first, a.last, a.delivery_count, a.cause), (s, s + 2, 1, ArchiveCause::Rejected));
+        // Kafka's backoff: 2, 4, 8 and 16 seconds between five tries. The records stay archiving, and nothing passes
+        // them, whatever else happens.
+        for wait in [2, 4, 8, 16] {
+            letters_end(&mut d, &mut groups, job, retry()).await;
+            let from = d.now;
+            for (at, tried) in
+                [(Duration::from_secs(wait) - Duration::from_millis(1), 0), (Duration::from_secs(wait), 1)]
+            {
+                d.now = from + at;
+                assert_eq!(letter_jobs(&mut d, &mut groups).await.len(), tried, "{at:?}");
+                assert_eq!(state_of(&mut d, &mut groups, s).await, Some(share_batch_state::ARCHIVING));
+                assert_eq!(held(&mut d, &mut groups).await.start_offset, s);
+            }
+        }
+        letters_end(&mut d, &mut groups, job, LetterOutcome::Written(s + 2)).await;
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3, "archived once written");
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty(), "and written once");
+    });
+}
+
+/// Kafka's "Failed to write to DLQ, proceeding to ARCHIVED regardless": a topic that takes nothing does not hold the
+/// group back, whose record locks the archiving records use up.
+#[test]
+fn a_dlq_that_never_takes_the_records_does_not_wedge_the_group() {
+    for refused in [false, true] {
+        Sim::new(151).run(|rt| async move {
+            let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+            reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+            let tries = if refused { 1 } else { 5 };
+            for _ in 0..tries {
+                d.now = d.now + Duration::from_secs(16);
+                let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+                assert_eq!(held(&mut d, &mut groups).await.start_offset, s);
+                let outcome = if refused { LetterOutcome::Refused("too long".into()) } else { retry() };
+                letters_end(&mut d, &mut groups, job, outcome).await;
+            }
+            assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3);
+            d.now = d.now + Duration::from_secs(60);
+            assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+        });
+    }
+}
+
+/// Before the state says archiving, a failover delivers the record again: a dead letter written by then would be of a
+/// record that is still to be processed.
+#[test]
+fn no_dead_letter_is_written_before_the_state_that_says_so() {
+    Sim::new(152).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+        d.rounds(&mut groups).await;
+        let [write] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let write = write.clone();
+        d.rounds(&mut groups).await;
+        assert!(d.clients.take_letter_jobs().is_empty(), "the state is not written yet");
+        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        let view = d.view();
+        d.clients.share_answered(&write.key, write.generation, lost, &view, &groups).await.unwrap();
+        d.now = d.now + Duration::from_millis(100);
+        d.rounds(&mut groups).await;
+        assert_eq!(loaded(&mut d, &mut groups).await.next_fetch_offset(), s, "delivered again");
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+    });
+}
+
+#[test]
+fn a_record_at_the_delivery_limit_goes_to_the_dlq_topic() {
+    Sim::new(153).run(|rt| async move {
+        let (mut d, mut groups, _conn, s) = holding_with_dlq(&rt, &[("share.delivery.count.limit", "2")]).await;
+        d.now = d.now + Duration::from_secs(31);
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty(), "it may be delivered once more");
+        let now = d.now;
+        assert_eq!(acquire(loaded(&mut d, &mut groups).await, now, "m2", s, s + 2), [(s, s + 2, 2)]);
+        d.now = d.now + Duration::from_secs(31);
+        d.rounds(&mut groups).await;
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        let a = job.letters.archive;
+        assert_eq!((a.first, a.last, a.delivery_count, a.cause), (s, s + 2, 2, ArchiveCause::DeliveryLimit));
+    });
+}
+
+/// A new leader finds the records archiving and goes on. What the old one had written to the topic and noted is not
+/// written again; what it had written and could not note is, as in Kafka: at least once.
+#[test]
+fn a_new_leader_resumes_archiving_batches() {
+    for (noted, name) in [(false, "not noted"), (true, "noted")] {
+        Sim::new(154).run(move |rt| async move {
+            let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+            reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+            let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+            let (streams, access) = (d.streams, d.access);
+            if noted {
+                letters_end(&mut d, &mut groups, job, LetterOutcome::Written(s + 2)).await;
+            }
+            for resumed in [!noted, false] {
+                new_term(&rt, &mut groups).await;
+                d = CoordDriver::new(&rt);
+                (d.streams, d.access) = (streams, access);
+                loaded(&mut d, &mut groups).await;
+                let jobs = letter_jobs(&mut d, &mut groups).await;
+                assert_eq!(jobs.len(), usize::from(resumed), "{name}");
+                for job in jobs {
+                    let a = job.letters.archive;
+                    assert_eq!((a.first, a.last, a.cause), (s, s + 2, ArchiveCause::Rejected));
+                    letters_end(&mut d, &mut groups, &job, LetterOutcome::Written(s + 2)).await;
+                }
+                assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_group_without_a_topic_just_archives() {
+    Sim::new(155).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[DLQ_COPY]).await;
+        with_topics(&mut d, &mut groups, &[(DEFAULT_TENANT, "dlq.open", true)]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3);
+        // One whose topic is taken away while records are on their way: they are archived without.
+        let (mut d, mut groups, conn, s) = holding_with_dlq(&rt.node("other"), &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+        serve(&mut d, &mut groups).await;
+        set_group_configs(&mut groups, &[(DLQ_TOPIC.0, "")]).await;
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+        serve(&mut d, &mut groups).await;
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3);
+    });
+}
+
+/// The topic has to say it takes dead letters, have the prefix and be the group's tenant's: a principal who may
+/// configure a group cannot have the cluster write anywhere else.
+#[test]
+fn letters_go_only_to_a_topic_of_the_tenant_that_takes_them() {
+    let topics = [
+        (DEFAULT_TENANT, "dlq.open", true),
+        (DEFAULT_TENANT, "dlq.closed", false),
+        (DEFAULT_TENANT, "other", true),
+        ("acme", "dlq.acme", true),
+    ];
+    for (name, taken) in [
+        ("dlq.open", true),
+        ("dlq.closed", false),
+        ("other", false),
+        ("dlq.acme", false),
+        ("dlq.missing", false),
+        ("orders", false),
+    ] {
+        Sim::new(156).run(move |rt| async move {
+            let (mut d, mut groups, conn, s) = holding(&rt, 3, &[(DLQ_TOPIC.0, name), DLQ_COPY]).await;
+            with_topics(&mut d, &mut groups, &topics).await;
+            reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+            let jobs = letter_jobs(&mut d, &mut groups).await;
+            assert_eq!(
+                jobs.iter().map(|j| j.stream.as_str()).collect::<Vec<_>>(),
+                if taken { vec![name] } else { vec![] }
+            );
+            if let [job] = &jobs[..] {
+                let id = d.streams.unwrap().iter().find(|s| s.name == name).unwrap().resource_id;
+                assert_eq!(job.resource_id, id, "the very topic that was checked");
+            } else {
+                serve(&mut d, &mut groups).await;
+                assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3, "{name}: archived without");
+            }
+        });
+    }
+}
+
+/// A node whose metadata state may be behind does not give records up for a topic it does not know, or knows closed.
+#[test]
+fn a_node_behind_tries_again_for_a_topic_it_does_not_know() {
+    Sim::new(157).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[DLQ_TOPIC]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+        d.behind = true;
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+        assert_eq!(state_of(&mut d, &mut groups, s).await, Some(share_batch_state::ARCHIVING));
+        d.behind = false;
+        with_topics(&mut d, &mut groups, &[(DEFAULT_TENANT, "dlq.open", true)]).await;
+        d.now = d.now + Duration::from_secs(2);
+        assert_eq!(letter_jobs(&mut d, &mut groups).await.len(), 1);
+    });
+}
+
+#[test]
+fn copy_record_enable_copies_key_and_value() {
+    for copy in [false, true] {
+        Sim::new(158).run(move |rt| async move {
+            let configs: &[(&str, &str)] = if copy { &[DLQ_COPY] } else { &[] };
+            let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, configs).await;
+            reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+            serve(&mut d, &mut groups).await;
+            // What is deleted meanwhile is not copied, though the log still holds it.
+            delete_up_to(&mut d, &mut groups, s + 1).await;
+            let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+            let (batch, through) = job.letters.batch().unwrap();
+            assert_eq!(through, s + 2);
+            let records = Batch::parse(&batch).unwrap().0.records().unwrap();
+            let values: Vec<_> = records.iter().map(|r| r.value.clone()).collect();
+            let want =
+                [None, Some("v1"), Some("v2")].map(|v| v.filter(|_| copy).map(|v| Bytes::from_static(v.as_bytes())));
+            assert_eq!(values, want);
+        });
+    }
+}
+
+/// Nothing of it is written while cluster version 0.4 is in force: no share partition is held then.
+#[test]
+fn no_dead_letter_is_written_below_cluster_version_0_5() {
+    Sim::new(159).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+        put_share_group(&mut groups, &["m1"]).await;
+        set_group_configs(&mut groups, &[DLQ_TOPIC]).await;
+        let mut d = CoordDriver::new(&rt);
+        let before = groups[&G].raft_ref().last_index();
+        let view = d.view();
+        assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)));
+        assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+        assert!(!d.clients.shares.is_loaded(&key()));
+        assert_eq!(groups[&G].raft_ref().last_index(), before);
+    });
+}
+
+#[test]
+fn what_a_produce_to_a_dlq_topic_ends_with() {
+    use lotse_client::ClientError;
+    let of = |r| crate::client::outcome_of(r, 5);
+    let broker = |code| Err(ClientError::Broker { code, message: None });
+    assert_eq!(of(Ok(0)), LetterOutcome::Written(5));
+    // It is in the log, if on too few voters: written again it would be there twice.
+    assert_eq!(of(broker(ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND)), LetterOutcome::Written(5));
+    for again in [
+        broker(ErrorCode::NOT_LEADER),
+        broker(ErrorCode::STORAGE_FULL),
+        Err(ClientError::Unknown(String::new())),
+        Err(ClientError::GaveUp(Duration::ZERO, String::new())),
+        Err(ClientError::UnknownStream("dlq.open".into(), 0)),
+    ] {
+        assert!(matches!(of(again), LetterOutcome::Retry(_)));
+    }
+    for never in [ErrorCode::MESSAGE_TOO_LARGE, ErrorCode::QUOTA_EXCEEDED, ErrorCode::UNAUTHORIZED] {
+        assert!(matches!(of(broker(never)), LetterOutcome::Refused(_)));
+    }
+}

@@ -890,10 +890,41 @@ impl SharePartition {
     /// be written to the dead-letter topic. Each is handed out once per
     /// partition built; they stay archiving, and keep the start offset
     /// before them, until a later change archives them.
-    // Taken by the dead-letter topic's writer (a later change); until then only tests do.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_archiving(&mut self) -> Vec<Archive> {
         std::mem::take(&mut self.archiving)
+    }
+
+    /// The archiving records among the offsets `first..=last` are archived:
+    /// they were written to the dead-letter topic, or given up. The second
+    /// phase of Kafka's `initiateDLQAndArchive`. Offsets in another state,
+    /// or no longer in flight, are left alone.
+    pub(crate) fn archive_done(&mut self, first: i64, last: i64) {
+        let floor = self.batches.range(..=first).next_back().map_or(first, |(&k, _)| k);
+        if floor > last {
+            return;
+        }
+        let mut changed = false;
+        for batch in self.batches.range_mut(floor..=last).map(|(_, b)| b).filter(|b| b.last >= first) {
+            let mut archive = |r: &mut Record| {
+                if r.state == BatchState::Archiving {
+                    *r = Record::settled(BatchState::Archived, r.delivery_count);
+                    changed = true;
+                }
+            };
+            if (batch.first < first || batch.last > last)
+                && matches!(&batch.states, States::Whole(r) if r.state == BatchState::Archiving)
+            {
+                batch.split();
+            }
+            match &mut batch.states {
+                States::Whole(r) => archive(r),
+                States::PerOffset(offsets) => offsets.range_mut(first..=last).for_each(|(_, r)| archive(r)),
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.advance_start();
+        }
     }
 
     /// Whether the settled state's gaps are still to be fetched.

@@ -21063,3 +21063,188 @@ fn a_viewer_describes_share_offsets_and_changes_none() {
         })
     });
 }
+
+// The dead-letter topic of a share group (KIP-1191).
+
+const DLQ_ENABLE: &str = "errors.deadletterqueue.group.enable";
+const DLQ_TOPIC: &str = "errors.deadletterqueue.topic.name";
+const DLQ_COPY: &str = "errors.deadletterqueue.copy.record.enable";
+
+/// Every record of partition `partition` of `stream`: its key, value and headers.
+type Letter = (Option<Vec<u8>>, Option<Vec<u8>>, Vec<(String, String)>);
+
+async fn letters(root: &Client<SimRuntime>, stream: &str, partition: u32) -> Vec<Letter> {
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let (mut found, mut at) = (Vec::new(), 0);
+    loop {
+        let f = root.fetch(stream, partition, at, Duration::ZERO).await.unwrap();
+        let next = f.next_offset(at);
+        if next == at {
+            return found;
+        }
+        at = next;
+        for r in f.committed_batches().unwrap().iter().flat_map(|b| b.records().unwrap()) {
+            let headers = r.headers.iter().map(|h| (text(&h.key), text(h.value.as_deref().unwrap()))).collect();
+            found.push((r.key.map(|k| k.to_vec()), r.value.map(|v| v.to_vec()), headers));
+        }
+    }
+}
+
+/// The headers of the dead letter of `offset` of partition 0 of `orders`, given up by share group `workers`.
+fn letter_headers(offset: i64, count: u16, message: &str) -> Vec<(String, String)> {
+    [
+        ("__dlq.errors.topic", "orders".to_string()),
+        ("__dlq.errors.partition", "0".into()),
+        ("__dlq.errors.offset", offset.to_string()),
+        ("__dlq.errors.group", "workers".into()),
+        ("__dlq.errors.delivery.count", count.to_string()),
+        ("__dlq.errors.message", message.into()),
+    ]
+    .map(|(k, v)| (k.to_string(), v))
+    .to_vec()
+}
+
+/// A node with topic `orders` and share group `workers`, given `configs`, whose member holds the records a, b and c,
+/// keyed ka, kb and kc: the node, its native client, the member's connection, the session's next epoch, the partition
+/// and the first record's offset. Topic `dlq.open` takes dead letters, `dlq.closed` does not say so.
+async fn holding_three(
+    rt: &SimRuntime,
+    configs: &[(&str, &str)],
+) -> (Node<SimRuntime>, Client<SimRuntime>, ShareMember, SimConn, i32, ([u8; 16], i32), i64) {
+    let (node, root) = kip848_node(rt).await;
+    let (m, topic) = share_member(rt, "c1", "workers").await;
+    let conn = kafka_as(rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+    let topics = vec![creatable("dlq.open", 1, 1, &[(DLQ_ENABLE, "true")]), creatable("dlq.closed", 1, 1, &[])];
+    let r = create_topics(&conn, 1, topics, false).await;
+    assert!(r.topics.iter().all(|t| t.error_code == 0), "{r:?}");
+    share_configs(&conn, 2, "workers", &[&[("share.auto.offset.reset", "earliest")], configs].concat()).await;
+    let records = [(1000, Some(&b"ka"[..]), &b"a"[..]), (1000, Some(b"kb"), b"b"), (1000, Some(b"kc"), b"c")];
+    root.produce("orders", 0, native_batch(&records)).await.unwrap();
+    rt.sleep(TICK * 20).await;
+    let (tp, mut id) = ((topic, 0), 10);
+    let (r, epoch) = share_fetch_until_acquired(rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+    assert_eq!(acquired_values(&r), ["a", "b", "c"]);
+    let first = acquired_of(&r)[0].0;
+    (node, root, m, conn, epoch, tp, first)
+}
+
+/// Waits until share group `workers` starts partition 0 of `orders` at `offset`.
+async fn started_at(rt: &SimRuntime, conn: &SimConn, offset: i64) {
+    for id in 500..600 {
+        let g = describe_share_offsets(conn, id, "workers", Some(&[("orders", &[0])])).await;
+        if share_offsets(&g).first().is_some_and(|p| p.2 == offset) {
+            return;
+        }
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("the group did not get past the records it gave up");
+}
+
+#[test]
+fn a_rejected_record_is_written_to_the_dlq_topic_with_headers_and_archived() {
+    for copy in ["false", "true"] {
+        lotse_sim::check_few_seeds(2, |seed| {
+            Sim::new(seed).run(|rt| async move {
+                let configs = [(DLQ_TOPIC, "dlq.open"), (DLQ_COPY, copy)];
+                let (node, root, m, conn, epoch, tp, first) = holding_three(&rt, &configs).await;
+                let ack = share_ack_of("workers", &m.member_id, epoch, tp, &[(first, first + 2, &[1, 3, 1])]);
+                assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &ack).await), (0, vec![0]));
+                started_at(&rt, &conn, first + 3).await;
+                let (key, value) =
+                    if copy == "true" { (Some(b"kb".to_vec()), Some(b"b".to_vec())) } else { (None, None) };
+                let headers = letter_headers(first + 1, 1, "Offset rejected by client.");
+                assert_eq!(letters(&root, "dlq.open", 0).await, [(key, value, headers)]);
+                stop(node).await;
+            })
+        });
+    }
+}
+
+/// Kafka checks at config time only that the name does not start with `__`; what the topic must be is checked when a
+/// record is written, and a record that cannot be is archived without a copy.
+#[test]
+fn a_dlq_topic_that_may_not_be_written_to_is_taken_at_config_time_and_gets_nothing() {
+    // No such topic; one that takes no dead letters; one that does, but without Kafka's prefix.
+    for name in ["dlq.missing", "dlq.closed", "plain"] {
+        lotse_sim::check_few_seeds(1, |seed| {
+            Sim::new(seed).run(|rt| async move {
+                let configs = [(DLQ_TOPIC, name), (DLQ_COPY, "true")];
+                let (node, root, m, conn, epoch, tp, first) = holding_three(&rt, &configs).await;
+                let r = create_topics(&conn, 3, vec![creatable("plain", 1, 1, &[(DLQ_ENABLE, "true")])], false).await;
+                assert_eq!(r.topics[0].error_code, 0, "{r:?}");
+                let ack = share_ack_of("workers", &m.member_id, epoch, tp, &[(first, first + 2, &[3])]);
+                assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &ack).await), (0, vec![0]));
+                started_at(&rt, &conn, first + 3).await;
+                for stream in ["dlq.open", "dlq.closed", "plain"] {
+                    assert_eq!(letters(&root, stream, 0).await, [], "{stream}");
+                }
+                assert!(resource_id_of(&root, "dlq.missing").await.is_none(), "and it is not created");
+                let ops = [(DLQ_TOPIC, SET, Some("__dead"))];
+                assert_eq!(alter_group_incrementally(&conn, 91, "workers", &ops, false).await.0, 40);
+                stop(node).await;
+            })
+        });
+    }
+}
+
+#[test]
+fn a_letter_goes_to_the_partition_of_its_number_modulo_the_topic_s() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = create_topics(&conn, 1, vec![creatable("dlq.two", 2, 1, &[(DLQ_ENABLE, "true")])], false).await;
+            assert_eq!(r.topics[0].error_code, 0, "{r:?}");
+            let configs = [("share.auto.offset.reset", "earliest"), (DLQ_TOPIC, "dlq.two")];
+            share_configs(&conn, 2, "workers", &configs).await;
+            root.produce("orders", 5, native_batch(&[(1000, None, b"a")])).await.unwrap();
+            let (tp, mut id) = ((topic, 5), 10);
+            let member = ("workers", m.member_id.as_str());
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, member, 0, &[tp], &mut id).await;
+            let (first, last, _) = acquired_of(&r)[0];
+            let ack = share_ack_of("workers", &m.member_id, epoch, tp, &[(first, last, &[3])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &ack).await), (0, vec![0]));
+            for _ in 0..100 {
+                if !letters(&root, "dlq.two", 1).await.is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            let found = letters(&root, "dlq.two", 1).await;
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].2[1], ("__dlq.errors.partition".to_string(), "5".to_string()));
+            assert_eq!(letters(&root, "dlq.two", 0).await, []);
+            stop(node).await;
+        })
+    });
+}
+
+/// A write meant for one resource does not go to another that has its name since: names are the cluster's, and the new
+/// one may be another tenant's.
+#[test]
+fn produce_to_writes_to_the_resource_named_and_no_other_of_its_name() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let one = || native_batch(&[(1000, None, b"a")]);
+            root.create_stream("dlq.x", 1, 1).await.unwrap();
+            let old = resource_id_of(&root, "dlq.x").await.unwrap();
+            root.produce_to("dlq.x", old, 0, one()).await.unwrap();
+            root.delete("dlq.x").await.unwrap();
+            rt.sleep(TICK * 20).await;
+            root.create_stream("dlq.x", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let new = resource_id_of(&root, "dlq.x").await.unwrap();
+            assert_ne!(old, new);
+            for _ in 0..2 {
+                let r = root.produce_to("dlq.x", old, 0, one()).await;
+                assert!(matches!(r, Err(lotse_client::ClientError::UnknownStream(..))), "{r:?}");
+            }
+            assert_eq!(letters(&root, "dlq.x", 0).await.len(), 0);
+            root.produce_to("dlq.x", new, 0, one()).await.unwrap();
+            assert_eq!(letters(&root, "dlq.x", 0).await.len(), 1);
+            stop(node).await;
+        })
+    });
+}

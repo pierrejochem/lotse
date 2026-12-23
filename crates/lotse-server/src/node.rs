@@ -882,6 +882,13 @@ enum Command {
         generation: u64,
         answer: crate::client::ShareAnswer,
     },
+    /// A share group's dead letters were written to their topic, or not
+    /// (KIP-1191).
+    LettersWritten {
+        key: crate::client::ShareKey,
+        generation: u64,
+        outcome: crate::client::LetterOutcome,
+    },
     /// The transaction coordinator handed out a producer id for a Kafka
     /// client's `InitProducerId`, or refused.
     ProducerIdGot {
@@ -1655,6 +1662,29 @@ async fn share_state<R: Runtime>(
     shared.work.set();
 }
 
+/// Writes a share group's dead letters to their topic and hands the outcome
+/// to the main loop, which tries again what may be (KIP-1191). The batch is
+/// built here, not in the main loop: it may have to decompress what it
+/// copies.
+async fn write_letters<R: Runtime>(
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::LetterJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let outcome = match job.letters.batch() {
+        Err(e) => crate::client::LetterOutcome::Refused(e.to_string()),
+        Ok((batch, through)) => {
+            let write = client.produce_to(&job.stream, job.resource_id, job.partition, batch);
+            let Some(result) = race(write, &stop).await else { return };
+            crate::client::outcome_of(result, through)
+        }
+    };
+    let command = Command::LettersWritten { key: job.key, generation: job.generation, outcome };
+    shared.commands.lock().expect("commands lock").push_back(command);
+    shared.work.set();
+}
+
 /// Asks partitions' leaders where they end, for a description of a share
 /// group's offsets, one after another, and hands the answers to the main
 /// loop; a partition the time does not reach is `REQUEST_TIMED_OUT`.
@@ -2134,6 +2164,10 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                     clients.share_answered(&key, generation, answer, &view, groups).await?;
                     continue;
                 }
+                Command::LettersWritten { key, generation, outcome } => {
+                    clients.letters_written(&key, generation, outcome, &view);
+                    continue;
+                }
                 Command::AdminForwarded { key, forwarded } => {
                     clients.admin_forwarded(key, forwarded);
                     continue;
@@ -2251,6 +2285,9 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for job in clients.take_share_jobs() {
             jobs.spawn(rt, share_state(marker_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_letter_jobs() {
+            jobs.spawn(rt, write_letters(publish_client.clone(), job, shared.clone()));
         }
         for job in clients.take_share_ends_jobs() {
             jobs.spawn(rt, share_ends(rt.clone(), marker_client.clone(), job, shared.clone()));
