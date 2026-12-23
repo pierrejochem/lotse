@@ -952,18 +952,23 @@ impl Clients {
             let g = placed.get(&resource).and_then(|ps| ps.get(index as usize)).copied();
             match self.shares.partition_in(&key, g, view, groups) {
                 Ok(Some(share)) => {
-                    let (Some(group), offset) = (g, share.next_fetch_offset()) else { continue };
+                    let Some(group) = g else { continue };
                     let Some(replica) = groups.get(&group) else { continue };
+                    // Below the log start there is nothing to read: records were deleted, or retention took them.
+                    // The share partition moves past them, where Kafka's answers with nothing first.
+                    let log_start = replica.log_start();
+                    if u64::try_from(share.next_fetch_offset()).is_ok_and(|o| o < log_start) {
+                        share.move_start(i64::try_from(log_start).unwrap_or(i64::MAX));
+                    }
                     // Its data would take the others' room for nothing.
                     if !share.can_acquire() {
                         continue;
                     }
+                    let offset = share.next_fetch_offset();
                     let committed = share.config().isolation == Isolation::ReadCommitted;
                     let limit = if committed { replica.last_stable_offset() } else { replica.raft_ref().commit() };
-                    // Below the log start there is nothing to read; what lies there is the share partition's to
-                    // move past.
                     if let Ok(offset) = u64::try_from(offset)
-                        && offset >= replica.log_start()
+                        && offset >= log_start
                         && offset < limit
                     {
                         reads.push(Read { part: i, group, key, offset, limit, committed });

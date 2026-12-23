@@ -45,7 +45,7 @@ async fn serve(d: &mut CoordDriver, groups: &mut Groups) -> usize {
         for job in jobs {
             let answer = answer_of(d, groups, &job).await;
             let view = d.view();
-            d.clients.share_answered(&job.key, job.generation, answer, &view, groups);
+            d.clients.share_answered(&job.key, job.generation, answer, &view, groups).await.unwrap();
             served += 1;
         }
     }
@@ -227,7 +227,7 @@ fn a_new_leader_loads_state_before_it_serves() {
         let [ShareJob { request: ShareRequest::Read(read), .. }] = &jobs[..] else { panic!("{jobs:?}") };
         assert_eq!(read.leader_epoch, term as i32);
         let answer = answer_of(&mut d, &mut groups, &jobs[0]).await;
-        d.clients.share_answered(&jobs[0].key, jobs[0].generation, answer, &view, &groups);
+        d.clients.share_answered(&jobs[0].key, jobs[0].generation, answer, &view, &groups).await.unwrap();
 
         let p = loaded(&mut d, &mut groups).await;
         assert_eq!(p.next_fetch_offset(), 13, "the record that came back is delivered first");
@@ -240,7 +240,7 @@ fn a_new_leader_loads_state_before_it_serves() {
 }
 
 #[test]
-fn a_partition_without_state_starts_at_the_end_and_writes_that_start() {
+fn latest_starts_at_the_end() {
     Sim::new(82).run(|rt| async move {
         let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
@@ -256,7 +256,7 @@ fn a_partition_without_state_starts_at_the_end_and_writes_that_start() {
 }
 
 #[test]
-fn a_partition_without_state_starts_at_the_log_start_with_earliest() {
+fn earliest_starts_at_the_log_start() {
     Sim::new(95).run(|rt| async move {
         let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
@@ -426,7 +426,10 @@ fn a_failover_makes_acquired_records_available_again() {
         else {
             panic!()
         };
-        d.clients.share_answered(&stale.key, stale.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups);
+        d.clients
+            .share_answered(&stale.key, stale.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups)
+            .await
+            .unwrap();
         assert!(d.clients.shares.take_acks().is_empty(), "a stale answer answers nothing");
         serve(&mut d, &mut groups).await;
         assert_eq!(d.clients.shares.take_acks().iter().map(|a| a.0).collect::<Vec<_>>(), vec![mine]);
@@ -458,7 +461,7 @@ fn acknowledgements_during_a_write_wait_for_the_next_one() {
         let ShareRequest::Write(w) = &jobs[0].request else { panic!() };
         assert_eq!(w.start_offset, s + 1, "the first accept alone: {w:?}");
         let answer = answer_of(&mut d, &mut groups, &jobs[0]).await;
-        d.clients.share_answered(&jobs[0].key, jobs[0].generation, answer, &view, &groups);
+        d.clients.share_answered(&jobs[0].key, jobs[0].generation, answer, &view, &groups).await.unwrap();
         let acks = d.clients.shares.take_acks();
         assert_eq!(acks.iter().map(|a| a.0).collect::<Vec<_>>(), vec![first]);
         // The next write carries the whole state: both offsets.
@@ -466,7 +469,7 @@ fn acknowledgements_during_a_write_wait_for_the_next_one() {
         let [ShareJob { request: ShareRequest::Write(w), .. }] = &jobs[..] else { panic!("{jobs:?}") };
         assert_eq!(w.start_offset, s + 2, "{w:?}");
         let answer = answer_of(&mut d, &mut groups, &jobs[0]).await;
-        d.clients.share_answered(&jobs[0].key, jobs[0].generation, answer, &view, &groups);
+        d.clients.share_answered(&jobs[0].key, jobs[0].generation, answer, &view, &groups).await.unwrap();
         assert_eq!(d.clients.shares.take_acks().iter().map(|a| a.0).collect::<Vec<_>>(), vec![second]);
     });
 }
@@ -517,7 +520,7 @@ fn a_failed_write_answers_a_retriable_code_and_the_state_is_loaded_again() {
         // The coordinator is not reached: the write is lost.
         let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
         let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups);
+        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups).await.unwrap();
         assert_eq!(d.clients.shares.take_acks(), vec![(ticket, Err(ErrorCode::COORDINATOR_NOT_AVAILABLE))]);
         assert!(!d.clients.shares.is_loaded(&key()));
         // Asked again at once, the failure stands a moment; then it loads what the coordinator holds.
@@ -563,7 +566,7 @@ fn a_fenced_write_drops_the_partition_and_answers_not_leader() {
             other => panic!("{other:?}"),
         };
         assert_eq!(refused, ErrorCode::FENCED_STATE_EPOCH);
-        d.clients.share_answered(&key(), *generation, ShareAnswer::Written(refused), &view, &groups);
+        d.clients.share_answered(&key(), *generation, ShareAnswer::Written(refused), &view, &groups).await.unwrap();
         assert_eq!(d.clients.shares.take_acks(), vec![(ticket, Err(ErrorCode::NOT_LEADER))]);
         assert!(!d.clients.shares.is_loaded(&key()));
         d.rounds(&mut groups).await;
@@ -678,7 +681,7 @@ fn a_repeated_acknowledgement_waits_for_the_write_in_flight() {
         let ShareAck::Waiting(second) = again else { panic!("answered before its write: {again:?}") };
         assert!(d.clients.take_share_jobs().is_empty(), "nothing new to write");
         let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups);
+        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups).await.unwrap();
         let mut acks = d.clients.shares.take_acks();
         acks.sort_by_key(|a| a.0);
         let unavailable = Err(ErrorCode::COORDINATOR_NOT_AVAILABLE);
@@ -707,7 +710,7 @@ fn a_write_of_an_earlier_load_cannot_overwrite_a_later_one() {
         let [stale] = &d.clients.take_share_jobs()[..] else { panic!() };
         let stale = stale.clone();
         let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-        d.clients.share_answered(&stale.key, stale.generation, lost, &view, &groups);
+        d.clients.share_answered(&stale.key, stale.generation, lost, &view, &groups).await.unwrap();
         d.clients.shares.take_acks();
         d.now = now + Duration::from_millis(100);
         let p = loaded(&mut d, &mut groups).await;
@@ -740,7 +743,7 @@ fn a_resolved_start_is_written_before_the_partition_serves() {
         let [read] = &d.clients.take_share_jobs()[..] else { panic!() };
         let read = read.clone();
         let answer = answer_of(&mut d, &mut groups, &read).await;
-        d.clients.share_answered(&read.key, read.generation, answer, &view, &groups);
+        d.clients.share_answered(&read.key, read.generation, answer, &view, &groups).await.unwrap();
         let [write] = &d.clients.take_share_jobs()[..] else { panic!("the start is written at once") };
         let write = write.clone();
         assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)), "not before it is written");
@@ -749,7 +752,7 @@ fn a_resolved_start_is_written_before_the_partition_serves() {
             ShareAck::Loading
         ));
         let answer = answer_of(&mut d, &mut groups, &write).await;
-        d.clients.share_answered(&write.key, write.generation, answer, &view, &groups);
+        d.clients.share_answered(&write.key, write.generation, answer, &view, &groups).await.unwrap();
         assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(Some(_))));
     });
 }
@@ -771,7 +774,7 @@ fn a_state_that_does_not_read_is_a_load_failure() {
             batches: vec![lotse_proto::ShareStateBatch { first: 0, last: 1, delivery_count: 1, state: 1 }],
             ..ReadShareStateResponse::default()
         };
-        d.clients.share_answered(&read.key, read.generation, ShareAnswer::Read(Ok(bad)), &view, &groups);
+        d.clients.share_answered(&read.key, read.generation, ShareAnswer::Read(Ok(bad)), &view, &groups).await.unwrap();
         let err = d.clients.shares.partition(&key(), &view, &groups).err();
         assert_eq!(err, Some(ErrorCode::COORDINATOR_NOT_AVAILABLE));
     });
@@ -1043,7 +1046,7 @@ fn a_refused_claim_is_answered_retriably_and_tried_again() {
         // the one code Kafka's consumer takes for such a partition without giving up.
         let view = d.view();
         let refused = ShareAnswer::Read(Err(ErrorCode::GROUP_NOT_FOUND));
-        d.clients.share_answered(&jobs[0].key, jobs[0].generation, refused, &view, &groups);
+        d.clients.share_answered(&jobs[0].key, jobs[0].generation, refused, &view, &groups).await.unwrap();
         d.rounds(&mut groups).await;
         let r = share_answer(&conn).expect("answered at once, not at the end of its wait");
         assert_eq!((r.error_code, r.responses[0].partitions[0].error_code), (0, -1), "{r:?}");
@@ -1350,7 +1353,10 @@ fn a_failed_write_answers_a_share_acknowledge_with_a_retriable_code() {
             share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s, &[1])]).await;
             let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
             let view = d.view();
-            d.clients.share_answered(&job.key, job.generation, ShareAnswer::Written(code), &view, &groups);
+            d.clients
+                .share_answered(&job.key, job.generation, ShareAnswer::Written(code), &view, &groups)
+                .await
+                .unwrap();
             d.rounds(&mut groups).await;
             assert_eq!(ack_answer(&conn), Some((0, vec![answer])));
             assert!(d.clients.share_acks.is_empty());
@@ -1384,7 +1390,7 @@ fn a_share_fetch_with_acknowledgements_waits_for_their_write() {
                 let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
                 let view = d.view();
                 let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-                d.clients.share_answered(&job.key, job.generation, lost, &view, &groups);
+                d.clients.share_answered(&job.key, job.generation, lost, &view, &groups).await.unwrap();
             }
             d.rounds(&mut groups).await;
             let r = share_answer(&conn).expect("answered");
@@ -1588,7 +1594,10 @@ fn a_share_fetch_goes_on_once_its_acknowledgements_are_written() {
         // Only the answer to the write: nothing is committed here, and its wait is far from over.
         let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
         let view = d.view();
-        d.clients.share_answered(&job.key, job.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups);
+        d.clients
+            .share_answered(&job.key, job.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups)
+            .await
+            .unwrap();
         d.rounds(&mut groups).await;
         assert_eq!(acquired(&share_answer(&conn).expect("answered")), [(next, next, 1)]);
     });
@@ -1710,7 +1719,10 @@ async fn waiting_with_a_written_accept(rt: &SimRuntime) -> (CoordDriver, Groups,
     // The write's answer without what the coordinator's own log would add to the partition's here.
     let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
     let view = d.view();
-    d.clients.share_answered(&job.key, job.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups);
+    d.clients
+        .share_answered(&job.key, job.generation, ShareAnswer::Written(ErrorCode::NONE), &view, &groups)
+        .await
+        .unwrap();
     d.rounds(&mut groups).await;
     assert!(share_answer(&conn).is_none(), "it waits for data");
     put(&mut groups, data(1)).await;
@@ -1999,13 +2011,13 @@ fn a_session_that_opens_has_the_state_compared_with_the_coordinator_s() {
                 let ShareRequest::Read(r) = &job.request else { panic!("{job:?}") };
                 assert_eq!(r.leader_epoch, -1, "it claims nothing");
             }
-            d.clients.share_answered(&key(), jobs[0].generation, state_at(at.0, at.1), &view, &groups);
+            d.clients.share_answered(&key(), jobs[0].generation, state_at(at.0, at.1), &view, &groups).await.unwrap();
             assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(None)), "nothing served yet");
             let answer = match ahead {
                 Some((leader, state)) => state_at(at.0 + leader, at.1 + state),
                 None => ShareAnswer::Read(Err(ErrorCode::COORDINATOR_NOT_AVAILABLE)),
             };
-            d.clients.share_answered(&key(), jobs[1].generation, answer, &view, &groups);
+            d.clients.share_answered(&key(), jobs[1].generation, answer, &view, &groups).await.unwrap();
             let got = d.clients.shares.partition(&key(), &view, &groups).map(|p| p.is_some());
             assert_eq!(got, expected, "ahead by {ahead:?}");
             assert_eq!(d.clients.take_share_jobs().len(), usize::from(expected == Ok(false)), "loaded again");
@@ -2024,7 +2036,7 @@ fn a_state_deleted_while_a_session_was_away_is_not_served() {
         d.clients.shares.check(&key(), &view, &groups);
         let job = d.clients.take_share_jobs().remove(0);
         let none = ShareAnswer::Read(Ok(ReadShareStateResponse::default()));
-        d.clients.share_answered(&key(), job.generation, none, &view, &groups);
+        d.clients.share_answered(&key(), job.generation, none, &view, &groups).await.unwrap();
         assert!(!d.clients.shares.is_loaded(&key()));
     });
 }
@@ -2046,7 +2058,7 @@ fn a_session_that_opens_while_the_partition_loads_has_what_was_loaded_checked() 
         for _ in 0..3 {
             r.process().await.unwrap();
         }
-        d.clients.share_answered(&key(), job.generation, claimed, &view, &groups);
+        d.clients.share_answered(&key(), job.generation, claimed, &view, &groups).await.unwrap();
         assert_eq!(loaded(&mut d, &mut groups).await.settled().start_offset, 1);
     });
 }
@@ -2288,7 +2300,7 @@ fn a_partition_added_to_an_open_session_is_checked_before_it_is_served() {
             d.rounds(&mut groups).await;
             assert!(share_answer(&other).is_none(), "nothing is handed out before the answer");
             let view = d.view();
-            d.clients.share_answered(&key(), check, state_at(at.0, at.1 + 1), &view, &groups);
+            d.clients.share_answered(&key(), check, state_at(at.0, at.1 + 1), &view, &groups).await.unwrap();
             d.rounds(&mut groups).await;
             // Claimed again: what the alter wrote.
             let start = if rewind { s } else { s + 2 };
@@ -2303,7 +2315,10 @@ fn a_partition_added_to_an_open_session_is_checked_before_it_is_served() {
                 start_offset: start,
                 ..Default::default()
             };
-            d.clients.share_answered(&key(), *generation, ShareAnswer::Read(Ok(claimed)), &view, &groups);
+            d.clients
+                .share_answered(&key(), *generation, ShareAnswer::Read(Ok(claimed)), &view, &groups)
+                .await
+                .unwrap();
             past_the_wait(&mut d, &mut groups).await;
             assert_eq!(acquired(&share_answer(&other).unwrap()), [(start, s + 2, 1)], "rewind {rewind}");
             // Checked once: the next fetch asks nothing more.
@@ -2377,7 +2392,7 @@ fn a_node_without_the_coordinator_s_state_asks_for_it_while_sessions_are_open() 
             assert!(d.clients.shares.is_loaded(&key()));
             let view = d.view();
             assert!(matches!(d.clients.shares.partition(&key(), &view, &groups), Ok(Some(_))), "served");
-            d.clients.share_answered(&key(), ask, answer, &view, &groups);
+            d.clients.share_answered(&key(), ask, answer, &view, &groups).await.unwrap();
             assert!(d.clients.shares.is_loaded(&key()));
         }
         // Altered since.
@@ -2388,7 +2403,7 @@ fn a_node_without_the_coordinator_s_state_asks_for_it_while_sessions_are_open() 
         d.rounds(&mut groups).await;
         assert!(d.clients.take_share_jobs().is_empty(), "one at a time, however long it takes");
         let view = d.view();
-        d.clients.share_answered(&key(), ask, state_at(0, at.1 + 1), &view, &groups);
+        d.clients.share_answered(&key(), ask, state_at(0, at.1 + 1), &view, &groups).await.unwrap();
         assert!(!d.clients.shares.is_loaded(&key()));
         // Nobody reads it: nothing is asked.
         d.coordinator = G;
@@ -2488,5 +2503,163 @@ fn a_partition_a_node_behind_could_not_check_is_checked_by_the_next_fetch() {
         d.coordinator = ELSEWHERE;
         share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
         only_check(&mut d);
+    });
+}
+
+/// A batch with a record at each of `times`.
+fn data_at(times: &[i64]) -> Bytes {
+    let mut b = BatchBuilder::new(BatchOptions::default());
+    for t in times {
+        b.push(*t, None, Some(b"v"), &[]);
+    }
+    b.finish().unwrap()
+}
+
+/// The start offset a new group finds with `share.auto.offset.reset` at `reset` when the wall clock says `unix_ms`,
+/// in a log with records at 1,000, then 1,500 and 2,500 in one batch, then 3,000, the last below nothing newer; and
+/// the first record's offset.
+async fn start_at(rt: &SimRuntime, reset: &str, unix_ms: u64) -> (i64, i64) {
+    let mut groups = with_group(rt).await;
+    set_group_configs(&mut groups, &[("share.auto.offset.reset", reset)]).await;
+    let first = put(&mut groups, data_at(&[1_000])).await;
+    put(&mut groups, data_at(&[1_500, 2_500])).await;
+    put(&mut groups, data_at(&[3_000])).await;
+    let mut d = CoordDriver::new(rt);
+    d.unix_ms = unix_ms;
+    let start = loaded(&mut d, &mut groups).await.settled().start_offset;
+    assert_eq!(held(&mut d, &mut groups).await.start_offset, start, "written, so a failover keeps it");
+    (start, first)
+}
+
+#[test]
+fn by_duration_picks_the_first_record_at_or_after_now_minus_the_duration() {
+    for (reset, unix_ms, expected) in [
+        // 2,000: the second record of the second batch, as Kafka names the record and not its batch.
+        ("by_duration:PT10S", 12_000, 2),
+        // Exactly the time of a record.
+        ("by_duration:PT10S", 12_500, 2),
+        ("by_duration:PT9.999S", 12_500, 3),
+        // Before the oldest, and before the epoch.
+        ("by_duration:PT1M", 60_500, 0),
+        ("by_duration:P9999D", 12_000, 0),
+    ] {
+        Sim::new(140).run(|rt| async move {
+            let (start, first) = start_at(&rt, reset, unix_ms).await;
+            assert_eq!(start - first, expected, "{reset} at {unix_ms}");
+        });
+    }
+}
+
+/// No record is as new: the group starts at the end, as `ListOffsets` answers such a time. (Kafka fails to load the
+/// partition until there is such a record, which then is the first one past this end.)
+#[test]
+fn by_duration_without_a_record_as_new_starts_at_the_end() {
+    Sim::new(141).run(|rt| async move {
+        let (start, first) = start_at(&rt, "by_duration:PT1S", 60_000).await;
+        assert!(start > first + 3, "past every record: {start}");
+    });
+}
+
+/// `DeleteRecords` of partition 0 of stream 7 up to `offset`.
+async fn delete_up_to(d: &mut CoordDriver, groups: &mut Groups, offset: i64) {
+    let request = lotse_proto::DeleteRecordsRequest {
+        resources: vec![lotse_proto::DeleteRecordsResource {
+            resource_id: 7,
+            partitions: vec![lotse_proto::DeleteRecordsPartition { partition: 0, offset }],
+        }],
+        timeout_ms: 1_000,
+    };
+    let Some(Response::DeleteRecords(r)) = d.ask(groups, Some(Request::DeleteRecords(request))).await else { panic!() };
+    let p = &r.resources[0].partitions[0];
+    assert_eq!((p.error, p.low_watermark), (ErrorCode::NONE, offset as u64));
+}
+
+/// The records before the log start are gone, whether they came back to the group or were never fetched: the group
+/// goes on at the log start instead of waiting for them.
+#[test]
+fn delete_records_past_the_start_offset_moves_it() {
+    Sim::new(142).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 6, &[]).await;
+        // m1's session ends and its records come back; the first three of the batch are deleted.
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", -1, 0)).await;
+        assert_eq!(share_answer(&conn).expect("answered").error_code, 0);
+        serve(&mut d, &mut groups).await;
+        delete_up_to(&mut d, &mut groups, s + 3).await;
+        share_fetch(&mut d, &mut groups, &conn, 3, ("m1", 0, 0)).await;
+        serve(&mut d, &mut groups).await;
+        let r = match share_answer(&conn) {
+            Some(r) => r,
+            None => {
+                d.rounds(&mut groups).await;
+                share_answer(&conn).expect("answered")
+            }
+        };
+        assert_eq!(acquired(&r), [(s + 3, s + 5, 2)], "{r:?}");
+        // The next write says where the group starts now.
+        share_ack(&mut d, &mut groups, &conn, 4, ("m1", 1, 0), &[(s + 3, s + 3, &[1])]).await;
+        serve(&mut d, &mut groups).await;
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 4);
+        // Everything is deleted, what m1 holds too: new records are delivered all the same.
+        let end = groups[&G].readable_end(false) as i64;
+        delete_up_to(&mut d, &mut groups, end).await;
+        let n = put(&mut groups, data(1)).await;
+        let other = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &other, 1, ("m2", 0, 0)).await;
+        serve(&mut d, &mut groups).await;
+        d.rounds(&mut groups).await;
+        let r = share_answer(&other).expect("answered");
+        assert_eq!(acquired(&r), [(n, n, 1)], "{r:?}");
+    });
+}
+
+/// The start offset the coordinator claims partition `partition` of stream 7 with for a leader of epoch 9.
+async fn claimed(d: &mut CoordDriver, groups: &mut Groups, partition: u32) -> (ErrorCode, i64) {
+    let Request::ReadShareState(r) = share_read_at(9) else { unreachable!() };
+    let claim = lotse_proto::ReadShareStateRequest { partition, ..r };
+    match d.ask(groups, Some(Request::ReadShareState(claim))).await {
+        Some(Response::ReadShareState(r)) => (r.error, r.start_offset),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Kafka's coordinator starts the partitions a topic had when the group came to it by `share.auto.offset.reset` (−1)
+/// and those added later at offset 0, so that no record produced before their first fetch is skipped.
+#[test]
+fn a_partition_added_to_a_stream_the_group_knows_starts_at_offset_0() {
+    for restart in [false, true] {
+        Sim::new(143).run(|rt| async move {
+            let mut groups = with_group(&rt).await;
+            let mut d = CoordDriver::new(&rt);
+            assert_eq!(claimed(&mut d, &mut groups, 0).await, (ErrorCode::NONE, -1), "a new stream: the reset");
+            if restart {
+                new_term(&rt, &mut groups).await;
+            }
+            d.two_partitions = true;
+            assert_eq!(claimed(&mut d, &mut groups, 1).await, (ErrorCode::NONE, 0), "added since");
+            assert_eq!(claimed(&mut d, &mut groups, 0).await, (ErrorCode::NONE, -1), "as it was");
+        });
+        // Both were there from the start: the reset for both, however late the second is fetched.
+        Sim::new(144).run(|rt| async move {
+            let mut groups = with_group(&rt).await;
+            let mut d = CoordDriver::new(&rt);
+            d.two_partitions = true;
+            assert_eq!(claimed(&mut d, &mut groups, 0).await, (ErrorCode::NONE, -1));
+            if restart {
+                new_term(&rt, &mut groups).await;
+            }
+            assert_eq!(claimed(&mut d, &mut groups, 1).await, (ErrorCode::NONE, -1), "there from the start");
+        });
+    }
+}
+
+/// A coordinator that does not know the partition cannot tell whether it was added: it says so, and writes nothing.
+#[test]
+fn a_claim_for_a_partition_the_coordinator_does_not_know_yet_is_retried() {
+    Sim::new(145).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let before = groups[&G].raft_ref().last_index();
+        assert_eq!(claimed(&mut d, &mut groups, 1).await.0, ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        assert_eq!(groups[&G].raft_ref().last_index(), before);
     });
 }

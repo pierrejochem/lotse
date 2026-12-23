@@ -608,6 +608,7 @@ mod record_tests {
             ShareRecord::Delete { group: "g".into(), resource: None },
             ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 12), (9, 1, -1)] },
             ShareRecord::Gone { resources: vec![9, 12] },
+            ShareRecord::Init { group: "g".into(), resource: 9, partitions: 3 },
         ] {
             assert_eq!(parse_share(&payload(&share_batch(&r).unwrap())).unwrap(), r);
         }
@@ -691,6 +692,7 @@ mod record_tests {
         for r in [
             ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 12)] },
             ShareRecord::Gone { resources: vec![9] },
+            ShareRecord::Init { group: "g".into(), resource: 9, partitions: 3 },
         ] {
             let bytes = payload(&share_batch(&r).unwrap());
             for cut in 0..bytes.len() {
@@ -982,4 +984,129 @@ fn a_fetch_reaches_past_the_end_only_with_a_free_lock() {
     assert_eq!(p.reach(), i64::MAX);
     p.acquire(0, "m1", &[r(4, 4)], 1, AcquireMode::BatchOptimized);
     assert_eq!(p.reach(), 4);
+}
+
+/// Kafka's `updateCacheAndOffsets`: the log start moved past the start offset.
+#[test]
+fn a_log_start_past_the_start_offset_moves_it_and_archives_what_fell_below() {
+    // Nothing in flight: both ends go there.
+    let mut p = SharePartition::new(ShareConfig::default(), settled(5, vec![]), 1);
+    assert!(p.move_start(9));
+    assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (9, 9));
+    assert!(!p.dirty(), "written with the next change, as in Kafka");
+    assert!(!p.move_start(9) && !p.move_start(3), "never back");
+    assert_eq!(p.settled().start_offset, 9);
+
+    // What came back and lies below is archived, also where the log start cuts a batch in two.
+    let state = vec![batch(0, 9, 2, BatchState::Available), batch(10, 19, 1, BatchState::Available)];
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, state), 1);
+    assert!(p.move_start(12));
+    assert_eq!(p.next_fetch_offset(), 12);
+    assert_eq!(p.settled().batches, [batch(12, 19, 1, BatchState::Available)]);
+    assert_eq!(p.acquire(NOW, "m1", &[r(10, 19)], 500, AcquireMode::BatchOptimized), [got(12, 19, 2)]);
+}
+
+#[test]
+fn a_start_offset_never_goes_back_when_what_lies_below_it_is_done() {
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 1);
+    p.acquire(NOW, "m1", &[r(0, 9)], 500, AcquireMode::BatchOptimized);
+    assert!(p.move_start(15));
+    assert_eq!(p.next_fetch_offset(), 15);
+    // An acknowledgement of what is gone is taken and does nothing.
+    assert_eq!(p.acknowledge(NOW, "m1", &[ack(0, 4, vec![AckType::Accept])]), [ok(0, 4)]);
+    // The log batch that holds the log start begins below it: nothing deleted is handed out.
+    assert_eq!(p.acquirable(15, 20), 6);
+    assert_eq!(p.acquire(NOW, "m2", &[r(12, 20)], 500, AcquireMode::BatchOptimized), [got(15, 20, 1)]);
+    // The locks on what is gone run out, or its member leaves: not available again, and the start stays.
+    p.release_member("m1");
+    assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 21));
+    p.release_member("m2");
+    assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 15));
+
+    // The same with nothing new in between, for a batch kept whole and one kept per offset.
+    for split in [false, true] {
+        let mut p = SharePartition::new(ShareConfig::default(), settled(0, vec![]), 1);
+        p.acquire(NOW, "m1", &[r(0, 9)], 500, AcquireMode::BatchOptimized);
+        if split {
+            assert_eq!(p.acknowledge(NOW, "m1", &[ack(5, 5, vec![AckType::Accept])]), [ok(5, 5)]);
+        }
+        assert!(p.move_start(15));
+        p.release_member("m1");
+        assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 15), "split {split}");
+        assert_eq!(p.acquire(NOW, "m2", &[r(15, 15)], 500, AcquireMode::BatchOptimized), [got(15, 15, 1)]);
+        assert_eq!(p.acknowledge(NOW, "m2", &[ack(15, 15, vec![AckType::Accept])]), [ok(15, 15)]);
+        assert_eq!((p.settled().start_offset, p.settled().batches.len()), (16, 0), "split {split}");
+    }
+}
+
+#[test]
+fn a_log_start_past_a_gap_of_the_settled_state_moves_the_gap_too() {
+    // 0 to 9 were never named: fetched first, unless the log start passes them.
+    let state = || vec![batch(10, 14, 1, BatchState::Acknowledged), batch(20, 24, 1, BatchState::Available)];
+    let mut p = SharePartition::new(ShareConfig::default(), settled(0, state()), 1);
+    assert_eq!(p.next_fetch_offset(), 0);
+    assert!(p.move_start(5));
+    assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (5, 5));
+    assert!(p.move_start(12));
+    assert_eq!(p.next_fetch_offset(), 15, "past what is done, into the next gap");
+    assert!(p.move_start(22));
+    assert_eq!(p.next_fetch_offset(), 22);
+}
+
+/// Whatever members and the log do: the start never goes back, nothing below the log start is handed out, and once
+/// moved there is always something at or past the log start to fetch next.
+#[test]
+fn a_moving_log_start_keeps_the_rules_under_random_changes() {
+    for seed in 0..400u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = move |n: i64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as i64
+        };
+        let state = vec![batch(3, 6, 1, BatchState::Available), batch(9, 12, 1, BatchState::Acknowledged)];
+        let mut p = SharePartition::new(config(40), settled(0, if seed % 2 == 0 { state } else { vec![] }), 1);
+        let (mut log_start, mut now, mut start) = (0, NOW, 0);
+        let mut held: Vec<(String, i64, i64)> = Vec::new();
+        for _ in 0..120 {
+            now += below(2_000) as u64;
+            p.tick(now);
+            match below(5) {
+                0 => log_start += below(6),
+                1 if !held.is_empty() => {
+                    let (m, first, last) = held.swap_remove(below(held.len() as i64) as usize);
+                    let first = first + below(last - first + 1);
+                    let ty = if below(3) == 0 { AckType::Release } else { AckType::Accept };
+                    p.acknowledge(now, &m, &[ack(first, last, vec![ty])]);
+                }
+                2 => p.release_member(&format!("m{}", below(3))),
+                _ => {
+                    // A fetch, as the node makes one.
+                    if p.next_fetch_offset() < log_start {
+                        assert!(p.move_start(log_start), "seed {seed}");
+                    }
+                    if !p.can_acquire() {
+                        continue;
+                    }
+                    let next = p.next_fetch_offset();
+                    assert!(next >= log_start, "seed {seed}: {next} < {log_start}");
+                    // Log batches of four offsets; the read starts with the one that holds the offset.
+                    let from = next / 4 * 4;
+                    let fetched: Vec<Range> = (0..3).map(|i| r(from + 4 * i, from + 4 * i + 3)).collect();
+                    let m = format!("m{}", below(3));
+                    let mode = if below(2) == 0 { AcquireMode::BatchOptimized } else { AcquireMode::RecordLimit };
+                    let could = p.acquirable(next, from + 11);
+                    let got = p.acquire(now, &m, &fetched, 1 + below(12) as u32, mode);
+                    assert!(!got.is_empty() && could > 0, "seed {seed}: nothing at {next}, {could} acquirable");
+                    assert!(got.iter().all(|a| a.first >= log_start), "seed {seed}: {got:?} below {log_start}");
+                    held.extend(got.iter().map(|a| (m.clone(), a.first, a.last)));
+                }
+            }
+            let s = p.settled();
+            assert!(s.start_offset >= start, "seed {seed}: the start went back from {start} to {}", s.start_offset);
+            assert!(s.batches.iter().all(|b| b.first >= s.start_offset), "seed {seed}: {s:?}");
+            start = s.start_offset;
+        }
+    }
 }

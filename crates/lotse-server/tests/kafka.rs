@@ -19462,6 +19462,35 @@ fn a_share_fetch_acquires_records_and_reports_delivery_counts() {
     });
 }
 
+/// A partition added to a stream the group reads is assigned with the next heartbeat and starts at offset 0, as in
+/// Kafka: what was produced before anyone fetched it is delivered, although the group starts at the end by default.
+#[test]
+fn a_new_partition_is_picked_up_on_the_next_heartbeat() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            root.create_stream("grow", 1, 1).await.unwrap();
+            root.produce("grow", 0, native_batch(&[(1000, None, b"before")])).await.unwrap();
+            let mut m = ShareMember::new(&rt, "c1", ("alice", "alice-pw"), "workers", &["grow"]).await;
+            share_rounds(&rt, &mut [&mut m], |m| m[0].assignment.len() == 1).await;
+            let topic = m.assignment.iter().next().unwrap().0;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            // The group starts at the end of partition 0.
+            let r = share_fetch_raw(&conn, 1, 1, &share_fetch_of("workers", &m.member_id, 0, &[(topic, 0)], 500)).await;
+            assert_eq!((r.error_code, acquired_of(&r)), (0, vec![]), "{r:?}");
+            let r = create_partitions(&conn, 2, "grow", 2, None, false).await;
+            assert_eq!(r.results[0].error_code, 0, "{r:?}");
+            root.produce("grow", 1, native_batch(&[(1000, None, b"early")])).await.unwrap();
+            share_rounds(&rt, &mut [&mut m], |m| m[0].assignment.contains(&(topic, 1))).await;
+            let mut id = 10;
+            let tps = [(topic, 1)];
+            let (r, _) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 1, &tps, &mut id).await;
+            assert_eq!(acquired_values(&r), ["early"], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn max_records_holds_over_all_partitions_of_a_share_fetch() {
     lotse_sim::check_few_seeds(2, |seed| {
@@ -20575,12 +20604,17 @@ fn describe_offsets_shows_the_start_and_the_lag_also_of_an_empty_group() {
             assert_eq!((g.error_code, share_offsets(&g)), (0, vec![row(first + 1, 2)]), "{g:?}");
             assert!(g.topics[0].partitions[0].leader_epoch > 0, "the leader that wrote it: {g:?}");
             assert_eq!(m.leave().await.error_code, 0);
-            // Empty, the group keeps its offsets.
+            // Empty, the group keeps its offsets: those of every partition the topic had when it came to it, as Kafka
+            // initialises them, also where nothing was fetched.
+            let rows = |start, lag| -> Vec<_> {
+                let others = (1..6).map(|p| ("orders".to_string(), p, -1, -1, 0));
+                std::iter::once(row(start, lag)).chain(others).collect()
+            };
             let g = describe_share_offsets(&conn, 101, "workers", None).await;
-            assert_eq!((g.error_code, share_offsets(&g)), (0, vec![row(first + 1, 2)]), "{g:?}");
+            assert_eq!((g.error_code, share_offsets(&g)), (0, rows(first + 1, 2)), "{g:?}");
             root.produce("orders", 0, native_batch(&[(1000, None, b"d")])).await.unwrap();
             let g = describe_share_offsets(&conn, 102, "workers", None).await;
-            assert_eq!(share_offsets(&g), vec![row(first + 1, 3)], "{g:?}");
+            assert_eq!(share_offsets(&g), rows(first + 1, 3), "{g:?}");
             // No topics asked for, none answered.
             let g = describe_share_offsets(&conn, 103, "workers", Some(&[])).await;
             assert_eq!((g.error_code, g.topics.len()), (0, 0));

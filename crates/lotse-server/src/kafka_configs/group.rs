@@ -339,15 +339,24 @@ pub(crate) enum ShareReset {
     Earliest,
     /// At the end of what readers see when the partition is loaded.
     Latest,
+    /// At the first record no older than so many milliseconds then.
+    ByDuration(i64),
 }
 
-/// `share.auto.offset.reset` in force for a group with `configs`. Kafka's `by_duration:` strategy, which starts at
-/// the first record no older than the duration, is taken as `earliest`: it never starts later than that record, so
-/// it may deliver older records but never skips one it should deliver.
+/// What comes before the ISO-8601 duration in `share.auto.offset.reset`.
+const BY_DURATION: &str = "by_duration:";
+
+/// `share.auto.offset.reset` in force for a group with `configs`, Kafka's `latest` for a value that does not parse.
 pub(crate) fn share_reset(configs: &GroupConfigs, defaults: &ClusterDefaults) -> ShareReset {
-    match effective(SHARE_AUTO_OFFSET_RESET, configs, defaults).map(|(v, _)| v.trim().to_ascii_lowercase()) {
-        Some(v) if v == "latest" => ShareReset::Latest,
-        Some(_) => ShareReset::Earliest,
+    let value = effective(SHARE_AUTO_OFFSET_RESET, configs, defaults).map(|(v, _)| v.trim().to_string());
+    match value.as_deref() {
+        Some("earliest") => ShareReset::Earliest,
+        Some(v) => match v.strip_prefix(BY_DURATION).and_then(iso_duration_nanos) {
+            // Up to the next millisecond: a record's time, in whole milliseconds, is at or after now less the
+            // duration or it is not.
+            Some(nanos) => ShareReset::ByDuration(i64::try_from((nanos + 999_999) / 1_000_000).unwrap_or(i64::MAX)),
+            None => ShareReset::Latest,
+        },
         None => ShareReset::Latest,
     }
 }
@@ -515,7 +524,7 @@ pub(crate) fn alter_change(
 fn is_reset_strategy(v: &str) -> bool {
     match v {
         "earliest" | "latest" => true,
-        _ => v.strip_prefix("by_duration:").and_then(iso_duration_nanos).is_some_and(|n| n >= 0),
+        _ => v.strip_prefix(BY_DURATION).and_then(iso_duration_nanos).is_some_and(|n| n >= 0),
     }
 }
 

@@ -5200,6 +5200,8 @@ struct CoordDriver {
     lagging: &'static BTreeSet<GroupId>,
     /// The node's metadata state may be behind.
     behind: bool,
+    /// The wall clock.
+    unix_ms: u64,
 }
 
 impl CoordDriver {
@@ -5215,6 +5217,7 @@ impl CoordDriver {
             access: &KNOWN,
             lagging: &NOT_LAGGING,
             behind: false,
+            unix_ms: 0,
         }
     }
 
@@ -5246,7 +5249,7 @@ impl CoordDriver {
             coordinator: Some(self.coordinator),
             node: NodeView::default(),
             now: self.now,
-            unix_ms: 0,
+            unix_ms: self.unix_ms,
             access: self.access,
             lagging: self.lagging,
             current_voters: &NO_CURRENT,

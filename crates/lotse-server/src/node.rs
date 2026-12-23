@@ -2131,7 +2131,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                     continue;
                 }
                 Command::ShareAnswered { key, generation, answer } => {
-                    clients.share_answered(&key, generation, answer, &view, groups);
+                    clients.share_answered(&key, generation, answer, &view, groups).await?;
                     continue;
                 }
                 Command::AdminForwarded { key, forwarded } => {

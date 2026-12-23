@@ -99,6 +99,17 @@ impl ShareStates {
         }
     }
 
+    /// Where group `key` starts a partition of `resource` it holds no state
+    /// of, as Kafka's group coordinator initialises it: −1, which leaves it
+    /// to `share.auto.offset.reset`, while the group holds none of the
+    /// resource, and else offset 0. The partition was then added since the
+    /// group came to the resource, and what was produced to it before its
+    /// first fetch is not to be skipped.
+    pub(crate) fn first_start(&self, key: &str, resource: u64) -> i64 {
+        let of = |held: &BTreeMap<(u64, u32), Held>| held.range((resource, 0)..=(resource, u32::MAX)).next().is_some();
+        if self.states.get(key).is_some_and(of) { 0 } else { -1 }
+    }
+
     /// The groups that hold a state, once per state.
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
         self.states.iter().flat_map(|(g, held)| held.keys().map(move |_| g.as_str()))
@@ -122,7 +133,8 @@ impl ShareStates {
 
     /// Applies a record: a write replaces what is held unless it is fenced
     /// ([`ShareStates::fences`]), and is ignored if it is; an alter sets
-    /// start offsets, whatever is held; a delete drops what it names.
+    /// start offsets, whatever is held; an init adds what is missing of a
+    /// stream; a delete drops what it names.
     pub(crate) fn apply(&mut self, record: ShareRecord) {
         match record {
             ShareRecord::Write { group, resource, partition, leader_epoch, settled } => {
@@ -152,6 +164,19 @@ impl ShareStates {
                         .map_or(floor, |held| held.settled.state_epoch.saturating_add(1));
                     let settled = Settled { start_offset, state_epoch, batches: Vec::new() };
                     states.insert((resource, partition), Held { leader_epoch: 0, settled });
+                }
+                if states.is_empty() {
+                    self.states.remove(&group);
+                }
+            }
+            ShareRecord::Init { group, resource, partitions } => {
+                let start_offset = self.first_start(&group, resource);
+                let state_epoch = self.floor;
+                let states = self.states.entry(group.clone()).or_default();
+                for partition in 0..partitions {
+                    // The leader epoch starts at 0, as for an alter: any leader's claim takes the state.
+                    let settled = Settled { start_offset, state_epoch, batches: Vec::new() };
+                    states.entry((resource, partition)).or_insert(Held { leader_epoch: 0, settled });
                 }
                 if states.is_empty() {
                     self.states.remove(&group);

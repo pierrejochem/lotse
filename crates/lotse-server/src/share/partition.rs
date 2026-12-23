@@ -252,15 +252,19 @@ impl SharePartition {
         holders
     }
 
+    /// Whether nothing at or past the start offset is in flight: the end
+    /// offset is then the next new one, else the one after it is. Batches
+    /// the log start passed may still be held ([`move_start`](Self::move_start)).
+    fn idle(&self) -> bool {
+        self.batches.last_key_value().is_none_or(|(_, last)| last.last < self.start)
+    }
+
     /// The offset the next fetch for this group reads from: the first
     /// available record in flight (or the first gap of the settled state),
     /// else the offset after the end. Kafka's `nextFetchOffset`, computed
     /// each time instead of cached behind its `findNextFetchOffset` flag.
     pub(crate) fn next_fetch_offset(&self) -> i64 {
-        let Some((_, last)) = self.batches.last_key_value() else {
-            return self.end;
-        };
-        if self.start > last.last {
+        if self.idle() {
             return self.end;
         }
         let gap_active = self.gap_active();
@@ -313,7 +317,7 @@ impl SharePartition {
         if first > last {
             return 0;
         }
-        let new = in_range(self.end + i64::from(!self.batches.is_empty()), i64::MAX, first, last);
+        let new = in_range(self.end + i64::from(!self.idle()), i64::MAX, first, last);
         let mut n = if self.reach() == i64::MAX { new } else { 0 };
         let floor = self.batches.range(..=first).next_back().map_or(first, |(&k, _)| k);
         let mut covered = new;
@@ -334,7 +338,7 @@ impl SharePartition {
 
     /// The offsets from the start to the end, Kafka's `numInFlightRecords`.
     fn in_flight(&self) -> i64 {
-        if self.batches.is_empty() { 0 } else { self.end - self.start + 1 }
+        if self.idle() { 0 } else { self.end - self.start + 1 }
     }
 
     /// Acquires for `member` what a fetch returned (the log's batches, in
@@ -657,6 +661,46 @@ impl SharePartition {
         Settled { start_offset: self.start, state_epoch: self.state_epoch, batches: out }
     }
 
+    /// The log now starts at `log_start`, past the start offset, because
+    /// records were deleted or retention took them: the start offset moves
+    /// there, and what came back below it is archived, since nobody can read
+    /// it any more. Kafka's `updateCacheAndOffsets`. Returns whether anything
+    /// moved; the start never goes back.
+    ///
+    /// What a member holds below the new start stays its own until it
+    /// acknowledges it, which then does nothing, or its lock ends, which
+    /// archives it. As in Kafka this alone does not make the state dirty:
+    /// the next write carries it, and whoever loads the old state meanwhile
+    /// moves it again.
+    pub(crate) fn move_start(&mut self, log_start: i64) -> bool {
+        if log_start <= self.start {
+            return false;
+        }
+        for batch in self.batches.range_mut(..log_start).map(|(_, b)| b) {
+            if batch.last >= log_start && batch.whole_available() {
+                batch.split();
+            }
+            let archive = |r: &mut Record| {
+                if r.is_available() {
+                    *r = Record::settled(BatchState::Archived, r.delivery_count);
+                }
+            };
+            match &mut batch.states {
+                States::Whole(r) => archive(r),
+                States::PerOffset(offsets) => offsets.range_mut(..log_start).for_each(|(_, r)| archive(r)),
+            }
+        }
+        self.start = log_start;
+        self.end = self.end.max(log_start);
+        // Kafka leaves the gap where it is, and then fetches below the log
+        // start for ever.
+        if let Some(gap) = &mut self.gap {
+            gap.gap_start = gap.gap_start.max(log_start);
+        }
+        self.advance_start();
+        true
+    }
+
     /// Acknowledges for `member` what it holds: Kafka's `acknowledge`. Each
     /// batch names offsets acquired by `member`, with one type for all or
     /// one per offset; a batch wholly below the start offset is taken and
@@ -924,7 +968,9 @@ impl SharePartition {
         max: i64,
         deadline: u64,
     ) -> (Vec<Acquired>, i64) {
-        let mut first_acquired = first;
+        // The log batch holding the start offset may begin below it, with
+        // offsets nobody gets any more.
+        let mut first_acquired = first.max(self.start);
         // Everything in flight was settled and removed: the end offset is
         // where the next new record is.
         if self.batches.is_empty() && self.end > first_acquired {
@@ -1012,8 +1058,10 @@ impl SharePartition {
         };
         let last_cached = self.batches.last_key_value().expect("can_move_start saw batches").1.last;
         if last_done == last_cached {
-            self.start = last_cached + 1;
-            self.end = last_cached + 1;
+            // Past it already where the log start moved it (Kafka goes back
+            // here, and forward again with the next fetch).
+            self.start = self.start.max(last_cached + 1);
+            self.end = self.start;
             self.batches.clear();
             return true;
         }

@@ -28,6 +28,17 @@
 //! took its place or a new state did: new states start above the epochs of
 //! all deleted ones ([`crate::share::states`]).
 //!
+//! The first claim of a group on a stream makes a state for every partition
+//! the stream has then, without a start offset. A partition claimed later
+//! that has none was added since, and starts at offset 0, so that nothing
+//! produced to it before its first fetch is skipped: Kafka's coordinator
+//! does the same when a member's heartbeat brings a topic or a partition it
+//! does not know (`GroupMetadataManager.buildInitializeShareGroupStateRequest`).
+//! Here it is the first fetch, so a partition added between a group's first
+//! heartbeat and its first fetch of the stream starts as the others do. A
+//! claim for a partition this node does not know yet is refused retriably:
+//! what was there from the start could not be told from what was added.
+//!
 //! A claim is refused with `GROUP_NOT_FOUND`, nothing written, unless the
 //! group is a share group with members. Only this leader can tell: the
 //! partition's leader may hold no replica of the coordinator group, or one
@@ -195,6 +206,8 @@ impl Clients {
         if self.busy.contains(&busy) {
             return outbox.push(id, &refuse(ErrorCode::CONCURRENT_GROUP_CHANGE));
         }
+        // The partitions a stream new to the group has, all but the one claimed to be initialised beside the claim.
+        let mut init = None;
         let settled = match held {
             Some(held) if req.leader_epoch < held.leader_epoch => {
                 return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
@@ -209,10 +222,12 @@ impl Clients {
                 Settled { state_epoch, ..held.settled.clone() }
             }
             Some(held) => held.settled.clone(),
-            // Not initialised: the reader resolves its start and writes it.
+            // Not initialised: without a start offset the reader resolves it and writes it.
             None => {
-                let state_epoch = replica.coordinator().shares().floor();
-                Settled { start_offset: -1, state_epoch, batches: Vec::new() }
+                let shares = replica.coordinator().shares();
+                let start_offset = shares.first_start(&req.group, req.resource);
+                init = (start_offset < 0).then_some((req.group.clone(), req.resource));
+                Settled { start_offset, state_epoch: shares.floor(), batches: Vec::new() }
             }
         };
         if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
@@ -224,6 +239,20 @@ impl Clients {
         let group = replica.coordinator().groups().groups.get(&req.group);
         if !group.is_some_and(|g| g.kind == GroupKind::Share && !g.members.is_empty()) {
             return outbox.push(id, &refuse(ErrorCode::GROUP_NOT_FOUND));
+        }
+        if held.is_none() {
+            let stream = view.streams.iter().find(|s| s.resource_id == req.resource);
+            let partitions = stream.and_then(|s| u32::try_from(s.partitions.len()).ok()).unwrap_or(0);
+            if req.partition >= partitions {
+                return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE));
+            }
+            // Before the claim in the log, so whoever finds the claim finds these too.
+            if let Some((group, resource)) = init.filter(|_| partitions > 1) {
+                let Ok(record) = share_batch(&ShareRecord::Init { group, resource, partitions }) else {
+                    return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE));
+                };
+                self.propose_record(replica, view.now, record, Busy::Free, None, Then::Nothing);
+            }
         }
         let record = ShareRecord::Write {
             group: req.group.clone(),

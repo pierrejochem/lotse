@@ -180,3 +180,28 @@ fn what_is_done_past_the_start_is_counted() {
     assert_eq!(held(10, batches).delivery_complete(), Some(4), "10, 11, 13 and 14");
     assert_eq!(held(-1, vec![]).delivery_complete(), None);
 }
+
+#[test]
+fn an_init_adds_the_partitions_missing_and_keeps_what_is_held() {
+    let init = |partitions| ShareRecord::Init { group: "g".into(), resource: 7, partitions };
+    let start = |s: &ShareStates, p| s.get("g", 7, p).map(|h| h.settled.start_offset);
+    let mut s = ShareStates::default();
+    // Another stream and another group do not make this one known.
+    s.apply(write("g", 8, 0, 1, settled(0, 5)));
+    s.apply(write("h", 7, 0, 1, settled(0, 5)));
+    s.apply(init(2));
+    assert_eq!((start(&s, 0), start(&s, 1), start(&s, 2)), (Some(-1), Some(-1), None), "new to the group");
+    s.apply(write("g", 7, 0, 3, settled(0, 40)));
+    s.apply(init(2));
+    assert_eq!((start(&s, 0), start(&s, 1)), (Some(40), Some(-1)), "what is held stays");
+    s.apply(init(3));
+    assert_eq!((start(&s, 1), start(&s, 2)), (Some(-1), Some(0)), "added since: from the first record");
+    assert_eq!((s.first_start("g", 7), s.first_start("g", 9), s.first_start("x", 7)), (0, -1, -1));
+    // Its offsets deleted, the stream is new again, above the epochs of what was deleted.
+    s.apply(ShareRecord::Delete { group: "g".into(), resource: Some(7) });
+    s.apply(init(1));
+    let held = s.get("g", 7, 0).unwrap();
+    assert_eq!((held.settled.start_offset, held.settled.state_epoch), (-1, s.floor()));
+    s.apply(ShareRecord::Init { group: "none".into(), resource: 7, partitions: 0 });
+    assert_eq!(s.of_group("none").count(), 0);
+}

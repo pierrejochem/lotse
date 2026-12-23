@@ -257,3 +257,17 @@ fn share_config_takes_the_group_value_then_the_cluster_default_then_kafkas() {
     assert_eq!(effective("streams.assignor.name", &own, &cluster), None, "Kafka's null default");
     assert_eq!(effective("no.such.key", &own, &cluster), None);
 }
+
+#[test]
+fn a_share_reset_is_read_as_kafka_reads_it() {
+    let of = |v: &str| {
+        let configs = GroupConfigs::from([("share.auto.offset.reset".to_string(), v.to_string())]);
+        share_reset(&configs, &ClusterDefaults::default())
+    };
+    assert_eq!(share_reset(&GroupConfigs::new(), &ClusterDefaults::default()), ShareReset::Latest);
+    assert_eq!((of("latest"), of(" earliest ")), (ShareReset::Latest, ShareReset::Earliest));
+    assert_eq!(of("by_duration:PT0S"), ShareReset::ByDuration(0));
+    assert_eq!(of("by_duration:P1DT2H3M4.5S"), ShareReset::ByDuration(93_784_500));
+    assert_eq!(of("by_duration:PT0.0000001S"), ShareReset::ByDuration(1), "a record's time is in milliseconds");
+    assert_eq!(of("by_duration:P100000000000000D"), ShareReset::ByDuration(i64::MAX), "longer than any time");
+}
