@@ -64,7 +64,7 @@
 //! (`client/kafka/share_dlq.rs`), and only then are they archived and that
 //! written in turn, as Kafka's two phases.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lotse_proto::{ErrorCode, ReadShareStateRequest, ReadShareStateResponse, WriteShareStateRequest};
@@ -155,22 +155,42 @@ struct Waiter {
     outcomes: Vec<AckOutcome>,
 }
 
-/// How often a write to the dead-letter topic is tried before its records are archived without, Kafka's
+/// How often the dead-letter topic is tried for a run of records before they are archived without, Kafka's
 /// `MAX_REQUEST_ATTEMPTS`.
 const LETTER_ATTEMPTS: u32 = 5;
+
+/// The most writes to dead-letter topics on their way from one node: each holds what it copies in memory, decompressed.
+const MAX_WRITES: usize = 16;
+
+/// The most of them for one tenant, so that topics of its own that take nothing leave room for the others'.
+const MAX_TENANT_WRITES: usize = 4;
+
+/// How long a run waits, and how often, while the node's metadata state may be behind and does not know the topic. That
+/// is no try; after so many it counts as one.
+const LETTER_WAIT: Duration = Duration::from_secs(2);
+const LETTER_WAITS: u32 = 15;
+
+/// Records that went into archiving together, with tries and a time of their own, as each of Kafka's
+/// `ProduceRequestHandler`s has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Run {
+    archive: Archive,
+    /// When they may be written: at once, or after the backoff of the last try.
+    due_at: Instant,
+    attempts: u32,
+    waits: u32,
+}
 
 /// Records on their way to the dead-letter topic.
 #[derive(Debug, Default)]
 struct DeadLetters {
     /// They went into archiving in the write in flight: until it succeeded a failover would deliver them again.
     unwritten: Vec<Archive>,
-    /// Written as archiving, in the order they came: the first is what is sent, or is next.
-    ready: VecDeque<Archive>,
-    /// A write of the first is on its way.
+    /// Written as archiving, by first offset. All that are due go into one write; runs are never joined, so none
+    /// takes over the tries of another.
+    ready: BTreeMap<i64, Run>,
+    /// A write for this partition is on its way.
     sent: bool,
-    /// How often the first was tried, and when it may be again.
-    attempts: u32,
-    not_before: Option<Instant>,
 }
 
 impl DeadLetters {
@@ -178,30 +198,43 @@ impl DeadLetters {
         self.unwritten.is_empty() && self.ready.is_empty()
     }
 
-    /// `archives` are written as archiving. A run joins the one before it, so one write to the topic holds both.
-    fn add(&mut self, archives: Vec<Archive>) {
-        for a in archives {
-            let joinable = self.ready.len() > usize::from(self.sent);
-            match self.ready.back_mut().filter(|_| joinable) {
-                Some(b) if b.last + 1 == a.first && b.delivery_count == a.delivery_count && b.cause == a.cause => {
-                    b.last = a.last;
-                }
-                _ => self.ready.push_back(a),
-            }
-        }
+    /// `archives` are written as archiving: due from `now` on.
+    fn add(&mut self, archives: Vec<Archive>, now: Instant) {
+        let run = |archive: Archive| (archive.first, Run { archive, due_at: now, attempts: 0, waits: 0 });
+        self.ready.extend(archives.into_iter().map(run));
     }
 }
 
-/// Records to write to a group's dead-letter topic now ([`SharePartitions::due_letters`]).
+/// What a group's partition has to write to its dead-letter topic now ([`SharePartitions::due_runs`]).
 #[derive(Debug)]
 pub(super) struct DueLetters {
     pub(super) key: ShareKey,
-    pub(super) generation: u64,
     /// The data partition's group.
     pub(super) group: GroupId,
-    pub(super) archive: Archive,
+    /// The runs that are due, in order of their offsets; at least one.
+    pub(super) archives: Vec<Archive>,
     /// The group's dead-letter topic as it is configured now, if it still has one.
     pub(super) dlq: Option<DlqConfig>,
+}
+
+/// A write to a dead-letter topic on its way.
+#[derive(Debug)]
+struct LettersSent {
+    key: ShareKey,
+    generation: u64,
+    topic: String,
+    /// The topic's partitions: a share partition writes to that of its number modulo them.
+    partitions: u32,
+    at: Instant,
+    /// The first offsets of the runs it was made of: only these are archived when it succeeds, not one that came since.
+    runs: Vec<i64>,
+}
+
+impl LettersSent {
+    /// Whether the share partition of `key`, with dead-letter topic `topic`, writes to the same partition.
+    fn same_target(&self, key: &ShareKey, topic: &str) -> bool {
+        self.key.0 == key.0 && self.topic == topic && self.key.3 % self.partitions == key.3 % self.partitions
+    }
 }
 
 /// What became of a write to a dead-letter topic.
@@ -209,10 +242,14 @@ pub(super) struct DueLetters {
 pub(crate) enum LetterOutcome {
     /// Written up to and with this offset.
     Written(i64),
+    /// This node may not know the topic yet: no try, but not for ever.
+    Wait(String),
     /// Not written, or nobody knows: worth another try.
     Retry(String),
-    /// Refused for good.
+    /// The topic takes nothing now.
     Refused(String),
+    /// The topic does not take this batch, which goes up to and with the offset.
+    RefusedBatch(i64, String),
 }
 
 /// A loaded share partition.
@@ -277,8 +314,8 @@ pub(crate) struct SharePartitions {
     /// Something a waiting fetch may now find changed: a partition loaded or written, records released or
     /// acknowledged, a lock that ran out, a failed load that may be tried again, a partition no longer led here.
     changed: bool,
-    /// Writes to dead-letter topics on their way from this node, those of partitions dropped since included.
-    letters_sent: usize,
+    /// Writes to dead-letter topics on their way from this node by number, those of partitions dropped since included.
+    letters_sent: BTreeMap<u64, LettersSent>,
     /// The partition whose dead letters went last: the others come before it again.
     letters_after: Option<ShareKey>,
 }
@@ -618,7 +655,7 @@ impl SharePartitions {
                     self.changed |= l.start_unwritten;
                     l.start_unwritten = false;
                     let archives = std::mem::take(&mut l.dead.unwritten);
-                    l.dead.add(archives);
+                    l.dead.add(archives, view.now);
                     let done = l.writing.take().expect("checked");
                     self.acks.extend(done.into_iter().map(|w| (w.ticket, Ok(w.outcomes))));
                     write_if_due(key, l, &mut self.jobs);
@@ -723,97 +760,85 @@ impl SharePartitions {
         }
     }
 
-    /// The dead letters to write now, at most `room` partitions', with the partition after the one served last first.
-    /// Each is one write at a time; the caller says what became of it: [`SharePartitions::letters_on_their_way`], or
-    /// [`SharePartitions::letters_decided`] at once.
-    pub(super) fn due_letters(&mut self, room: usize, now: Instant) -> Vec<DueLetters> {
-        let mut due: Vec<DueLetters> = Vec::new();
-        for (key, slot) in &self.slots {
+    /// The partitions with dead letters due, the one after the partition served last first.
+    pub(super) fn due_letters(&self, now: Instant) -> Vec<ShareKey> {
+        let due = |l: &Loaded| {
             // One being compared with the coordinator's state may be altered since: what it gives up may be another's
             // to deliver.
+            !l.dead.sent && l.check.is_none() && l.dead.ready.values().any(|r| r.due_at <= now)
+        };
+        let keys = self.slots.iter().filter(|(_, slot)| matches!(slot, Slot::Ready(l) if due(l))).map(|(k, _)| k);
+        let mut keys: Vec<ShareKey> = keys.cloned().collect();
+        if let Some(after) = &self.letters_after {
+            let first = keys.iter().position(|k| k > after).unwrap_or(0);
+            keys.rotate_left(first);
+        }
+        keys
+    }
+
+    /// Every run of `key` that is due, if there is a place for a write: at most [`MAX_WRITES`] of the node and
+    /// [`MAX_TENANT_WRITES`] of a tenant, and one to a partition of a topic, since the next would wait behind it in the
+    /// node's producer and fail as it does.
+    pub(super) fn due_runs(&self, key: &ShareKey, now: Instant) -> Option<DueLetters> {
+        let Some(Slot::Ready(l)) = self.slots.get(key) else { return None };
+        let dlq = l.partition.config().dlq.clone();
+        let sent = || self.letters_sent.values();
+        if sent().count() >= MAX_WRITES
+            || sent().filter(|s| s.key.0 == key.0).count() >= MAX_TENANT_WRITES
+            || dlq.as_ref().is_some_and(|d| sent().any(|s| s.same_target(key, &d.topic)))
+        {
+            return None;
+        }
+        let archives: Vec<Archive> = l.dead.ready.values().filter(|r| r.due_at <= now).map(|r| r.archive).collect();
+        (!archives.is_empty()).then(|| DueLetters { key: key.clone(), group: l.group, archives, dlq })
+    }
+
+    /// The due letters of `key` are being written to `topic`, which has `partitions` partitions; the write's number.
+    pub(super) fn letters_on_their_way(
+        &mut self,
+        key: &ShareKey,
+        topic: &str,
+        partitions: u32,
+        now: Instant,
+    ) -> Option<u64> {
+        let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { return None };
+        l.dead.sent = true;
+        let runs = l.dead.ready.values().filter(|r| r.due_at <= now).map(|r| r.archive.first).collect();
+        let write = self.next_generation;
+        self.next_generation += 1;
+        let (key, generation, topic) = (key.clone(), l.generation, topic.to_string());
+        self.letters_after = Some(key.clone());
+        self.letters_sent.insert(write, LettersSent { key, generation, topic, partitions, at: now, runs });
+        Some(write)
+    }
+
+    /// The write numbered `write` ended. What it says of the topic holds for every partition whose letters were due
+    /// when it started and go to the same place: each run has a try less, so they do not fail one after another. Of an
+    /// earlier load, what was written changes nothing: the records were found archiving again.
+    pub(super) fn letters_answered(&mut self, write: u64, outcome: &LetterOutcome, now: Instant) {
+        let Some(sent) = self.letters_sent.remove(&write) else { return };
+        for (key, slot) in &mut self.slots {
             let Slot::Ready(l) = slot else { continue };
-            if l.dead.sent || l.check.is_some() || l.dead.not_before.is_some_and(|at| now < at) {
+            if *key == sent.key && l.generation == sent.generation {
+                l.dead.sent = false;
+            } else if matches!(outcome, LetterOutcome::Written(_) | LetterOutcome::RefusedBatch(..))
+                || l.dead.sent
+                || l.check.is_some()
+                || !l.partition.config().dlq.as_ref().is_some_and(|d| sent.same_target(key, &d.topic))
+            {
                 continue;
             }
-            if let Some(archive) = l.dead.ready.front() {
-                due.push(DueLetters {
-                    key: key.clone(),
-                    generation: l.generation,
-                    group: l.group,
-                    archive: *archive,
-                    dlq: l.partition.config().dlq.clone(),
-                });
-            }
+            self.changed |= decide_letters(key, l, outcome, (&sent.runs, sent.at), now);
+            write_if_due(key, l, &mut self.jobs);
         }
-        if let Some(after) = &self.letters_after {
-            let first = due.iter().position(|d| d.key > *after).unwrap_or(0);
-            due.rotate_left(first);
-        }
-        due.truncate(room);
-        if let Some(last) = due.last() {
-            self.letters_after = Some(last.key.clone());
-        }
-        due
     }
 
-    /// How many writes to dead-letter topics are on their way.
-    pub(super) fn letters_sent(&self) -> usize {
-        self.letters_sent
-    }
-
-    /// The first dead letters of `key` are being written.
-    pub(super) fn letters_on_their_way(&mut self, key: &ShareKey) {
+    /// The due letters of `key` cannot be sent.
+    pub(super) fn letters_not_sent(&mut self, key: &ShareKey, outcome: &LetterOutcome, now: Instant) {
         if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
-            l.dead.sent = true;
-            self.letters_sent += 1;
+            self.changed |= decide_letters(key, l, outcome, (&[], now), now);
+            write_if_due(key, l, &mut self.jobs);
         }
-    }
-
-    /// A write on its way ended with `outcome`; one of an earlier load changes nothing here, the records it was for
-    /// were found archiving again.
-    pub(super) fn letters_answered(&mut self, key: &ShareKey, generation: u64, outcome: LetterOutcome, now: Instant) {
-        self.letters_sent = self.letters_sent.saturating_sub(1);
-        if matches!(self.slots.get(key), Some(Slot::Ready(l)) if l.dead.sent) {
-            self.letters_decided(key, generation, outcome, now);
-        }
-    }
-
-    /// The first dead letters of `key` have `outcome`: archived once written, tried again later, or, refused or tried
-    /// [`LETTER_ATTEMPTS`] times, archived without: Kafka's "Failed to write to DLQ, proceeding to ARCHIVED
-    /// regardless". They would otherwise hold back the start offset, and with it the whole group, for ever.
-    pub(super) fn letters_decided(&mut self, key: &ShareKey, generation: u64, outcome: LetterOutcome, now: Instant) {
-        let Some(Slot::Ready(l)) = self.slots.get_mut(key) else { return };
-        if l.generation != generation {
-            return;
-        }
-        let Some(a) = l.dead.ready.front().copied() else { return };
-        l.dead.sent = false;
-        let through = match outcome {
-            LetterOutcome::Written(through) => through.min(a.last),
-            LetterOutcome::Retry(why) if l.dead.attempts + 1 < LETTER_ATTEMPTS => {
-                l.dead.attempts += 1;
-                // Kafka's backoff: doubled from 2 s, at most 30 s.
-                l.dead.not_before = Some(now + Duration::from_secs((1 << l.dead.attempts).min(30)));
-                tracing::debug!(?key, %why, "a share group's dead letters are tried again");
-                return;
-            }
-            LetterOutcome::Retry(why) | LetterOutcome::Refused(why) => {
-                tracing::warn!(
-                    ?key, first = a.first, last = a.last, %why,
-                    "records a share group gave up are archived without a copy in its dead-letter topic"
-                );
-                a.last
-            }
-        };
-        (l.dead.attempts, l.dead.not_before) = (0, None);
-        if through < a.last {
-            l.dead.ready[0].first = through + 1;
-        } else {
-            l.dead.ready.pop_front();
-        }
-        l.partition.archive_done(a.first, through);
-        self.changed = true;
-        write_if_due(key, l, &mut self.jobs);
     }
 
     /// Drops the partition of `key`, answering what waits for its writes
@@ -901,7 +926,7 @@ async fn loaded<R: Runtime, S: StateMachine>(
     let mut partition = SharePartition::new(config, settled, epoch(term));
     // What the state holds as archiving is written so already: it goes on from there.
     let mut dead = DeadLetters::default();
-    dead.add(partition.take_archiving());
+    dead.add(partition.take_archiving(), view.now);
     Ok(Ok(Loaded {
         group,
         term,
@@ -954,6 +979,68 @@ fn ask_state(key: &ShareKey, next_generation: &mut u64, jobs: &mut Vec<ShareJob>
     };
     jobs.push(ShareJob { key: key.clone(), generation, request: ShareRequest::Read(request) });
     generation
+}
+
+/// `outcome` for the runs of `l`: what is about a batch for those it was made of, `runs`, and what is about the topic for
+/// all that were due `at` the time: archived once written, due again later, or, refused or tried
+/// [`LETTER_ATTEMPTS`] times, archived without: Kafka's "Failed to write to DLQ, proceeding to ARCHIVED regardless".
+/// They would otherwise hold back the start offset, and with it the whole group, for ever. Whether any was archived.
+fn decide_letters(
+    key: &ShareKey,
+    l: &mut Loaded,
+    outcome: &LetterOutcome,
+    (runs, at): (&[i64], Instant),
+    now: Instant,
+) -> bool {
+    let (through, due): (i64, Vec<i64>) = match outcome {
+        LetterOutcome::Written(through) | LetterOutcome::RefusedBatch(through, _) => {
+            (*through, runs.iter().copied().filter(|first| first <= through).collect())
+        }
+        _ => (i64::MAX, l.dead.ready.iter().filter(|(_, r)| r.due_at <= at).map(|(o, _)| *o).collect()),
+    };
+    let (mut archived, mut lost, mut reason) = (false, 0, "");
+    for first in due {
+        let Some(mut run) = l.dead.ready.remove(&first) else { continue };
+        let mut last = run.archive.last;
+        match outcome {
+            LetterOutcome::Written(_) => {
+                last = last.min(through);
+                if last < run.archive.last {
+                    // The rest goes on afresh, as Kafka's next round does.
+                    l.dead.add(vec![Archive { first: last + 1, ..run.archive }], now);
+                }
+            }
+            LetterOutcome::Wait(_) if run.waits < LETTER_WAITS => {
+                run.waits += 1;
+                run.due_at = now + LETTER_WAIT;
+                l.dead.ready.insert(first, run);
+                continue;
+            }
+            LetterOutcome::Wait(_) | LetterOutcome::Retry(_) if run.attempts + 1 < LETTER_ATTEMPTS => {
+                run.attempts += 1;
+                // Kafka's backoff: doubled from 2 s, at most 30 s.
+                run.due_at = now + Duration::from_secs((1 << run.attempts).min(30));
+                l.dead.ready.insert(first, run);
+                continue;
+            }
+            LetterOutcome::Wait(why)
+            | LetterOutcome::Retry(why)
+            | LetterOutcome::Refused(why)
+            | LetterOutcome::RefusedBatch(_, why) => {
+                lost += last - first + 1;
+                reason = why;
+            }
+        }
+        l.partition.archive_done(first, last);
+        archived = true;
+    }
+    if lost > 0 {
+        tracing::warn!(
+            ?key, records = lost, why = %reason,
+            "records a share group gave up are archived without a copy in its dead-letter topic"
+        );
+    }
+    archived
 }
 
 /// Sends the whole settled state of `l` when it changed and no write is in

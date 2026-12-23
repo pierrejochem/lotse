@@ -2757,7 +2757,7 @@ async fn letter_jobs(d: &mut CoordDriver, groups: &mut Groups) -> Vec<LetterJob>
 /// Hands back what became of `job`, and writes the state it changes.
 async fn letters_end(d: &mut CoordDriver, groups: &mut Groups, job: &LetterJob, outcome: LetterOutcome) {
     let view = d.view();
-    d.clients.letters_written(&job.key, job.generation, outcome, &view);
+    d.clients.letters_written(job.write, &outcome, &view);
     serve(d, groups).await;
 }
 
@@ -2775,25 +2775,28 @@ fn a_dlq_write_that_fails_is_retried_and_the_record_stays_archiving() {
     Sim::new(150).run(|rt| async move {
         let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
         reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
-        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        let mut jobs = letter_jobs(&mut d, &mut groups).await;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
         assert_eq!((job.stream.as_str(), job.partition), ("dlq.open", 0));
-        let a = job.letters.archive;
+        let a = job.letters.archives[0];
         assert_eq!((a.first, a.last, a.delivery_count, a.cause), (s, s + 2, 1, ArchiveCause::Rejected));
         // Kafka's backoff: 2, 4, 8 and 16 seconds between five tries. The records stay archiving, and nothing passes
         // them, whatever else happens.
         for wait in [2, 4, 8, 16] {
-            letters_end(&mut d, &mut groups, job, retry()).await;
+            letters_end(&mut d, &mut groups, &jobs[0], retry()).await;
             let from = d.now;
             for (at, tried) in
                 [(Duration::from_secs(wait) - Duration::from_millis(1), 0), (Duration::from_secs(wait), 1)]
             {
                 d.now = from + at;
-                assert_eq!(letter_jobs(&mut d, &mut groups).await.len(), tried, "{at:?}");
+                jobs = letter_jobs(&mut d, &mut groups).await;
+                assert_eq!(jobs.len(), tried, "{at:?}");
                 assert_eq!(state_of(&mut d, &mut groups, s).await, Some(share_batch_state::ARCHIVING));
                 assert_eq!(held(&mut d, &mut groups).await.start_offset, s);
             }
         }
-        letters_end(&mut d, &mut groups, job, LetterOutcome::Written(s + 2)).await;
+        letters_end(&mut d, &mut groups, &jobs[0], LetterOutcome::Written(s + 2)).await;
         assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 3, "archived once written");
         assert!(letter_jobs(&mut d, &mut groups).await.is_empty(), "and written once");
     });
@@ -2855,7 +2858,7 @@ fn a_record_at_the_delivery_limit_goes_to_the_dlq_topic() {
         d.now = d.now + Duration::from_secs(31);
         d.rounds(&mut groups).await;
         let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
-        let a = job.letters.archive;
+        let a = job.letters.archives[0];
         assert_eq!((a.first, a.last, a.delivery_count, a.cause), (s, s + 2, 2, ArchiveCause::DeliveryLimit));
     });
 }
@@ -2881,7 +2884,7 @@ fn a_new_leader_resumes_archiving_batches() {
                 let jobs = letter_jobs(&mut d, &mut groups).await;
                 assert_eq!(jobs.len(), usize::from(resumed), "{name}");
                 for job in jobs {
-                    let a = job.letters.archive;
+                    let a = job.letters.archives[0];
                     assert_eq!((a.first, a.last, a.cause), (s, s + 2, ArchiveCause::Rejected));
                     letters_end(&mut d, &mut groups, &job, LetterOutcome::Written(s + 2)).await;
                 }
@@ -3013,14 +3016,94 @@ fn what_a_produce_to_a_dlq_topic_ends_with() {
     assert_eq!(of(broker(ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND)), LetterOutcome::Written(5));
     for again in [
         broker(ErrorCode::NOT_LEADER),
-        broker(ErrorCode::STORAGE_FULL),
+        broker(ErrorCode::REQUEST_TIMED_OUT),
         Err(ClientError::Unknown(String::new())),
         Err(ClientError::GaveUp(Duration::ZERO, String::new())),
         Err(ClientError::UnknownStream("dlq.open".into(), 0)),
     ] {
         assert!(matches!(of(again), LetterOutcome::Retry(_)));
     }
-    for never in [ErrorCode::MESSAGE_TOO_LARGE, ErrorCode::QUOTA_EXCEEDED, ErrorCode::UNAUTHORIZED] {
-        assert!(matches!(of(broker(never)), LetterOutcome::Refused(_)));
+    // Kafka tries none of these again, though some of them pass.
+    for never in [
+        ErrorCode::STORAGE_FULL,
+        ErrorCode::NOT_ENOUGH_REPLICAS,
+        ErrorCode::PRODUCER_LIMIT,
+        ErrorCode::QUOTA_EXCEEDED,
+        ErrorCode::UNAUTHORIZED,
+    ] {
+        assert!(matches!(of(broker(never)), LetterOutcome::Refused(_)), "{never}");
     }
+    assert!(matches!(of(broker(ErrorCode::MESSAGE_TOO_LARGE)), LetterOutcome::RefusedBatch(5, _)));
+}
+
+/// Every other record of 200 rejected, each a run of its own, and a topic without a leader: every write takes the
+/// client's five seconds. All are tried together, so the group is held back about a minute, not 100 times that.
+#[test]
+fn scattered_rejects_do_not_wait_for_each_other_s_tries() {
+    Sim::new(160).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 200, &[DLQ_TOPIC, DLQ_COPY]).await;
+        with_topics(&mut d, &mut groups, &[(DEFAULT_TENANT, "dlq.open", true)]).await;
+        let types: Vec<i8> = (0..200).map(|i| if i % 2 == 0 { 3 } else { 1 }).collect();
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s + 199, &types)]).await;
+        let (began, mut writes) = (d.now, 0);
+        while held(&mut d, &mut groups).await.start_offset == s {
+            assert!(d.now - began < Duration::from_secs(70), "still held back after {writes} writes");
+            for job in letter_jobs(&mut d, &mut groups).await {
+                assert_eq!(job.letters.archives.len(), 100, "all in one write");
+                writes += 1;
+                d.now = d.now + Duration::from_secs(5);
+                letters_end(&mut d, &mut groups, &job, retry()).await;
+            }
+            d.now = d.now + Duration::from_millis(500);
+        }
+        assert_eq!((writes, held(&mut d, &mut groups).await.start_offset), (5, s + 200));
+    });
+}
+
+/// A record rejected while its neighbour waits for its next try has all its own tries before it.
+#[test]
+fn a_record_rejected_beside_one_in_backoff_gets_its_own_tries() {
+    Sim::new(161).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s).await;
+        for wait in [2, 4, 8, 0] {
+            let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+            letters_end(&mut d, &mut groups, job, retry()).await;
+            d.now = d.now + Duration::from_secs(wait);
+        }
+        // Four tries behind it, and 16 s to wait: the neighbour goes out at once, alone.
+        reject(&mut d, &mut groups, &conn, 2, s + 1, s + 1).await;
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        assert_eq!((job.letters.archives.len(), job.letters.first()), (1, s + 1));
+        letters_end(&mut d, &mut groups, job, retry()).await;
+        d.now = d.now + Duration::from_secs(16);
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        assert_eq!(job.letters.archives.len(), 2);
+        letters_end(&mut d, &mut groups, job, retry()).await;
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 1, "the first is given up");
+        assert_eq!(state_of(&mut d, &mut groups, s + 1).await, Some(share_batch_state::ARCHIVING), "the second is not");
+        d.now = d.now + Duration::from_secs(4);
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        letters_end(&mut d, &mut groups, job, LetterOutcome::Written(s + 1)).await;
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 2);
+    });
+}
+
+/// Waiting for the node's own metadata is no try, and does not go on for ever.
+#[test]
+fn a_node_that_stays_behind_uses_up_no_try_for_a_while() {
+    Sim::new(162).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 3, &[DLQ_TOPIC]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 2).await;
+        d.behind = true;
+        let began = d.now;
+        while held(&mut d, &mut groups).await.start_offset == s {
+            assert!(d.now - began < Duration::from_secs(120), "it waits for ever");
+            assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+            serve(&mut d, &mut groups).await;
+            d.now = d.now + Duration::from_secs(1);
+        }
+        let took = d.now - began;
+        assert!(took > Duration::from_secs(55) && took < Duration::from_secs(75), "{took:?}");
+    });
 }

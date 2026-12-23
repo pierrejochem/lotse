@@ -11,7 +11,7 @@ fn letters(first: i64, last: i64, source: Option<Copied>) -> Letters {
         topic: "orders".into(),
         partition: 3,
         group: "workers".into(),
-        archive: Archive { first, last, delivery_count: 2, cause: ArchiveCause::Rejected },
+        archives: vec![Archive { first, last, delivery_count: 2, cause: ArchiveCause::Rejected }],
         timestamp_ms: 1_234,
         limit: LIMIT,
         source,
@@ -50,7 +50,7 @@ fn a_letter_says_where_it_comes_from_and_why() {
         (ArchiveCause::DeliveryLimit, "Offset delivery count exceeded the threshold."),
     ] {
         let mut l = letters(7, 8, None);
-        l.archive.cause = cause;
+        l.archives[0].cause = cause;
         let (batch, through) = l.batch().unwrap();
         assert_eq!(through, 8);
         let records = Batch::parse(&batch).unwrap().0.records().unwrap();
@@ -117,11 +117,11 @@ fn a_batch_keeps_to_the_topic_s_limit_and_always_goes_on() {
     let mut l = letters(0, 99, None);
     l.limit = 1_000;
     let mut seen = Vec::new();
-    while l.archive.first <= 99 {
+    while l.archives[0].first <= 99 {
         let (batch, through) = l.batch().unwrap();
         assert!(batch.len() <= 1_000, "{}", batch.len());
         seen.extend(written(&batch).into_iter().map(|r| r.0));
-        l.archive.first = through + 1;
+        l.archives[0].first = through + 1;
     }
     assert_eq!(seen, (0..100).collect::<Vec<i64>>());
     // A record too long for the topic is written without its value, and so is one in a compressed batch that holds
@@ -136,4 +136,21 @@ fn a_batch_keeps_to_the_topic_s_limit_and_always_goes_on() {
     let mut l = letters(0, 9, None);
     l.limit = 10;
     assert_eq!(l.batch().unwrap().1, 0);
+}
+
+#[test]
+fn scattered_runs_go_into_one_batch_each_with_its_own_count_and_cause() {
+    let mut l = letters(5, 5, Some(copied(log(5, &[b"a", b"b", b"c", b"d"], Compression::None))));
+    l.archives.push(Archive { first: 7, last: 8, delivery_count: 5, cause: ArchiveCause::DeliveryLimit });
+    let (batch, through) = l.batch().unwrap();
+    assert_eq!((written(&batch), through), (vec![full(5, b"a"), full(7, b"c"), full(8, b"d")], 8));
+    let records = Batch::parse(&batch).unwrap().0.records().unwrap();
+    let said: Vec<_> =
+        records.iter().map(|r| (r.headers[4].value.clone().unwrap(), r.headers[5].value.clone().unwrap())).collect();
+    assert_eq!(said[0], (Bytes::from_static(b"2"), Bytes::from_static(b"Offset rejected by client.")));
+    let limit = (Bytes::from_static(b"5"), Bytes::from_static(b"Offset delivery count exceeded the threshold."));
+    assert_eq!(said[1..], [limit.clone(), limit]);
+    // A run past what was read waits for the next write.
+    l.archives.push(Archive { first: 50, last: 50, delivery_count: 1, cause: ArchiveCause::Rejected });
+    assert_eq!(l.batch().unwrap().1, 8);
 }

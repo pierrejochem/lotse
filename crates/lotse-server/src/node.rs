@@ -885,8 +885,7 @@ enum Command {
     /// A share group's dead letters were written to their topic, or not
     /// (KIP-1191).
     LettersWritten {
-        key: crate::client::ShareKey,
-        generation: u64,
+        write: u64,
         outcome: crate::client::LetterOutcome,
     },
     /// The transaction coordinator handed out a producer id for a Kafka
@@ -1673,14 +1672,14 @@ async fn write_letters<R: Runtime>(
 ) {
     let stop = [&shared.stop];
     let outcome = match job.letters.batch() {
-        Err(e) => crate::client::LetterOutcome::Refused(e.to_string()),
+        Err(e) => crate::client::LetterOutcome::RefusedBatch(job.letters.first(), e.to_string()),
         Ok((batch, through)) => {
             let write = client.produce_to(&job.stream, job.resource_id, job.partition, batch);
             let Some(result) = race(write, &stop).await else { return };
             crate::client::outcome_of(result, through)
         }
     };
-    let command = Command::LettersWritten { key: job.key, generation: job.generation, outcome };
+    let command = Command::LettersWritten { write: job.write, outcome };
     shared.commands.lock().expect("commands lock").push_back(command);
     shared.work.set();
 }
@@ -2164,8 +2163,8 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                     clients.share_answered(&key, generation, answer, &view, groups).await?;
                     continue;
                 }
-                Command::LettersWritten { key, generation, outcome } => {
-                    clients.letters_written(&key, generation, outcome, &view);
+                Command::LettersWritten { write, outcome } => {
+                    clients.letters_written(write, &outcome, &view);
                     continue;
                 }
                 Command::AdminForwarded { key, forwarded } => {

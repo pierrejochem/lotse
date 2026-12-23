@@ -19,8 +19,12 @@
 //! topic is not created (`errors.deadletterqueue.auto.create.topics.enable`,
 //! false).
 //!
-//! A write goes to partition `p` modulo the topic's partitions and is tried
-//! again a few times; the topic may then hold a record twice, as when a new
+//! A write holds every run of offsets its share partition has due, goes to
+//! partition `p` modulo the topic's partitions and is tried again a few
+//! times. Each run counts its own tries and has its own time, as Kafka's
+//! handlers do, and a write that fails counts for all that were due for the
+//! same partition of the topic, so a topic that takes nothing holds a group
+//! back for about a minute, however much waits for it. The topic may then hold a record twice, as when a new
 //! leader finds records archiving whose write the old one could not note any
 //! more: at least once, as in Kafka. Once no try is left, or where the topic
 //! may not be written to, the records are archived without a copy
@@ -34,7 +38,7 @@ use lotse_proto::ErrorCode;
 use lotse_rt::Runtime;
 
 use super::super::{Clients, ClusterView, committed_prefix};
-use super::share::{DueLetters, LetterOutcome, ShareKey};
+use super::share::{DueLetters, LetterOutcome};
 use crate::replica::{Error, Replica, StateMachine};
 use crate::share::dlq::{Copied, Letters};
 use crate::wire::GroupId;
@@ -47,9 +51,6 @@ const PREFIX: &str = "dlq.";
 /// The topic config that says a topic takes dead letters.
 const GROUP_ENABLE: &str = "errors.deadletterqueue.group.enable";
 
-/// The most writes on their way from one node: each holds what it copies in memory, decompressed.
-const MAX_WRITES: usize = 16;
-
 /// The most bytes one write copies from, Kafka's `DLQ_MAX_FETCH_BYTES` (a batch longer than that is read whole).
 const MAX_READ: usize = 1 << 20;
 
@@ -59,9 +60,8 @@ const MAX_ROUND_READ: usize = 4 << 20;
 /// A write for the node to make.
 #[derive(Debug)]
 pub(crate) struct LetterJob {
-    /// The share partition it is for, and its load: an answer for an earlier one is dropped.
-    pub(crate) key: ShareKey,
-    pub(crate) generation: u64,
+    /// The write's number, which its outcome comes with.
+    pub(crate) write: u64,
     /// The dead-letter topic by name and id, and the partition of it to write to.
     pub(crate) stream: String,
     pub(crate) resource_id: u64,
@@ -70,22 +70,38 @@ pub(crate) struct LetterJob {
     pub(crate) letters: Letters,
 }
 
-/// What a produce that ended with `result` means for the letters up to `through`. Kafka tries again after
-/// `NOT_LEADER_OR_FOLLOWER`, a lost connection and a timeout alone; here also after what else may pass (a full disk,
-/// too few replicas), which is safe in the same way. A write that is in the log of fewer voters than asked for is not
-/// made again: it is there, and would be there twice.
+/// What a produce that ended with `result` means for the letters up to `through`. Tried again is what Kafka tries
+/// again: after `NOT_LEADER_OR_FOLLOWER`, a lost connection and a timeout, and here also while the coordinator that
+/// hands out producer ids, which Kafka's write does without, is away. Anything else ends it at once, a full disk and too
+/// few replicas in sync included, once the client's own few seconds of retries are over. A write that is in the log of
+/// fewer voters than asked for is not made again: it is there, and would be there twice.
 pub(crate) fn outcome_of(result: Result<u64, ClientError>, through: i64) -> LetterOutcome {
-    match result {
+    let e = match result {
         Ok(_) | Err(ClientError::Broker { code: ErrorCode::NOT_ENOUGH_REPLICAS_AFTER_APPEND, .. }) => {
-            LetterOutcome::Written(through)
+            return LetterOutcome::Written(through);
         }
+        Err(e) => e,
+    };
+    let why = e.to_string();
+    match e {
         // Another resource has the name now, or the client is behind: the next try looks again.
-        Err(e @ (ClientError::UnknownStream(..) | ClientError::Unknown(_) | ClientError::GaveUp(..))) => {
-            LetterOutcome::Retry(e.to_string())
+        ClientError::UnknownStream(..)
+        | ClientError::Unknown(_)
+        | ClientError::GaveUp(..)
+        | ClientError::NoAnswer(..)
+        | ClientError::Broker {
+            code:
+                ErrorCode::NOT_LEADER
+                | ErrorCode::FENCED_LEADER_TERM
+                | ErrorCode::REQUEST_TIMED_OUT
+                | ErrorCode::COORDINATOR_NOT_AVAILABLE,
+            ..
+        } => LetterOutcome::Retry(why),
+        // About the batch, not the topic.
+        ClientError::Broker { code: ErrorCode::MESSAGE_TOO_LARGE | ErrorCode::CORRUPT_BATCH, .. } => {
+            LetterOutcome::RefusedBatch(through, why)
         }
-        Err(e @ ClientError::NoAnswer(..)) => LetterOutcome::Retry(e.to_string()),
-        Err(e @ ClientError::Broker { code, .. }) if code.retriable() => LetterOutcome::Retry(e.to_string()),
-        Err(e) => LetterOutcome::Refused(e.to_string()),
+        _ => LetterOutcome::Refused(why),
     }
 }
 
@@ -98,7 +114,7 @@ fn target<R: Runtime, S: StateMachine>(
     let refused = |why: String| Err(LetterOutcome::Refused(why));
     // A metadata state that may be behind does not know that a topic is missing, or closed (ADR 0145).
     let behind =
-        |why: String| if view.metadata_behind { LetterOutcome::Retry(why) } else { LetterOutcome::Refused(why) };
+        |why: String| if view.metadata_behind { LetterOutcome::Wait(why) } else { LetterOutcome::Refused(why) };
     let Some(dlq) = &due.dlq else { return refused("the group has no dead-letter topic any more".into()) };
     let topic = &dlq.topic;
     if !topic.starts_with(PREFIX) {
@@ -127,26 +143,29 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &Groups<R, S>,
     ) -> Result<(), Error> {
+        let now = view.now;
         let mut read = 0;
-        for due in self.shares.due_letters(MAX_WRITES.saturating_sub(self.shares.letters_sent()), view.now) {
+        for key in self.shares.due_letters(now) {
+            let Some(due) = self.shares.due_runs(&key, now) else { continue };
             let (stream, resource_id, partitions) = match target(&due, view, groups) {
                 Ok(t) => t,
                 Err(outcome) => {
-                    self.shares.letters_decided(&due.key, due.generation, outcome, view.now);
+                    self.shares.letters_not_sent(&key, &outcome, now);
                     continue;
                 }
             };
             let Some(replica) = groups.get(&due.group) else { continue };
-            let Some(source) = view.streams.iter().find(|s| s.resource_id == due.key.2) else { continue };
+            let Some(source) = view.streams.iter().find(|s| s.resource_id == key.2) else { continue };
+            let (Some(first), Some(last)) = (due.archives.first(), due.archives.last()) else { continue };
             let copied = if due.dlq.as_ref().is_some_and(|d| d.copy_record) {
                 if read >= MAX_ROUND_READ {
                     continue;
                 }
                 // Nothing below the log start: it was deleted, whether or not the log still holds it.
                 let log_start = replica.log_start();
-                let from = u64::try_from(due.archive.first).unwrap_or(0).max(log_start);
+                let from = u64::try_from(first.first).unwrap_or(0).max(log_start);
                 let end = replica.readable_end(false);
-                let wanted = i64::try_from(from).is_ok_and(|from| from <= due.archive.last) && from < end;
+                let wanted = i64::try_from(from).is_ok_and(|from| from <= last.last) && from < end;
                 let batches = if wanted {
                     committed_prefix(replica.log().read(from, MAX_READ).await?, end)?
                 } else {
@@ -159,22 +178,15 @@ impl Clients {
             };
             let letters = Letters {
                 topic: source.name.clone(),
-                partition: due.key.3,
-                group: due.key.1.clone(),
-                archive: due.archive,
+                partition: key.3,
+                group: key.1.clone(),
+                archives: due.archives,
                 timestamp_ms: i64::try_from(view.unix_ms).unwrap_or(i64::MAX),
                 limit: crate::client::batch_limit(view, groups, resource_id),
                 source: copied,
             };
-            self.shares.letters_on_their_way(&due.key);
-            self.letter_jobs.push(LetterJob {
-                partition: due.key.3 % partitions,
-                key: due.key,
-                generation: due.generation,
-                stream,
-                resource_id,
-                letters,
-            });
+            let Some(write) = self.shares.letters_on_their_way(&key, &stream, partitions, now) else { continue };
+            self.letter_jobs.push(LetterJob { write, stream, resource_id, partition: key.3 % partitions, letters });
         }
         Ok(())
     }
@@ -185,13 +197,7 @@ impl Clients {
     }
 
     /// A write to a dead-letter topic ended.
-    pub(crate) fn letters_written(
-        &mut self,
-        key: &ShareKey,
-        generation: u64,
-        outcome: LetterOutcome,
-        view: &ClusterView<'_>,
-    ) {
-        self.shares.letters_answered(key, generation, outcome, view.now);
+    pub(crate) fn letters_written(&mut self, write: u64, outcome: &LetterOutcome, view: &ClusterView<'_>) {
+        self.shares.letters_answered(write, outcome, view.now);
     }
 }

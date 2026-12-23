@@ -33,7 +33,7 @@ impl ArchiveCause {
     }
 }
 
-/// The records to write for a run of offsets a share group gave up.
+/// The records to write for runs of offsets a share group gave up.
 #[derive(Debug, Clone)]
 pub(crate) struct Letters {
     /// The topic the records are of.
@@ -42,8 +42,9 @@ pub(crate) struct Letters {
     pub(crate) partition: u32,
     /// The share group.
     pub(crate) group: String,
-    /// Their offsets, how often they were delivered and why they are given up.
-    pub(crate) archive: Archive,
+    /// Their offsets, how often they were delivered and why they are given up,
+    /// in order; at least one run.
+    pub(crate) archives: Vec<Archive>,
     /// The time of the write, which the records carry.
     pub(crate) timestamp_ms: i64,
     /// The longest batch the dead-letter topic takes.
@@ -65,18 +66,24 @@ pub(crate) struct Copied {
 }
 
 impl Letters {
+    /// The first offset to write.
+    pub(crate) fn first(&self) -> i64 {
+        self.archives.first().map_or(0, |a| a.first)
+    }
+
     /// The next batch to write and the last offset it stands for: as many
     /// offsets as fit, and none past the end of what was read. An offset
     /// whose record is gone (compacted, deleted), or too long for the topic,
     /// is written without key and value.
     pub(crate) fn batch(&self) -> Result<(Bytes, i64), Error> {
-        let Archive { first, last, delivery_count, cause } = self.archive;
-        let mut source = Source::new(self.source.as_ref(), first, self.limit);
-        let end = source.end.unwrap_or(last).min(last);
-        let (partition, count) = (self.partition.to_string(), delivery_count.to_string());
+        let mut through = self.first();
+        let mut source = Source::new(self.source.as_ref(), through, self.limit);
+        let end = source.end.unwrap_or(i64::MAX);
+        let partition = self.partition.to_string();
         let mut b = BatchBuilder::new(BatchOptions::default());
-        let mut through = first;
-        for offset in first..=end {
+        let offsets = self.archives.iter().flat_map(|a| (a.first..=a.last).map(move |o| (o, a)));
+        for (offset, a) in offsets.take_while(|(o, _)| *o <= end) {
+            let count = a.delivery_count.to_string();
             let at = offset.to_string();
             let headers: [(&[u8], Option<&[u8]>); 6] = [
                 (TOPIC, Some(self.topic.as_bytes())),
@@ -84,7 +91,7 @@ impl Letters {
                 (OFFSET, Some(at.as_bytes())),
                 (GROUP, Some(self.group.as_bytes())),
                 (DELIVERY_COUNT, Some(count.as_bytes())),
-                (MESSAGE, Some(cause.message().as_bytes())),
+                (MESSAGE, Some(a.cause.message().as_bytes())),
             ];
             let len = |key, value| {
                 let mut alone = BatchBuilder::new(BatchOptions::default());
