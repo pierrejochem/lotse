@@ -690,6 +690,48 @@ pub fn render(obs: &Observation) -> String {
             out.sample("lotse_consumer_group_committed_offset", &l, o.offset);
         }
     }
+
+    // Kafka share groups, on the leader of each partition.
+    let share_labels = |s: &lotse_proto::ShareMetrics| -> Vec<(&'static str, String)> {
+        vec![
+            ("node", obs.node_id.to_string()),
+            ("tenant", s.tenant.clone()),
+            ("share_group", s.group_id.clone()),
+            ("resource", obs.resources.get(&s.resource_id).map(|r| r.name.clone()).unwrap_or_default()),
+            ("partition", s.partition.to_string()),
+        ]
+    };
+    out.family(
+        "lotse_share_in_flight_records",
+        "gauge",
+        "Offsets a share group has in flight, on the partition's leader: what its record lock limit counts.",
+        "",
+    );
+    for s in &m.shares {
+        out.sample("lotse_share_in_flight_records", &share_labels(s), s.in_flight);
+    }
+    out.family(
+        "lotse_share_archived",
+        "counter",
+        "Records a share group gave up, rejected or delivered as often as it allows, while this node led the partition.",
+        "",
+    );
+    for s in &m.shares {
+        out.sample("lotse_share_archived_total", &share_labels(s), s.archived);
+    }
+    out.family(
+        "lotse_share_dead_letters",
+        "counter",
+        "Records given up by a share group with a dead-letter topic, by result: written to it, or failed and archived without a copy.",
+        "",
+    );
+    for s in &m.shares {
+        for (result, n) in [("written", s.dead_letters), ("failed", s.dead_letters_failed)] {
+            let mut l = share_labels(s);
+            l.push(("result", result.to_string()));
+            out.sample("lotse_share_dead_letters_total", &l, n);
+        }
+    }
     out.text.push_str("# EOF\n");
     out.text
 }

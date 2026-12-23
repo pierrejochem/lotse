@@ -31,6 +31,7 @@ use lotse_proto::{
 use lotse_rt::{Instant, Runtime};
 
 use super::{Clients, ClusterView, Outbox, Version, hint, ids, outcome, write_applied};
+use crate::audit::Event;
 use crate::coordinator::{Phase, TxnMeta};
 use crate::groups::Unwritten;
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
@@ -382,7 +383,7 @@ pub(super) enum Then {
     Offsets(CommitOffsetsResponse),
     /// `DeleteGroups`: the answer once its last group's record is written, which commits after the others; the
     /// groups refused before anything was written keep their codes.
-    DeleteGroups(DeleteGroupsResponse),
+    DeleteGroups(DeleteGroupsResponse, Box<Event>),
     /// `DeleteOffsets`: the answer once the record is written; partitions refused before keep their codes.
     DeleteOffsets(DeleteOffsetsResponse),
     /// `WriteShareState`: `NONE` once applied if the state then held is the one written, else
@@ -390,11 +391,25 @@ pub(super) enum Then {
     ShareWritten(super::share_state::ShareWrite),
     /// Kafka's `AlterShareGroupOffsets` or `DeleteShareGroupOffsets`: `NONE` once applied. Its group is busy until
     /// then and no share write was in flight when it was proposed, so applying it did what it says.
-    ShareOffsets,
+    ShareOffsets(Box<Event>),
+    /// A change of a request that needs several records, whose last one is answered: only its event for the audit
+    /// log, once written.
+    Changed(Box<Event>),
     /// `ReadShareState` with a leader epoch: the state as claimed once applied, else `FENCED_STATE_EPOCH`.
     ShareClaimed(super::share_state::ShareWrite),
     /// The coordinator's own record (completion, timeout): nobody waits.
     Nothing,
+}
+
+impl Then {
+    /// What the audit log records once the record is written: the coordinator group's records are not copied there as
+    /// the metadata group's are, so its leader records them as events of its node (ADR 0149).
+    fn event(&self) -> Option<&Event> {
+        match self {
+            Then::DeleteGroups(_, e) | Then::ShareOffsets(e) | Then::Changed(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// What a record in flight changes, so that one change at a time runs.
@@ -459,7 +474,7 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             Response::AddPartitionsToTxn(resp)
         }
         Then::End { .. } => Response::EndTxn(EndTxnResponse { error, producer_id: 0, producer_epoch: 0 }),
-        Then::Verified | Then::ShareWritten(_) | Then::ShareOffsets => {
+        Then::Verified | Then::ShareWritten(_) | Then::ShareOffsets(_) => {
             Response::Outcome(OutcomeResponse { error, leader_hint })
         }
         Then::ShareClaimed(_) => {
@@ -476,7 +491,7 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             resp.resources.iter_mut().flat_map(|r| r.partitions.iter_mut()).for_each(|p| p.error = error);
             Response::CommitOffsets(resp)
         }
-        Then::DeleteGroups(resp) => {
+        Then::DeleteGroups(resp, _) => {
             let mut resp = resp.clone();
             resp.results.iter_mut().filter(|g| g.error == ErrorCode::NONE).for_each(|g| g.error = error);
             Response::DeleteGroups(resp)
@@ -487,11 +502,25 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
             partitions.filter(|p| p.error == ErrorCode::NONE).for_each(|p| p.error = error);
             Response::DeleteOffsets(resp)
         }
-        Then::Nothing => return None,
+        Then::Nothing | Then::Changed(_) => return None,
     })
 }
 
 impl Clients {
+    /// The audit log's event for `actor`'s change `action` of the group under `key`, asked for from `peer`.
+    pub(super) fn group_event(
+        (actor, peer): (&crate::audit::Actor, &str),
+        view: &ClusterView<'_>,
+        action: &str,
+        key: &str,
+        (before, after): (String, String),
+    ) -> Box<Event> {
+        let (tenant, group) = ids::split(key);
+        let e = crate::audit::node_event(crate::audit::Kind::Change, actor.clone(), view.unix_ms, peer);
+        let (action, tenant, resource) = (action.to_string(), tenant.to_string(), group.to_string());
+        Box::new(Event { action, tenant, resource, before, after, ..e })
+    }
+
     /// The coordinator group's replica, if this node leads it and has applied
     /// an entry of its own term; otherwise the error to answer with.
     pub(super) fn coordinator<'a, R: Runtime, S: StateMachine>(
@@ -870,7 +899,7 @@ impl Clients {
             let code = match outcome(raft, w.last, w.term) {
                 // A share write is answered by what applying it did, so it waits for that.
                 Some(ErrorCode::NONE)
-                    if matches!(w.then, Then::ShareWritten(_) | Then::ShareClaimed(_) | Then::ShareOffsets)
+                    if matches!(w.then, Then::ShareWritten(_) | Then::ShareClaimed(_) | Then::ShareOffsets(_))
                         && replica.applied() < w.last =>
                 {
                     self.writes.push(w);
@@ -884,6 +913,11 @@ impl Clients {
                 }
             };
             self.busy.remove(&w.key);
+            if code == ErrorCode::NONE
+                && let Some(e) = w.then.event()
+            {
+                self.audit_sink.record(e.clone());
+            }
             let Some((outbox, id)) = w.reply else { continue };
             let resp = if code == ErrorCode::NONE {
                 match w.then {
@@ -899,7 +933,7 @@ impl Clients {
                         producer_id: producer_id.unwrap_or(w.last),
                         producer_epoch: epoch,
                     }),
-                    Then::Verified | Then::ShareOffsets => {
+                    Then::Verified | Then::ShareOffsets(_) => {
                         Response::Outcome(OutcomeResponse { error: ErrorCode::NONE, leader_hint: None })
                     }
                     Then::ShareWritten(w) => {
@@ -911,9 +945,9 @@ impl Clients {
                     }
                     Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
                     Then::Offsets(resp) => Response::CommitOffsets(resp),
-                    Then::DeleteGroups(resp) => Response::DeleteGroups(resp),
+                    Then::DeleteGroups(resp, _) => Response::DeleteGroups(resp),
                     Then::DeleteOffsets(resp) => Response::DeleteOffsets(resp),
-                    Then::Nothing => continue,
+                    Then::Nothing | Then::Changed(_) => continue,
                 }
             } else {
                 match error_response(&w.then, code, hint(raft)) {

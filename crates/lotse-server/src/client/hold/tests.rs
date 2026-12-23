@@ -100,3 +100,17 @@ fn a_later_pause_extends_an_earlier_one() {
     p.pause(Dir::Out, at(800));
     assert!(p.paused(Dir::Out, at(799)) && !p.paused(Dir::Out, at(800)));
 }
+
+#[test]
+fn what_follows_passes_a_pause_but_no_request_held_before_it() {
+    let paused = Pauses { until: [None, Some(at(1_000))] };
+    let mut h = Hold::default();
+    assert_eq!(h.follow(Dir::Out, "ack 1"), Some("ack 1"), "the pause alone does not hold it");
+    assert_eq!(h.offer(Some(Dir::Out), "fetch 1", paused, at(10)), None);
+    assert_eq!(h.follow(Dir::Out, "ack 2"), None, "its session's epoch comes after the fetch's");
+    assert_eq!(h.follow(Dir::In, "other"), Some("other"));
+    assert_eq!(h.offer(Some(Dir::Out), "fetch 2", paused, at(20)), None);
+    assert!(h.due(paused, at(999)).is_empty());
+    assert_eq!(h.due(paused, at(1_000)), ["fetch 1", "ack 2", "fetch 2"]);
+    assert_eq!(h.follow(Dir::Out, "ack 3"), Some("ack 3"));
+}

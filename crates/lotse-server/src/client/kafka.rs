@@ -290,6 +290,14 @@ impl Outbox {
         true
     }
 
+    /// Whether every request before `correlation_id` is answered, so that an
+    /// answer to it is written at once.
+    pub(crate) fn kafka_next(&self, correlation_id: u32) -> bool {
+        let Some(k) = &self.kafka else { return true };
+        let k = k.lock().expect("kafka outbox lock");
+        k.order.front().is_some_and(|(id, answer)| *id == correlation_id && answer.is_none())
+    }
+
     /// Gives the request `correlation_id` what it gets back, and writes
     /// every answer no earlier request holds back any more.
     pub(crate) fn kafka_fulfil(&self, correlation_id: u32, reply: Reply) {
@@ -733,7 +741,7 @@ impl Clients {
                 Ok(())
             }
             Then::ShareOffsets(call) => {
-                self.share_offsets(outbox, *call, &principal, view, groups);
+                self.share_offsets(outbox, *call, (&principal, mechanism), view, groups);
                 Ok(())
             }
             Then::GroupAdmin(call) => {

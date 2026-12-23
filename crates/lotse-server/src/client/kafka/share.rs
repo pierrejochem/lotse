@@ -281,6 +281,35 @@ struct Loaded {
     /// Since when the group has no share session here: dropped [`IDLE_FOR`] later, once settled.
     idle: Option<Instant>,
     dead: DeadLetters,
+    /// Records given up in the write in flight: counted once it succeeded, since they come back if it does not.
+    giving_up: u64,
+}
+
+/// The most share partitions a node keeps counts for: groups come and go, and nothing tells every node when.
+const MAX_COUNTED: usize = 10_000;
+
+/// What a node counts of a share partition while it leads it, for `DescribeMetrics` and `/metrics`; kept when the
+/// partition is dropped from memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ShareCounts {
+    /// Records given up, once written so.
+    pub(crate) archived: u64,
+    /// Of those, records written to the dead-letter topic.
+    pub(crate) letters: u64,
+    /// Of those, records archived without a copy because the topic did not take them, Kafka's failed produces to it
+    /// that were not tried again.
+    pub(crate) letters_failed: u64,
+}
+
+/// What an outcome decided for dead letters ([`decide_letters`]).
+#[derive(Debug, Default)]
+struct LettersDecided {
+    /// Some records are archived now.
+    archived: bool,
+    /// Records the topic has.
+    written: u64,
+    /// Records archived without a copy.
+    lost: u64,
 }
 
 #[derive(Debug)]
@@ -318,6 +347,8 @@ pub(crate) struct SharePartitions {
     letters_sent: BTreeMap<u64, LettersSent>,
     /// The partition whose dead letters went last: the others come before it again.
     letters_after: Option<ShareKey>,
+    /// What was counted so far; only partitions with something to count.
+    counts: BTreeMap<ShareKey, ShareCounts>,
 }
 
 /// The group that replicates `partition` of `resource`.
@@ -656,9 +687,11 @@ impl SharePartitions {
                     l.start_unwritten = false;
                     let archives = std::mem::take(&mut l.dead.unwritten);
                     l.dead.add(archives, view.now);
+                    let given_up = std::mem::take(&mut l.giving_up);
                     let done = l.writing.take().expect("checked");
                     self.acks.extend(done.into_iter().map(|w| (w.ticket, Ok(w.outcomes))));
                     write_if_due(key, l, &mut self.jobs);
+                    self.count(key, ShareCounts { archived: given_up, ..Default::default() });
                     return Ok(());
                 }
                 // Fenced: a newer leader claimed the state. Otherwise the coordinator could not be reached in time,
@@ -817,6 +850,7 @@ impl SharePartitions {
     /// earlier load, what was written changes nothing: the records were found archiving again.
     pub(super) fn letters_answered(&mut self, write: u64, outcome: &LetterOutcome, now: Instant) {
         let Some(sent) = self.letters_sent.remove(&write) else { return };
+        let mut counted = Vec::new();
         for (key, slot) in &mut self.slots {
             let Slot::Ready(l) = slot else { continue };
             if *key == sent.key && l.generation == sent.generation {
@@ -828,17 +862,55 @@ impl SharePartitions {
             {
                 continue;
             }
-            self.changed |= decide_letters(key, l, outcome, (&sent.runs, sent.at), now);
+            let decided = decide_letters(key, l, outcome, (&sent.runs, sent.at), now);
+            self.changed |= decided.archived;
             write_if_due(key, l, &mut self.jobs);
+            counted.push((key.clone(), decided));
+        }
+        for (key, d) in counted {
+            self.count(&key, ShareCounts { archived: 0, letters: d.written, letters_failed: d.lost });
         }
     }
 
     /// The due letters of `key` cannot be sent.
     pub(super) fn letters_not_sent(&mut self, key: &ShareKey, outcome: &LetterOutcome, now: Instant) {
         if let Some(Slot::Ready(l)) = self.slots.get_mut(key) {
-            self.changed |= decide_letters(key, l, outcome, (&[], now), now);
+            let d = decide_letters(key, l, outcome, (&[], now), now);
+            self.changed |= d.archived;
             write_if_due(key, l, &mut self.jobs);
+            self.count(key, ShareCounts { archived: 0, letters: d.written, letters_failed: d.lost });
         }
+    }
+
+    /// Adds `more` to what is counted of `key`. At [`MAX_COUNTED`] partitions one that is not loaded makes room, or,
+    /// if all are, the new one is not counted.
+    fn count(&mut self, key: &ShareKey, more: ShareCounts) {
+        if more == ShareCounts::default() {
+            return;
+        }
+        if !self.counts.contains_key(key) && self.counts.len() >= MAX_COUNTED {
+            let Some(old) = self.counts.keys().find(|k| !self.slots.contains_key(*k)).cloned() else { return };
+            self.counts.remove(&old);
+        }
+        let c = self.counts.entry(key.clone()).or_default();
+        c.archived += more.archived;
+        c.letters += more.letters;
+        c.letters_failed += more.letters_failed;
+    }
+
+    /// Every share partition this node holds or counted something of: its offsets in flight, 0 while it is not
+    /// held, and its counts.
+    pub(crate) fn observe(&self) -> impl Iterator<Item = (&ShareKey, u64, ShareCounts)> {
+        let held = self.slots.iter().filter_map(|(key, slot)| match slot {
+            Slot::Ready(l) => Some((key, l.partition.in_flight().unsigned_abs())),
+            _ => None,
+        });
+        let mut all: BTreeMap<&ShareKey, (u64, ShareCounts)> =
+            self.counts.iter().map(|(key, c)| (key, (0, *c))).collect();
+        for (key, in_flight) in held {
+            all.entry(key).or_default().0 = in_flight;
+        }
+        all.into_iter().map(|(key, (in_flight, counts))| (key, in_flight, counts))
     }
 
     /// Drops the partition of `key`, answering what waits for its writes
@@ -941,6 +1013,7 @@ async fn loaded<R: Runtime, S: StateMachine>(
         asked_at: view.now,
         idle: None,
         dead,
+        giving_up: 0,
     }))
 }
 
@@ -984,21 +1057,21 @@ fn ask_state(key: &ShareKey, next_generation: &mut u64, jobs: &mut Vec<ShareJob>
 /// `outcome` for the runs of `l`: what is about a batch for those it was made of, `runs`, and what is about the topic for
 /// all that were due `at` the time: archived once written, due again later, or, refused or tried
 /// [`LETTER_ATTEMPTS`] times, archived without: Kafka's "Failed to write to DLQ, proceeding to ARCHIVED regardless".
-/// They would otherwise hold back the start offset, and with it the whole group, for ever. Whether any was archived.
+/// They would otherwise hold back the start offset, and with it the whole group, for ever.
 fn decide_letters(
     key: &ShareKey,
     l: &mut Loaded,
     outcome: &LetterOutcome,
     (runs, at): (&[i64], Instant),
     now: Instant,
-) -> bool {
+) -> LettersDecided {
     let (through, due): (i64, Vec<i64>) = match outcome {
         LetterOutcome::Written(through) | LetterOutcome::RefusedBatch(through, _) => {
             (*through, runs.iter().copied().filter(|first| first <= through).collect())
         }
         _ => (i64::MAX, l.dead.ready.iter().filter(|(_, r)| r.due_at <= at).map(|(o, _)| *o).collect()),
     };
-    let (mut archived, mut lost, mut reason) = (false, 0, "");
+    let (mut decided, mut reason) = (LettersDecided::default(), "");
     for first in due {
         let Some(mut run) = l.dead.ready.remove(&first) else { continue };
         let mut last = run.archive.last;
@@ -1009,6 +1082,7 @@ fn decide_letters(
                     // The rest goes on afresh, as Kafka's next round does.
                     l.dead.add(vec![Archive { first: last + 1, ..run.archive }], now);
                 }
+                decided.written += (last - first + 1).unsigned_abs();
             }
             LetterOutcome::Wait(_) if run.waits < LETTER_WAITS => {
                 run.waits += 1;
@@ -1027,20 +1101,20 @@ fn decide_letters(
             | LetterOutcome::Retry(why)
             | LetterOutcome::Refused(why)
             | LetterOutcome::RefusedBatch(_, why) => {
-                lost += last - first + 1;
+                decided.lost += (last - first + 1).unsigned_abs();
                 reason = why;
             }
         }
         l.partition.archive_done(first, last);
-        archived = true;
+        decided.archived = true;
     }
-    if lost > 0 {
+    if decided.lost > 0 {
         tracing::warn!(
-            ?key, records = lost, why = %reason,
+            ?key, records = decided.lost, why = %reason,
             "records a share group gave up are archived without a copy in its dead-letter topic"
         );
     }
-    archived
+    decided
 }
 
 /// Sends the whole settled state of `l` when it changed and no write is in
@@ -1062,6 +1136,7 @@ fn write_if_due(key: &ShareKey, l: &mut Loaded, jobs: &mut Vec<ShareJob>) {
     };
     l.partition.mark_persisted();
     l.dead.unwritten = l.partition.take_archiving();
+    l.giving_up = l.partition.take_given_up();
     l.writing = Some(std::mem::take(&mut l.waiting));
     jobs.push(ShareJob { key: key.clone(), generation: l.generation, request: ShareRequest::Write(request) });
 }

@@ -6,7 +6,7 @@ The audit log records who changed what in the cluster, who signed in and who was
 
 | Kind | When | Holds |
 | --- | --- | --- |
-| `change` | every change to the cluster's metadata: tenants, streams, queues, exchanges and bindings, settings, users, role bindings, certificates, tokens, quotas, rates, nodes | who, the change's name as `action`, the resource and tenant, the affected state before and after as JSON, and its index in the metadata log |
+| `change` | every change to the cluster's metadata: tenants, streams, queues, exchanges and bindings, settings, users, role bindings, certificates, tokens, quotas, rates, nodes | who, the change's name as `action`, the resource and tenant, the affected state before and after as JSON, and its index in the metadata log; deleted records of a stream and deleted consumer groups too, which are not in the metadata log and so have no index |
 | `sign_in` | a client signs in | who, the mechanism (certificate, SCRAM, OAUTHBEARER, token) and the client address |
 | `sign_in_refused` | a sign-in fails | the name tried, the mechanism, the reason and the client address |
 | `revoked` | a node closes a connection whose session or certificate was revoked | who and the client address |

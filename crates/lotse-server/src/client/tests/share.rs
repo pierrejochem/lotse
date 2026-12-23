@@ -3107,3 +3107,151 @@ fn a_node_that_stays_behind_uses_up_no_try_for_a_while() {
         assert!(took > Duration::from_secs(55) && took < Duration::from_secs(75), "{took:?}");
     });
 }
+
+/// A connection's requests are served one after another, as Kafka's broker does: the answer to a fetch whose turn it is
+/// not would lie here while the locks of what it acquired run.
+#[test]
+fn a_share_fetch_acquires_nothing_while_its_answer_could_not_go_out() {
+    for paused in [false, true] {
+        Sim::new(170).run(move |rt| async move {
+            let mut groups = with_group(&rt).await;
+            let mut d = CoordDriver::new(&rt);
+            loaded(&mut d, &mut groups).await;
+            let s = put(&mut groups, data(2)).await;
+            let conn = kafka_outbox();
+            if paused {
+                // Another answer on this connection went over the rate after this fetch had come.
+                conn.pause(crate::throttle::Dir::Out, d.now, 40_000);
+            } else {
+                // An earlier request of the connection still waits for its answer.
+                assert!(conn.kafka_reserve(1));
+            }
+            // It would be answered at once: there is a byte.
+            share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", 0, 100_000), |r| r.min_bytes = 1).await;
+            // Longer than a lock lasts.
+            d.now = d.now + Duration::from_secs(39);
+            d.rounds(&mut groups).await;
+            assert!(share_answer(&conn).is_none());
+            assert!(!d.clients.share_fetches_deferred(), "and the node does not spin for it");
+            assert!(loaded(&mut d, &mut groups).await.holders().is_empty(), "others may have the records");
+            if paused {
+                d.now = d.now + Duration::from_secs(1);
+            } else {
+                conn.kafka_fulfil(1, crate::client::kafka::Reply::Silent);
+            }
+            d.rounds(&mut groups).await;
+            let r = share_answer(&conn).expect("its turn");
+            assert_eq!(acquired(&r), [(s, s + 1, 1)]);
+            let mut p = loaded(&mut d, &mut groups).await.clone();
+            let now_ms = crate::throttle::millis(d.now);
+            assert!(
+                p.tick(now_ms + 29_999).is_empty() && !p.tick(now_ms + 30_000).is_empty(),
+                "the whole lock is left"
+            );
+        });
+    }
+}
+
+/// What is counted of `g` on partition 0 of stream 7: in flight, given up, dead letters written and failed.
+fn counted(d: &CoordDriver) -> (u64, u64, u64, u64) {
+    let all: Vec<_> = d.clients.shares.observe().collect();
+    let [(k, in_flight, c)] = &all[..] else { panic!("{all:?}") };
+    assert_eq!(**k, key());
+    (*in_flight, c.archived, c.letters, c.letters_failed)
+}
+
+#[test]
+fn records_given_up_are_counted_once_that_is_written() {
+    Sim::new(171).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 6, &[("share.delivery.count.limit", "2")]).await;
+        assert_eq!(counted(&d), (6, 0, 0, 0), "from the start offset to the end offset");
+        // Accepted, a gap, given back once, rejected.
+        let acks: [Ack<'_>; 4] = [(s, s, &[1]), (s + 1, s + 1, &[0]), (s + 2, s + 3, &[2]), (s + 4, s + 5, &[3])];
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &acks).await;
+        assert_eq!(counted(&d).1, 0, "not written yet");
+        serve(&mut d, &mut groups).await;
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+        assert_eq!(counted(&d), (4, 2, 0, 0), "the two rejected");
+        // Delivered a second time and given back again: that was the last delivery.
+        share_fetch(&mut d, &mut groups, &conn, 3, ("m1", 2, 0)).await;
+        assert_eq!(acquired(&share_answer(&conn).unwrap()), [(s + 2, s + 3, 2)]);
+        share_ack(&mut d, &mut groups, &conn, 4, ("m1", 3, 0), &[(s + 2, s + 2, &[2])]).await;
+        serve(&mut d, &mut groups).await;
+        assert_eq!(counted(&d).1, 3);
+        // The other one's lock runs out.
+        d.now = d.now + Duration::from_secs(30);
+        d.rounds(&mut groups).await;
+        serve(&mut d, &mut groups).await;
+        assert_eq!(counted(&d).1, 4);
+        // Dropped from memory, the counts stay.
+        new_term(&rt, &mut groups).await;
+        d.rounds(&mut groups).await;
+        assert!(!d.clients.shares.is_loaded(&key()));
+        assert_eq!(counted(&d), (0, 4, 0, 0));
+    });
+}
+
+#[test]
+fn a_rejection_that_was_not_written_is_not_counted() {
+    Sim::new(172).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 2, &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 1).await;
+        d.rounds(&mut groups).await;
+        let [write] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        let view = d.view();
+        d.clients.share_answered(&write.key, write.generation, lost, &view, &groups).await.unwrap();
+        d.now = d.now + Duration::from_millis(100);
+        d.rounds(&mut groups).await;
+        loaded(&mut d, &mut groups).await;
+        assert_eq!(counted(&d).1, 0, "the records come again");
+    });
+}
+
+#[test]
+fn dead_letters_are_counted_by_what_became_of_them() {
+    Sim::new(173).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s).await;
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        assert_eq!(counted(&d), (3, 1, 0, 0), "given up, its letter on the way");
+        letters_end(&mut d, &mut groups, job, LetterOutcome::Written(s)).await;
+        assert_eq!(counted(&d), (2, 1, 1, 0));
+        reject(&mut d, &mut groups, &conn, 2, s + 1, s + 2).await;
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        letters_end(&mut d, &mut groups, job, LetterOutcome::Refused("closed".into())).await;
+        assert_eq!(counted(&d), (0, 3, 1, 2), "archived without a copy");
+    });
+}
+
+#[test]
+fn a_change_of_a_group_that_was_not_written_is_not_audited() {
+    Sim::new(174).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        put_share_group(&mut groups, &[]).await;
+        let mut d = CoordDriver::new(&rt);
+        d.clients.audit_sink.set_active(true);
+        let changes = |d: &CoordDriver| d.clients.audit_sink.take(0).len();
+        assert_eq!(alter_to(&mut d, &mut groups, 20).await, 0);
+        assert_eq!(changes(&d), 1);
+        // The next one is proposed and does not commit before its time is over.
+        let conn = kafka_outbox();
+        assert!(conn.kafka_reserve(1));
+        let r = lotse_kafka::messages::DeleteGroupsRequest { groups_names: vec!["g".into()], ..Default::default() };
+        let header =
+            lotse_kafka::frame::RequestHeader { api_key: 42, api_version: 2, correlation_id: 1, client_id: None };
+        let request = lotse_kafka::frame::KafkaRequest::DeleteGroups(r);
+        let call = crate::kafka::KafkaCall { header, request, listener: listener() };
+        let view = d.view();
+        let req = ClientRequest::kafka(conn.clone(), call, Principal::Anonymous, 0);
+        d.clients.handle(req, &view, &mut groups).await.unwrap();
+        assert_eq!(d.clients.writes.len(), 1, "on its way");
+        d.now = d.now + Duration::from_secs(60);
+        let view = d.view();
+        d.clients.coordinate(&view, &mut groups);
+        assert!(d.clients.writes.is_empty());
+        assert!(!conn.queue.lock().unwrap().is_empty(), "answered");
+        assert_eq!(changes(&d), 0);
+    });
+}

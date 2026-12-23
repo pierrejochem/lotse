@@ -42,6 +42,7 @@ fn with_letters(rt: &SimRuntime, n: u32) -> SharePartitions {
             asked_at: rt.now(),
             idle: None,
             dead,
+            giving_up: 0,
         };
         shares.slots.insert(key(p), Slot::Ready(Box::new(l)));
     }
@@ -204,4 +205,38 @@ fn a_failed_write_counts_for_all_that_were_due_for_the_same_partition_of_the_top
         shares.letters_answered(write, &LetterOutcome::Refused("full".into()), now);
         assert!((3..20).filter(|p| p % 2 == 1).all(|p| start(&mut shares, p) == 5));
     });
+}
+
+#[test]
+fn counts_are_kept_for_a_bounded_number_of_partitions() {
+    let one = ShareCounts { archived: 1, ..Default::default() };
+    let mut shares = SharePartitions::default();
+    for p in 0..MAX_COUNTED as u32 {
+        shares.count(&key(p), one);
+    }
+    shares.count(&key(3), ShareCounts::default());
+    // Partition 0 is loaded again, so 1, which is not, makes room.
+    let settled = Settled { start_offset: 0, state_epoch: 0, batches: Vec::new() };
+    let rt_now = Instant::ZERO;
+    let l = Loaded {
+        group: 1,
+        term: 1,
+        generation: 0,
+        partition: SharePartition::new(ShareConfig::default(), settled, 1),
+        start_unwritten: false,
+        writing: None,
+        waiting: Vec::new(),
+        members: BTreeSet::new(),
+        check: None,
+        background: None,
+        asked_at: rt_now,
+        idle: None,
+        dead: DeadLetters::default(),
+        giving_up: 0,
+    };
+    shares.slots.insert(key(0), Slot::Ready(Box::new(l)));
+    shares.count(&key(MAX_COUNTED as u32), one);
+    assert_eq!(shares.counts.len(), MAX_COUNTED);
+    assert!(shares.counts.contains_key(&key(0)) && !shares.counts.contains_key(&key(1)));
+    assert!(shares.counts.contains_key(&key(MAX_COUNTED as u32)));
 }

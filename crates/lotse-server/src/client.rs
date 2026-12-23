@@ -81,6 +81,7 @@ mod kafka;
 pub(crate) use kafka::ProducerIdJob;
 pub(crate) use kafka::share::{LetterOutcome, ShareAnswer, ShareJob, ShareKey, ShareRequest};
 pub(crate) use kafka::share_dlq::{LetterJob, outcome_of};
+pub(crate) use kafka::share_fetch::fetches_nothing;
 pub(crate) use kafka::share_offsets::{SHARE_ENDS_TIMEOUT, ShareEndsJob};
 mod length;
 mod limits;

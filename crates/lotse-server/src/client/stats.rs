@@ -17,7 +17,7 @@ use std::time::Duration;
 use lotse_proto::{
     CommittedOffset, ConsumerMetrics, ConsumerState, DescribeMetricsResponse, GroupMemberMetrics, GroupMetrics,
     GroupResponsive, HostMetrics, LATENCY_BUCKETS, PartitionMetrics, QueueMetrics, ReplicaProgress, Response,
-    TxnResource,
+    ShareMetrics, TxnResource,
 };
 use lotse_raft::NodeId;
 use lotse_rt::{HostStats, Instant, Runtime};
@@ -199,6 +199,10 @@ impl Clients {
         };
         resp.partitions.retain(|p| visible(p.resource_id));
         resp.queues.retain(|q| visible(q.resource_id));
+        // A share group on a partition: both the stream and the group's id.
+        resp.shares.retain(|s| {
+            visible(s.resource_id) && view.access.describe_group_id(who, host, &s.tenant, &s.group_id).is_ok()
+        });
         resp.groups.retain(|g| {
             // The group itself, by its tenant and id (ADR 0062).
             if view.access.describe_group_id(who, host, &g.tenant, &g.group_id).is_err() {
@@ -340,6 +344,26 @@ impl Clients {
                 consumers,
                 ready_by_level,
                 ready_level_unread,
+            });
+        }
+        // Kafka share groups on the partitions this node leads. What it
+        // counted before it lost one stays, as every counter does, but not
+        // for a stream that is gone.
+        let partitions: BTreeMap<u64, usize> =
+            view.streams.iter().map(|s| (s.resource_id, s.partitions.len())).collect();
+        for ((tenant, group_id, resource_id, partition), in_flight, counts) in self.shares.observe() {
+            if partitions.get(resource_id).is_none_or(|n| *partition as usize >= *n) {
+                continue;
+            }
+            resp.shares.push(ShareMetrics {
+                tenant: tenant.clone(),
+                group_id: group_id.clone(),
+                resource_id: *resource_id,
+                partition: *partition,
+                in_flight,
+                archived: counts.archived,
+                dead_letters: counts.letters,
+                dead_letters_failed: counts.letters_failed,
             });
         }
         // Consumer groups, from the coordinator's leader.

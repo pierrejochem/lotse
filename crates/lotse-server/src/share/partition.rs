@@ -142,6 +142,9 @@ pub(crate) struct SharePartition {
     /// Whether the settled state changed since the last
     /// [`mark_persisted`](Self::mark_persisted).
     dirty: bool,
+    /// Records given up and not yet taken by
+    /// [`take_given_up`](Self::take_given_up).
+    given_up: u64,
 }
 
 /// Kafka's `MINIMUM_THROTTLE_RECORDS_DELIVERY_LIMIT`.
@@ -198,6 +201,7 @@ impl SharePartition {
             timers: BTreeSet::new(),
             archiving,
             dirty: false,
+            given_up: 0,
         };
         if let Some((_, last)) = partition.batches.last_key_value() {
             partition.end = last.last;
@@ -337,7 +341,7 @@ impl SharePartition {
     }
 
     /// The offsets from the start to the end, Kafka's `numInFlightRecords`.
-    fn in_flight(&self) -> i64 {
+    pub(crate) fn in_flight(&self) -> i64 {
         if self.idle() { 0 } else { self.end - self.start + 1 }
     }
 
@@ -749,6 +753,7 @@ impl SharePartition {
         self.batches.extend(work);
         self.timers.extend(step.timers);
         self.archiving.extend(step.archives);
+        self.given_up += step.given_up;
         if step.changed {
             self.dirty = true;
             self.advance_start();
@@ -802,6 +807,7 @@ impl SharePartition {
             }
         }
         self.archiving.extend(step.archives);
+        self.given_up += step.given_up;
         if step.changed {
             self.dirty = true;
             self.advance_start();
@@ -864,6 +870,7 @@ impl SharePartition {
             }
         }
         self.archiving.extend(step.archives);
+        self.given_up += step.given_up;
         if step.changed {
             self.dirty = true;
             self.advance_start();
@@ -892,6 +899,14 @@ impl SharePartition {
     /// before them, until a later change archives them.
     pub(crate) fn take_archiving(&mut self) -> Vec<Archive> {
         std::mem::take(&mut self.archiving)
+    }
+
+    /// How many records the group gave up since the last call: rejected, or
+    /// back after the last delivery the limit allows, whether they are
+    /// archived or archiving now. Gaps, which are no records, and what the
+    /// log start passed do not count.
+    pub(crate) fn take_given_up(&mut self) -> u64 {
+        std::mem::take(&mut self.given_up)
     }
 
     /// The archiving records among the offsets `first..=last` are archived:
@@ -1169,6 +1184,15 @@ struct Step {
     archives: Vec<Archive>,
     /// Whether anything written down changed.
     changed: bool,
+    /// Records given up.
+    given_up: u64,
+}
+
+impl Step {
+    /// Offsets `first..=last` were given up.
+    fn give_up(&mut self, first: i64, last: i64) {
+        self.given_up += (last - first + 1).unsigned_abs();
+    }
 }
 
 /// Ends a record's acquisition in `target`, Kafka's `tryUpdateState` with
@@ -1200,6 +1224,9 @@ fn give_back(
     if state == BatchState::Archiving {
         let delivery_count = record.delivery_count;
         step.archives.push(Archive { first, last, delivery_count, cause: ArchiveCause::DeliveryLimit });
+    }
+    if !below_start && state != BatchState::Available {
+        step.give_up(first, last);
     }
     step.changed = true;
     state
@@ -1236,6 +1263,9 @@ fn ack_record(
     if state == BatchState::Archiving {
         let cause = if target == BatchState::Archiving { ArchiveCause::Rejected } else { ArchiveCause::DeliveryLimit };
         step.archives.push(Archive { first, last, delivery_count: record.delivery_count, cause });
+    }
+    if matches!(ty, AckType::Reject | AckType::Release) && state != BatchState::Available {
+        step.give_up(first, last);
     }
     step.changed = true;
     Ok(())

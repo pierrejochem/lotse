@@ -310,3 +310,37 @@ fn audit_metrics_are_rendered() {
         "only the metadata leader pumps"
     );
 }
+
+#[test]
+fn share_group_metrics_are_rendered() {
+    let share = lotse_proto::ShareMetrics {
+        tenant: "shop".into(),
+        group_id: "workers".into(),
+        resource_id: 7,
+        partition: 3,
+        in_flight: 40,
+        archived: 9,
+        dead_letters: 5,
+        dead_letters_failed: 2,
+    };
+    let orders = ResourceName { kind: "stream", tenant: "shop".into(), name: "orders".into() };
+    let obs = Observation {
+        node_id: 1,
+        metrics: DescribeMetricsResponse { shares: vec![share], ..Default::default() },
+        resources: BTreeMap::from([(7, orders)]),
+        ..Observation::default()
+    };
+    let text = render(&obs);
+    let labels = r#"node="1",tenant="shop",share_group="workers",resource="orders",partition="3""#;
+    for line in [
+        "# TYPE lotse_share_in_flight_records gauge".to_string(),
+        format!("lotse_share_in_flight_records{{{labels}}} 40"),
+        "# TYPE lotse_share_archived counter".to_string(),
+        format!("lotse_share_archived_total{{{labels}}} 9"),
+        "# TYPE lotse_share_dead_letters counter".to_string(),
+        format!("lotse_share_dead_letters_total{{{labels},result=\"written\"}} 5"),
+        format!("lotse_share_dead_letters_total{{{labels},result=\"failed\"}} 2"),
+    ] {
+        assert!(text.lines().any(|l| l == line), "missing {line:?} in:\n{text}");
+    }
+}

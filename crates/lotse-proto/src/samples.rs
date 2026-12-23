@@ -2013,6 +2013,8 @@ pub fn metrics() -> DescribeMetricsResponse {
         responsive: Vec::new(),
         // Tag 6 (ADR 0122).
         disk: Some(DiskMetrics { free_limit_bytes: 1 << 30, low: true }),
+        // Tag 7, which the SDKs skip as one they do not know.
+        shares: Vec::new(),
     }
 }
 

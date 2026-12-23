@@ -1086,6 +1086,8 @@ impl Clients {
     /// A deletion makes the group busy until it is written, so no member joins, no classic record is written and no
     /// native change is computed from the group as it was before. The group's classic machine goes with the
     /// proposal: a classic member that joins later starts a new group, as in Kafka.
+    ///
+    /// Each group deleted is a change in the audit log, with the kind it was of.
     pub(super) fn delete_groups<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -1118,6 +1120,7 @@ impl Clients {
             return refuse_all(resp, code);
         }
         let (_, replica) = Self::coordinator(view, groups).expect("checked above");
+        let by = (self.acting.clone(), outbox.peer.clone());
         let mut doomed: Vec<(usize, String)> = Vec::new();
         for (i, key) in req.group_ids.iter().enumerate() {
             let error = if doomed.iter().any(|(_, k)| k == key) {
@@ -1144,17 +1147,28 @@ impl Clients {
         let mut records = Vec::with_capacity(doomed.len());
         for (_, key) in doomed {
             match group_delete_record(&key, version.in_force()) {
-                Some(record) => records.push((key, record)),
+                Some(record) => {
+                    // As Kafka names a group's type; one with committed offsets alone is a classic one there.
+                    let kind = match replica.coordinator().groups().groups.get(&key).map(|g| g.kind) {
+                        Some(GroupKind::Share) => "share",
+                        Some(GroupKind::Native | GroupKind::Kafka) => "consumer",
+                        None => "classic",
+                    };
+                    let was = (serde_json::json!({ "kind": kind }).to_string(), String::new());
+                    let event = Self::group_event((&by.0, &by.1), view, "DeleteGroups", &key, was);
+                    records.push((key, record, event));
+                }
                 None => return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION),
             }
         }
-        let Some((last, last_record)) = records.pop() else {
+        let Some((last, last_record, event)) = records.pop() else {
             return outbox.push(id, &Response::DeleteGroups(resp));
         };
-        for (key, record) in records {
-            self.propose_delete(replica, view.now, &key, record, None, Then::Nothing);
+        for (key, record, event) in records {
+            self.propose_delete(replica, view.now, &key, record, None, Then::Changed(event));
         }
-        self.propose_delete(replica, view.now, &last, last_record, Some((outbox, id)), Then::DeleteGroups(resp));
+        let then = Then::DeleteGroups(resp, event);
+        self.propose_delete(replica, view.now, &last, last_record, Some((outbox, id)), then);
     }
 
     /// Proposes `record`, which deletes the group under `key`; once proposed the group is busy and its classic

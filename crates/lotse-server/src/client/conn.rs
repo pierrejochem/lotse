@@ -170,6 +170,15 @@ impl<R: Runtime> Connection<R> {
         }
     }
 
+    /// Hands `req` to the main loop, or holds it behind a request held in
+    /// direction `dir`, which it must not overtake; a pause alone does not
+    /// hold it.
+    pub(crate) fn dispatch_after(&mut self, dir: hold::Dir, req: ClientRequest) {
+        if let Some(req) = self.held.follow(dir, req) {
+            (self.commands)(req);
+        }
+    }
+
     /// Hands `req` to the main loop at once, never held.
     pub(crate) fn send(&self, req: ClientRequest) {
         (self.commands)(req);

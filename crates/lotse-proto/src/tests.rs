@@ -379,6 +379,20 @@ fn metrics_round_trip_in_full() {
         responsive,
         ..DescribeMetricsResponse::default()
     });
+    let share = ShareMetrics {
+        tenant: "shop".into(),
+        group_id: "workers".into(),
+        resource_id: 7,
+        partition: 3,
+        in_flight: 40,
+        archived: 1 << 33,
+        dead_letters: 5,
+        dead_letters_failed: 2,
+    };
+    metrics_round_trip(DescribeMetricsResponse {
+        shares: vec![share.clone(), ShareMetrics { partition: 4, ..share }],
+        ..samples::metrics()
+    });
     // Tags of ADR 0122 only for what has something to say: a partition
     // without an oldest record or open transactions, a consumer holding no
     // bytes and a node that cannot tell its disk add nothing.
@@ -492,6 +506,7 @@ fn the_smallest_metrics_decode() {
             ..base.clone()
         },
         DescribeMetricsResponse { disk: Some(DiskMetrics::default()), ..base.clone() },
+        DescribeMetricsResponse { shares: vec![ShareMetrics::default(); 32], ..base.clone() },
         DescribeMetricsResponse { groups: vec![group.clone(); 32], ..base.clone() },
         DescribeMetricsResponse {
             groups: vec![GroupMetrics {

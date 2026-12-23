@@ -50,6 +50,8 @@ const TAG_IN_FLIGHT_BYTES: u64 = 5;
 /// `DescribeMetrics`: the node's free disk limit and whether it is below it
 /// (ADR 0122).
 const TAG_DISK: u64 = 6;
+/// `DescribeMetrics`: Kafka share groups on the partitions the node leads.
+const TAG_SHARES: u64 = 7;
 /// `DescribeSessions`: the access token a session signed in with.
 const TAG_TOKEN_ID: u64 = 0;
 
@@ -2734,6 +2736,36 @@ pub struct DescribeMetricsResponse {
     /// The node's free space limit on its data volume and whether it is
     /// below it (ADR 0122); `None` while it cannot tell. A tag.
     pub disk: Option<DiskMetrics>,
+    /// Kafka share groups on the partitions this node leads, each group and
+    /// partition with something to say. A tag.
+    pub shares: Vec<ShareMetrics>,
+}
+
+/// A Kafka share group (KIP-932) on one stream partition, from the
+/// partition's leader. The counters run since the node started, as far as
+/// it led the partition; a node keeps them for a bounded number of
+/// partitions, so one may start again at 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareMetrics {
+    /// The group's tenant.
+    pub tenant: String,
+    /// Group id.
+    pub group_id: String,
+    /// The stream.
+    pub resource_id: u64,
+    /// The partition.
+    pub partition: u32,
+    /// Offsets from the group's start offset to its end offset, Kafka's
+    /// in-flight count: what `share.partition.max.record.locks` limits.
+    pub in_flight: u64,
+    /// Records the group gave up, once written: rejected, or delivered as
+    /// often as it allows.
+    pub archived: u64,
+    /// Of those, records written to the group's dead-letter topic.
+    pub dead_letters: u64,
+    /// Of those, records archived without a copy in it, because the topic
+    /// did not take them.
+    pub dead_letters_failed: u64,
 }
 
 /// A node's free space limit (ADR 0122).
@@ -3100,6 +3132,19 @@ impl DescribeMetricsResponse {
             v.u8(u8::from(d.low));
             tags.push((TAG_DISK, v.finish()));
         }
+        if !self.shares.is_empty() {
+            let mut v = Writer::new();
+            v.array(&self.shares, |w, s| {
+                w.string(&s.tenant);
+                w.string(&s.group_id);
+                w.u64(s.resource_id);
+                w.u32(s.partition);
+                for n in [s.in_flight, s.archived, s.dead_letters, s.dead_letters_failed] {
+                    w.u64(n);
+                }
+            });
+            tags.push((TAG_SHARES, v.finish()));
+        }
         if tags.is_empty() {
             w.no_tags();
         } else {
@@ -3204,6 +3249,7 @@ impl DescribeMetricsResponse {
         let mut removed_through = None;
         let mut responsive = Vec::new();
         let (mut queues, mut partitions, mut disk) = (queues, partitions, None);
+        let mut shares = Vec::new();
         for (tag, value) in r.tags()? {
             let mut v = Reader::new(value);
             match tag {
@@ -3252,6 +3298,21 @@ impl DescribeMetricsResponse {
                     }
                 }
                 TAG_DISK => disk = Some(DiskMetrics { free_limit_bytes: v.u64()?, low: v.u8()? != 0 }),
+                // an empty tenant and id, resource, partition, four counts.
+                TAG_SHARES => {
+                    shares = v.array(2 + 2 + 8 + 4 + 4 * 8, |r| {
+                        Ok(ShareMetrics {
+                            tenant: r.string()?,
+                            group_id: r.string()?,
+                            resource_id: r.u64()?,
+                            partition: r.u32()?,
+                            in_flight: r.u64()?,
+                            archived: r.u64()?,
+                            dead_letters: r.u64()?,
+                            dead_letters_failed: r.u64()?,
+                        })
+                    })?
+                }
                 // Unknown tags come from newer versions: skipped.
                 _ => continue,
             }
@@ -3277,6 +3338,7 @@ impl DescribeMetricsResponse {
             removed_through,
             responsive,
             disk,
+            shares,
         })
     }
 }

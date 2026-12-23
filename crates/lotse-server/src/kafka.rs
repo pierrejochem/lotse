@@ -18,6 +18,7 @@ use lotse_proto::ErrorCode;
 use lotse_rt::Runtime;
 
 use crate::auth::Auth;
+use crate::client::hold::Dir;
 use crate::client::{ClientRequest, Commands, Connection, NetStats, Outbox};
 use crate::signal::Signal;
 
@@ -367,10 +368,14 @@ async fn serve_frame<R: Runtime>(
             if !c.outbox.kafka_reserve(header.correlation_id as u32) {
                 return Some(false);
             }
-            let dir = direction(&request);
+            let turn = turn(&request);
             let call = KafkaCall { header, request, listener: listener.clone() };
             let req = ClientRequest::kafka(c.outbox.clone(), call, principal, mechanism);
-            c.dispatch(dir, req);
+            match turn {
+                Turn::Data(dir) => c.dispatch(Some(dir), req),
+                Turn::After(dir) => c.dispatch_after(dir, req),
+                Turn::Free => c.dispatch(None, req),
+            }
         }
     }
     Some(true)
@@ -395,12 +400,28 @@ fn tenant_exists<R: Runtime>(
     false
 }
 
-/// The direction a Kafka request's bytes go, if it is one a throttled connection holds (ADR 0148): produces in,
-/// fetches out, as their handlers arrive.
-fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
+/// How a connection throttled for its byte rate takes a Kafka request (ADR 0148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Held while its direction is paused: produces in, fetches and share fetches out.
+    Data(Dir),
+    /// Served though the direction is paused, but never before a request held in it. Kafka mutes the whole
+    /// connection, acknowledgements included; here they pass, so records are not delivered again because their
+    /// member was slowed down. The epoch of a share session orders its share fetches and acknowledgements, so one
+    /// that overtook a held share fetch would be refused.
+    After(Dir),
+    /// Served at once.
+    Free,
+}
+
+fn turn(request: &KafkaRequest) -> Turn {
     match request {
-        KafkaRequest::Produce(_) => Some(crate::client::hold::Dir::In),
-        KafkaRequest::Fetch(_) | KafkaRequest::ShareFetch(_) => Some(crate::client::hold::Dir::Out),
+        KafkaRequest::Produce(_) => Turn::Data(Dir::In),
+        KafkaRequest::Fetch(_) => Turn::Data(Dir::Out),
+        // One that asks for no data (it renews locks, or closes its session) is an acknowledgement.
+        KafkaRequest::ShareFetch(r) if crate::client::fetches_nothing(r) => Turn::After(Dir::Out),
+        KafkaRequest::ShareFetch(_) => Turn::Data(Dir::Out),
+        KafkaRequest::ShareAcknowledge(_) => Turn::After(Dir::Out),
         KafkaRequest::ListOffsets(_)
         | KafkaRequest::OffsetForLeaderEpoch(_)
         | KafkaRequest::InitProducerId(_)
@@ -432,7 +453,6 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::ConsumerGroupDescribe(_)
         | KafkaRequest::ShareGroupHeartbeat(_)
         | KafkaRequest::ShareGroupDescribe(_)
-        | KafkaRequest::ShareAcknowledge(_)
         | KafkaRequest::DescribeShareGroupOffsets(_)
         | KafkaRequest::AlterShareGroupOffsets(_)
         | KafkaRequest::DeleteShareGroupOffsets(_)
@@ -460,7 +480,7 @@ fn direction(request: &KafkaRequest) -> Option<crate::client::hold::Dir> {
         | KafkaRequest::DescribeTopicPartitions(_)
         | KafkaRequest::GetTelemetrySubscriptions(_)
         | KafkaRequest::PushTelemetry(_)
-        | KafkaRequest::ListConfigResources(_) => None,
+        | KafkaRequest::ListConfigResources(_) => Turn::Free,
     }
 }
 

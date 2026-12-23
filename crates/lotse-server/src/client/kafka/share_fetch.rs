@@ -40,6 +40,14 @@
 //! answers. Kafka hands out all but the aborted ones and has the client acknowledge them as gaps. A client still has
 //! to where one compacted batch has more holes than the answer has room to name ranges.
 //!
+//! The bytes handed out count against the principal's byte rates as a fetch's do (ADR 0148), and as Kafka's broker
+//! counts them (`quotas.fetch`): the answer goes out at once with the pause in `ThrottleTimeMs`, and the connection's
+//! next share fetch is held before it reaches this code, so it acquires nothing meanwhile. Kafka answers with nothing
+//! once a fetch goes over the rate, although it acquired the records, which nobody gets until their locks run out;
+//! here they are in the answer. As in Kafka no fetch takes more than the rate allows in its whole window. Nor does
+//! one acquire anything while an earlier request of its connection is unanswered, since its answer waits for that
+//! one's: Kafka's broker does not even read it before.
+//!
 //! Acknowledgements a fetch carries come first and are taken as a `ShareAcknowledge`'s are
 //! ([`share_acks`](super::share_acks)); a fetch reads and acquires only once each of them is decided, which for those
 //! taken means written, and carries their outcomes in `AcknowledgeErrorCode`.
@@ -76,6 +84,7 @@ use crate::groups::GroupKind;
 use crate::kafka::KafkaListener;
 use crate::replica::{Error, Replica, StateMachine};
 use crate::share::{AcquireMode, Acquired, Ask, Isolation, Range};
+use crate::throttle::Dir;
 use crate::wire::GroupId;
 
 pub(super) type Groups<R, S> = BTreeMap<GroupId, Replica<R, S>>;
@@ -193,6 +202,11 @@ pub(super) fn is_share_member<R: Runtime, S: StateMachine>(
     let key = ids::key(tenant, view.access.incarnation(tenant), group);
     let g = coordinator.groups().groups.get(&key);
     Some(g.is_some_and(|g| g.kind == GroupKind::Share && g.members.contains_key(member)))
+}
+
+/// Whether `r` asks for no data, whatever there is: it renews locks, closes its session, or takes no bytes or records.
+pub(crate) fn fetches_nothing(r: &ShareFetchRequest) -> bool {
+    r.is_renew_ack || r.share_session_epoch == FINAL_EPOCH || r.max_bytes <= 0 || r.max_records <= 0
 }
 
 /// `ShareFetch`: the checks of the whole request, in Kafka's order (see the module docs).
@@ -327,6 +341,9 @@ pub(crate) struct PendingShareFetch {
     failed: bool,
     /// Whether its last try ended before it was through.
     deferred: Deferred,
+    /// It is not its turn yet: an earlier request of its connection is not answered, or the connection is paused for
+    /// its byte rate. An answer to it would lie on the node while the locks of what it acquired run.
+    queued: bool,
 }
 
 /// Why a share fetch is to be tried again in the next round whatever else happens; in the order they are tried.
@@ -693,6 +710,10 @@ impl Clients {
             conn: &outbox,
         };
         let deadline = view.now + Duration::from_millis(u64::from(call.max_wait_ms));
+        // As Kafka caps it: more would only have the connection paused, while records other members could take stay
+        // locked.
+        let window = view.node.limits.window_bytes(&tenant, principal, Dir::Out);
+        let max_bytes = window.map_or(call.max_bytes, |w| call.max_bytes.min(usize::try_from(w).unwrap_or(usize::MAX)));
         let mut pending = PendingShareFetch {
             outbox: outbox.clone(),
             header: call.header.clone(),
@@ -703,8 +724,8 @@ impl Clients {
             deadline,
             no_wait: call.max_wait_ms == 0,
             // More than may be answered would only wait out the time.
-            min_bytes: call.min_bytes.min(call.max_bytes).min(FETCH_RECORDS_MAX),
-            max_bytes: call.max_bytes,
+            min_bytes: call.min_bytes.min(max_bytes).min(FETCH_RECORDS_MAX),
+            max_bytes,
             max_records: call.max_records,
             batch_size: call.batch_size,
             mode: call.mode,
@@ -715,6 +736,7 @@ impl Clients {
             throttle_ms: 0,
             failed: false,
             deferred: Deferred::No,
+            queued: false,
         };
         // The partitions of a session it closes, to release what the member holds there.
         let mut ended = None;
@@ -885,7 +907,7 @@ impl Clients {
             }
             let settled = self.settle_acks(&mut p.acks, decided, view, groups);
             let final_try = view.now >= p.deadline;
-            if committed || changed || settled || final_try || p.deferred != Deferred::No {
+            if committed || changed || settled || final_try || p.queued || p.deferred != Deferred::No {
                 if let Some(p) = self.try_share_fetch(p, final_try, view, groups).await? {
                     self.share_fetches.push(p);
                 }
@@ -933,6 +955,13 @@ impl Clients {
         if let Some(code) = gone {
             self.refuse_share_fetch(p, code, view, groups);
             return Ok(None);
+        }
+        // Its connection's requests are served one after another, as Kafka's broker does: what an earlier one still
+        // waits for, or a pause this fetch did not see when it came, is waited for with nothing acquired.
+        p.queued = !p.outbox.kafka_next(p.header.correlation_id as u32) || p.outbox.pauses().paused(Dir::Out, view.now);
+        if p.queued {
+            p.deferred = Deferred::No;
+            return Ok(Some(p));
         }
         // Where each partition stands; what to read for those whose share partition is loaded here and can hand
         // something out.
@@ -1115,9 +1144,8 @@ impl Clients {
         }
         if handed > 0 {
             let charges = vec![(p.key.0.clone(), handed as u64)];
-            let throttle_ms =
-                self.throttles.charge(now_ms, view.node.limits, &p.principal, &charges, crate::throttle::Dir::Out);
-            p.outbox.pause(crate::throttle::Dir::Out, view.now, throttle_ms);
+            let throttle_ms = self.throttles.charge(now_ms, view.node.limits, &p.principal, &charges, Dir::Out);
+            p.outbox.pause(Dir::Out, view.now, throttle_ms);
             p.throttle_ms = throttle_ms;
         }
         self.answer_share_fetch(p, view, groups);

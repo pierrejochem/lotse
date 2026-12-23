@@ -127,6 +127,25 @@ fn transaction_requests_are_never_held() {
         KafkaRequest::EndTxn(EndTxnRequest::default()),
     ];
     for request in &requests {
-        assert_eq!(direction(request), None, "{request:?} is held by a throttled connection");
+        assert_eq!(turn(request), Turn::Free, "{request:?} is held by a throttled connection");
+    }
+}
+
+/// What a pause for the byte rate out does to share requests (ADR 0148): only one that asks for data is held, and
+/// none overtakes it.
+#[test]
+fn a_share_fetch_is_held_and_acknowledgements_only_stay_behind_it() {
+    use lotse_kafka::messages::{ShareAcknowledgeRequest, ShareFetchRequest};
+    let fetch = || ShareFetchRequest { max_bytes: 1, max_records: 1, ..Default::default() };
+    assert_eq!(turn(&KafkaRequest::ShareFetch(fetch())), Turn::Data(Dir::Out));
+    let ack = KafkaRequest::ShareAcknowledge(ShareAcknowledgeRequest::default());
+    assert_eq!(turn(&ack), Turn::After(Dir::Out));
+    for r in [
+        ShareFetchRequest { is_renew_ack: true, ..fetch() },
+        ShareFetchRequest { share_session_epoch: -1, ..fetch() },
+        ShareFetchRequest { max_bytes: 0, ..fetch() },
+        ShareFetchRequest { max_records: 0, ..fetch() },
+    ] {
+        assert_eq!(turn(&KafkaRequest::ShareFetch(r.clone())), Turn::After(Dir::Out), "{r:?}");
     }
 }

@@ -21248,3 +21248,304 @@ fn produce_to_writes_to_the_resource_named_and_no_other_of_its_name() {
         })
     });
 }
+
+/// A client quota of 1,000 bytes a second out for alice, set with `AlterClientQuotas` and in force.
+async fn slow_alice(rt: &SimRuntime) {
+    let mut admin = acl_admin(rt, "quota", KAFKA_ADDR, "alice", "alice-pw");
+    let rate = user_quota(Some("alice"), &[("consumer_byte_rate", Some(1000.0))]);
+    assert_eq!(quota_codes(&admin.alter_client_quotas(1, vec![rate], false).await.unwrap()), [0]);
+    rt.sleep(TICK * 20).await;
+}
+
+/// The bytes a share fetch hands out count against the principal's rate as a fetch's do: the answer says how long to
+/// pause and comes at once, and the connection's next share fetch is held for that long. It acquires nothing while it
+/// is held, so no lock runs while nobody has the records; acknowledgements pass, but never overtake a held share
+/// fetch, whose session epoch comes before theirs.
+#[test]
+fn share_fetch_bytes_are_throttled_like_fetch_bytes() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (a, topic) = share_member(&rt, "c1", "workers").await;
+            let (b, _) = share_member(&rt, "c2", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let other = kafka_as(&rt, "f2", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            let tps = [(topic, 0)];
+            slow_alice(&rt).await;
+
+            // 15 KB in one batch: over what the rate allows in its whole window.
+            let big = vec![b'x'; 15_000];
+            root.produce("orders", 0, native_batch(&[(1000, None, big.as_slice())])).await.unwrap();
+            let mut id = 10;
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, ("workers", &a.member_id), 0, &tps, &mut id).await;
+            assert_eq!(acquired_values(&r).len(), 1, "a throttled answer still brings what was acquired: {r:?}");
+            let pause = Duration::from_millis(u64::try_from(r.throttle_time_ms).unwrap());
+            assert!(pause >= Duration::from_secs(1), "the answer says how long to pause: {r:?}");
+            let paused = rt.now();
+            let first = acquired_of(&r)[0].0;
+
+            // An acknowledgement passes the pause.
+            let accept = share_ack_of("workers", &a.member_id, epoch, tps[0], &[(first, first, &[1])]);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 100, 1, &accept).await), (0, vec![0]));
+            assert!(rt.now() - paused < pause / 2, "at once");
+
+            // The next share fetch is held, and the acknowledgement sent after it stays behind it: ahead of it, it
+            // would name the epoch after the one the session is at.
+            root.produce("orders", 0, native_batch(&[(1001, None, b"small")])).await.unwrap();
+            let fetch = share_fetch_of("workers", &a.member_id, epoch + 1, &tps, 0);
+            send(&conn, ShareFetchRequest::API_KEY, 1, 101, 0, &fetch).await;
+            let nothing = share_ack_of("workers", &a.member_id, epoch + 2, tps[0], &[]);
+            send(&conn, ShareAcknowledgeRequest::API_KEY, 1, 102, 0, &nothing).await;
+            rt.sleep(pause / 2).await;
+            // Held, it holds no record back from the other member, on a connection of its own.
+            let (r, _) = share_fetch_until_acquired(&rt, &other, ("workers", &b.member_id), 0, &tps, &mut id).await;
+            assert_eq!(acquired_values(&r), ["small"], "{r:?}");
+            assert!(rt.now() - paused < pause, "while the first is still held");
+            let r: ShareFetchResponse = answer(&conn, 101, 1, true).await;
+            assert!(rt.now() - paused >= pause, "held for the pause");
+            assert_eq!((r.error_code, acquired_of(&r)), (0, vec![]), "{r:?}");
+            let r: ShareAcknowledgeResponse = answer(&conn, 102, 1, true).await;
+            assert_eq!(r.error_code, 0, "in the order they were sent: {r:?}");
+            stop(node).await;
+        })
+    });
+}
+
+/// As Kafka caps it (`maxValueInQuotaWindow`): a share fetch takes no more than its principal's rate allows in the
+/// whole window, so a slow member does not lock records others could have.
+#[test]
+fn a_share_fetch_takes_no_more_than_the_rate_allows_in_its_window() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            slow_alice(&rt).await;
+            let kb = vec![b'x'; 1_000];
+            for _ in 0..40 {
+                root.produce("orders", 0, native_batch(&[(1000, None, kb.as_slice())])).await.unwrap();
+            }
+            let mut id = 10;
+            let (r, _) =
+                share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[(topic, 0)], &mut id).await;
+            let n = acquired_values(&r).len();
+            assert!((5..=10).contains(&n), "10 KB of the 40 KB there are and the 1 MB asked for: {n}");
+            stop(node).await;
+        })
+    });
+}
+
+/// Refused share requests are denials in the listener's tenant that name the group or the topic and who asked; the
+/// same refusal again and again within a round is one event with a count.
+#[test]
+fn a_denied_share_fetch_is_audited_in_the_listeners_tenant() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            audit_on(&rt, &root).await;
+            root.create_stream("app-in", 1, 1).await.unwrap();
+            root.create_stream("view-only", 1, 1).await.unwrap();
+            let of = |role, prefix: &str| RoleBindingData {
+                prefix: prefix.into(),
+                ..user_binding("bob", role, lotse_server::DEFAULT_TENANT)
+            };
+            let bindings = vec![of(role::CONSUMER, "app-"), of(role::VIEWER, "view-")];
+            root.alter_role_bindings(bindings, Vec::new()).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let probe = kafka_as(&rt, "probe", KAFKA_ADDR, "alice", "alice-pw").await;
+            let view_only = topic(&metadata(&probe, 1, 12, Some(&["view-only"]), false).await, "view-only").topic_id;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "bob", "bob-pw").await;
+            // In a loop, as a consumer that does not give up: twenty at once.
+            for id in 0..20 {
+                let req = share_fetch_of("theirs", "m", 0, &[(view_only, 0)], 0);
+                send(&conn, ShareFetchRequest::API_KEY, 1, id, 0, &req).await;
+            }
+            for id in 0..20 {
+                let r: ShareFetchResponse = answer(&conn, id, 1, true).await;
+                assert_eq!(r.error_code, GROUP_AUTHORIZATION_FAILED);
+            }
+            let mut m = ShareMember::new(&rt, "c1", ("bob", "bob-pw"), "app-g", &["app-in"]).await;
+            share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+            let r =
+                share_fetch_raw(&conn, 30, 1, &share_fetch_of("app-g", &m.member_id, 0, &[(view_only, 0)], 0)).await;
+            assert_eq!(share_parts(&r)[0].2, TOPIC_AUTHORIZATION_FAILED, "{r:?}");
+            assert!(denied_in_audit(&rt, &root, "user:bob", "GroupHeartbeat", "theirs").await);
+            assert!(denied_in_audit(&rt, &root, "user:bob", "Fetch", "view-only").await);
+            let log = audit_log(&root).await;
+            let theirs: Vec<&lotse_proto::AuditRecord> =
+                log.iter().filter(|r| r.kind == "denied" && r.resource == "theirs").collect();
+            assert_eq!(theirs.iter().map(|r| r.count).sum::<u32>(), 20, "none is lost");
+            assert!(theirs.len() <= 5, "and they are folded: {}", theirs.len());
+            assert!(theirs.iter().all(|r| r.tenant == lotse_server::DEFAULT_TENANT));
+            stop(node).await;
+        })
+    });
+}
+
+/// The first change named `action` in the audit log, waiting for it.
+async fn change_in_audit(rt: &SimRuntime, root: &Client<SimRuntime>, action: &str) -> lotse_proto::AuditRecord {
+    for _ in 0..300 {
+        let log = audit_log(root).await;
+        if let Some(r) = log.into_iter().find(|r| r.kind == "change" && r.action == action) {
+            return r;
+        }
+        rt.sleep(TICK * 10).await;
+    }
+    panic!("no change {action} in the audit log");
+}
+
+#[test]
+fn group_config_changes_are_audited_without_secrets() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            audit_on(&rt, &root).await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.record.lock.duration.ms", "20000")]).await;
+            // A key Kafka does not have, with a value typed into the wrong place, is refused and so in no record.
+            let ops = [("sasl.jaas.config", SET, Some("hunter2")), ("share.isolation.level", SET, Some("hunter3"))];
+            for (id, op) in (2..).zip(ops) {
+                assert_ne!(alter_group_incrementally(&conn, id, "workers", &[op], false).await.0, 0);
+            }
+            share_configs(&conn, 5, "workers", &[("share.record.lock.duration.ms", "25000")]).await;
+            let r = change_in_audit(&rt, &root, "alter_group_config").await;
+            assert_eq!((r.principal.as_str(), r.resource.as_str()), ("user:alice", "workers"), "{r:?}");
+            assert_eq!(r.tenant, lotse_server::DEFAULT_TENANT);
+            let mut changes = Vec::new();
+            for _ in 0..300 {
+                let log = audit_log(&root).await;
+                assert!(!log.iter().any(|r| format!("{r:?}").contains("hunter")), "{log:?}");
+                changes = log.into_iter().filter(|r| r.action == "alter_group_config").collect();
+                if changes.len() == 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let shown: Vec<(&str, &str)> = changes.iter().map(|r| (r.before.as_str(), r.after.as_str())).collect();
+            let set = |v: &str| format!(r#"{{"configs":{{"share.record.lock.duration.ms":"{v}"}}}}"#);
+            assert_eq!(shown, [("", set("20000").as_str()), (&set("20000"), &set("25000"))]);
+            stop(node).await;
+        })
+    });
+}
+
+/// Altering and deleting a share group's offsets, and deleting a group, are changes with who made them. They are
+/// records of the coordinator group, which the metadata pump does not copy, so the coordinator's leader records them.
+#[test]
+fn changes_to_share_groups_are_audited() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            audit_on(&rt, &root).await;
+            let (mut m, _, conn, first) = one_accepted(&rt, &root).await;
+            // Refused, so no change.
+            let r = alter_share_offsets(&conn, 100, "workers", &[("orders", 0, first)]).await;
+            assert_eq!(r.error_code, NON_EMPTY_GROUP);
+            assert_eq!(delete_groups_kafka(&conn, 101, &["workers"]).await[0].1, NON_EMPTY_GROUP);
+            assert_eq!(m.leave().await.error_code, 0);
+            let r = alter_share_offsets(&conn, 102, "workers", &[("orders", 0, first), ("orders", 1, 5)]).await;
+            assert_eq!(r.error_code, 0);
+            let r = change_in_audit(&rt, &root, "AlterShareGroupOffsets").await;
+            let who = |r: &lotse_proto::AuditRecord| (r.principal.clone(), r.tenant.clone(), r.resource.clone());
+            let alice = ("user:alice".to_string(), lotse_server::DEFAULT_TENANT.to_string(), "workers".to_string());
+            assert_eq!(who(&r), alice, "{r:?}");
+            assert_eq!(r.mechanism.as_deref(), Some("scram"));
+            assert!(!r.peer.is_empty());
+            assert_eq!(r.before, format!(r#"{{"offsets":{{"orders":{{"0":{}}}}}}}"#, first + 1));
+            assert_eq!(r.after, format!(r#"{{"offsets":{{"orders":{{"0":{first},"1":5}}}}}}"#));
+
+            assert_eq!(delete_share_offsets(&conn, 103, "workers", &["orders"]).await.0, 0);
+            let r = change_in_audit(&rt, &root, "DeleteShareGroupOffsets").await;
+            assert_eq!(who(&r), alice, "{r:?}");
+            assert_eq!(
+                (r.before, r.after),
+                (format!(r#"{{"offsets":{{"orders":{{"0":{first},"1":5}}}}}}"#), String::new())
+            );
+
+            // Two groups in one request: each is a change of its own.
+            let (mut n, _) = share_member(&rt, "c9", "second").await;
+            assert_eq!(n.leave().await.error_code, 0);
+            let deleted = delete_groups_kafka(&conn, 104, &["workers", "second"]).await;
+            assert_eq!(deleted, [("workers".to_string(), 0), ("second".to_string(), 0)]);
+            let mut gone: Vec<(String, String)> = Vec::new();
+            for _ in 0..300 {
+                let log = audit_log(&root).await;
+                let of = log.iter().filter(|r| r.kind == "change" && r.action == "DeleteGroups");
+                gone = of.map(|r| (r.resource.clone(), r.before.clone())).collect();
+                if gone.len() >= 2 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            let kind = r#"{"kind":"share"}"#.to_string();
+            assert_eq!(gone, [("workers".to_string(), kind.clone()), ("second".to_string(), kind)]);
+            let log = audit_log(&root).await;
+            assert_eq!(
+                log.iter().filter(|r| r.action == "AlterShareGroupOffsets").count(),
+                1,
+                "the refused one is none"
+            );
+            stop(node).await;
+        })
+    });
+}
+
+/// What a share group has in flight and gave up is in `DescribeMetrics`, for who may see the group and the stream, and
+/// on `/metrics`.
+#[test]
+fn share_group_metrics_are_in_describe_metrics_and_on_the_metrics_page() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let of = |name: &str, role| user_binding(name, role, lotse_server::DEFAULT_TENANT);
+            let apart = RoleBindingData { prefix: "orders".into(), ..of("carol", role::VIEWER) };
+            root.alter_role_bindings(vec![of("bob", role::VIEWER), apart], Vec::new()).await.unwrap();
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            let records = [(1000, None, b"a".as_slice()), (1000, None, b"b"), (1000, None, b"c")];
+            root.produce("orders", 0, native_batch(&records)).await.unwrap();
+            let (tp, mut id) = ((topic, 0), 10);
+            let (r, epoch) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 0, &[tp], &mut id).await;
+            let first = acquired_of(&r)[0].0;
+            let acks: [(i64, i64, &[i8]); 1] = [(first, first + 1, &[3])];
+            let reject = share_ack_of("workers", &m.member_id, epoch, tp, &acks);
+            assert_eq!(share_ack_codes(&share_ack_raw(&conn, 90, 1, &reject).await), (0, vec![0]));
+
+            let orders = resource_id_of(&root, "orders").await.unwrap();
+            let want = lotse_proto::ShareMetrics {
+                tenant: lotse_server::DEFAULT_TENANT.into(),
+                group_id: "workers".into(),
+                resource_id: orders,
+                partition: 0,
+                in_flight: 1,
+                archived: 2,
+                dead_letters: 0,
+                dead_letters_failed: 0,
+            };
+            let shares = async |c: &Client<SimRuntime>| {
+                let (_, m) = c.node_metrics().await.unwrap().remove(0);
+                m.unwrap().shares
+            };
+            assert_eq!(shares(&root).await, std::slice::from_ref(&want));
+            // Bob sees the tenant; carol the stream alone, and so no group on it.
+            let bob = native(&rt, "bob-n", "bob", "bob-pw", lotse_server::DEFAULT_TENANT);
+            assert_eq!(shares(&bob).await, [want]);
+            let carol = native(&rt, "carol-n", "carol", "carol-pw", lotse_server::DEFAULT_TENANT);
+            assert_eq!(shares(&carol).await, []);
+
+            let obs = node.handle().observe(lotse_server::ops::Scraper::Local).await.unwrap();
+            let text = lotse_server::ops::render(&obs);
+            let labels = r#"node="1",tenant="default",share_group="workers",resource="orders",partition="0""#;
+            for line in [
+                format!("lotse_share_in_flight_records{{{labels}}} 1"),
+                format!("lotse_share_archived_total{{{labels}}} 2"),
+            ] {
+                assert!(text.lines().any(|l| l == line), "missing {line:?}");
+            }
+            stop(node).await;
+        })
+    });
+}

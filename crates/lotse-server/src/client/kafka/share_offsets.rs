@@ -54,6 +54,7 @@ use super::share::leading_term;
 use super::share_fetch::{group_probe, topic_probe};
 use super::{KafkaCtx, Plan, Reply, Then, Translating, code, kafka_error, kafka_name_ok, topic_id};
 use crate::access::acl_host;
+use crate::audit::Event;
 use crate::auth::Principal;
 use crate::client::coord::{Busy, Then as Written};
 use crate::client::groups::Standing;
@@ -118,6 +119,31 @@ struct AskedTopic {
     partitions: Vec<i32>,
     /// The stream and its number of partitions, `None` if there is none, or Kafka's code.
     stream: Result<Option<(u64, usize)>, i16>,
+}
+
+/// A record to write and what the audit log says of it.
+type Change = (ShareRecord, Box<Event>);
+
+/// The most partitions an audit record of a change of offsets names: one request may name thousands.
+const MAX_AUDITED: usize = 100;
+
+/// Start offsets of partitions, `(topic, partition, offset)`, as the audit log shows them; empty for none.
+fn offsets_json(starts: impl Iterator<Item = (String, u32, i64)>) -> String {
+    let (mut topics, mut named, mut more) = (BTreeMap::<String, BTreeMap<u32, i64>>::new(), 0usize, 0usize);
+    // One that no one fetched yet holds no offset.
+    for (topic, partition, start) in starts.filter(|(_, _, start)| *start >= 0) {
+        if named < MAX_AUDITED {
+            topics.entry(topic).or_default().insert(partition, start);
+            named += 1;
+        } else {
+            more += 1;
+        }
+    }
+    match (named, more) {
+        (0, _) => String::new(),
+        (_, 0) => serde_json::json!({ "offsets": topics }).to_string(),
+        _ => serde_json::json!({ "offsets": topics, "more_partitions": more }).to_string(),
+    }
 }
 
 /// What the answer to an alter or a deletion needs once its record is written.
@@ -421,13 +447,17 @@ impl Clients {
         &mut self,
         outbox: Arc<Outbox>,
         call: ShareOffsetsCall,
-        principal: &Principal,
+        (principal, mechanism): (&Principal, u8),
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
         let ShareOffsetsCall { header, tenant, call } = call;
         let ready = self.classic_ready(view, groups);
         let key = |id: &str| ids::key(&tenant, view.access.incarnation(&tenant), id);
+        // Each change is in the audit log with the start offsets it takes away and those it sets.
+        let actor = crate::audit::actor(principal, mechanism, view.access);
+        let peer = outbox.peer.clone();
+        let name = |r: u64| view.access.resources.get(&r).map_or_else(|| format!("resource:{r}"), |(n, _)| n.clone());
         match call {
             Call::Describe(asked) => {
                 self.describe_share_offsets(outbox, header, &tenant, asked, ready, principal, view, groups);
@@ -441,7 +471,17 @@ impl Clients {
                     // Every partition was refused on its own, the group is one that could be altered: nothing to write.
                     .map(|()| match starts.is_empty() {
                         true => Vec::new(),
-                        false => vec![ShareRecord::Alter { group: key.clone(), starts }],
+                        false => {
+                            let states =
+                                view.coordinator.and_then(|g| groups.get(&g)).map(|r| r.coordinator().shares());
+                            let held = |r, p| Some(states?.get(&key, r, p)?.settled.start_offset);
+                            let was = starts.iter().filter_map(|&(r, p, _)| Some((name(r), p, held(r, p)?)));
+                            let set = starts.iter().map(|&(r, p, start)| (name(r), p, start));
+                            let shown = (offsets_json(was), offsets_json(set));
+                            let by = (&actor, peer.as_str());
+                            let event = Self::group_event(by, view, "AlterShareGroupOffsets", &key, shown);
+                            vec![(ShareRecord::Alter { group: key.clone(), starts }, event)]
+                        }
                     });
                 self.write_share_offsets(outbox, ctx, key, checked, view, groups);
             }
@@ -451,9 +491,11 @@ impl Clients {
                     .map_err(|c| (c, None))
                     .and_then(|()| self.empty_share_group(&key, &group, false, view, groups));
                 let states = view.coordinator.and_then(|g| groups.get(&g)).map(|r| r.coordinator().shares());
-                let held: BTreeSet<u64> =
-                    states.into_iter().flat_map(|s| s.of_group(&key)).map(|((r, _), _)| r).collect();
-                let (gone, without): (Vec<_>, Vec<_>) = there.into_iter().partition(|(_, r)| held.contains(r));
+                let mut held: BTreeMap<u64, Vec<(String, u32, i64)>> = BTreeMap::new();
+                for ((r, p), h) in states.into_iter().flat_map(|s| s.of_group(&key)) {
+                    held.entry(r).or_default().push((name(r), p, h.settled.start_offset));
+                }
+                let (gone, without): (Vec<_>, Vec<_>) = there.into_iter().partition(|(_, r)| held.contains_key(r));
                 let resources: BTreeSet<u64> = gone.iter().map(|(_, r)| *r).collect();
                 // As Kafka orders them: what may not be read, what is deleted, what has nothing to delete.
                 responses.extend(gone.into_iter().map(|(name, r)| refused_topic(name, topic_id(r), code::NONE, None)));
@@ -463,7 +505,12 @@ impl Clients {
                 }));
                 responses.extend(missing);
                 let done = Done::Delete(DeleteShareGroupOffsetsResponse { responses, ..Default::default() });
-                let delete = |r: u64| ShareRecord::Delete { group: key.clone(), resource: Some(r) };
+                let delete = |r: u64| {
+                    let shown = (offsets_json(held.remove(&r).unwrap_or_default().into_iter()), String::new());
+                    let by = (&actor, peer.as_str());
+                    let event = Self::group_event(by, view, "DeleteShareGroupOffsets", &key, shown);
+                    (ShareRecord::Delete { group: key.clone(), resource: Some(r) }, event)
+                };
                 let checked = checked.map(|()| resources.into_iter().map(delete).collect());
                 self.write_share_offsets(outbox, ShareOffsetsCtx { header, done }, key.clone(), checked, view, groups);
             }
@@ -505,13 +552,14 @@ impl Clients {
         outbox: Arc<Outbox>,
         ctx: ShareOffsetsCtx,
         key: String,
-        records: Result<Vec<ShareRecord>, (i16, Option<String>)>,
+        records: Result<Vec<Change>, (i16, Option<String>)>,
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
         let id = ctx.header.correlation_id as u32;
         let made = records.and_then(|records| {
-            records.iter().map(share_batch).collect::<Result<Vec<_>, _>>().map_err(|e| match e {
+            let made = records.into_iter().map(|(r, event)| Ok((share_batch(&r)?, event)));
+            made.collect::<Result<Vec<_>, _>>().map_err(|e| match e {
                 RecordError::TooLarge => (code::MESSAGE_TOO_LARGE, Some("name fewer partitions at once".into())),
                 e => (code::UNKNOWN_SERVER_ERROR, Some(e.to_string())),
             })
@@ -523,7 +571,7 @@ impl Clients {
             Ok(records) => records,
             Err(why) => return outbox.kafka_fulfil(id, refused(&ctx, why)),
         };
-        let Some(last) = records.pop() else {
+        let Some((last, event)) = records.pop() else {
             let reply = Reply::Frame(frame::encode_response(&ctx.header, &ctx.done.done()));
             return outbox.kafka_fulfil(id, reply);
         };
@@ -531,11 +579,12 @@ impl Clients {
             Ok(c) => c,
             Err((e, _)) => return outbox.kafka_fulfil(id, refused(&ctx, (coordinator_code(e), None))),
         };
-        for record in records {
-            self.propose_record(replica, view.now, record, Busy::Free, None, Written::Nothing);
+        for (record, event) in records {
+            self.propose_record(replica, view.now, record, Busy::Free, None, Written::Changed(event));
         }
         outbox.expect(id, KafkaCtx::ShareOffsets(ctx));
-        self.propose_record(replica, view.now, last, Busy::Group(key), Some((outbox, id)), Written::ShareOffsets);
+        let then = Written::ShareOffsets(event);
+        self.propose_record(replica, view.now, last, Busy::Group(key), Some((outbox, id)), then);
     }
 
     #[expect(clippy::too_many_arguments, reason = "what the request is, who asks and where it runs")]
@@ -686,5 +735,24 @@ impl Clients {
         }
         let response = KafkaResponse::DescribeShareGroupOffsets(response);
         outbox.kafka_fulfil(header.correlation_id as u32, Reply::Frame(frame::encode_response(&header, &response)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_audit_record_names_a_bounded_number_of_partitions() {
+        let of = |n: u32| offsets_json((0..n).map(|p| ("t".to_string(), p, i64::from(p) - 1)));
+        assert_eq!(of(0), "");
+        assert_eq!(of(1), "", "a partition without an offset is not named");
+        assert_eq!(of(3), r#"{"offsets":{"t":{"1":0,"2":1}}}"#);
+        let named = |json: &str| -> (usize, Option<u64>) {
+            let v: serde_json::Value = serde_json::from_str(json).unwrap();
+            (v["offsets"]["t"].as_object().unwrap().len(), v["more_partitions"].as_u64())
+        };
+        assert_eq!(named(&of(101)), (100, None));
+        assert_eq!(named(&of(1001)), (100, Some(900)));
     }
 }
