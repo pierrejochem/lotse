@@ -2,6 +2,9 @@
 //! throwaway CA, and the local disk, with a client speaking the native
 //! protocol.
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

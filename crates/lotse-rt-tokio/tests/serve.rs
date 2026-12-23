@@ -2,6 +2,9 @@
 //! loopback only, TLS elsewhere, with the client certificate passed on to
 //! the handler when one is shown and the request let through when not.
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::sync::Arc;
 
 use lotse_rt::PeerIdentity;

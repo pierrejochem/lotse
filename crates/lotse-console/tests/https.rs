@@ -1,6 +1,9 @@
 //! The console executable serves HTTPS with the certificate its `[https]`
 //! names, and plain HTTP only on loopback (ADR 0137).
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;

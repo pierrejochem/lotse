@@ -14,6 +14,9 @@
 //! refused; a browser `Origin` is refused unless allowed; HTTPS with the
 //! certificate given.
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};

@@ -20,6 +20,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 64 * 1024;
 
 /// TLS for HTTPS: the web's roots and any extra CAs.
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#[allow(deprecated)]
 pub(crate) fn client_config(extra: &[rustls::pki_types::CertificateDer<'static>]) -> io::Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     for c in extra {
