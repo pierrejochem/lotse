@@ -36,8 +36,9 @@
 //! does not know (`GroupMetadataManager.buildInitializeShareGroupStateRequest`).
 //! Here it is the first fetch, so a partition added between a group's first
 //! heartbeat and its first fetch of the stream starts as the others do. A
-//! claim for a partition this node does not know yet is refused retriably:
-//! what was there from the start could not be told from what was added.
+//! claim for a partition this node does not know yet, and any first claim
+//! while its metadata state may be behind, is refused retriably: what was
+//! there from the start could not be told from what was added.
 //!
 //! A claim is refused with `GROUP_NOT_FOUND`, nothing written, unless the
 //! group is a share group with members. Only this leader can tell: the
@@ -243,7 +244,9 @@ impl Clients {
         if held.is_none() {
             let stream = view.streams.iter().find(|s| s.resource_id == req.resource);
             let partitions = stream.and_then(|s| u32::try_from(s.partitions.len()).ok()).unwrap_or(0);
-            if req.partition >= partitions {
+            // A state that may be behind may know too few partitions: the `Init` would leave the others out, and they
+            // would later count as added.
+            if view.metadata_behind || req.partition >= partitions {
                 return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE));
             }
             // Before the claim in the log, so whoever finds the claim finds these too.

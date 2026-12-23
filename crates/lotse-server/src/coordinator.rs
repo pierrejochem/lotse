@@ -1034,6 +1034,12 @@ mod tests {
         s.txns.insert("groups".into(), groups_meta());
         apply(&mut s, 40, &share_record("share", 7, 3, 1, 10));
         apply(&mut s, 41, &share_record("\x0041\0acme\0share", 8, 1, 0, 0));
+        // A stream's partitions initialised together, without a start offset, one of them claimed since.
+        let init = crate::share::record::ShareRecord::Init { group: "share".into(), resource: 9, partitions: 3 };
+        apply(&mut s, 42, &crate::share::record::share_batch(&init).unwrap());
+        apply(&mut s, 43, &share_record("share", 9, 2, 1, 5));
+        let start = |p| s.shares().get("share", 9, p).map(|h| h.settled.start_offset);
+        assert_eq!([start(0), start(1), start(2), start(3)], [Some(5), Some(-1), Some(-1), None]);
         s
     }
 

@@ -643,11 +643,15 @@ fn a_read_with_a_leader_epoch_claims_the_state() {
     });
 }
 
+/// Only the version stands in the way here: a stream of two partitions, whose first claim also writes an `Init`, and a
+/// share group with members, so nothing else refuses the claim.
 #[test]
 fn no_claim_is_written_below_cluster_version_0_5() {
     Sim::new(94).run(|rt| async move {
         let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+        put_share_group(&mut groups, &["m1"]).await;
         let mut d = CoordDriver::new(&rt);
+        d.two_partitions = true;
         let before = groups[&G].raft_ref().last_index();
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(2))).await else { panic!() };
         assert_eq!(r.error, ErrorCode::UNSUPPORTED_VERSION);
@@ -2661,5 +2665,24 @@ fn a_claim_for_a_partition_the_coordinator_does_not_know_yet_is_retried() {
         let before = groups[&G].raft_ref().last_index();
         assert_eq!(claimed(&mut d, &mut groups, 1).await.0, ErrorCode::COORDINATOR_NOT_AVAILABLE);
         assert_eq!(groups[&G].raft_ref().last_index(), before);
+    });
+}
+
+/// A coordinator's leader whose metadata state may be behind may know fewer partitions than the stream has: those it
+/// left out of the first claim's `Init` would count as added later and start at offset 0. It writes nothing until its
+/// state is current; a state held is claimed all the same.
+#[test]
+fn a_coordinator_whose_metadata_may_be_behind_initialises_no_stream() {
+    Sim::new(146).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        d.behind = true;
+        let before = groups[&G].raft_ref().last_index();
+        assert_eq!(claimed(&mut d, &mut groups, 0).await.0, ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        assert_eq!(groups[&G].raft_ref().last_index(), before, "nothing written");
+        (d.behind, d.two_partitions) = (false, true);
+        assert_eq!(claimed(&mut d, &mut groups, 0).await, (ErrorCode::NONE, -1));
+        d.behind = true;
+        assert_eq!(claimed(&mut d, &mut groups, 1).await, (ErrorCode::NONE, -1), "held: as the others");
     });
 }
