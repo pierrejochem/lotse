@@ -21664,3 +21664,1806 @@ fn a_share_consumer_accepts_releases_and_rejects_over_its_session() {
         })
     });
 }
+
+/// Four nodes at cluster version 0.5 with stream `far`, one partition on nodes 2, 3 and 4, and share group `workers`,
+/// which reads it from the start.
+struct ShareCluster {
+    /// Each node's host, with its disk.
+    hosts: BTreeMap<NodeId, SimRuntime>,
+    nodes: BTreeMap<NodeId, Node<SimRuntime>>,
+    root: Client<SimRuntime>,
+    /// The Raft group of `far`.
+    g: u64,
+}
+
+impl ShareCluster {
+    /// With `configs` of the group; node `without` holds no replica of the coordinator group.
+    async fn new(rt: &SimRuntime, configs: &[(&str, &str)], without: Option<NodeId>) -> ShareCluster {
+        rt.net().verify_peers(true);
+        let (mut hosts, mut nodes) = (BTreeMap::new(), BTreeMap::new());
+        for id in 1..=NODES {
+            let host = rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)));
+            hosts.insert(id, host.clone());
+            let mut cfg = cluster_config(id, Default::default());
+            cfg.groups.retain(|g| *g != COORDINATOR_GROUP || without != Some(id));
+            nodes.insert(id, Node::start(host, cfg, |_| Nothing).await.unwrap());
+        }
+        rt.sleep(TICK * 100).await;
+        let root = cluster_admin(rt);
+        cluster_version_is(rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+        let g = placed_stream(rt, &root, &nodes, "far", &[2, 3, 4]).await;
+        let conn = kafka_as(rt, "setup", "n1:9092", "alice", "alice-pw").await;
+        share_configs(&conn, 1, "workers", &[&[("share.auto.offset.reset", "earliest")], configs].concat()).await;
+        rt.sleep(TICK * 20).await;
+        ShareCluster { hosts, nodes, root, g }
+    }
+
+    /// Makes `to` lead `far`, and waits until it does.
+    async fn move_to(&self, rt: &SimRuntime, to: NodeId) {
+        self.root.move_leader("far", 0, Some(to)).await.unwrap();
+        led_by(rt, &self.nodes, &[2, 3, 4], self.g, to).await;
+    }
+
+    /// The leader of the coordinator group.
+    async fn coordinator(&self, rt: &SimRuntime) -> NodeId {
+        let running: Vec<NodeId> = self.nodes.keys().copied().collect();
+        leader_among(rt, &self.nodes, &running, COORDINATOR_GROUP).await
+    }
+
+    /// Starts node `id` again from its disk.
+    async fn start_again(&mut self, id: NodeId) {
+        let cfg = cluster_config(id, Default::default());
+        self.nodes.insert(id, Node::start(self.hosts[&id].clone(), cfg, |_| Nothing).await.unwrap());
+    }
+}
+
+/// Every node's Kafka listener.
+const ALL: [&str; 4] = ["n1:9092", "n2:9092", "n3:9092", "n4:9092"];
+
+/// Produces `values` to partition 0 of `far`, a batch each; their offsets.
+async fn far(root: &Client<SimRuntime>, values: &[&str]) -> Vec<i64> {
+    let mut at = Vec::new();
+    for v in values {
+        at.push(root.produce("far", 0, native_batch(&[(1000, None, v.as_bytes())])).await.unwrap() as i64);
+    }
+    at
+}
+
+/// Collects `n` records of `far`: offset, delivery count and value each, with the broker each came from.
+async fn collect(rt: &SimRuntime, c: &mut ShareConsumer<SimRuntime>, n: usize) -> Vec<(i64, i16, String, String)> {
+    let mut got = Vec::new();
+    while got.len() < n {
+        let a = share_poll(rt, c).await;
+        got.extend(handed_out(&a).into_iter().map(|(_, _, o, n, v)| (o, n, v, a.broker.clone())));
+    }
+    got
+}
+
+/// One fetch from every leader, which must hand out nothing.
+async fn nothing_new(rt: &SimRuntime, c: &mut ShareConsumer<SimRuntime>) {
+    for broker in c.leaders().await {
+        if let Ok(a) = c.fetch(&broker, &[]).await {
+            assert_eq!(handed_out(&a), []);
+        }
+    }
+    rt.sleep(TICK * 5).await;
+}
+
+/// Acknowledges `offsets` of `far` with `kind` at `broker`; the partition's code, `None` without an answer.
+async fn ack_far(c: &mut ShareConsumer<SimRuntime>, broker: &str, offsets: &[i64], kind: i8) -> Option<i16> {
+    let acks: Vec<ShareAck> = offsets.iter().map(|o| one_ack("far", 0, *o, kind)).collect();
+    let r = c.acknowledge(broker, &acks).await.ok()?;
+    assert_eq!(r.error_code, 0, "{r:?}");
+    r.parts[0].acknowledged
+}
+
+/// Where `workers` starts partition 0 of `far`, once the coordinator tells.
+async fn far_start(rt: &SimRuntime, c: &mut ShareConsumer<SimRuntime>) -> i64 {
+    for _ in 0..200 {
+        if let Ok(at) = c.offsets().await
+            && let Some(p) = at.iter().find(|p| p.0 == "far")
+        {
+            return p.2;
+        }
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("the coordinator describes the group's offsets");
+}
+
+async fn far_starts_at(rt: &SimRuntime, c: &mut ShareConsumer<SimRuntime>, want: i64) {
+    let mut at = -1;
+    for _ in 0..400 {
+        at = far_start(rt, c).await;
+        if at == want {
+            return;
+        }
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("the group starts at {want}: {at}");
+}
+
+/// An acknowledgement whose write cannot reach the coordinator's leader is not answered as taken; the partition's next
+/// leader has not heard of it and delivers the record again, and what that one answered holds through the next changes
+/// of both leaders.
+#[test]
+fn an_accept_survives_leader_changes_only_once_it_was_answered() {
+    lotse_sim::check_few_seeds(4, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut w = ShareCluster::new(&rt, &[], None).await;
+            let c = w.coordinator(&rt).await;
+            let others: Vec<NodeId> = [2, 3, 4].into_iter().filter(|n| *n != c).collect();
+            let (old, new) = (others[0], others[1]);
+            w.move_to(&rt, old).await;
+            let at = far(&w.root, &["a", "b"]).await;
+            let mut m = share_consumer(&rt, "c1", &ALL, "workers", &["far"]);
+            share_joined(&rt, &mut m, 1).await;
+            let got = collect(&rt, &mut m, 2).await;
+            assert!(got.iter().all(|(_, n, _, b)| (*n, b.as_str()) == (1, ALL[old as usize - 1])), "{got:?}");
+
+            // The write cannot get through, so there is no answer until the partition is led elsewhere.
+            rt.net().block(&format!("n{old}"), &format!("n{c}"));
+            let mut other = share_consumer(&rt, "c2", &ALL, "workers", &["far"]);
+            let moved = {
+                let (root, rt) = (cluster_admin(&rt), rt.clone());
+                rt.clone().spawn(async move {
+                    rt.sleep(TICK * 30).await;
+                    root.move_leader("far", 0, Some(new)).await.unwrap();
+                })
+            };
+            let code = ack_far(&mut m, ALL[old as usize - 1], &[at[0]], ack::ACCEPT).await;
+            assert!(matches!(code, None | Some(NOT_LEADER_OR_FOLLOWER)), "not taken: {code:?}");
+            moved.await;
+            led_by(&rt, &w.nodes, &[2, 3, 4], w.g, new).await;
+
+            // The new leader delivers both again; the count of a delivery nobody wrote is gone, as in Kafka.
+            drop(m);
+            share_joined(&rt, &mut other, 1).await;
+            let got = collect(&rt, &mut other, 2).await;
+            let seen: Vec<(i64, &str)> = got.iter().map(|(o, _, v, _)| (*o, v.as_str())).collect();
+            assert_eq!(seen, [(at[0], "a"), (at[1], "b")]);
+            // The old leader's write may get through now, and changes nothing: the new one claimed the state.
+            rt.net().heal();
+            rt.sleep(TICK * 50).await;
+            assert_eq!(ack_far(&mut other, &got[0].3, &[at[0]], ack::ACCEPT).await, Some(0));
+
+            // Both leaders change: the partition's, then the coordinator group's.
+            w.move_to(&rt, old).await;
+            stop_one(&mut w.nodes, c).await;
+            w.coordinator(&rt).await;
+            let last = far(&w.root, &["c"]).await[0];
+            let got = collect(&rt, &mut other, 2).await;
+            let seen: Vec<(i64, &str)> = got.iter().map(|(o, _, v, _)| (*o, v.as_str())).collect();
+            assert_eq!(seen, [(at[1], "b"), (last, "c")], "what was answered as accepted does not come again");
+            stop_all(w.nodes).await;
+        })
+    });
+}
+
+/// The coordinator group's leader goes at any moment around an acknowledgement's write: the partition's leader makes
+/// the write again at the next one, the member waits for the answer, and nobody else gets what it holds meanwhile.
+#[test]
+fn a_write_outlives_the_coordinator_s_leader() {
+    lotse_sim::check_few_seeds(8, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let mut w = ShareCluster::new(&rt, &[], None).await;
+            let c = w.coordinator(&rt).await;
+            let old = [2, 3, 4].into_iter().find(|n| *n != c).unwrap();
+            w.move_to(&rt, old).await;
+            let broker = ALL[old as usize - 1];
+            let at = far(&w.root, &["a", "b", "c"]).await;
+            let mut m = share_consumer(&rt, "c1", &ALL, "workers", &["far"]);
+            share_joined(&rt, &mut m, 1).await;
+            collect(&rt, &mut m, 3).await;
+
+            let gone = w.nodes.remove(&c).unwrap();
+            let after = Duration::from_micros(lotse_rt::Rng::below(&rt, 20_000));
+            let crash = {
+                let rt = rt.clone();
+                rt.clone().spawn(async move {
+                    rt.sleep(after).await;
+                    gone.handle().stop();
+                    gone.join().await.unwrap();
+                })
+            };
+            let code = ack_far(&mut m, broker, &[at[0]], ack::ACCEPT).await;
+            crash.await;
+            assert!(matches!(code, None | Some(0)), "{code:?}");
+            // The client's patience may end before a new leader has the group; then its session is over too.
+            let mut n = share_consumer(&rt, "c2", &ALL, "workers", &["far"]);
+            share_joined(&rt, &mut n, 1).await;
+            if code == Some(0) {
+                let r = n.fetch(broker, &[]).await.unwrap();
+                assert_eq!(handed_out(&r), [], "b and c are held");
+                assert_eq!(ack_far(&mut m, broker, &at[1..2], ack::RELEASE).await, Some(0), "still held");
+                assert_eq!(ack_far(&mut m, broker, &at[2..], ack::ACCEPT).await, Some(0), "still held");
+            }
+            let want = if code == Some(0) { vec![(at[1], 2)] } else { vec![(at[1], 2), (at[2], 2)] };
+            let got = collect(&rt, &mut n, want.len()).await;
+            let seen: Vec<(i64, i16)> = got.iter().map(|(o, n, ..)| (*o, *n)).collect();
+            assert_eq!(seen, want, "accepted once, whether the member heard so or not ({code:?})");
+            stop_all(w.nodes).await;
+        })
+    });
+}
+
+/// A share fetch waiting for data on a leader that loses its partition is told so before its wait is over, with
+/// nothing acquired: what comes next is delivered by the new leader, once.
+#[test]
+fn a_waiting_share_fetch_is_told_when_its_leader_goes() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let w = ShareCluster::new(&rt, &[], None).await;
+            w.move_to(&rt, 2).await;
+            let at = far(&w.root, &["a"]).await;
+            let mut m = share_consumer(&rt, "c1", &ALL, "workers", &["far"]);
+            share_joined(&rt, &mut m, 1).await;
+            collect(&rt, &mut m, 1).await;
+            assert_eq!(ack_far(&mut m, ALL[1], &at, ack::ACCEPT).await, Some(0));
+
+            m.fetching.max_wait = Duration::from_millis(900);
+            let asked = rt.now();
+            let moved = {
+                let root = cluster_admin(&rt);
+                let rt2 = rt.clone();
+                rt.spawn(async move {
+                    rt2.sleep(TICK * 10).await;
+                    root.move_leader("far", 0, Some(3)).await.unwrap();
+                })
+            };
+            let r = m.fetch(ALL[1], &[]).await.unwrap();
+            let codes: Vec<i16> = r.parts.iter().map(|p| p.error_code).collect();
+            assert_eq!((codes, handed_out(&r)), (vec![NOT_LEADER_OR_FOLLOWER], vec![]), "{r:?}");
+            assert!(rt.now() - asked < Duration::from_millis(900), "told at once");
+            moved.await;
+            let next = far(&w.root, &["b"]).await[0];
+            let got = collect(&rt, &mut m, 1).await;
+            assert_eq!(got, [(next, 1, "b".to_string(), ALL[2].to_string())]);
+            stop_all(w.nodes).await;
+        })
+    });
+}
+
+/// Node 4 holds no replica of the coordinator group and leads the partition: it loads, writes and compares the share
+/// state over the network, loads again once the coordinator is back, and hears of an alter through the read it makes in
+/// the background while a session is open.
+#[test]
+fn a_leader_without_a_coordinator_replica_serves_a_share_group() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let w = ShareCluster::new(&rt, &[], Some(4)).await;
+            w.move_to(&rt, 4).await;
+            assert!(w.nodes[&4].handle().status(COORDINATOR_GROUP).is_none(), "node 4 has no replica of it");
+            let at = far(&w.root, &["a", "b", "c"]).await;
+
+            // The coordinator's leader cannot be reached: the partition does not load, and then it does.
+            let c = w.coordinator(&rt).await;
+            let mut m = share_consumer(&rt, "c1", &ALL, "workers", &["far"]);
+            share_joined(&rt, &mut m, 1).await;
+            rt.net().block("n4", &format!("n{c}"));
+            for _ in 0..5 {
+                for broker in m.leaders().await {
+                    if let Ok(r) = m.fetch(&broker, &[]).await {
+                        assert_eq!(handed_out(&r), [], "nothing before the state is known: {r:?}");
+                    }
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            rt.net().heal();
+            let got = collect(&rt, &mut m, 3).await;
+            assert!(got.iter().all(|(_, n, _, b)| (*n, b.as_str()) == (1, ALL[3])), "{got:?}");
+            assert_eq!(ack_far(&mut m, ALL[3], &at, ack::ACCEPT).await, Some(0));
+            far_starts_at(&rt, &mut m, at[2] + 1).await;
+
+            // The group's last member leaves with its session open, and the offsets go back to the first record. The
+            // member comes back to that session: at the latest once node 4 has asked, it gets the records again.
+            assert_eq!(m.leave().await.unwrap().error_code, 0);
+            let mut altered_at = None;
+            for id in 10..60 {
+                let conn = kafka_as(&rt, "setup", ALL[id as usize % 3], "alice", "alice-pw").await;
+                let r = alter_share_offsets(&conn, id, "workers", &[("far", 0, at[0])]).await;
+                if altered(&r).0 == 0 {
+                    altered_at = Some(rt.now());
+                    break;
+                }
+                assert!(retriable(altered(&r).0), "{r:?}");
+            }
+            let altered_at = altered_at.expect("altered");
+            share_joined(&rt, &mut m, 1).await;
+            assert!(m.session(ALL[3]).is_some(), "the same session");
+            let got = collect(&rt, &mut m, 3).await;
+            let seen: Vec<(i64, i16)> = got.iter().map(|(o, n, ..)| (*o, *n)).collect();
+            assert_eq!(seen, [(at[0], 1), (at[1], 1), (at[2], 1)]);
+            assert!(rt.now() - altered_at < Duration::from_secs(6), "asked every five seconds");
+            assert_eq!(ack_far(&mut m, ALL[3], &at, ack::ACCEPT).await, Some(0));
+            stop_all(w.nodes).await;
+        })
+    });
+}
+
+/// Offsets altered or deleted hold whoever leads the partition and the coordinator group afterwards: neither the leader
+/// that still holds the state as it was nor a new one that never did goes on where the group stood.
+#[test]
+fn altered_and_deleted_share_offsets_hold_through_leader_changes() {
+    for (delete, back) in [(false, false), (false, true), (true, false), (true, true)] {
+        lotse_sim::check_few_seeds(2, |seed| {
+            Sim::new(seed).run(|rt| async move {
+                let mut w = ShareCluster::new(&rt, &[], None).await;
+                w.move_to(&rt, 2).await;
+                let at = far(&w.root, &["a", "b", "c"]).await;
+                let mut m = share_consumer(&rt, "c1", &ALL, "workers", &["far"]);
+                share_joined(&rt, &mut m, 1).await;
+                collect(&rt, &mut m, 3).await;
+                assert_eq!(ack_far(&mut m, ALL[1], &at, ack::ACCEPT).await, Some(0));
+                far_starts_at(&rt, &mut m, at[2] + 1).await;
+                assert_eq!(m.leave().await.unwrap().error_code, 0);
+
+                // Another node leads the partition while the offsets change, or the same one all the time.
+                if back {
+                    w.move_to(&rt, 3).await;
+                }
+                let mut code = -1;
+                for id in 10..90 {
+                    let conn = kafka_as(&rt, "setup", ALL[id as usize % 4], "alice", "alice-pw").await;
+                    code = if delete {
+                        delete_share_offsets(&conn, id, "workers", &["far"]).await.0
+                    } else {
+                        altered(&alter_share_offsets(&conn, id, "workers", &[("far", 0, at[1])]).await).0
+                    };
+                    if code == 0 {
+                        break;
+                    }
+                    assert!(retriable(code), "{code}");
+                }
+                assert_eq!(code, 0);
+                if back {
+                    w.move_to(&rt, 2).await;
+                }
+                let c = w.coordinator(&rt).await;
+                if c != 2 {
+                    stop_one(&mut w.nodes, c).await;
+                    w.coordinator(&rt).await;
+                }
+                share_joined(&rt, &mut m, 1).await;
+                let want: Vec<(i64, i16)> = at[usize::from(!delete)..].iter().map(|o| (*o, 1)).collect();
+                let got = collect(&rt, &mut m, want.len()).await;
+                let seen: Vec<(i64, i16)> = got.iter().map(|(o, n, ..)| (*o, *n)).collect();
+                assert_eq!(seen, want, "delete {delete}, back {back}");
+                stop_all(w.nodes).await;
+            })
+        });
+    }
+}
+
+/// What a group gives up waits, archiving, while its dead-letter topic has no leader, also when the partition's leader
+/// changes meanwhile; the topic gets it once it has one again. A new leader does not know what the old one had on its
+/// way, so it may be there more than once, as in Kafka.
+#[test]
+fn dead_letters_wait_for_a_topic_without_a_leader() {
+    for moved in [false, true] {
+        lotse_sim::check_few_seeds(1, |seed| {
+            Sim::new(seed).run(|rt| async move {
+                let mut w = ShareCluster::new(&rt, &[(DLQ_TOPIC, "dlq.far")], None).await;
+                w.move_to(&rt, 2).await;
+                let conn = kafka_as(&rt, "f1", "n1:9092", "alice", "alice-pw").await;
+                let r = create_topics(&conn, 5, vec![creatable("dlq.far", 1, 1, &[(DLQ_ENABLE, "true")])], false).await;
+                assert_eq!(r.topics[0].error_code, 0, "{r:?}");
+                keep_on(&rt, &w.root, "dlq.far", &[4]).await;
+                for _ in 0..500 {
+                    let m = w.root.metadata(&["dlq.far"]).await.unwrap();
+                    let p = m.resources.first().and_then(|r| r.partitions.first());
+                    if p.is_some_and(|p| p.voters == [4] && p.leader == 4) {
+                        break;
+                    }
+                    rt.sleep(TICK * 10).await;
+                }
+                let at = far(&w.root, &["a", "b"]).await;
+                let mut m = share_consumer(&rt, "c1", &ALL, "workers", &["far"]);
+                share_joined(&rt, &mut m, 1).await;
+                collect(&rt, &mut m, 2).await;
+
+                stop_one(&mut w.nodes, 4).await;
+                assert_eq!(ack_far(&mut m, ALL[1], &at[..1], ack::REJECT).await, Some(0));
+                assert_eq!(ack_far(&mut m, ALL[1], &at[1..], ack::ACCEPT).await, Some(0));
+                rt.sleep(Duration::from_secs(3)).await;
+                if moved {
+                    w.move_to(&rt, 3).await;
+                }
+                // A new leader goes on with what is archiving once the member's fetch had it load the partition.
+                for _ in 0..20 {
+                    nothing_new(&rt, &mut m).await;
+                }
+                assert_eq!(far_start(&rt, &mut m).await, at[0], "not past what is still to be written");
+                w.start_again(4).await;
+                let mut start = -1;
+                for _ in 0..600 {
+                    nothing_new(&rt, &mut m).await;
+                    start = far_start(&rt, &mut m).await;
+                    if start > at[1] {
+                        break;
+                    }
+                    rt.sleep(TICK * 10).await;
+                }
+                assert!(start > at[1], "the group goes on: {start}");
+                let found = letters(&w.root, "dlq.far", 0).await;
+                assert!(!found.is_empty() && (moved || found.len() == 1), "{found:?}");
+                for (_, _, headers) in found {
+                    let offset = headers.iter().find(|(k, _)| k == "__dlq.errors.offset").unwrap();
+                    assert_eq!(offset.1, at[0].to_string());
+                }
+                stop_all(w.nodes).await;
+            })
+        });
+    }
+}
+
+/// Retention, not a request, deletes records the group has not read, some of them held, some given back: the group
+/// goes on at the log start and does not stop.
+#[test]
+fn retention_past_a_share_group_s_start_moves_it() {
+    lotse_sim::check_few_seeds(4, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            rt.net().verify_peers(true);
+            let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
+            let log = LogConfig { segment_bytes: 300, index_interval_bytes: 64 };
+            let cfg = NodeConfig { log, ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)]) };
+            let node = Node::start(host, cfg, |_| Nothing).await.unwrap();
+            rt.sleep(TICK * 50).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            kafka_groups_on(&rt, &root).await;
+            root.create_stream("far", 1, 1).await.unwrap();
+            let mut m = share_consumer(&rt, "c1", &[KAFKA_ADDR], "workers", &["far"]);
+            assert_eq!(m.configure(&[("share.auto.offset.reset", "earliest")]).await.unwrap(), 0);
+            let values: Vec<String> = (0..20).map(|i| format!("old-{i}")).collect();
+            let old = far(&root, &values.iter().map(String::as_str).collect::<Vec<_>>()).await;
+            share_joined(&rt, &mut m, 1).await;
+            (m.fetching.max_records, m.fetching.record_limit) = (5, true);
+            let held: Vec<i64> = collect(&rt, &mut m, 8).await.iter().map(|g| g.0).collect();
+            assert!(held.len() < 15 && held[..] == old[..held.len()], "{held:?} of {old:?}");
+            // Three accepted, three given back, two or more held, the others never delivered.
+            assert_eq!(ack_far(&mut m, KAFKA_ADDR, &held[..3], ack::ACCEPT).await, Some(0));
+            assert_eq!(ack_far(&mut m, KAFKA_ADDR, &held[3..6], ack::RELEASE).await, Some(0));
+            root.alter_configs("far", &[("retention.bytes", "1")], &[]).await.unwrap();
+            let mut log_start = 0;
+            for i in 0..200 {
+                far(&root, &[&format!("new-{i}")]).await;
+                rt.sleep(TICK * 5).await;
+                log_start = root.list_offset("far", 0, lotse_client::OffsetAt::Earliest).await.unwrap() as i64;
+                if log_start > old[19] {
+                    break;
+                }
+            }
+            assert!(log_start > old[19], "retention took what the group had not read: {log_start}");
+
+            m.fetching.max_records = 500;
+            let got = collect(&rt, &mut m, 1).await;
+            assert!(got[0].0 >= log_start && got.iter().all(|(_, n, ..)| *n == 1), "from the log start: {got:?}");
+            // What it holds below the start is its own to acknowledge, which does nothing.
+            assert_eq!(ack_far(&mut m, KAFKA_ADDR, &held[6..], ack::ACCEPT).await, Some(0));
+            let taken: Vec<i64> = got.iter().map(|g| g.0).collect();
+            assert_eq!(ack_far(&mut m, KAFKA_ADDR, &taken, ack::ACCEPT).await, Some(0));
+            root.alter_configs("far", &[("retention.bytes", "-1")], &[]).await.unwrap();
+            let last = far(&root, &["last"]).await[0];
+            loop {
+                let got = collect(&rt, &mut m, 1).await;
+                let taken: Vec<i64> = got.iter().map(|g| g.0).collect();
+                assert_eq!(ack_far(&mut m, KAFKA_ADDR, &taken, ack::ACCEPT).await, Some(0));
+                if taken.contains(&last) {
+                    break;
+                }
+            }
+            // What it held below the log start keeps the start offset until those locks run out, as in Kafka
+            // (`SharePartition.findLastOffsetAcknowledged` begins with the oldest batch in flight).
+            assert!(far_start(&rt, &mut m).await >= log_start);
+            rt.sleep(Duration::from_secs(30)).await;
+            far_starts_at(&rt, &mut m, last + 1).await;
+            stop(node).await;
+        })
+    });
+}
+
+mod kafka_share_groups_simulation {
+    //! Three or four nodes with Kafka listeners host `work`, three partitions, and the dead-letter topic
+    //! `dlq.work`, two partitions, both replicated three times. A plain idempotent producer writes to `work` and a
+    //! transactional one commits some transactions and aborts others. Two share groups of three members each
+    //! (`lotse_kafka::testing::ShareConsumer`) read it: `bill`, read_committed, gives up to `dlq.work`; `audit`,
+    //! read_uncommitted, has no dead-letter topic. Members acknowledge what they hold, now by itself, now with their
+    //! next fetch, with a seeded mix of accept, release, reject and renew, some of it later than the rest; now and then
+    //! one closes a session or dies without acknowledging and comes back as a new member, stalls past its locks and
+    //! acknowledges when it wakes, or goes silent for good with its connections open. Meanwhile frames are delayed
+    //! past a request's timeout, pairs of hosts (clients included) are cut apart, nodes lose power (half the time the
+    //! coordinator group's leader or a leader of `work`, half the time in the middle of a write) and restart, the
+    //! coordinator group's leader hands its groups over, and partitions' leaders are moved. Afterwards the network
+    //! heals, a marker goes to every partition, the members that are left accept all they get, and each group must get
+    //! past the marker.
+    //!
+    //! Checked, by an oracle written here from Kafka's rules and from what the clients were told; the only things it
+    //! takes from the nodes are who led a partition of `work` in which term, and which hosts were cut apart:
+    //! - (1) what a member accepted or rejected, and was answered 0 for, is not delivered to its group after the
+    //!   answer, whoever leads the partition or the coordinator group by then. An answer in which it is delivered may
+    //!   arrive after the acknowledgement's: it counts when the broker cannot have decided it before
+    //!   ([`Delivery::from`]);
+    //! - (2) each group gets past the marker of every partition, and every record below it that the group is to read
+    //!   was accepted by a member that asked to, or given up: rejected by a member, or delivered as often as
+    //!   `share.delivery.count.limit` allows. A delivery nobody received counts too, as in Kafka, where it happens once
+    //!   the broker acquired the records; so the count last seen may fall short of the limit by one for each fetch of
+    //!   the partition whose answer never came;
+    //! - (3) no delivery count exceeds the limit; on one leader in one term a record's count rises with every delivery;
+    //!   a release that was answered 0 has its delivery counted for good, whoever leads after; and a record is received
+    //!   at most as often as the limit says, and once more for each change of the partition's leader meanwhile. Kafka
+    //!   writes nothing when it acquires (`SharePartition.acquire`), so a leader that goes takes the count of the
+    //!   delivery under way with it, and that one only: a record that came back is not acquired again before its
+    //!   count is written (`InFlightState.hasOngoingStateTransition`);
+    //! - (4) `bill` never gets a record of a transaction that aborted, or that was not asked to commit yet; and what
+    //!   anyone gets is what the log holds at that offset;
+    //! - (5) every record `bill` gave up is in `dlq.work` at least once, under its partition and offset, and none that
+    //!   was not given up. At least once, not exactly: the leader writes the record to the topic and only then notes it
+    //!   as archived, in Kafka (`ShareGroupDLQStateManager`, `maybeResumeDlqArchiving`) as here, so a leader that goes
+    //!   in between leaves the next one to write it again. A record a member may have accepted without hearing so may be
+    //!   there or not;
+    //! - (6) on one leader in one term no two members hold a record at once: one that is delivered again was given
+    //!   back or acknowledged by its holder, or its lock ran out, or the holder's session ended with its connection;
+    //! - (7) and the holder's acknowledgement of a record is not refused as not held (121) unless one of these happened.
+    //!
+    //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`; `LOTSE_SIM_TRACE` prints what the clients do.
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use lotse_client::{Client, ClientConfig, Credentials};
+    use lotse_kafka::testing::{self, KafkaError, ShareAck, ShareAnswer, ShareConsumer, TxnProducer, TxnVersion, ack};
+    use lotse_log::LogConfig;
+    use lotse_raft::NodeId;
+    use lotse_rt::{Clock, Instant, PeerIdentity, Rng, Spawn};
+    use lotse_server::{Node, NodeConfig, NodeHandle};
+    use lotse_sim::{Sim, SimRuntime, check_seeds};
+
+    use super::{
+        COORDINATOR_GROUP, DLQ_ENABLE, DLQ_TOPIC, Nothing, TICK, cluster_version_is, config_with, creatable,
+        create_topics, kafka_as, kafka_batches, letters, listener,
+    };
+
+    const WORK: &str = "work";
+    const DEAD: &str = "dlq.work";
+    const PARTITIONS: i32 = 3;
+    const DEAD_PARTITIONS: i32 = 2;
+    /// `share.record.lock.duration.ms`, the shortest Kafka's default bounds allow.
+    const LOCK: Duration = Duration::from_secs(15);
+    /// `share.session.timeout.ms`, Kafka's default and the shortest allowed.
+    const SESSION: Duration = Duration::from_secs(45);
+    const TXN_TIMEOUT_MS: i32 = 2_000;
+    /// The longest a frame takes unless the network is slow.
+    const LATENCY: Duration = Duration::from_millis(5);
+
+    const UNKNOWN_MEMBER_ID: i16 = 25;
+    const INVALID_RECORD_STATE: i16 = 121;
+    const SHARE_SESSION_NOT_FOUND: i16 = 122;
+    const INVALID_SHARE_SESSION_EPOCH: i16 = 123;
+
+    /// The groups: `(name, reads committed records only, has a dead-letter topic)`.
+    const GROUPS: [(&str, bool, bool); 2] = [("bill", true, true), ("audit", false, false)];
+    const MEMBERS: usize = 3;
+
+    fn kafka_config(nodes: NodeId) -> testing::Config {
+        testing::Config {
+            request_timeout: Duration::from_millis(800),
+            retry_for: Duration::from_millis(1_500),
+            backoff: Duration::from_millis(20),
+            produce_timeout: Duration::from_millis(500),
+            ..testing::Config::new((1..=nodes).map(|i| format!("n{i}:9092")).collect(), "alice", "alice-pw")
+        }
+    }
+
+    fn node_config(id: NodeId, nodes: NodeId, log: LogConfig) -> NodeConfig {
+        let peers: BTreeMap<NodeId, String> = (1..=nodes).map(|i| (i, format!("n{i}:7000"))).collect();
+        NodeConfig {
+            id,
+            listen: peers[&id].clone(),
+            peers,
+            log,
+            client_listen: Some(format!("n{id}:9000")),
+            client_addrs: (1..=nodes).map(|i| (i, format!("n{i}:9000"))).collect(),
+            ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+        }
+    }
+
+    fn trace(rt: &SimRuntime, what: impl std::fmt::Display) {
+        if std::env::var_os("LOTSE_SIM_TRACE").is_some() {
+            eprintln!("{:?} {what}", rt.now());
+        }
+    }
+
+    /// The host of a broker's address.
+    fn host_of(broker: &str) -> String {
+        broker.split(':').next().unwrap_or_default().to_string()
+    }
+
+    /// What became of an acknowledgement.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        /// Not answered, or answered with a code after which it may have been written or not.
+        Unknown,
+        /// Answered 0 at this time.
+        Taken(Instant),
+        /// Answered with a code that says nothing was changed.
+        Refused,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Acked {
+        kind: i8,
+        sent: Instant,
+        outcome: Outcome,
+        /// Whether nothing had happened by its answer that may have ended the member's hold on the record. Kafka takes
+        /// an acknowledgement of an offset below the start offset and does nothing (`SharePartition.acknowledge`), so
+        /// one that comes when the record was given up meanwhile may be answered 0 too.
+        held: bool,
+    }
+
+    /// Two hosts cut apart at some time from the first instant to the second, or, with no second host, one from all.
+    #[derive(Debug, Clone)]
+    struct Cut(Instant, Instant, String, Option<String>);
+
+    impl Cut {
+        fn between(&self, a: &str, b: &str) -> bool {
+            match &self.3 {
+                Some(other) => (self.2 == a && other == b) || (self.2 == b && other == a),
+                None => self.2 == a || self.2 == b,
+            }
+        }
+    }
+
+    /// One record received by one member.
+    #[derive(Debug, Clone)]
+    struct Delivery {
+        /// The member, by a number no other member has, for the messages, and its host.
+        #[allow(dead_code)]
+        member: usize,
+        host: String,
+        /// The broker that handed it out and its share session there, that for the messages.
+        broker: String,
+        #[allow(dead_code)]
+        session: u64,
+        count: i16,
+        value: String,
+        /// The earliest the broker can have decided this delivery: when the member asked, or the longest a frame then
+        /// took to arrive before the answer came.
+        from: Instant,
+        /// When the answer came.
+        at: Instant,
+        acks: Vec<Acked>,
+        /// When the member's client ended the session it holds the record in.
+        let_go: Option<Instant>,
+    }
+
+    impl Delivery {
+        /// Whether its member may no longer hold it on the broker's leader at some time up to `until`, for what the
+        /// clients did and the network: it asked to acknowledge it, its session ended, or its lock ran out.
+        fn may_be_over(&self, until: Instant, cuts: &[Cut]) -> bool {
+            let renewed = self.acks.iter().filter(|a| a.kind == ack::RENEW).map(|a| a.sent);
+            // The lock starts when the broker acquired the record, or at the last renewal it may not have taken.
+            let first_lock = self.from + LOCK;
+            let lock = match renewed.max() {
+                Some(_)
+                    if self.acks.iter().any(|a| a.kind == ack::RENEW && !matches!(a.outcome, Outcome::Taken(_))) =>
+                {
+                    first_lock
+                }
+                Some(sent) => sent + LOCK,
+                None => first_lock,
+            };
+            let node = host_of(&self.broker);
+            self.acks.iter().any(|a| a.kind != ack::RENEW && a.sent <= until)
+                || self.let_go.is_some_and(|t| t <= until)
+                || lock <= until
+                || cuts.iter().any(|c| c.0 <= until && c.1 >= self.from && c.between(&self.host, &node))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Stats {
+        produced: u64,
+        commits: u64,
+        aborts: u64,
+        unknown_txns: u64,
+        fetches: u64,
+        lost_fetches: u64,
+        delivered: u64,
+        again: u64,
+        /// Deliveries by delivery count.
+        counts: BTreeMap<i16, u64>,
+        acks: BTreeMap<i8, u64>,
+        ack_codes: BTreeMap<i16, u64>,
+        fetch_codes: BTreeMap<i16, u64>,
+        part_codes: BTreeMap<i16, u64>,
+        lost_acks: u64,
+        late_refused: u64,
+        closed: u64,
+        died: u64,
+        silent: u64,
+        stalled: u64,
+        moves: u64,
+        gaps: u64,
+    }
+
+    /// Everything the clients were told, and the oracle's running checks.
+    #[derive(Default)]
+    struct Book {
+        limit: i16,
+        /// By group, partition and offset.
+        deliveries: BTreeMap<(usize, i32, i64), Vec<Delivery>>,
+        /// Offsets a member was given without a record in the answer.
+        gaps: Vec<(usize, i32, i64)>,
+        /// Fetches whose answer never came: the group, the partitions they may have asked for, and when they were sent.
+        lost: Vec<(usize, Instant)>,
+        /// Values a transactional producer sent, to their transaction; when it asked to commit it, and whether the
+        /// answer said it aborted.
+        txn_of: BTreeMap<String, usize>,
+        txns: Vec<(Option<Instant>, bool)>,
+        /// The Raft group of each partition of `work`, the nodes that run, and the terms each node was seen to lead a
+        /// partition in, with when it was first.
+        groups: Vec<u64>,
+        nodes: BTreeMap<NodeId, NodeHandle>,
+        terms: BTreeMap<(i32, String), Vec<(Instant, u64)>>,
+        /// When which hosts were cut apart, and, with an empty second host, from when on a node was going down until it
+        /// had stopped: a broker that stops closes its connections, and the sessions end with them.
+        cuts: Vec<Cut>,
+        /// Since when, until when at most and how much frames are delayed.
+        slow: Vec<(Instant, Instant, Duration)>,
+        members: usize,
+        stats: Stats,
+    }
+
+    impl Book {
+        /// Notes who leads the partitions of `work` in which term.
+        fn note_terms(&mut self, now: Instant) {
+            for (p, g) in self.groups.iter().enumerate() {
+                for (id, handle) in &self.nodes {
+                    let Some(s) = handle.status(*g).filter(|s| s.role == lotse_raft::Role::Leader) else { continue };
+                    let seen = self.terms.entry((p as i32, format!("n{id}"))).or_default();
+                    if seen.last().is_none_or(|(_, t)| *t < s.term) {
+                        seen.push((now, s.term));
+                    }
+                }
+            }
+        }
+
+        /// Whether `broker` was seen to begin leading partition `p` anew between `a` and `b`.
+        fn led_anew(&self, p: i32, broker: &str, a: Instant, b: Instant) -> bool {
+            self.terms.get(&(p, host_of(broker))).is_some_and(|seen| seen.iter().any(|(t, _)| *t > a && *t <= b))
+        }
+
+        /// How many terms partition `p` was led in that began between `a` and `b`.
+        fn failovers(&self, p: i32, a: Instant, b: Instant) -> usize {
+            let of = self.terms.iter().filter(|((q, _), _)| *q == p);
+            of.flat_map(|(_, seen)| seen.iter().filter(|(t, _)| *t > a && *t <= b)).count()
+        }
+
+        /// How long before `now` a frame that arrives now can have been sent.
+        fn latency(&self, now: Instant) -> Duration {
+            let slow = self.slow.iter().filter(|(since, until, by)| *since <= now && now <= *until + *by);
+            slow.map(|s| s.2).max().unwrap_or(LATENCY)
+        }
+
+        /// A member of group `g` received `count` deliveries of the record `value` at `offset` of partition `p`.
+        fn delivered(&mut self, g: usize, p: i32, offset: i64, d: Delivery) {
+            let who = || format!("{} {p}@{offset}", GROUPS[g].0);
+            let limit = self.limit;
+            assert!(
+                d.count >= 1 && d.count <= limit,
+                "(3) {}: delivered {} times, the limit is {limit}",
+                who(),
+                d.count
+            );
+            // (4)
+            if GROUPS[g].1
+                && let Some(t) = self.txn_of.get(&d.value)
+            {
+                let (asked, aborted) = self.txns[*t];
+                assert!(asked.is_some_and(|t| t <= d.at), "(4) {}: {} of an open transaction", who(), d.value);
+                assert!(!aborted, "(4) {}: {} of an aborted transaction", who(), d.value);
+            }
+            let before = self.deliveries.get(&(g, p, offset)).map(Vec::as_slice).unwrap_or_default();
+            for e in before {
+                assert_eq!(e.value, d.value, "(4) {}: one offset, one record", who());
+                for a in &e.acks {
+                    let Outcome::Taken(t) = a.outcome else { continue };
+                    if t > d.from {
+                        continue;
+                    }
+                    match a.kind {
+                        ack::ACCEPT | ack::REJECT => {
+                            panic!("(1) {}: {d:?} after an answered {a:?} of {e:?}", who())
+                        }
+                        ack::RELEASE => assert!(
+                            d.count > e.count,
+                            "(3) {}: {d:?} does not count {e:?}, whose release was answered",
+                            who()
+                        ),
+                        _ => {}
+                    }
+                }
+                // Answers of one broker may arrive in another order than it decided them in, on two connections.
+                let same_leader = e.broker == d.broker && !self.led_anew(p, &d.broker, e.from.min(d.from), d.at);
+                if same_leader && e.at <= d.from {
+                    assert!(d.count > e.count, "(3) {}: {d:?} counts no more than {e:?} on one leader", who());
+                    assert!(
+                        e.may_be_over(d.at, &self.cuts),
+                        "(6) {}: {d:?} while another holds it on the same leader: {e:?}",
+                        who()
+                    );
+                }
+            }
+            self.stats.delivered += 1;
+            self.stats.again += u64::from(!before.is_empty());
+            *self.stats.counts.entry(d.count).or_default() += 1;
+            self.deliveries.entry((g, p, offset)).or_default().push(d);
+        }
+    }
+
+    type Shared = Arc<Mutex<Book>>;
+
+    /// A record a member holds and has not acknowledged for good.
+    #[derive(Debug, Clone)]
+    struct Held {
+        partition: i32,
+        offset: i64,
+        /// Its delivery's place in the book.
+        nth: usize,
+        broker: String,
+        session: u64,
+        /// When the member is done with it.
+        due: Instant,
+    }
+
+    /// One member of share group `g` on its host.
+    struct Member {
+        rt: SimRuntime,
+        g: usize,
+        number: usize,
+        consumer: ShareConsumer<SimRuntime>,
+        held: Vec<Held>,
+        beat_at: Instant,
+        book: Shared,
+    }
+
+    impl Member {
+        fn new(rt: SimRuntime, g: usize, nodes: NodeId, book: Shared) -> Member {
+            let mut b = book.lock().unwrap();
+            b.members += 1;
+            let number = b.members;
+            drop(b);
+            let mut consumer = ShareConsumer::new(rt.clone(), kafka_config(nodes), GROUPS[g].0, &[WORK]);
+            consumer.fetching.max_wait = Duration::from_millis(50 + rt.below(250));
+            consumer.fetching.max_records = 1 + rt.below(20) as i32;
+            consumer.fetching.batch_size = 1 + rt.below(10) as i32;
+            consumer.fetching.record_limit = rt.chance(1, 2);
+            Member { beat_at: rt.now(), rt, g, number, consumer, held: Vec::new(), book }
+        }
+
+        fn say(&self, what: impl std::fmt::Display) {
+            trace(&self.rt, format!("{} member {}: {what}", GROUPS[self.g].0, self.number));
+        }
+
+        async fn beat(&mut self) {
+            if self.beat_at <= self.rt.now() {
+                self.beat_at = self.rt.now() + Duration::from_millis(300 + self.rt.below(500));
+                match self.consumer.heartbeat().await {
+                    Ok(r) if r.error_code != 0 => self.say(format!("heartbeat {}", r.error_code)),
+                    Err(e) => self.say(format!("heartbeat: {e}")),
+                    Ok(_) => {}
+                }
+            }
+        }
+
+        /// What it holds in sessions that are over is let go since `since`.
+        fn forget_lost(&mut self, since: Instant) {
+            let mut b = self.book.lock().unwrap();
+            let consumer = &self.consumer;
+            let g = self.g;
+            self.held.retain(|h| {
+                let on = consumer.session(&h.broker) == Some(h.session);
+                if !on {
+                    let d = &mut b.deliveries.get_mut(&(g, h.partition, h.offset)).expect("held")[h.nth];
+                    d.let_go.get_or_insert(since);
+                }
+                on
+            });
+        }
+
+        /// It asks `broker` now to end the session it holds records in.
+        fn let_go(&self, broker: &str) {
+            let now = self.rt.now();
+            let mut b = self.book.lock().unwrap();
+            for h in self.held.iter().filter(|h| h.broker == broker) {
+                let d = &mut b.deliveries.get_mut(&(self.g, h.partition, h.offset)).expect("held")[h.nth];
+                d.let_go.get_or_insert(now);
+            }
+        }
+
+        /// The acknowledgements of `these`, one kind each, as the client sends them: runs of offsets with one type for
+        /// all where they agree, half the time, and else one for each.
+        fn acks_of(&self, these: &[(Held, i8)]) -> Vec<ShareAck> {
+            let mut runs: Vec<ShareAck> = Vec::new();
+            let mut sorted: Vec<&(Held, i8)> = these.iter().collect();
+            sorted.sort_by_key(|(h, _)| (h.partition, h.offset));
+            for (h, kind) in sorted {
+                match runs.last_mut() {
+                    Some(r) if r.partition == h.partition && r.last + 1 == h.offset => {
+                        r.last = h.offset;
+                        r.types.push(*kind);
+                    }
+                    _ => runs.push(ShareAck {
+                        topic: WORK.into(),
+                        partition: h.partition,
+                        first: h.offset,
+                        last: h.offset,
+                        types: vec![*kind],
+                    }),
+                }
+            }
+            for r in &mut runs {
+                if r.types.iter().all(|t| *t == r.types[0]) && self.rt.chance(1, 2) {
+                    r.types.truncate(1);
+                }
+            }
+            runs
+        }
+
+        /// Notes that `these` are being acknowledged; a kind but renew is the member's last word on a record.
+        fn acknowledging(&mut self, these: &[(Held, i8)]) {
+            let now = self.rt.now();
+            let mut b = self.book.lock().unwrap();
+            for (h, kind) in these {
+                let d = &mut b.deliveries.get_mut(&(self.g, h.partition, h.offset)).expect("held")[h.nth];
+                d.acks.push(Acked { kind: *kind, sent: now, outcome: Outcome::Unknown, held: false });
+                *b.stats.acks.entry(*kind).or_default() += 1;
+            }
+            drop(b);
+            let last = |h: &Held| these.iter().any(|(t, k)| *k != ack::RENEW && same(t, h));
+            self.held.retain(|h| !last(h));
+        }
+
+        /// Takes in what `these` were answered.
+        fn acknowledged(&mut self, these: &[(Held, i8)], r: &Result<ShareAnswer, KafkaError>) {
+            if these.is_empty() {
+                return;
+            }
+            let now = self.rt.now();
+            let mut b = self.book.lock().unwrap();
+            let b = &mut *b;
+            b.note_terms(now);
+            let partitions: BTreeSet<i32> = these.iter().map(|(h, _)| h.partition).collect();
+            for p in partitions {
+                let code = match r {
+                    Ok(a) if a.error_code != 0 => Some(a.error_code),
+                    Ok(a) => {
+                        let part = a.parts.iter().find(|q| q.partition == p).and_then(|q| q.acknowledged);
+                        Some(part.unwrap_or_else(|| panic!("no word on the acknowledgements of {p}: {a:?}")))
+                    }
+                    Err(KafkaError::Refused { code, .. }) => Some(*code),
+                    Err(_) => None,
+                };
+                match code {
+                    Some(code) => *b.stats.ack_codes.entry(code).or_default() += 1,
+                    None => b.stats.lost_acks += 1,
+                }
+                let mut excused = false;
+                let mut all = Vec::new();
+                for (h, _) in these.iter().filter(|(h, _)| h.partition == p) {
+                    let led_anew = {
+                        let d = &b.deliveries[&(self.g, p, h.offset)][h.nth];
+                        b.led_anew(p, &d.broker, d.from, now)
+                    };
+                    let d = &mut b.deliveries.get_mut(&(self.g, p, h.offset)).expect("held")[h.nth];
+                    let mut before = d.clone();
+                    before.acks.pop();
+                    let over = led_anew || before.may_be_over(now, &b.cuts);
+                    excused |= over;
+                    let acked = d.acks.last_mut().expect("acknowledging");
+                    acked.held = !over;
+                    acked.outcome = match code {
+                        Some(0) => Outcome::Taken(now),
+                        Some(INVALID_RECORD_STATE | SHARE_SESSION_NOT_FOUND | INVALID_SHARE_SESSION_EPOCH) => {
+                            Outcome::Refused
+                        }
+                        _ => Outcome::Unknown,
+                    };
+                    all.push((h.offset, d.clone()));
+                }
+                if code == Some(INVALID_RECORD_STATE) {
+                    b.stats.late_refused += 1;
+                    assert!(excused, "(7) {} {p}: not held, says the leader, of {all:?}", GROUPS[self.g].0);
+                }
+            }
+        }
+
+        /// Takes in what a fetch handed out.
+        fn received(&mut self, these: &[(Held, i8)], a: &ShareAnswer) {
+            let now = self.rt.now();
+            let mut b = self.book.lock().unwrap();
+            let b = &mut *b;
+            *b.stats.fetch_codes.entry(a.error_code).or_default() += 1;
+            b.note_terms(now);
+            let ago = now.saturating_duration_since(Instant::ZERO).saturating_sub(b.latency(now) + TICK);
+            let from = a.sent.max(Instant::ZERO + ago);
+            for part in &a.parts {
+                *b.stats.part_codes.entry(part.error_code).or_default() += 1;
+                for &(first, last, count) in &part.acquired {
+                    for offset in first..=last {
+                        let Some(r) = part.records.iter().find(|r| r.offset == offset) else {
+                            b.stats.gaps += 1;
+                            b.gaps.push((self.g, part.partition, offset));
+                            continue;
+                        };
+                        // Acknowledgements a fetch carries are decided before it acquires anything.
+                        let own = these.iter().find(|(h, _)| h.partition == part.partition && h.offset == offset);
+                        if let Some((h, kind)) = own
+                            && part.acknowledged == Some(0)
+                        {
+                            let at = (GROUPS[self.g].0, part.partition, offset);
+                            assert_eq!(*kind, ack::RELEASE, "(1) {at:?}: delivered in the answer that took it");
+                            let e = &b.deliveries[&(self.g, part.partition, offset)][h.nth];
+                            assert!(count > e.count, "(3) {at:?}: released and delivered in one answer, not counted");
+                        }
+                        let d = Delivery {
+                            member: self.number,
+                            host: self.rt.host().to_string(),
+                            broker: a.broker.clone(),
+                            session: a.session,
+                            count,
+                            value: String::from_utf8(r.value.clone().unwrap_or_default()).expect("text"),
+                            from,
+                            at: now,
+                            acks: Vec::new(),
+                            let_go: None,
+                        };
+                        b.delivered(self.g, part.partition, offset, d);
+                        let nth = b.deliveries[&(self.g, part.partition, offset)].len() - 1;
+                        // Delivered again in the same session, after the broker led the partition anew: only the new
+                        // delivery can be acknowledged there.
+                        self.held.retain(|h| (h.partition, h.offset, &h.broker) != (part.partition, offset, &a.broker));
+                        // Most are processed at once, some take a while.
+                        let work = if self.rt.chance(1, 8) { self.rt.below(2_000) } else { self.rt.below(60) };
+                        self.held.push(Held {
+                            partition: part.partition,
+                            offset,
+                            nth,
+                            broker: a.broker.clone(),
+                            session: a.session,
+                            due: now + Duration::from_millis(work),
+                        });
+                    }
+                }
+            }
+        }
+
+        /// What it is done with at `broker`, each with what it says of it: all accepted once `honest`.
+        fn done_at(&self, broker: &str, honest: bool) -> Vec<(Held, i8)> {
+            let now = self.rt.now();
+            let mut these = Vec::new();
+            for h in self.held.iter().filter(|h| h.broker == broker && (h.due <= now || honest)) {
+                let kind = match self.rt.below(100) {
+                    _ if honest => ack::ACCEPT,
+                    0..60 => ack::ACCEPT,
+                    60..85 => ack::RELEASE,
+                    _ => ack::REJECT,
+                };
+                these.push((h.clone(), kind));
+            }
+            these
+        }
+
+        /// One round: a heartbeat if it is time, and one fetch from every leader with what is done acknowledged.
+        async fn round(&mut self, honest: bool) {
+            self.beat().await;
+            let mut brokers = self.consumer.leaders().await;
+            // Brokers it still holds records of, though they lead nothing of it any more.
+            brokers.extend(self.held.iter().map(|h| h.broker.clone()));
+            brokers.sort();
+            brokers.dedup();
+            for broker in brokers {
+                let renewed: Vec<(Held, i8)> = if !honest && self.rt.chance(1, 20) {
+                    self.held.iter().filter(|h| h.broker == broker).map(|h| (h.clone(), ack::RENEW)).collect()
+                } else {
+                    Vec::new()
+                };
+                if !renewed.is_empty() {
+                    self.acknowledge(&broker, &renewed).await;
+                }
+                let mut these = self.done_at(&broker, honest);
+                if !these.is_empty() && self.rt.chance(1, 2) {
+                    self.acknowledge(&broker, &these).await;
+                    these.clear();
+                }
+                self.fetch(&broker, &these).await;
+            }
+        }
+
+        async fn acknowledge(&mut self, broker: &str, these: &[(Held, i8)]) {
+            let (acks, sent) = (self.acks_of(these), self.rt.now());
+            self.acknowledging(these);
+            let r = self.consumer.acknowledge(broker, &acks).await;
+            self.say(format!("acknowledges {acks:?} at {broker}: {r:?}"));
+            self.acknowledged(these, &r);
+            self.forget_lost(sent);
+        }
+
+        async fn fetch(&mut self, broker: &str, these: &[(Held, i8)]) {
+            let (acks, sent) = (self.acks_of(these), self.rt.now());
+            self.acknowledging(these);
+            let r = self.consumer.fetch(broker, &acks).await;
+            self.say(format!("fetches at {broker} with {acks:?}: {}", brief(&r)));
+            self.acknowledged(these, &r);
+            // What it held in a session that is over is given back; what the answer brings is in the session it ran in.
+            self.forget_lost(sent);
+            self.book.lock().unwrap().stats.fetches += 1;
+            match &r {
+                Ok(a) => self.received(these, a),
+                Err(e) if e.maybe_written() => {
+                    let mut b = self.book.lock().unwrap();
+                    b.lost.push((self.g, sent));
+                    b.stats.lost_fetches += 1;
+                }
+                Err(_) => {}
+            }
+        }
+
+        /// Ends every session without a word, as a process that died.
+        fn die(&mut self) {
+            for broker in self.consumer.brokers() {
+                self.consumer.abandon(&broker);
+            }
+            self.forget_lost(self.rt.now());
+        }
+    }
+
+    fn same(a: &Held, b: &Held) -> bool {
+        (a.partition, a.offset, a.nth) == (b.partition, b.offset, b.nth)
+    }
+
+    fn brief(r: &Result<ShareAnswer, KafkaError>) -> String {
+        match r {
+            Ok(a) => {
+                let parts = a.parts.iter().map(|p| (p.partition, p.error_code, p.acknowledged, p.acquired.clone()));
+                format!("{} session {} {:?}", a.error_code, a.session, parts.collect::<Vec<_>>())
+            }
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// Runs members of share group `g` on `rt`'s host, one after another; see the module documentation.
+    async fn consume(
+        rt: SimRuntime,
+        g: usize,
+        nodes: NodeId,
+        book: Shared,
+        (faults_over, removed): (Arc<AtomicBool>, bool),
+        stop: Arc<AtomicBool>,
+    ) {
+        let mut m = Member::new(rt.clone(), g, nodes, book.clone());
+        // Members that went silent: their connections stay open, so only their locks give back what they hold.
+        let mut silent: Vec<Member> = Vec::new();
+        // Members that died. The group counts them, and the silent ones, until their sessions run out, and gives them
+        // partitions meanwhile that nobody reads: at least 45 s in Kafka.
+        let mut dead: Vec<Member> = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            let honest = faults_over.load(Ordering::SeqCst);
+            if honest && removed {
+                for mut m in dead.drain(..).chain(silent.drain(..)) {
+                    m.die();
+                    for _ in 0..10 {
+                        if m.consumer
+                            .leave()
+                            .await
+                            .is_ok_and(|r| r.error_code == 0 || r.error_code == UNKNOWN_MEMBER_ID)
+                        {
+                            break;
+                        }
+                        rt.sleep(TICK * 5).await;
+                    }
+                }
+            }
+            m.round(honest).await;
+            rt.sleep(TICK * (1 + rt.below(3) as u32)).await;
+            if honest || m.held.is_empty() {
+                continue;
+            }
+            match rt.below(400) {
+                0..6 => {
+                    book.lock().unwrap().stats.died += 1;
+                    m.say("dies");
+                    m.die();
+                    let next = Member::new(rt.clone(), g, nodes, book.clone());
+                    dead.push(std::mem::replace(&mut m, next));
+                }
+                6..14 => {
+                    // Closing with some of it acknowledged, and leaving; the rest is released.
+                    book.lock().unwrap().stats.closed += 1;
+                    for broker in m.consumer.brokers() {
+                        let these = m.done_at(&broker, false);
+                        let (acks, sent) = (m.acks_of(&these), rt.now());
+                        m.acknowledging(&these);
+                        // From here on the broker may give back the rest, whenever its answer comes.
+                        m.let_go(&broker);
+                        let r = m.consumer.close(&broker, &acks).await;
+                        m.say(format!("closes {broker} with {acks:?}: {r:?}"));
+                        m.acknowledged(&these, &r);
+                        m.forget_lost(sent);
+                    }
+                    let _ = m.consumer.leave().await;
+                    m = Member::new(rt.clone(), g, nodes, book.clone());
+                }
+                14..17 => {
+                    book.lock().unwrap().stats.silent += 1;
+                    m.say("goes silent");
+                    let next = Member::new(rt.clone(), g, nodes, book.clone());
+                    silent.push(std::mem::replace(&mut m, next));
+                }
+                17..20 => {
+                    book.lock().unwrap().stats.stalled += 1;
+                    m.say("stalls");
+                    rt.sleep(LOCK - Duration::from_secs(1) + Duration::from_millis(rt.below(3_000))).await;
+                    m.say("wakes");
+                    // Its first word is on what it held, whatever became of the locks.
+                    for broker in m.consumer.brokers() {
+                        let these = m.done_at(&broker, false);
+                        if !these.is_empty() {
+                            m.acknowledge(&broker, &these).await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn plain_producer(rt: SimRuntime, nodes: NodeId, book: Shared, stop: Arc<AtomicBool>) {
+        let mut client = testing::Client::connect(rt.clone(), kafka_config(nodes));
+        let mut seq = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            let values: Vec<Bytes> = (0..1 + rt.below(5)).map(|i| Bytes::from(format!("p-{}", seq + i))).collect();
+            seq += values.len() as u64;
+            if client.produce(WORK, rt.below(PARTITIONS as u64) as i32, &values).await.is_ok() {
+                book.lock().unwrap().stats.produced += values.len() as u64;
+            }
+            rt.sleep(TICK * (3 + rt.below(20) as u32)).await;
+        }
+    }
+
+    /// Runs transactions of one to three batches, at Kafka's transaction version 2, where each `EndTxn` raises the epoch
+    /// and a late copy of an earlier one is fenced.
+    async fn txn_producer(rt: SimRuntime, nodes: NodeId, book: Shared, stop: Arc<AtomicBool>) {
+        let mut current: Option<TxnProducer<SimRuntime>> = None;
+        let mut seq = 0u64;
+        while !stop.load(Ordering::SeqCst) {
+            let mut p = match current.take() {
+                Some(p) => p,
+                None => {
+                    let client = testing::Client::connect(rt.clone(), kafka_config(nodes));
+                    match TxnProducer::init(client, "biller", TXN_TIMEOUT_MS, TxnVersion::V2).await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            rt.sleep(TICK * 10).await;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let id = {
+                let mut b = book.lock().unwrap();
+                b.txns.push((None, false));
+                b.txns.len() - 1
+            };
+            let mut failed = false;
+            for _ in 0..1 + rt.below(3) {
+                let values: Vec<String> = (0..1 + rt.below(4)).map(|i| format!("t{id}-{}", seq + i)).collect();
+                seq += values.len() as u64;
+                book.lock().unwrap().txn_of.extend(values.iter().map(|v| (v.clone(), id)));
+                let bytes: Vec<Bytes> = values.into_iter().map(Bytes::from).collect();
+                failed = p.produce(WORK, rt.below(PARTITIONS as u64) as i32, &bytes).await.is_err();
+                if failed {
+                    break;
+                }
+                rt.sleep(TICK * rt.below(15) as u32).await;
+            }
+            let commit = !failed && rt.chance(3, 5);
+            if commit {
+                book.lock().unwrap().txns[id].0 = Some(rt.now());
+            }
+            let r = if commit { p.commit().await } else { p.abort().await };
+            {
+                let mut b = book.lock().unwrap();
+                match r {
+                    Ok(()) if commit => b.stats.commits += 1,
+                    Ok(()) => b.stats.aborts += 1,
+                    Err(_) => b.stats.unknown_txns += 1,
+                }
+                // Not asked to commit, or refused before anything was written: the coordinator's timeout aborts it.
+                b.txns[id].1 = !commit || matches!(&r, Err(KafkaError::Refused { maybe_written: false, .. }));
+            }
+            if r.is_ok() {
+                current = Some(p);
+            }
+            rt.sleep(TICK * (3 + rt.below(20) as u32)).await;
+        }
+    }
+
+    struct World {
+        rt: SimRuntime,
+        hosts: BTreeMap<NodeId, SimRuntime>,
+        cfgs: BTreeMap<NodeId, NodeConfig>,
+        running: BTreeMap<NodeId, Option<Node<SimRuntime>>>,
+        down_until: BTreeMap<NodeId, Instant>,
+        book: Shared,
+        crashes: u64,
+        handovers: u64,
+    }
+
+    impl World {
+        async fn new(rt: SimRuntime, nodes: NodeId, book: Shared) -> World {
+            rt.net().verify_peers(true);
+            let log = LogConfig { segment_bytes: 300 + rt.below(3_000), index_interval_bytes: 64 };
+            let mut w = World {
+                hosts: (1..=nodes)
+                    .map(|id| (id, rt.node(&format!("n{id}")).with_identity(Some(PeerIdentity::Node(id)))))
+                    .collect(),
+                cfgs: (1..=nodes).map(|id| (id, node_config(id, nodes, log))).collect(),
+                running: BTreeMap::new(),
+                down_until: BTreeMap::new(),
+                book,
+                crashes: 0,
+                handovers: 0,
+                rt,
+            };
+            for id in 1..=nodes {
+                w.start(id).await;
+            }
+            w
+        }
+
+        async fn start(&mut self, id: NodeId) {
+            let node = Node::start(self.hosts[&id].clone(), self.cfgs[&id].clone(), |_| Nothing)
+                .await
+                .unwrap_or_else(|e| panic!("node {id} cannot start from its disk: {e}"));
+            self.book.lock().unwrap().nodes.insert(id, node.handle());
+            self.running.insert(id, Some(node));
+        }
+
+        fn down_for_a_while(&mut self, id: NodeId) {
+            let down = TICK * (5 + self.rt.below(60) as u32);
+            self.down_until.insert(id, self.rt.now() + down);
+        }
+
+        fn going_down(&self, id: NodeId) {
+            // Until it has stopped, no end of it is known.
+            let end = self.rt.now() + Duration::from_secs(3_600);
+            self.book.lock().unwrap().cuts.push(Cut(self.rt.now(), end, format!("n{id}"), None));
+        }
+
+        fn stopped(&self, id: NodeId) {
+            let mut b = self.book.lock().unwrap();
+            b.note_terms(self.rt.now());
+            b.nodes.remove(&id);
+            let host = format!("n{id}");
+            let cut = b.cuts.iter_mut().rev().find(|c| c.2 == host && c.3.is_none()).expect("going down");
+            cut.1 = self.rt.now();
+        }
+
+        async fn crash(&mut self, id: NodeId, mid_write: bool) {
+            let Some(Some(node)) = self.running.insert(id, None) else { return };
+            let host = self.hosts[&id].clone();
+            self.going_down(id);
+            if mid_write {
+                host.disk().arm_power_loss(self.rt.below(6));
+                host.sleep(TICK * 3).await;
+            }
+            node.handle().stop();
+            let _ = node.join().await; // an error is the power loss itself
+            self.stopped(id);
+            host.crash();
+            self.crashes += 1;
+            trace(&self.rt, format!("crash n{id} mid_write {mid_write}"));
+            self.down_for_a_while(id);
+        }
+
+        /// Hands the groups node `id` leads to other voters and stops it, as for a restart.
+        async fn hand_over(&mut self, id: NodeId) {
+            let Some(Some(node)) = self.running.insert(id, None) else { return };
+            self.going_down(id);
+            node.handle().leave(Duration::from_secs(2));
+            let _ = node.join().await;
+            self.stopped(id);
+            trace(&self.rt, format!("handed over n{id}"));
+            self.handovers += 1;
+            self.down_for_a_while(id);
+        }
+
+        /// The running node that leads group `g` and its term, if one does.
+        fn leader(&self, g: u64) -> Option<(NodeId, u64)> {
+            self.running.iter().find_map(|(id, n)| {
+                let s = n.as_ref()?.handle().status(g)?;
+                (s.role == lotse_raft::Role::Leader).then_some((*id, s.term))
+            })
+        }
+    }
+
+    /// Moves the leaders of partitions to other nodes now and then, and lets them spread again.
+    async fn mover(rt: SimRuntime, nodes: NodeId, root: Arc<Client<SimRuntime>>, book: Shared, stop: Arc<AtomicBool>) {
+        while !stop.load(Ordering::SeqCst) {
+            rt.sleep(Duration::from_millis(500 + rt.below(1_500))).await;
+            let (topic, partitions) = if rt.chance(1, 4) { (DEAD, DEAD_PARTITIONS) } else { (WORK, PARTITIONS) };
+            let p = rt.below(partitions as u64) as u32;
+            let to = if rt.chance(1, 4) { None } else { Some(1 + rt.below(nodes)) };
+            if root.move_leader(topic, p, to).await.is_ok() {
+                trace(&rt, format!("move {topic} {p} to {to:?}"));
+                book.lock().unwrap().stats.moves += 1;
+            }
+        }
+    }
+
+    /// The Raft groups on `w`'s nodes.
+    fn raft_groups(w: &World) -> BTreeSet<u64> {
+        w.running.values().flatten().flat_map(|n| n.handle().statuses().into_keys()).collect()
+    }
+
+    /// The data records of partition `p` of `work` up to `until`, by offset, each with whether a read_committed reader
+    /// gets it.
+    async fn log_of(
+        rt: &SimRuntime,
+        client: &mut testing::Client<SimRuntime>,
+        p: i32,
+        until: i64,
+    ) -> BTreeMap<i64, (String, bool)> {
+        let mut out: BTreeMap<i64, (String, bool)> = BTreeMap::new();
+        let deadline = rt.now() + Duration::from_secs(60);
+        for committed in [false, true] {
+            let mut at = 0;
+            while at <= until {
+                assert!(rt.now() < deadline, "{WORK} {p} is read through {until} after healing, at {at}");
+                let f = if committed {
+                    client.fetch_committed_raw(WORK, p, at).await
+                } else {
+                    client.fetch_raw(WORK, p, at).await
+                };
+                let f = f.unwrap_or_else(|e| panic!("{WORK} {p} reads after healing: {e}"));
+                let Some(last) = kafka_batches(&f.records).last().map(|b| b.next_offset()) else {
+                    rt.sleep(TICK * 5).await;
+                    continue;
+                };
+                let aborted = f.aborted_transactions.clone().unwrap_or_default();
+                let records = if committed {
+                    testing::committed_records_of(&f.records, &aborted)
+                } else {
+                    testing::records_of(&f.records)
+                };
+                for r in records.expect("Kafka's batches").into_iter().filter(|r| r.offset >= at && r.offset <= until) {
+                    if committed {
+                        out.get_mut(&r.offset).expect("read before").1 = true;
+                    } else {
+                        let value = String::from_utf8(r.value.unwrap_or_default()).expect("text");
+                        out.insert(r.offset, (value, false));
+                    }
+                }
+                at = last;
+            }
+        }
+        out
+    }
+
+    async fn run(rt: SimRuntime, seed: u64) {
+        let nodes: NodeId = if rt.chance(1, 4) { 4 } else { 3 };
+        let book = Shared::default();
+        let mut w = World::new(rt.clone(), nodes, book.clone()).await;
+        rt.sleep(TICK * 100).await;
+        let root = Arc::new(Client::new(
+            rt.node("admin"),
+            ClientConfig {
+                retry_for: Duration::from_secs(20),
+                credentials: Some(Credentials::Scram { user: "alice".into(), password: "alice-pw".into() }),
+                ..ClientConfig::new((1..=nodes).map(|i| format!("n{i}:9000")).collect())
+            },
+        ));
+        cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+        let slow_client = testing::Config { retry_for: Duration::from_secs(20), ..kafka_config(nodes) };
+        let mut checker = testing::Client::connect(rt.node("checker"), slow_client.clone());
+        let before = raft_groups(&w);
+        root.create_stream(WORK, PARTITIONS as u32, 3).await.unwrap_or_else(|e| panic!("{WORK}: {e}"));
+        for p in 0..PARTITIONS {
+            for i in 0..5 {
+                let r = checker.produce(WORK, p, &[Bytes::from(format!("first-{p}-{i}"))]).await;
+                r.unwrap_or_else(|e| panic!("{WORK} {p} takes data before the faults: {e}"));
+            }
+        }
+        // A stream's groups are numbered in the order of its partitions.
+        let groups: Vec<u64> = raft_groups(&w).difference(&before).copied().collect();
+        assert_eq!(groups.len(), PARTITIONS as usize);
+        let conn = kafka_as(&rt, "creator", "n1:9092", "alice", "alice-pw").await;
+        for id in 1..50 {
+            let topic = creatable(DEAD, DEAD_PARTITIONS, 3, &[(DLQ_ENABLE, "true")]);
+            let r = create_topics(&conn, id, vec![topic], false).await;
+            if matches!(r.topics[0].error_code, 0 | super::TOPIC_ALREADY_EXISTS) {
+                break;
+            }
+            rt.sleep(TICK * 10).await;
+        }
+        let limit = 2 + rt.below(4) as i16;
+        for (group, committed, dead) in GROUPS {
+            let isolation = if committed { "read_committed" } else { "read_uncommitted" };
+            let config = testing::Config { share_isolation: Some(isolation.into()), ..slow_client.clone() };
+            let mut admin = ShareConsumer::new(rt.node("creator"), config, group, &[WORK]);
+            let (lock, limit) = (LOCK.as_millis().to_string(), limit.to_string());
+            let mut configs = vec![
+                ("share.auto.offset.reset", "earliest"),
+                ("share.record.lock.duration.ms", lock.as_str()),
+                ("share.delivery.count.limit", limit.as_str()),
+            ];
+            if dead {
+                configs.push((DLQ_TOPIC, DEAD));
+            }
+            let mut code = -1;
+            for _ in 0..50 {
+                code = admin.configure(&configs).await.unwrap_or(-1);
+                if code == 0 {
+                    break;
+                }
+                rt.sleep(TICK * 10).await;
+            }
+            assert_eq!(code, 0, "{group} takes its configs");
+        }
+        // Every node knows the configs before anyone reads.
+        rt.sleep(TICK * 50).await;
+        {
+            let mut b = book.lock().unwrap();
+            (b.limit, b.groups) = (limit, groups.clone());
+            b.note_terms(rt.now());
+        }
+
+        let (stop, faults_over, producers_stop) =
+            (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        // In one run of eight the sessions of members that died run out; in the others an operator takes them out of
+        // their groups once the faults are over, which saves most of a minute.
+        let removed = !rt.chance(1, 8);
+        let mut consumers = Vec::new();
+        let mut hosts: Vec<String> = (1..=nodes).map(|i| format!("n{i}")).collect();
+        for (g, (group, ..)) in GROUPS.iter().enumerate() {
+            for i in 0..MEMBERS {
+                let host = format!("{group}{i}");
+                let (over, stop) = ((faults_over.clone(), removed), stop.clone());
+                consumers.push(rt.spawn(consume(rt.node(&host), g, nodes, book.clone(), over, stop)));
+                hosts.push(host);
+            }
+        }
+        let producers = vec![
+            rt.spawn(plain_producer(rt.node("plain"), nodes, book.clone(), producers_stop.clone())),
+            rt.spawn(txn_producer(rt.node("txn"), nodes, book.clone(), producers_stop.clone())),
+            rt.spawn(mover(rt.node("mover"), nodes, root.clone(), book.clone(), producers_stop.clone())),
+        ];
+        hosts.extend(["plain", "txn"].map(String::from));
+
+        let sampler = {
+            let (rt, book, stop) = (rt.clone(), book.clone(), stop.clone());
+            async move {
+                while !stop.load(Ordering::SeqCst) {
+                    rt.sleep(TICK).await;
+                    book.lock().unwrap().note_terms(rt.now());
+                }
+            }
+        };
+        consumers.push(rt.spawn(sampler));
+
+        let end = rt.now() + Duration::from_secs(20);
+        let (mut cut_until, mut slow_until, mut slowdowns): (Option<Instant>, Option<Instant>, u64) = (None, None, 0);
+        let (mut coordinator_term, mut coordinator_failovers) = (w.leader(COORDINATOR_GROUP).map(|l| l.1), 0u64);
+        while rt.now() < end {
+            rt.sleep(TICK).await;
+            let now = rt.now();
+            // Now and then frames sent for a while take up to 1.5 s, longer than a request's timeout.
+            if slow_until.is_none() && rt.chance(1, 400) {
+                let by = Duration::from_millis(100 + rt.below(1_400));
+                let until = now + TICK * (5 + rt.below(25) as u32);
+                rt.net().set_max_latency(by);
+                book.lock().unwrap().slow.push((now, until + TICK * 2, by));
+                slow_until = Some(until);
+                slowdowns += 1;
+            }
+            if slow_until.is_some_and(|t| t <= now) {
+                rt.net().set_max_latency(LATENCY);
+                slow_until = None;
+                // Mid-crash the loop may come here late.
+                book.lock().unwrap().slow.last_mut().expect("slow").1 = now;
+            }
+            if let Some((_, term)) = w.leader(COORDINATOR_GROUP) {
+                coordinator_failovers += u64::from(coordinator_term.is_some_and(|t| t != term));
+                coordinator_term = Some(term);
+            }
+            let back: Vec<NodeId> = w.down_until.iter().filter(|(_, t)| **t <= now).map(|(id, _)| *id).collect();
+            for id in back {
+                w.down_until.remove(&id);
+                w.start(id).await;
+            }
+            if cut_until.is_none() && rt.chance(1, 80) {
+                let a = hosts[rt.below(hosts.len() as u64) as usize].clone();
+                let b = hosts[rt.below(hosts.len() as u64) as usize].clone();
+                if a != b {
+                    rt.net().block(&a, &b);
+                    trace(&rt, format!("cut {a} {b}"));
+                    book.lock().unwrap().cuts.push(Cut(rt.now(), rt.now(), a, Some(b)));
+                    cut_until = Some(rt.now() + TICK * (10 + rt.below(100) as u32));
+                }
+            }
+            if cut_until.is_some_and(|t| t <= rt.now()) {
+                rt.net().heal();
+                cut_until = None;
+            }
+            // At most one node down at once: a crash, in half of them the leader of the coordinator group or of a
+            // partition of `work`, or a leader handing over.
+            if w.running.values().all(|n| n.is_some()) && rt.chance(1, 150) {
+                let g = if rt.chance(1, 2) { COORDINATOR_GROUP } else { groups[rt.below(3) as usize] };
+                let leader = w.leader(g).map(|l| l.0);
+                if let Some(l) = leader
+                    && rt.chance(1, 3)
+                {
+                    w.hand_over(l).await;
+                } else {
+                    let leader = if rt.chance(1, 2) { leader } else { None };
+                    let id = leader.unwrap_or_else(|| 1 + rt.below(nodes));
+                    let mid_write = rt.chance(1, 2);
+                    w.crash(id, mid_write).await;
+                }
+            }
+        }
+
+        trace(&rt, "faults end");
+        producers_stop.store(true, Ordering::SeqCst);
+        rt.net().set_max_latency(LATENCY);
+        if slow_until.is_some() {
+            book.lock().unwrap().slow.last_mut().expect("slow").1 = rt.now();
+        }
+        rt.net().heal();
+        for id in std::mem::take(&mut w.down_until).into_keys() {
+            w.start(id).await;
+        }
+        for t in producers {
+            t.await;
+        }
+        faults_over.store(true, Ordering::SeqCst);
+        trace(&rt, "healed");
+
+        let mut markers: BTreeMap<i32, i64> = BTreeMap::new();
+        for p in 0..PARTITIONS {
+            for attempt in 0..20 {
+                match checker.produce(WORK, p, &[Bytes::from(format!("marker-{p}-{attempt}"))]).await {
+                    Ok(offset) => {
+                        markers.insert(p, offset);
+                        break;
+                    }
+                    Err(e) if e.maybe_written() || matches!(e, KafkaError::GaveUp { .. }) => {}
+                    Err(e) => panic!("{WORK} {p}: the marker is refused after healing: {e}"),
+                }
+            }
+            assert!(markers.contains_key(&p), "{WORK} {p}: no produce settled after healing");
+        }
+        // (2): both groups get past the markers. What the last members to stall or go silent hold comes back when its
+        // lock runs out, and may do so once for each delivery left.
+        let deadline = rt.now() + LOCK * 2 + SESSION;
+        for (group, ..) in GROUPS {
+            let mut admin = ShareConsumer::new(rt.node("checker"), slow_client.clone(), group, &[WORK]);
+            loop {
+                let now = rt.now();
+                let at = admin.offsets().await;
+                let past = |p: &i32, m: &i64| {
+                    at.as_ref().is_ok_and(|at| at.iter().any(|(t, q, start, _)| t == WORK && q == p && start > m))
+                };
+                if markers.iter().all(|(p, m)| past(p, m)) {
+                    break;
+                }
+                assert!(now < deadline, "(2) {group} gets past the markers {markers:?}, seed {seed}: {at:?}");
+                rt.sleep(TICK * 10).await;
+            }
+        }
+        trace(&rt, "drained");
+        stop.store(true, Ordering::SeqCst);
+        for t in consumers {
+            t.await;
+        }
+
+        let b = std::mem::take(&mut *book.lock().unwrap());
+        // Letters by the partition and offset they name.
+        let mut dead: BTreeMap<(i32, i64), u64> = BTreeMap::new();
+        for q in 0..DEAD_PARTITIONS {
+            for (_, _, headers) in letters(&root, DEAD, q as u32).await {
+                let h = |name: &str| {
+                    headers.iter().find(|(k, _)| k == name).unwrap_or_else(|| panic!("{name}: {headers:?}")).1.clone()
+                };
+                assert_eq!((h("__dlq.errors.topic").as_str(), h("__dlq.errors.group").as_str()), (WORK, "bill"));
+                let p: i32 = h("__dlq.errors.partition").parse().unwrap();
+                assert_eq!(p % DEAD_PARTITIONS, q, "(5) a letter goes to the partition of its own's number");
+                *dead.entry((p, h("__dlq.errors.offset").parse().unwrap())).or_default() += 1;
+            }
+        }
+        let (mut given_up, mut maybe) = (0u64, 0u64);
+        for (p, marker) in &markers {
+            let log = log_of(&rt, &mut checker, *p, *marker).await;
+            for (g, (group, committed_only, has_dead)) in GROUPS.iter().enumerate() {
+                for (o, (value, committed)) in &log {
+                    let at = format!("{group} {p}@{o} {value}");
+                    let got = b.deliveries.get(&(g, *p, *o)).map(Vec::as_slice).unwrap_or_default();
+                    let letter = has_dead.then(|| dead.contains_key(&(*p, *o)));
+                    assert!(got.iter().all(|d| d.value == *value), "(4) {at}: the log holds another record: {got:?}");
+                    if *committed_only && !committed {
+                        assert!(got.is_empty(), "(4) {at}: aborted, and delivered: {got:?}");
+                        assert_ne!(letter, Some(true), "(5) {at}: aborted, and in the dead-letter topic");
+                        continue;
+                    }
+                    assert!(!b.gaps.contains(&(g, *p, *o)), "(2) {at}: acquired without its record");
+                    // (3)
+                    if let (Some(first), Some(last)) = (got.first(), got.last()) {
+                        let failovers = b.failovers(*p, first.from, last.at);
+                        assert!(
+                            got.len() <= b.limit as usize + failovers,
+                            "(3) {at}: received {} times, the limit is {}, with {failovers} failovers: {got:?}",
+                            got.len(),
+                            b.limit
+                        );
+                    }
+                    // (2)
+                    let acks = || got.iter().flat_map(|d| &d.acks);
+                    let taken = |a: &Acked| matches!(a.outcome, Outcome::Taken(_));
+                    let accepted = acks().any(|a| a.kind == ack::ACCEPT && a.held && taken(a));
+                    let maybe_accepted = acks().any(|a| a.kind == ack::ACCEPT && a.outcome != Outcome::Refused);
+                    let rejected = acks().any(|a| a.kind == ack::REJECT && a.outcome != Outcome::Refused);
+                    let most = got.iter().map(|d| d.count).max().unwrap_or(0);
+                    let lost = b.lost.iter().filter(|(lg, _)| *lg == g).count();
+                    let may_be_given_up = rejected || usize::try_from(b.limit - most).expect("(3)") <= lost;
+                    assert!(
+                        maybe_accepted || may_be_given_up,
+                        "(2) {at}: passed, but neither accepted nor given up: {got:?}"
+                    );
+                    // (5)
+                    match letter {
+                        Some(true) => {
+                            assert!(!accepted, "(5) {at}: accepted, and in the dead-letter topic: {got:?}");
+                            assert!(may_be_given_up, "(5) {at}: in the dead-letter topic, not given up: {got:?}");
+                        }
+                        Some(false) => {
+                            assert!(maybe_accepted, "(5) {at}: given up, and not in the dead-letter topic: {got:?}")
+                        }
+                        None => {}
+                    }
+                    given_up += u64::from(!maybe_accepted);
+                    maybe += u64::from(maybe_accepted && !accepted);
+                }
+            }
+            for (_, o) in dead.keys().filter(|(q, _)| q == p) {
+                assert!(*o > *marker || log.contains_key(o), "(5) {p}@{o}: a letter of no record");
+            }
+        }
+        if std::env::var_os("LOTSE_SIM_STATS").is_some() {
+            let failovers: Vec<usize> = (0..PARTITIONS).map(|p| b.failovers(p, Instant::ZERO, rt.now())).collect();
+            let (letters, twice) = (dead.len(), dead.values().filter(|n| **n > 1).count());
+            eprintln!(
+                "seed {seed}: nodes {nodes}, limit {limit}, crashes {}, handovers {}, leader changes {failovers:?}, \
+                 coordinator failovers {coordinator_failovers}, cuts {}, slowdowns {slowdowns}, given up {given_up}, \
+                 maybe accepted {maybe}, letters {letters}, twice {twice}, {:?}",
+                w.crashes,
+                w.handovers,
+                b.cuts.len(),
+                b.stats
+            );
+        }
+        drop(root);
+        drop(checker);
+        for node in std::mem::take(&mut w.running).into_values().flatten() {
+            node.handle().stop();
+            let _ = node.join().await;
+        }
+    }
+
+    #[test]
+    fn kafka_share_groups_keep_kafka_s_guarantees_under_faults() {
+        check_seeds(5, |seed| Sim::new(seed).run(move |rt| run(rt, seed)));
+    }
+}
