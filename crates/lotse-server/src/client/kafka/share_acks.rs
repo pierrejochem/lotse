@@ -103,8 +103,9 @@ impl AskedAcks {
 enum Stands {
     /// Decided: Kafka's code.
     Decided(i16),
-    /// Its share partition is loading: taken once it is there.
-    Loading(ShareKey, Vec<AckBatch>),
+    /// Its share partition is loading: taken once it is there. With `true` the member's session is over, and what it
+    /// still holds there is released after them.
+    Loading(ShareKey, Vec<AckBatch>, bool),
     /// Taken; decided by the write that holds them ([`ShareAck::Waiting`]).
     Written(u64),
 }
@@ -124,6 +125,18 @@ impl ShareAcks {
     /// Whether every partition is decided.
     pub(crate) fn settled(&self) -> bool {
         self.parts.values().all(|(_, s)| matches!(s, Stands::Decided(_)))
+    }
+
+    /// The member's session on `tps` is over. Partitions whose acknowledgements are not taken yet are taken out: what the
+    /// member holds there is released once they are, or they would come too late.
+    pub(super) fn release_after(&mut self, tps: &mut Vec<Tp>) {
+        tps.retain(|tp| match self.parts.get_mut(tp) {
+            Some((_, Stands::Loading(_, _, release))) => {
+                *release = true;
+                false
+            }
+            _ => true,
+        });
     }
 
     /// Kafka's code and message for each partition; the ones not decided yet have none.
@@ -263,8 +276,9 @@ impl Clients {
         };
         let ids = call.asked.partitions.keys().map(|(id, _)| *id).collect();
         let topics = self.judge_share_topics(ids, (principal, mechanism), &outbox.peer, &tenant, view);
-        let acks = self.acknowledge_shares(&key, &call.asked, &topics, call.behind, view, groups);
-        if let Some(tps) = ended {
+        let mut acks = self.acknowledge_shares(&key, &call.asked, &topics, call.behind, view, groups);
+        if let Some(mut tps) = ended {
+            acks.release_after(&mut tps);
             self.release_member(&key, &tps, view);
         }
         let pending = PendingShareAck {
@@ -331,7 +345,7 @@ impl Clients {
         groups: &Groups<R, S>,
     ) -> Stands {
         match self.shares.acknowledge_in(&key, Some(g), member, &batches, view, groups) {
-            ShareAck::Loading => Stands::Loading(key, batches),
+            ShareAck::Loading => Stands::Loading(key, batches, false),
             ShareAck::Refused(code) => Stands::Decided(partition_code(code)),
             ShareAck::Answered(outcomes) => Stands::Decided(outcome(&outcomes)),
             ShareAck::Waiting(ticket) => Stands::Written(ticket),
@@ -353,10 +367,15 @@ impl Clients {
         for (g, stands) in acks.parts.values_mut() {
             match stands {
                 Stands::Decided(_) => {}
-                Stands::Loading(key, batches) => {
+                Stands::Loading(key, batches, release) => {
                     let Some(g) = *g else { continue };
-                    let (key, batches) = (key.clone(), std::mem::take(batches));
-                    *stands = self.acknowledge_share(key, g, &acks.member, batches, view, groups);
+                    let (key, batches, release) = (key.clone(), std::mem::take(batches), *release);
+                    *stands = self.acknowledge_share(key.clone(), g, &acks.member, batches, view, groups);
+                    match stands {
+                        Stands::Loading(_, _, still) => *still = release,
+                        _ if release => self.shares.release(&key, &acks.member),
+                        _ => {}
+                    }
                 }
                 Stands::Written(ticket) => {
                     if let Some(result) = decided.remove(ticket) {
@@ -371,6 +390,16 @@ impl Clients {
         acks.settled()
     }
 
+    /// Nobody waits for `acks` any more: what is not taken is not, and what the member of a session that is over holds
+    /// is released.
+    pub(super) fn abandon_acks(&mut self, acks: &ShareAcks) {
+        for (_, stands) in acks.parts.values() {
+            if let Stands::Loading(key, _, true) = stands {
+                self.shares.release(key, &acks.member);
+            }
+        }
+    }
+
     /// Answers the `ShareAcknowledge` requests whose acknowledgements are all decided.
     pub(crate) fn settle_share_acks<R: Runtime, S: StateMachine>(
         &mut self,
@@ -381,6 +410,7 @@ impl Clients {
         for mut p in std::mem::take(&mut self.share_acks) {
             // No one is left to answer: what was taken is written all the same, what was not is not taken any more.
             if p.outbox.closed.load(Ordering::Acquire) {
+                self.abandon_acks(&p.acks);
                 continue;
             }
             if self.settle_acks(&mut p.acks, decided, view, groups) {

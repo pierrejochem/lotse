@@ -797,7 +797,8 @@ impl Clients {
         // Acknowledgements first, then what the member of an ended session still holds is released, as Kafka's
         // `releaseSession` runs once the answer is made.
         pending.acks = self.acknowledge_shares(&key, &call.acks, &topics, call.behind, view, groups);
-        if let Some(tps) = ended {
+        if let Some(mut tps) = ended {
+            pending.acks.release_after(&mut tps);
             self.release_member(&key, &tps, view);
         }
         let final_try = pending.no_wait || pending.fetch_nothing;
@@ -903,6 +904,7 @@ impl Clients {
         for mut p in waiting {
             // No one is left to answer; what it acquired would stay locked.
             if p.outbox.closed.load(Ordering::Acquire) {
+                self.abandon_acks(&p.acks);
                 continue;
             }
             let settled = self.settle_acks(&mut p.acks, decided, view, groups);

@@ -259,6 +259,7 @@ fn release_makes_it_available_with_the_same_delivery_count() {
     assert_eq!(p.acknowledge(NOW, "m1", &[ack(0, 4, vec![AckType::Release])]), vec![ok(0, 4)]);
     assert!(p.dirty());
     assert_eq!(p.settled(), settled(0, vec![batch(0, 4, 2, BatchState::Available)]));
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 0);
     // Another member gets them, the count raised by this delivery only.
     assert_eq!(p.acquire(NOW, "m2", &[r(0, 4)], 500, AcquireMode::BatchOptimized), vec![got(0, 4, 3)]);
@@ -309,6 +310,7 @@ fn a_partial_acknowledgement_splits_the_batch() {
             ]
         )
     );
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 5);
     assert_eq!(p.acquire(NOW, "m2", &[r(0, 9)], 500, AcquireMode::BatchOptimized), vec![got(5, 5, 2)]);
 
@@ -385,6 +387,7 @@ fn a_lock_that_runs_out_makes_the_record_available_and_the_next_acquire_raises_t
     assert!(!p.dirty());
     assert_eq!(p.tick(NOW + LOCK), vec![expired(0, 4, "m1", BatchState::Available)]);
     assert!(p.dirty());
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 0);
     // Too late to acknowledge.
     assert_eq!(
@@ -472,6 +475,7 @@ fn releasing_a_member_gives_back_only_its_records() {
             ]
         )
     );
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 0);
     assert_eq!(
         p.acknowledge(NOW, "m1", &[ack(0, 4, vec![Accept])]),
@@ -557,6 +561,7 @@ fn at_the_in_flight_limit_a_fetch_between_batches_takes_only_released_records() 
     assert_eq!(p.acquire(NOW, "m4", &[r(15, 19)], 500, AcquireMode::BatchOptimized), vec![]);
 
     assert_eq!(p.acknowledge(NOW, "m2", &[ack(5, 9, vec![AckType::Release])]), vec![ok(5, 9)]);
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 5);
     let acquired = p.acquire(NOW, "m4", &[r(5, 9), r(10, 14), r(15, 19)], 500, AcquireMode::BatchOptimized);
     assert_eq!(acquired, vec![got(5, 9, 2)], "nothing past the end offset while at the limit");
@@ -792,6 +797,33 @@ fn holders_are_the_members_with_acquired_records() {
     assert!(p.holders().is_empty());
 }
 
+/// What comes back, however it does, goes out again only once a write that says so succeeded.
+#[test]
+fn what_came_back_is_acquired_once_it_is_written() {
+    let mut p = SharePartition::new(config(100), settled(0, vec![]), 0);
+    let take =
+        |p: &mut SharePartition| p.acquire_in_batches(NOW, "m2", &[r(0, 2)], ask(500, 500, AcquireMode::RecordLimit));
+    assert_eq!(p.acquire(NOW, "m1", &[r(0, 2)], 500, AcquireMode::BatchOptimized), [got(0, 2, 1)]);
+    p.acknowledge(NOW, "m1", &[ack(0, 0, vec![AckType::Release])]);
+    assert_eq!((p.next_fetch_offset(), p.acquirable(0, 2)), (3, 0));
+    assert_eq!(take(&mut p), []);
+    // The write that holds the first is made; the second comes back meanwhile, by its lock.
+    p.mark_persisted();
+    p.acknowledge(NOW, "m1", &[ack(2, 2, vec![AckType::Accept])]);
+    p.tick(NOW + LOCK);
+    assert_eq!(take(&mut p), []);
+    assert!(p.written());
+    assert_eq!(p.next_fetch_offset(), 0);
+    assert_eq!(take(&mut p), [got(0, 0, 2)]);
+    // That write did not get through at first: the next one, made in its place, holds both.
+    p.mark_persisted();
+    p.release_member("m2");
+    p.mark_persisted();
+    assert!(p.written());
+    assert!(!p.written(), "nothing left to wait for");
+    assert_eq!(take(&mut p), [got(0, 0, 3), got(1, 1, 2)]);
+}
+
 #[test]
 fn a_changed_config_holds_for_what_comes_after() {
     let mut p = SharePartition::new(config(10), settled(0, vec![]), 0);
@@ -803,8 +835,10 @@ fn a_changed_config_holds_for_what_comes_after() {
     assert_eq!(more.iter().map(|a| a.last - a.first + 1).sum::<i64>(), 5, "the new limit");
     // The new lock duration for the new locks only.
     p.tick(NOW + 1_000);
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 10);
     p.tick(NOW + 30_000);
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 0);
 }
 
@@ -849,6 +883,7 @@ fn a_partition_can_acquire_below_its_locks_or_what_came_back() {
     p.acquire(NOW, "m2", &[r(3, 3)], 500, AcquireMode::BatchOptimized);
     assert!(!p.can_acquire(), "all locks used");
     p.release_member("m2");
+    p.all_written();
     assert!(p.can_acquire(), "one came back");
     p.acquire(NOW, "m1", &[r(3, 3)], 500, AcquireMode::BatchOptimized);
     assert!(!p.can_acquire());
@@ -866,6 +901,7 @@ fn no_more_ranges_are_acquired_than_the_answer_can_name() {
     let few = |max_ranges| Ask { max_ranges, ..ask(500, 500, AcquireMode::BatchOptimized) };
     let fetched = [r(0, 9), r(10, 12)];
     assert_eq!(p.acquire_in_batches(NOW, "m2", &fetched, few(0)), vec![]);
+    p.all_written();
     assert_eq!(p.acquire_in_batches(NOW, "m2", &fetched, few(2)), vec![got(0, 0, 2), got(2, 2, 2)]);
     assert_eq!(p.next_fetch_offset(), 4, "the rest stays available");
     let rest = p.acquire_in_batches(NOW, "m2", &fetched, few(4));
@@ -955,6 +991,7 @@ fn a_gap_that_a_member_holds_or_that_is_settled_stays_as_it_is() {
     let mut p = SharePartition::new(config(100), settled(0, vec![]), 1);
     assert_eq!(p.acquire(0, "m1", &[r(0, 2)], 10, AcquireMode::BatchOptimized), [got(0, 2, 1)]);
     p.acknowledge(0, "m1", &[ack(0, 0, vec![AckType::Release])]);
+    p.all_written();
     assert!(p.skip_gaps(&[r(0, 2)]));
     assert_eq!((p.settled().start_offset, p.holders().len()), (1, 1));
     assert!(p.acknowledge(0, "m1", &[ack(1, 2, vec![AckType::Accept])]).iter().all(|o| o.error.is_none()));
@@ -976,6 +1013,7 @@ fn acquirable_offsets_are_those_an_acquisition_would_take() {
     p.acquire(0, "m1", &[r(0, 3), r(4, 7)], 8, AcquireMode::BatchOptimized);
     p.acknowledge(0, "m1", &[ack(2, 3, vec![AckType::Release]), ack(6, 6, vec![AckType::Accept])]);
     // 0, 1, 4, 5 and 7 are held, 2 and 3 came back, 6 is done, 8 and on are new.
+    p.all_written();
     assert_eq!((p.acquirable(2, 7), p.acquirable(2, 9), p.acquirable(8, 9), p.room(500)), (2, 4, 2, 2));
     // With every lock used only what came back goes out.
     p.acquire(0, "m1", &[r(8, 9)], 2, AcquireMode::BatchOptimized);
@@ -1030,6 +1068,7 @@ fn a_start_offset_never_goes_back_when_what_lies_below_it_is_done() {
     p.release_member("m1");
     assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 21));
     p.release_member("m2");
+    p.all_written();
     assert_eq!((p.settled().start_offset, p.next_fetch_offset()), (15, 15));
 
     // The same with nothing new in between, for a batch kept whole and one kept per offset.
@@ -1091,7 +1130,8 @@ fn a_moving_log_start_keeps_the_rules_under_random_changes() {
                 }
                 2 => p.release_member(&format!("m{}", below(3))),
                 _ => {
-                    // A fetch, as the node makes one.
+                    // A fetch, as the node makes one, once what came back is written.
+                    p.all_written();
                     if p.next_fetch_offset() < log_start {
                         assert!(p.move_start(log_start), "seed {seed}");
                     }
@@ -1168,6 +1208,7 @@ fn letters_done_change_no_record_in_another_state() {
     assert_eq!(p.settled(), before);
     p.archive_done(0, 4);
     assert_eq!(p.holders().len(), 1, "still held: {:?}", p.settled());
+    p.all_written();
     assert_eq!(p.next_fetch_offset(), 1, "still available");
 }
 

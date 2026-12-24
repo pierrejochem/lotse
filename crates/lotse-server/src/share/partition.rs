@@ -18,11 +18,14 @@ pub(super) struct Record {
     pub(super) member: Option<String>,
     /// When its lock runs out, on the caller's clock, while acquired.
     pub(super) lock_deadline_ms: Option<u64>,
+    /// While available: the write that says so, until it succeeded
+    /// ([`SharePartition::written`]). Nobody gets the record before.
+    unwritten: Option<u64>,
 }
 
 impl Record {
     fn settled(state: BatchState, delivery_count: u16) -> Record {
-        Record { state, delivery_count, member: None, lock_deadline_ms: None }
+        Record { state, delivery_count, member: None, lock_deadline_ms: None, unwritten: None }
     }
 
     fn acquired(delivery_count: u16, member: &str, deadline_ms: u64) -> Record {
@@ -31,11 +34,19 @@ impl Record {
             delivery_count,
             member: Some(member.to_string()),
             lock_deadline_ms: Some(deadline_ms),
+            unwritten: None,
         }
     }
 
+    /// Whether a fetch may acquire it: it is available, and that is written.
+    /// Kafka's `hasOngoingStateTransition` keeps a record that is given back
+    /// from others until then too. A failover then forgets at most one
+    /// delivery of a record, the one under way: without it, a record
+    /// delivered and given back again and again while the coordinator
+    /// cannot be reached would come from the next leader as if none of that
+    /// had happened. (Kafka does not wait after a lock that ran out.)
     fn is_available(&self) -> bool {
-        self.state == BatchState::Available
+        self.state == BatchState::Available && self.unwritten.is_none()
     }
 
     /// Acquires an available record for `member`, raising its delivery count.
@@ -145,6 +156,9 @@ pub(crate) struct SharePartition {
     /// Records given up and not yet taken by
     /// [`take_given_up`](Self::take_given_up).
     given_up: u64,
+    /// How many writes were made of the state, the last of them possibly
+    /// still on its way.
+    writes: u64,
 }
 
 /// Kafka's `MINIMUM_THROTTLE_RECORDS_DELIVERY_LIMIT`.
@@ -202,6 +216,7 @@ impl SharePartition {
             archiving,
             dirty: false,
             given_up: 0,
+            writes: 0,
         };
         if let Some((_, last)) = partition.batches.last_key_value() {
             partition.end = last.last;
@@ -352,7 +367,8 @@ impl SharePartition {
     /// Each acquisition's lock runs out `lock_duration_ms` after `now_ms`
     /// (see [`tick`](Self::tick)). Acquiring does not make the state dirty:
     /// Kafka writes nothing for it either.
-    // A fetch always names its batch size (`acquire_in_batches`); the tests acquire without one.
+    // A fetch always names its batch size (`acquire_in_batches`); the tests acquire without one, and what came back is
+    // written at once for them.
     #[cfg(test)]
     pub(crate) fn acquire(
         &mut self,
@@ -362,6 +378,7 @@ impl SharePartition {
         max_records: u32,
         mode: AcquireMode,
     ) -> Vec<Acquired> {
+        self.all_written();
         let ask = Ask { max_records, batch_size: i64::MAX, max_ranges: usize::MAX, mode };
         self.acquire_in_batches(now_ms, member, fetched, ask)
     }
@@ -681,11 +698,12 @@ impl SharePartition {
             return false;
         }
         for batch in self.batches.range_mut(..log_start).map(|(_, b)| b) {
-            if batch.last >= log_start && batch.whole_available() {
+            let came_back = |r: &Record| r.state == BatchState::Available;
+            if batch.last >= log_start && matches!(&batch.states, States::Whole(r) if came_back(r)) {
                 batch.split();
             }
             let archive = |r: &mut Record| {
-                if r.is_available() {
+                if came_back(r) {
                     *r = Record::settled(BatchState::Archived, r.delivery_count);
                 }
             };
@@ -740,7 +758,7 @@ impl SharePartition {
         // Changes go to copies of the batches they touch and replace the
         // originals only once every batch was taken.
         let mut work: BTreeMap<i64, Batch> = BTreeMap::new();
-        let mut step = Step::default();
+        let mut step = self.step();
         for a in acks {
             if a.last < self.start {
                 continue;
@@ -787,7 +805,7 @@ impl SharePartition {
     /// ended.
     pub(crate) fn release_member(&mut self, member: &str) {
         let start = self.start;
-        let mut step = Step::default();
+        let mut step = self.step();
         for batch in self.batches.values_mut() {
             let held = |r: &Record| r.state == BatchState::Acquired && r.member.as_deref() == Some(member);
             if matches!(&batch.states, States::Whole(r) if held(r)) && batch.first < start && batch.last >= start {
@@ -825,7 +843,7 @@ impl SharePartition {
         let later = self.timers.split_off(&(now_ms.saturating_add(1), i64::MIN, i64::MIN));
         let due = std::mem::replace(&mut self.timers, later);
         let start = self.start;
-        let mut step = Step::default();
+        let mut step = self.step();
         let mut expired: Vec<Expired> = Vec::new();
         for (deadline, first, last) in due {
             let floor = self.batches.range(..=first).next_back().map_or(first, |(&k, _)| k);
@@ -887,9 +905,43 @@ impl SharePartition {
         self.dirty
     }
 
-    /// Notes that [`settled`](Self::settled) as it is now was written.
+    /// Notes that [`settled`](Self::settled) as it is now is being written.
     pub(crate) fn mark_persisted(&mut self) {
         self.dirty = false;
+        self.writes += 1;
+    }
+
+    /// The last write succeeded: what it says came back may be acquired.
+    /// Returns whether anything may be that could not be before.
+    pub(crate) fn written(&mut self) -> bool {
+        let done = self.writes;
+        let mut changed = false;
+        let mut note = |r: &mut Record| {
+            if r.unwritten.is_some_and(|w| w <= done) {
+                r.unwritten = None;
+                changed = true;
+            }
+        };
+        for batch in self.batches.values_mut() {
+            match &mut batch.states {
+                States::Whole(r) => note(r),
+                States::PerOffset(offsets) => offsets.values_mut().for_each(&mut note),
+            }
+        }
+        changed
+    }
+
+    /// What came back may be acquired, as if every change were written.
+    #[cfg(test)]
+    pub(crate) fn all_written(&mut self) {
+        let writes = std::mem::replace(&mut self.writes, u64::MAX);
+        self.written();
+        self.writes = writes;
+    }
+
+    /// Changes to apply, what comes back waiting for the next write.
+    fn step(&self) -> Step {
+        Step { next_write: self.writes + 1, ..Step::default() }
     }
 
     /// Takes the records that went into archiving since the last call, and
@@ -1178,6 +1230,8 @@ impl SharePartition {
 /// besides the records it changed.
 #[derive(Debug, Default)]
 struct Step {
+    /// The number of the write that will hold it.
+    next_write: u64,
     /// Locks started again by renewals.
     timers: Vec<(u64, i64, i64)>,
     /// Records that went into archiving.
@@ -1198,14 +1252,16 @@ impl Step {
 /// Ends a record's acquisition in `target`, Kafka's `tryUpdateState` with
 /// the delivery count unchanged: a record that would be available again but
 /// was delivered `delivery_limit` times is archived instead (archiving with
-/// a dead-letter topic). Returns the state it ends in.
-fn settle(config: &ShareConfig, record: &mut Record, target: BatchState) -> BatchState {
+/// a dead-letter topic). One that is available again waits for `write`.
+/// Returns the state it ends in.
+fn settle(config: &ShareConfig, record: &mut Record, target: BatchState, write: u64) -> BatchState {
     let state = if target == BatchState::Available && record.delivery_count >= config.delivery_limit {
         if config.dlq.is_some() { BatchState::Archiving } else { BatchState::Archived }
     } else {
         target
     };
     *record = Record::settled(state, record.delivery_count);
+    record.unwritten = (state == BatchState::Available).then_some(write);
     state
 }
 
@@ -1220,7 +1276,7 @@ fn give_back(
     step: &mut Step,
 ) -> BatchState {
     let target = if below_start { BatchState::Archived } else { BatchState::Available };
-    let state = settle(config, record, target);
+    let state = settle(config, record, target, step.next_write);
     if state == BatchState::Archiving {
         let delivery_count = record.delivery_count;
         step.archives.push(Archive { first, last, delivery_count, cause: ArchiveCause::DeliveryLimit });
@@ -1259,7 +1315,7 @@ fn ack_record(
         AckType::Reject if config.dlq.is_some() => BatchState::Archiving,
         AckType::Reject => BatchState::Archived,
     };
-    let state = settle(config, record, target);
+    let state = settle(config, record, target, step.next_write);
     if state == BatchState::Archiving {
         let cause = if target == BatchState::Archiving { ArchiveCause::Rejected } else { ArchiveCause::DeliveryLimit };
         step.archives.push(Archive { first, last, delivery_count: record.delivery_count, cause });

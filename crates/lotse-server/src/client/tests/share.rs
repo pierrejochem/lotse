@@ -283,10 +283,10 @@ fn a_member_that_leaves_gives_its_records_back() {
 
         put_share_group(&mut groups, &["m2"]).await;
         d.rounds(&mut groups).await;
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty());
+        assert_eq!(serve(&mut d, &mut groups).await, 1, "written in the background");
         let p = loaded(&mut d, &mut groups).await;
         assert_eq!(p.next_fetch_offset(), s, "m1's records are available again");
-        assert!(p.holders().is_empty());
-        assert_eq!(serve(&mut d, &mut groups).await, 1, "written in the background");
         let state = held(&mut d, &mut groups).await;
         let batch = state.batches.iter().find(|b| b.first <= s && s <= b.last).expect("named");
         assert_eq!((batch.state, batch.delivery_count), (share_batch_state::AVAILABLE, 1));
@@ -317,6 +317,7 @@ fn a_share_member_times_out_by_the_groups_own_session_timeout() {
         assert!(g.is_none_or(|g| !g.members.contains_key("m1")), "gone");
         d.rounds(&mut groups).await;
         // Its lock (30 s) ran out first anyway; the record is available and m1 holds nothing.
+        serve(&mut d, &mut groups).await;
         let p = loaded(&mut d, &mut groups).await;
         assert!(p.holders().is_empty());
         assert_eq!(p.next_fetch_offset(), s);
@@ -341,6 +342,7 @@ fn a_member_that_leaves_before_its_locks_run_out_is_released_at_once() {
         d.now = start + Duration::from_secs(46);
         d.rounds(&mut groups).await;
         d.rounds(&mut groups).await;
+        serve(&mut d, &mut groups).await;
         let p = loaded(&mut d, &mut groups).await;
         assert!(p.holders().is_empty(), "released with its session, not its lock");
         assert_eq!(p.next_fetch_offset(), s);
@@ -366,8 +368,9 @@ fn locks_expire_on_the_runtimes_clock() {
         // At the deadline the round ends the lock: available with the count kept, and written.
         d.now = start + Duration::from_secs(30);
         d.rounds(&mut groups).await;
-        assert_eq!(loaded(&mut d, &mut groups).await.next_fetch_offset(), s);
+        assert!(loaded(&mut d, &mut groups).await.holders().is_empty());
         assert_eq!(serve(&mut d, &mut groups).await, 1);
+        assert_eq!(loaded(&mut d, &mut groups).await.next_fetch_offset(), s);
         let state = held(&mut d, &mut groups).await;
         let batch = state.batches.iter().find(|b| b.first <= s && s <= b.last).expect("named");
         assert_eq!((batch.state, batch.delivery_count), (share_batch_state::AVAILABLE, 1));
@@ -545,6 +548,34 @@ fn a_write_that_does_not_get_through_is_made_again_and_members_keep_what_they_ho
         assert_eq!((state.start_offset, state.batches[0].delivery_count), (s + 1, 1));
         let p = loaded(&mut d, &mut groups).await;
         assert_eq!(acquire(p, now, "m1", s, s + 1), [(s + 1, s + 1, 2)], "what was accepted is not handed out");
+    });
+}
+
+/// A failover forgets the delivery under way, whose count nothing wrote. It must not forget more: a record given back is
+/// not handed out again before that is written, as Kafka holds back a record whose state is changing.
+#[test]
+fn a_record_given_back_is_handed_out_once_that_is_written() {
+    Sim::new(126).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding(&rt, 2, &[]).await;
+        share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s, &[2])]).await;
+        d.rounds(&mut groups).await;
+        let other = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &other, 1, ("m2", 0, 0)).await;
+        assert_eq!(acquired(&share_answer(&other).unwrap()), [], "released, and not written yet");
+        // A second one comes back while the first is being written: it waits for the write after.
+        let [first] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let first = first.clone();
+        let now = d.now;
+        d.now = now + Duration::from_secs(30);
+        d.rounds(&mut groups).await;
+        let view = d.view();
+        let answer = answer_of(&mut d, &mut groups, &first).await;
+        d.clients.share_answered(&first.key, first.generation, answer, &view, &groups).await.unwrap();
+        share_fetch(&mut d, &mut groups, &other, 2, ("m2", 1, 0)).await;
+        assert_eq!(acquired(&share_answer(&other).unwrap()), [(s, s, 2)]);
+        serve(&mut d, &mut groups).await;
+        share_fetch(&mut d, &mut groups, &other, 3, ("m2", 2, 0)).await;
+        assert_eq!(acquired(&share_answer(&other).unwrap()), [(s + 1, s + 1, 2)]);
     });
 }
 
@@ -1485,6 +1516,56 @@ fn a_closing_request_takes_its_acknowledgements_before_it_releases_the_rest() {
     });
 }
 
+/// While the partition's state is compared with the coordinator's, for another member's session, acknowledgements wait;
+/// what a closing request releases waits for them, or the member would have given back what it acknowledges.
+#[test]
+fn a_closing_request_releases_the_rest_after_acknowledgements_that_wait() {
+    for (fetch, gone) in [(false, false), (true, false), (false, true), (true, true)] {
+        Sim::new(125).run(move |rt| async move {
+            let (mut d, mut groups, conn, s) = holding(&rt, 3, &[]).await;
+            d.coordinator = G + 5;
+            let view = d.view();
+            d.clients.shares.check(&key(), &view, &groups);
+            let accept: &[Ack<'_>] = &[(s, s, &[1])];
+            if fetch {
+                let batches = |r: &mut lotse_kafka::messages::ShareFetchRequest| {
+                    r.topics[0].partitions[0].acknowledgement_batches =
+                        vec![lotse_kafka::messages::share_fetch_request::AcknowledgementBatch {
+                            first_offset: s,
+                            last_offset: s,
+                            acknowledge_types: vec![1],
+                            ..Default::default()
+                        }];
+                };
+                share_fetch_with(&mut d, &mut groups, &conn, 2, ("m1", -1, 0), batches).await;
+            } else {
+                share_ack(&mut d, &mut groups, &conn, 2, ("m1", -1, 0), accept).await;
+            }
+            assert_eq!(d.clients.share_sessions.len(), 0);
+            if gone {
+                conn.closed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            d.rounds(&mut groups).await;
+            // The state is as it was.
+            d.coordinator = G;
+            serve(&mut d, &mut groups).await;
+            d.rounds(&mut groups).await;
+            serve(&mut d, &mut groups).await;
+            d.rounds(&mut groups).await;
+            if !gone && fetch {
+                let r = share_answer(&conn).expect("answered");
+                assert_eq!(r.responses[0].partitions[0].acknowledge_error_code, 0, "{r:?}");
+            } else if !gone {
+                assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+            }
+            let other = kafka_outbox();
+            share_fetch(&mut d, &mut groups, &other, 1, ("m2", 0, 0)).await;
+            let first = if gone { s } else { s + 1 };
+            assert_eq!(acquired(&share_answer(&other).unwrap()), [(first, s + 2, 2)], "fetch {fetch}, gone {gone}");
+        });
+    }
+}
+
 #[test]
 fn a_share_acknowledge_checks_its_session_and_its_member() {
     Sim::new(124).run(|rt| async move {
@@ -1964,6 +2045,7 @@ fn with_every_lock_used_nothing_past_the_end_is_decoded() {
             put_compacted(&mut groups, |o| o == 0).await;
         }
         share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s + 50, s + 50, &[2])]).await;
+        serve(&mut d, &mut groups).await;
         // The record that came back goes out; those past the end could not, and are not looked at.
         let other = kafka_outbox();
         share_fetch(&mut d, &mut groups, &other, 1, ("m2", 0, 0)).await;

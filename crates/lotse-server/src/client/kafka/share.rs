@@ -705,6 +705,7 @@ impl SharePartitions {
                     // Every write holds the start: a resolved one is written now.
                     self.changed |= l.start_unwritten;
                     l.start_unwritten = false;
+                    self.changed |= l.partition.written();
                     let archives = std::mem::take(&mut l.dead.unwritten);
                     l.dead.add(archives, view.now);
                     let given_up = std::mem::take(&mut l.giving_up);
