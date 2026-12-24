@@ -503,8 +503,54 @@ fn a_refused_or_empty_acknowledgement_is_answered_at_once() {
     });
 }
 
+/// Kafka's leader keeps a partition in memory when its state cannot be written. Dropping it would hand out again, on the
+/// same leader, what other members hold, and refuse their acknowledgements.
 #[test]
-fn a_failed_write_answers_a_retriable_code_and_the_state_is_loaded_again() {
+fn a_write_that_does_not_get_through_is_made_again_and_members_keep_what_they_hold() {
+    Sim::new(90).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        let now = d.now;
+        let p = loaded(&mut d, &mut groups).await;
+        let s = p.next_fetch_offset();
+        acquire(p, now, "m1", s, s);
+        acquire(p, now, "m2", s + 1, s + 1);
+        let view = d.view();
+        let ShareAck::Waiting(ticket) = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s)], &view, &groups)
+        else {
+            panic!()
+        };
+        // The coordinator is not reached, twice; the second write has what changed since.
+        let mut last = 0;
+        for changed in [false, true] {
+            let [ShareJob { generation, request: ShareRequest::Write(w), .. }] = &d.clients.take_share_jobs()[..]
+            else {
+                panic!()
+            };
+            assert!(w.write > last, "each write has a number of its own");
+            last = w.write;
+            if changed {
+                d.clients.shares.release(&key(), "m2");
+                assert!(d.clients.take_share_jobs().is_empty(), "one at a time");
+            }
+            let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+            d.clients.share_answered(&key(), *generation, lost, &view, &groups).await.unwrap();
+            assert!(d.clients.shares.take_acks().is_empty(), "nobody knows yet");
+            assert!(d.clients.shares.is_loaded(&key()));
+        }
+        serve(&mut d, &mut groups).await;
+        let acks = d.clients.shares.take_acks();
+        assert!(matches!(&acks[..], [(t, Ok(_))] if *t == ticket), "{acks:?}");
+        let state = held(&mut d, &mut groups).await;
+        assert_eq!((state.start_offset, state.batches[0].delivery_count), (s + 1, 1));
+        let p = loaded(&mut d, &mut groups).await;
+        assert_eq!(acquire(p, now, "m1", s, s + 1), [(s + 1, s + 1, 2)], "what was accepted is not handed out");
+    });
+}
+
+/// A write refused for good is not made again: the state is loaded as the coordinator holds it.
+#[test]
+fn a_write_refused_for_good_answers_a_retriable_code_and_the_state_is_loaded_again() {
     Sim::new(90).run(|rt| async move {
         let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
@@ -517,10 +563,9 @@ fn a_failed_write_answers_a_retriable_code_and_the_state_is_loaded_again() {
         else {
             panic!()
         };
-        // The coordinator is not reached: the write is lost.
         let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
-        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups).await.unwrap();
+        let refused = ShareAnswer::Written(ErrorCode::MESSAGE_TOO_LARGE);
+        d.clients.share_answered(&job.key, job.generation, refused, &view, &groups).await.unwrap();
         assert_eq!(d.clients.shares.take_acks(), vec![(ticket, Err(ErrorCode::COORDINATOR_NOT_AVAILABLE))]);
         assert!(!d.clients.shares.is_loaded(&key()));
         // Asked again at once, the failure stands a moment; then it loads what the coordinator holds.
@@ -612,12 +657,19 @@ fn a_read_with_a_leader_epoch_claims_the_state() {
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(2))).await else { panic!() };
         assert_eq!((r.error, r.found, r.leader_epoch, r.start_offset), (ErrorCode::NONE, true, 2, -1));
         assert_eq!(groups[&G].raft_ref().last_index(), before + 1, "one record");
-        // The same epoch, a reload by the same leader, raises the state epoch with a record; a lower one is fenced.
+        // The same claim again changes nothing: its answer was lost, or it is a copy that comes late, when the leader
+        // may have loaded and written.
         let at = groups[&G].raft_ref().last_index();
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(2))).await else { panic!() };
-        assert_eq!((r.error, r.leader_epoch, r.state_epoch), (ErrorCode::NONE, 2, 1));
+        assert_eq!((r.error, r.leader_epoch, r.state_epoch, r.write), (ErrorCode::NONE, 2, 0, 0));
+        // Its record changes nothing either, but only a leader whose records commit answers.
         assert_eq!(groups[&G].raft_ref().last_index(), at + 1, "one record");
-        let at = at + 1;
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 0, 9)).await, ErrorCode::NONE);
+        let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(2))).await else { panic!() };
+        assert_eq!((r.error, r.state_epoch, r.write, r.start_offset), (ErrorCode::NONE, 0, 9, 9), "it goes on from 9");
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 0, 10)).await, ErrorCode::NONE, "not fenced");
+        let at = groups[&G].raft_ref().last_index();
+        // A lower leader epoch is fenced.
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(1))).await else { panic!() };
         assert_eq!(r.error, ErrorCode::FENCED_STATE_EPOCH);
         assert_eq!(groups[&G].raft_ref().last_index(), at);
@@ -625,7 +677,7 @@ fn a_read_with_a_leader_epoch_claims_the_state() {
         assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 10)).await, ErrorCode::NONE);
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(3))).await else { panic!() };
         assert_eq!((r.error, r.leader_epoch, r.state_epoch, r.start_offset), (ErrorCode::NONE, 3, 1, 10));
-        assert_eq!(r.batches.len(), 2);
+        assert_eq!((r.batches.len(), r.write), (2, 0));
         assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 11)).await, ErrorCode::FENCED_STATE_EPOCH);
         // While a write is in flight a claim waits: it would overtake it.
         let view = d.view();
@@ -640,6 +692,23 @@ fn a_read_with_a_leader_epoch_claims_the_state() {
         assert_eq!(r.error, ErrorCode::CONCURRENT_GROUP_CHANGE);
         d.rounds(&mut groups).await;
         assert_eq!(held(&mut d, &mut groups).await.leader_epoch, 3, "the write applied; no claim did");
+    });
+}
+
+/// A write is sent again after a lost answer: the coordinator answers the one it holds as written, and a copy that
+/// comes after later writes changes nothing.
+#[test]
+fn a_share_write_sent_again_is_answered_and_a_late_copy_is_fenced() {
+    Sim::new(97).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 10)).await, ErrorCode::NONE);
+        let at = groups[&G].raft_ref().last_index();
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 10)).await, ErrorCode::NONE, "again");
+        assert_eq!(groups[&G].raft_ref().last_index(), at, "no record");
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 12)).await, ErrorCode::NONE);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 10)).await, ErrorCode::FENCED_STATE_EPOCH);
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, 12, "the later write stands");
     });
 }
 
@@ -684,8 +753,8 @@ fn a_repeated_acknowledgement_waits_for_the_write_in_flight() {
         let again = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s + 1)], &view, &groups);
         let ShareAck::Waiting(second) = again else { panic!("answered before its write: {again:?}") };
         assert!(d.clients.take_share_jobs().is_empty(), "nothing new to write");
-        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-        d.clients.share_answered(&job.key, job.generation, lost, &view, &groups).await.unwrap();
+        let refused = ShareAnswer::Written(ErrorCode::MESSAGE_TOO_LARGE);
+        d.clients.share_answered(&job.key, job.generation, refused, &view, &groups).await.unwrap();
         let mut acks = d.clients.shares.take_acks();
         acks.sort_by_key(|a| a.0);
         let unavailable = Err(ErrorCode::COORDINATOR_NOT_AVAILABLE);
@@ -695,10 +764,10 @@ fn a_repeated_acknowledgement_waits_for_the_write_in_flight() {
     });
 }
 
-/// A write of a load that failed may still reach the coordinator after the state was loaded again and written: the
-/// reload's claim raises the state epoch, so that write is fenced and cannot take back what a later one answered.
+/// A write whose answer was lost may still reach the coordinator after the one made in its place, and after others:
+/// it cannot take back what a later one answered.
 #[test]
-fn a_write_of_an_earlier_load_cannot_overwrite_a_later_one() {
+fn a_write_held_up_on_its_way_cannot_take_back_a_later_one() {
     Sim::new(97).run(|rt| async move {
         let mut groups = with_group(&rt).await;
         let mut d = CoordDriver::new(&rt);
@@ -710,25 +779,17 @@ fn a_write_of_an_earlier_load_cannot_overwrite_a_later_one() {
         let ShareAck::Waiting(_) = d.clients.shares.acknowledge(&key(), "m1", &[accept(s, s)], &view, &groups) else {
             panic!()
         };
-        // Its answer is lost; the write itself is held up on its way.
-        let [stale] = &d.clients.take_share_jobs()[..] else { panic!() };
-        let stale = stale.clone();
+        let [late] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let late = late.clone();
         let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-        d.clients.share_answered(&stale.key, stale.generation, lost, &view, &groups).await.unwrap();
-        d.clients.shares.take_acks();
-        d.now = now + Duration::from_millis(100);
-        let p = loaded(&mut d, &mut groups).await;
-        assert_eq!(acquire(p, now, "m2", s, s + 1), vec![(s, s + 1, 1)], "the lost write counted nothing");
-        let view = d.view();
-        let ShareAck::Waiting(later) = d.clients.shares.acknowledge(&key(), "m2", &[accept(s, s + 1)], &view, &groups)
-        else {
-            panic!()
-        };
+        d.clients.share_answered(&late.key, late.generation, lost, &view, &groups).await.unwrap();
+        let ack = d.clients.shares.acknowledge(&key(), "m1", &[accept(s + 1, s + 1)], &view, &groups);
+        let ShareAck::Waiting(later) = ack else { panic!("{ack:?}") };
         serve(&mut d, &mut groups).await;
         assert!(d.clients.shares.take_acks().iter().any(|a| a.0 == later && a.1.is_ok()));
         assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 2);
         // The held-up write arrives now.
-        let ShareRequest::Write(w) = stale.request else { panic!() };
+        let ShareRequest::Write(w) = late.request else { panic!() };
         let code = share_write_code(&mut d, &mut groups, Request::WriteShareState(w)).await;
         assert_eq!(code, ErrorCode::FENCED_STATE_EPOCH);
         assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 2, "what was answered stands");
@@ -1350,8 +1411,8 @@ fn a_share_acknowledge_is_answered_once_its_write_is_done() {
 }
 
 #[test]
-fn a_failed_write_answers_a_share_acknowledge_with_a_retriable_code() {
-    for (code, answer) in [(ErrorCode::COORDINATOR_NOT_AVAILABLE, 15), (ErrorCode::FENCED_STATE_EPOCH, 6)] {
+fn a_refused_write_answers_a_share_acknowledge_with_a_retriable_code() {
+    for (code, answer) in [(ErrorCode::MESSAGE_TOO_LARGE, 15), (ErrorCode::FENCED_STATE_EPOCH, 6)] {
         Sim::new(121).run(move |rt| async move {
             let (mut d, mut groups, conn, s) = holding(&rt, 1, &[]).await;
             share_ack(&mut d, &mut groups, &conn, 2, ("m1", 1, 0), &[(s, s, &[1])]).await;
@@ -1393,8 +1454,8 @@ fn a_share_fetch_with_acknowledgements_waits_for_their_write() {
             } else {
                 let [job] = &d.clients.take_share_jobs()[..] else { panic!() };
                 let view = d.view();
-                let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
-                d.clients.share_answered(&job.key, job.generation, lost, &view, &groups).await.unwrap();
+                let refused = ShareAnswer::Written(ErrorCode::MESSAGE_TOO_LARGE);
+                d.clients.share_answered(&job.key, job.generation, refused, &view, &groups).await.unwrap();
             }
             d.rounds(&mut groups).await;
             let r = share_answer(&conn).expect("answered");
@@ -1996,7 +2057,8 @@ fn a_session_that_opens_has_the_state_compared_with_the_coordinator_s() {
         (Some((0, 0)), Ok(true)),
         (Some((0, 1)), Ok(false)),
         (Some((1, 0)), Ok(false)),
-        (None, Err(ErrorCode::COORDINATOR_NOT_AVAILABLE)),
+        // Asked again: a new load would hand out twice what others hold here.
+        (None, Ok(false)),
     ];
     for (ahead, expected) in answers {
         Sim::new(142).run(move |rt| async move {
@@ -2024,7 +2086,7 @@ fn a_session_that_opens_has_the_state_compared_with_the_coordinator_s() {
             d.clients.share_answered(&key(), jobs[1].generation, answer, &view, &groups).await.unwrap();
             let got = d.clients.shares.partition(&key(), &view, &groups).map(|p| p.is_some());
             assert_eq!(got, expected, "ahead by {ahead:?}");
-            assert_eq!(d.clients.take_share_jobs().len(), usize::from(expected == Ok(false)), "loaded again");
+            assert_eq!(d.clients.take_share_jobs().len(), usize::from(expected == Ok(false)), "loaded or asked again");
         });
     }
 }
@@ -2458,7 +2520,8 @@ fn forgetting_a_tenant_s_group_waits_for_its_share_writes_in_flight() {
         // Another write is on its way when the tenant's keys are to be forgotten.
         d.now = d.now + Duration::from_secs(2);
         let view = d.view();
-        let again = lotse_proto::WriteShareStateRequest { start_offset: 11, batches: Vec::new(), ..w };
+        let again =
+            lotse_proto::WriteShareStateRequest { write: w.write + 1, start_offset: 11, batches: Vec::new(), ..w };
         d.clients.write_share_state(writer.clone(), 2, again, &view, &mut groups);
         let last = groups[&G].raft_ref().last_index();
         d.clients.after_round(&view, &mut groups).await.unwrap();
@@ -2837,13 +2900,33 @@ fn no_dead_letter_is_written_before_the_state_that_says_so() {
         let write = write.clone();
         d.rounds(&mut groups).await;
         assert!(d.clients.take_letter_jobs().is_empty(), "the state is not written yet");
-        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        let refused = ShareAnswer::Written(ErrorCode::MESSAGE_TOO_LARGE);
         let view = d.view();
-        d.clients.share_answered(&write.key, write.generation, lost, &view, &groups).await.unwrap();
+        d.clients.share_answered(&write.key, write.generation, refused, &view, &groups).await.unwrap();
         d.now = d.now + Duration::from_millis(100);
         d.rounds(&mut groups).await;
         assert_eq!(loaded(&mut d, &mut groups).await.next_fetch_offset(), s, "delivered again");
         assert!(letter_jobs(&mut d, &mut groups).await.is_empty());
+    });
+}
+
+/// A write that did not get through is made again, and what it gave up is written to the topic after that one, once.
+#[test]
+fn dead_letters_follow_the_write_made_again() {
+    Sim::new(152).run(|rt| async move {
+        let (mut d, mut groups, conn, s) = holding_with_dlq(&rt, &[]).await;
+        reject(&mut d, &mut groups, &conn, 1, s, s + 1).await;
+        d.rounds(&mut groups).await;
+        let [write] = &d.clients.take_share_jobs()[..] else { panic!() };
+        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        let view = d.view();
+        d.clients.share_answered(&write.key, write.generation, lost, &view, &groups).await.unwrap();
+        d.rounds(&mut groups).await;
+        assert!(d.clients.take_letter_jobs().is_empty(), "the state is not written yet");
+        assert_eq!(counted(&d).1, 0);
+        let [job] = &letter_jobs(&mut d, &mut groups).await[..] else { panic!() };
+        let named: Vec<i64> = job.letters.archives.iter().flat_map(|a| a.first..=a.last).collect();
+        assert_eq!((named, counted(&d).1), (vec![s, s + 1], 2));
     });
 }
 
@@ -3199,7 +3282,7 @@ fn a_rejection_that_was_not_written_is_not_counted() {
         reject(&mut d, &mut groups, &conn, 1, s, s + 1).await;
         d.rounds(&mut groups).await;
         let [write] = &d.clients.take_share_jobs()[..] else { panic!() };
-        let lost = ShareAnswer::Written(ErrorCode::COORDINATOR_NOT_AVAILABLE);
+        let lost = ShareAnswer::Written(ErrorCode::MESSAGE_TOO_LARGE);
         let view = d.view();
         d.clients.share_answered(&write.key, write.generation, lost, &view, &groups).await.unwrap();
         d.now = d.now + Duration::from_millis(100);

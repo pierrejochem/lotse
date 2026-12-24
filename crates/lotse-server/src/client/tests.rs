@@ -6514,6 +6514,8 @@ fn share_write(leader_epoch: i32, state_epoch: i32, start_offset: i64) -> Reques
         partition: 0,
         leader_epoch,
         state_epoch,
+        // Later writes of these tests start further on.
+        write: start_offset.unsigned_abs(),
         start_offset,
         batches: vec![
             ShareStateBatch {

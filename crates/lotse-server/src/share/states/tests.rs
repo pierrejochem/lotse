@@ -8,6 +8,8 @@ fn settled(state_epoch: i32, start: i64) -> Settled {
     Settled {
         start_offset: start,
         state_epoch,
+        // Later writes of these tests start further on.
+        write: start.unsigned_abs(),
         batches: vec![StateBatch { first: start, last: start + 4, delivery_count: 1, state: BatchState::Acknowledged }],
     }
 }
@@ -44,6 +46,24 @@ fn a_stale_leader_epoch_or_state_epoch_changes_nothing() {
     assert_eq!(s, held, "a lower state epoch, whatever its leader epoch");
 }
 
+/// A write sent again after a lost answer may arrive twice, the second time after the writes that followed it.
+#[test]
+fn a_late_copy_of_an_earlier_write_does_not_take_the_state_back() {
+    let mut s = ShareStates::default();
+    s.apply(write("g", 7, 0, 3, settled(1, 5)));
+    s.apply(write("g", 7, 0, 3, settled(1, 9)));
+    let held = s.clone();
+    s.apply(write("g", 7, 0, 3, settled(1, 5)));
+    assert_eq!(s, held, "the copy");
+    s.apply(write("g", 7, 0, 3, settled(1, 10)));
+    assert_eq!(s.get("g", 7, 0).unwrap().settled.start_offset, 10, "the next one");
+    // Numbers start over with a new leader epoch or state epoch.
+    s.apply(write("g", 7, 0, 3, Settled { write: 1, ..settled(2, 11) }));
+    s.apply(write("g", 7, 0, 4, Settled { write: 0, ..settled(2, 12) }));
+    assert_eq!(s.get("g", 7, 0).unwrap().settled.start_offset, 12);
+    assert!(!s.outdates("g", 7, 0, 4, 2), "whoever holds the state at these epochs, whatever it wrote");
+}
+
 #[test]
 fn deletes_drop_a_group_a_resource_or_a_group_on_a_resource() {
     let mut s = ShareStates::default();
@@ -69,7 +89,7 @@ fn deletes_drop_a_group_a_resource_or_a_group_on_a_resource() {
 fn states_round_trip_and_damaged_bytes_are_errors() {
     let mut s = ShareStates::default();
     s.apply(write("g", 7, 0, 3, settled(2, 10)));
-    s.apply(write("\x009\0acme\0g", 7, 1, 1, Settled { start_offset: -1, state_epoch: 0, batches: vec![] }));
+    s.apply(write("\x009\0acme\0g", 7, 1, 1, Settled { start_offset: -1, state_epoch: 0, write: 0, batches: vec![] }));
     let mut b = BytesMut::new();
     s.encode(&mut b);
     let mut r = &b[..];
@@ -86,11 +106,13 @@ fn states_round_trip_and_damaged_bytes_are_errors() {
     one.apply(write("g", 7, 0, 3, settled(2, 10)));
     let mut b = BytesMut::new();
     one.encode(&mut b);
-    let body = b[4..].to_vec();
+    // Without the count before it and the floor after it.
+    let body = b[4..b.len() - 4].to_vec();
     let mut twice = 2u32.to_le_bytes().to_vec();
     twice.extend_from_slice(&body);
     twice.extend_from_slice(&body);
-    assert!(ShareStates::decode(&mut &twice[..]).is_err());
+    twice.extend_from_slice(&0i32.to_le_bytes());
+    assert_eq!(ShareStates::decode(&mut &twice[..]), Err("a share state is named twice".into()));
 }
 
 #[test]
@@ -175,8 +197,10 @@ fn what_is_done_past_the_start_is_counted() {
         b(13, 14, BatchState::Archived),
         b(15, 15, BatchState::Archiving),
     ];
-    let held =
-        |start_offset, batches| Held { leader_epoch: 1, settled: Settled { start_offset, state_epoch: 0, batches } };
+    let held = |start_offset, batches| Held {
+        leader_epoch: 1,
+        settled: Settled { start_offset, state_epoch: 0, write: 0, batches },
+    };
     assert_eq!(held(10, batches).delivery_complete(), Some(4), "10, 11, 13 and 14");
     assert_eq!(held(-1, vec![]).delivery_complete(), None);
 }

@@ -707,6 +707,7 @@ pub fn requests() -> Vec<Request> {
             partition: 3,
             leader_epoch: 4,
             state_epoch: 1,
+            write: 7,
             start_offset: 120,
             batches: vec![
                 ShareStateBatch { first: 120, last: 124, delivery_count: 1, state: share_batch_state::ACKNOWLEDGED },
@@ -1900,6 +1901,7 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 found: true,
                 leader_epoch: 4,
                 state_epoch: 1,
+                write: 7,
                 start_offset: 120,
                 batches: vec![ShareStateBatch {
                     first: 125,

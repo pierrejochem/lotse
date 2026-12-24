@@ -16,17 +16,22 @@
 //! `client/share_state.rs`); that start is written at once and the partition
 //! serves nothing until the write succeeded, so a failover does not move it.
 //! Should the log start pass it later, the next fetch moves it there. A leader that loads again in the same term
-//! (after a failed write) claims with a raised state epoch, so a write of
-//! its earlier load still on its way is fenced too.
+//! goes on from the number of its last write.
 //!
 //! What changes the settled state is written with `WriteShareState`, the
 //! whole state each time (the coordinator replaces what it holds), one
 //! write at a time per partition. An acknowledgement is answered only once
 //! the write that holds it succeeded; changes made while a write is in
 //! flight wait for the next one, and one that changes nothing waits for the
-//! write in flight, which may be the only place its effect is. A failed write drops the partition and
-//! answers what waited for it with a retriable code, so the next request
-//! loads the state the coordinator holds: what a member accepted and was
+//! write in flight, which may be the only place its effect is. A write that
+//! did not get through, or of which nobody knows, is made again with what
+//! changed since, for as long as this node leads the partition: what waits
+//! for it waits on, members keep the records they hold, and nothing they gave
+//! back loses its count. (Kafka's leader keeps the partition in memory too;
+//! it answers with an error and takes the acknowledgement back.) Writes are
+//! numbered, so the earlier one changes nothing should it arrive after all.
+//! A write the coordinator refuses for good drops the partition, and the next
+//! request loads what the coordinator holds: what a member accepted and was
 //! told so is in it, and what was not written is delivered again. A claim
 //! the coordinator refuses because the group is not a share group with
 //! members (`GROUP_NOT_FOUND`) wrote nothing; it is answered so for the same
@@ -263,6 +268,10 @@ struct Loaded {
     /// The start offset was resolved here and no write holding it has
     /// succeeded yet: nothing is served until one has.
     start_unwritten: bool,
+    /// The last write did not get through: another is due though nothing may have changed since.
+    unwritten: bool,
+    /// The number of the last write sent: a copy of an earlier one that arrives late changes nothing.
+    written: u64,
     /// A write in flight and the acknowledgements it answers.
     writing: Option<Vec<Waiter>>,
     /// Acknowledgements applied since that write was taken: the next one
@@ -632,24 +641,18 @@ impl SharePartitions {
                         return Ok(());
                     }
                     self.changed = true;
-                    let answer = match read {
+                    match read {
                         Ok(r) if r.found && l.at(r.leader_epoch, r.state_epoch) => {
                             l.check = None;
-                            return Ok(());
                         }
                         // Altered, deleted or claimed by a newer leader: the next request loads what is there now.
-                        Ok(_) => {
-                            self.drop_slot(key, ErrorCode::NOT_LEADER);
-                            return Ok(());
-                        }
+                        Ok(_) => self.drop_slot(key, ErrorCode::NOT_LEADER),
+                        // Asked again: other members may hold records here, which a new load would hand out twice.
                         Err(code) => {
                             tracing::debug!(?key, %code, "a share partition's state could not be checked");
-                            ErrorCode::COORDINATOR_NOT_AVAILABLE
+                            check_state(key, l, &mut self.next_generation, &mut self.jobs);
                         }
-                    };
-                    // As after a failed write: what memory holds may no longer be what the coordinator does.
-                    self.drop_slot(key, answer);
-                    self.slots.insert(key.clone(), Slot::Failed { until: view.now + LOAD_RETRY, code: answer });
+                    }
                     return Ok(());
                 }
                 let Some(&Slot::Loading { group, term, generation: g, check, idle }) = self.slots.get(key) else {
@@ -711,8 +714,17 @@ impl SharePartitions {
                     self.count(key, ShareCounts { archived: given_up, ..Default::default() });
                     return Ok(());
                 }
-                // Fenced: a newer leader claimed the state. Otherwise the coordinator could not be reached in time,
-                // and the write may or may not apply: either way what memory holds is no longer what is written.
+                // The coordinator could not be reached in time, and the write may or may not apply: made again, with
+                // what changed since.
+                if code == ErrorCode::COORDINATOR_NOT_AVAILABLE {
+                    tracing::debug!(?key, "a share partition's write did not get through; it is made again");
+                    let waiters = l.writing.take().expect("checked");
+                    l.waiting.splice(0..0, waiters);
+                    l.unwritten = true;
+                    write_if_due(key, l, &mut self.jobs);
+                    return Ok(());
+                }
+                // Fenced: a newer leader claimed the state, or it was altered or deleted. Or refused for good.
                 tracing::debug!(?key, %code, "a share partition's write failed; it is loaded again");
                 let answer = if code == ErrorCode::FENCED_STATE_EPOCH {
                     ErrorCode::NOT_LEADER
@@ -1050,6 +1062,8 @@ async fn loaded<R: Runtime, S: StateMachine>(
         generation,
         partition,
         start_unwritten,
+        unwritten: false,
+        written: resp.write,
         writing: None,
         waiting: Vec::new(),
         members: BTreeSet::new(),
@@ -1072,6 +1086,7 @@ impl Loaded {
     fn settled(&self) -> bool {
         self.writing.is_none()
             && !self.start_unwritten
+            && !self.unwritten
             && !self.partition.dirty()
             && self.partition.holders().is_empty()
             && self.dead.is_empty()
@@ -1165,10 +1180,11 @@ fn decide_letters(
 /// Sends the whole settled state of `l` when it changed and no write is in
 /// flight; the acknowledgements applied so far wait for it.
 fn write_if_due(key: &ShareKey, l: &mut Loaded, jobs: &mut Vec<ShareJob>) {
-    if l.writing.is_some() || !(l.partition.dirty() || l.start_unwritten) {
+    if l.writing.is_some() || !(l.partition.dirty() || l.start_unwritten || l.unwritten) {
         return;
     }
     let settled = merge_adjacent(&l.partition.settled());
+    l.written += 1;
     let request = WriteShareStateRequest {
         group: key.1.clone(),
         tenant: key.0.clone(),
@@ -1176,12 +1192,15 @@ fn write_if_due(key: &ShareKey, l: &mut Loaded, jobs: &mut Vec<ShareJob>) {
         partition: key.3,
         leader_epoch: l.partition.leader_epoch(),
         state_epoch: settled.state_epoch,
+        write: l.written,
         start_offset: settled.start_offset,
         batches: batches_of(&settled),
     };
     l.partition.mark_persisted();
-    l.dead.unwritten = l.partition.take_archiving();
-    l.giving_up = l.partition.take_given_up();
+    l.unwritten = false;
+    // Beside those of a write that did not get through.
+    l.dead.unwritten.extend(l.partition.take_archiving());
+    l.giving_up += l.partition.take_given_up();
     l.writing = Some(std::mem::take(&mut l.waiting));
     jobs.push(ShareJob { key: key.clone(), generation: l.generation, request: ShareRequest::Write(request) });
 }

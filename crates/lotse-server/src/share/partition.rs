@@ -662,7 +662,7 @@ impl SharePartition {
                 }
             }
         }
-        Settled { start_offset: self.start, state_epoch: self.state_epoch, batches: out }
+        Settled { start_offset: self.start, state_epoch: self.state_epoch, write: 0, batches: out }
     }
 
     /// The log now starts at `log_start`, past the start offset, because

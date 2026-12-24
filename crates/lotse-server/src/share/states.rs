@@ -4,7 +4,8 @@
 //!
 //! Applying a record is a pure function of the state and the record, so
 //! every replica holds the same states: a write whose leader epoch or state
-//! epoch is lower than the one held ([`supersedes`]) is ignored, on every
+//! epoch is lower than the one held, or that is no later than it at the same
+//! ones ([`supersedes`]), is ignored, on every
 //! replica alike, and the coordinator's leader answers the writer
 //! `FENCED_STATE_EPOCH` from the state after the record applied.
 //!
@@ -127,7 +128,7 @@ impl ShareStates {
         leader_epoch: i32,
         state_epoch: i32,
     ) -> bool {
-        let at = Settled { start_offset: -1, state_epoch, batches: Vec::new() };
+        let at = Settled { start_offset: -1, state_epoch, write: u64::MAX, batches: Vec::new() };
         self.fences(key, resource, partition, leader_epoch, &at)
     }
 
@@ -162,7 +163,7 @@ impl ShareStates {
                     let state_epoch = states
                         .get(&(resource, partition))
                         .map_or(floor, |held| held.settled.state_epoch.saturating_add(1));
-                    let settled = Settled { start_offset, state_epoch, batches: Vec::new() };
+                    let settled = Settled { start_offset, state_epoch, write: 0, batches: Vec::new() };
                     states.insert((resource, partition), Held { leader_epoch: 0, settled });
                 }
                 if states.is_empty() {
@@ -175,7 +176,7 @@ impl ShareStates {
                 let states = self.states.entry(group.clone()).or_default();
                 for partition in 0..partitions {
                     // The leader epoch starts at 0, as for an alter: any leader's claim takes the state.
-                    let settled = Settled { start_offset, state_epoch, batches: Vec::new() };
+                    let settled = Settled { start_offset, state_epoch, write: 0, batches: Vec::new() };
                     states.entry((resource, partition)).or_insert(Held { leader_epoch: 0, settled });
                 }
                 if states.is_empty() {

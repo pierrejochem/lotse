@@ -1019,7 +1019,7 @@ mod tests {
         use crate::share::{BatchState, Settled, StateBatch};
         let batches =
             vec![StateBatch { first: start, last: start + 3, delivery_count: 1, state: BatchState::Archived }];
-        let settled = Settled { start_offset: start, state_epoch, batches };
+        let settled = Settled { start_offset: start, state_epoch, write: start.unsigned_abs(), batches };
         share_batch(&ShareRecord::Write { group: group.into(), resource, partition: 0, leader_epoch, settled }).unwrap()
     }
 

@@ -6824,9 +6824,10 @@ pub struct ReadShareStateRequest {
     /// state's leader epoch to it with a record before it answers (a state
     /// not found is written not initialised, start offset −1), so no write
     /// of an earlier leader applies after the answer: Kafka's
-    /// `readStateAndMaybeUpdateLeaderEpoch`. The leader epoch held raises
-    /// the state epoch instead, which fences the same leader's earlier
-    /// writes. An epoch below the one held is refused with
+    /// `readStateAndMaybeUpdateLeaderEpoch`. With the leader epoch held
+    /// already the record changes nothing: the request arriving again, late
+    /// or after a lost answer, does not disturb the leader that has loaded
+    /// meanwhile. An epoch below the one held is refused with
     /// [`ErrorCode::FENCED_STATE_EPOCH`], and a group that is not a share
     /// group with members with [`ErrorCode::GROUP_NOT_FOUND`]: nothing is
     /// written for either.
@@ -6861,6 +6862,9 @@ pub struct ReadShareStateResponse {
     pub leader_epoch: i32,
     /// The state epoch.
     pub state_epoch: i32,
+    /// The number of the write that set it
+    /// ([`WriteShareStateRequest::write`]), 0 for none at these epochs.
+    pub write: u64,
     /// The share-partition start offset; −1 for one not initialised.
     pub start_offset: i64,
     /// The settled runs at or above the start, in order.
@@ -6873,13 +6877,15 @@ impl ReadShareStateResponse {
         w.u8(u8::from(self.found));
         w.i32(self.leader_epoch);
         w.i32(self.state_epoch);
+        w.u64(self.write);
         w.i64(self.start_offset);
         put_share_batches(w, &self.batches);
         put_hint(w, self.leader_hint);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let (error, found) = (ErrorCode(r.u16()?), r.u8()? != 0);
-        let (leader_epoch, state_epoch, start_offset) = (r.i32()?, r.i32()?, r.i64()?);
+        let (leader_epoch, state_epoch) = (r.i32()?, r.i32()?);
+        let (write, start_offset) = (r.u64()?, r.i64()?);
         let batches = get_share_batches(r)?;
         Ok(ReadShareStateResponse {
             error,
@@ -6887,6 +6893,7 @@ impl ReadShareStateResponse {
             found,
             leader_epoch,
             state_epoch,
+            write,
             start_offset,
             batches,
         })
@@ -6896,8 +6903,9 @@ impl ReadShareStateResponse {
 /// Sets the settled state of a share group on one stream partition
 /// (internal: only nodes send it, the partition's leader). Answered with
 /// an [`OutcomeResponse`] once applied: `FENCED_STATE_EPOCH` when the
-/// state held has a higher state epoch or leader epoch, and nothing
-/// changes; `MESSAGE_TOO_LARGE` when the state does not fit one batch;
+/// state held has a higher state epoch or leader epoch, or a later write
+/// at the same ones, and nothing changes; `NONE`, with nothing written, when
+/// it is the write held already, sent again after a lost answer; `MESSAGE_TOO_LARGE` when the state does not fit one batch;
 /// `UNSUPPORTED_VERSION` below cluster version 0.5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteShareStateRequest {
@@ -6914,6 +6922,10 @@ pub struct WriteShareStateRequest {
     pub leader_epoch: i32,
     /// The state epoch.
     pub state_epoch: i32,
+    /// The number of this write, higher than that of any the writer sent
+    /// before at the same epochs, so that a copy of an earlier one that
+    /// arrives late does not take the state back.
+    pub write: u64,
     /// The share-partition start offset; −1 for one not initialised.
     pub start_offset: i64,
     /// The settled runs at or above the start, in order, not overlapping.
@@ -6927,13 +6939,15 @@ impl WriteShareStateRequest {
         w.u32(self.partition);
         w.i32(self.leader_epoch);
         w.i32(self.state_epoch);
+        w.u64(self.write);
         w.i64(self.start_offset);
         put_share_batches(w, &self.batches);
         put_tenant(w, &self.tenant);
     }
     pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
         let (group, resource, partition) = (r.string()?, r.u64()?, r.u32()?);
-        let (leader_epoch, state_epoch, start_offset) = (r.i32()?, r.i32()?, r.i64()?);
+        let (leader_epoch, state_epoch) = (r.i32()?, r.i32()?);
+        let (write, start_offset) = (r.u64()?, r.i64()?);
         let batches = get_share_batches(r)?;
         Ok(WriteShareStateRequest {
             group,
@@ -6942,6 +6956,7 @@ impl WriteShareStateRequest {
             partition,
             leader_epoch,
             state_epoch,
+            write,
             start_offset,
             batches,
         })

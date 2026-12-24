@@ -17,14 +17,16 @@ use std::time::Duration;
 use lotse_rt::{Conn, Instant, Net, Runtime};
 
 use super::{ClassicMember, Client, Config, KafkaError, KafkaRecord, code, decode_answer, encode_request, within};
+use crate::messages::describe_share_group_offsets_request::DescribeShareGroupOffsetsRequestGroup;
 use crate::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use crate::messages::share_acknowledge_request::{
     AcknowledgePartition, AcknowledgeTopic, AcknowledgementBatch as AckedBatch,
 };
 use crate::messages::share_fetch_request::{AcknowledgementBatch, FetchPartition, FetchTopic, ForgottenTopic};
 use crate::messages::{
-    IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, ShareAcknowledgeRequest, ShareAcknowledgeResponse,
-    ShareFetchRequest, ShareFetchResponse, ShareGroupHeartbeatRequest, ShareGroupHeartbeatResponse,
+    DescribeShareGroupOffsetsRequest, DescribeShareGroupOffsetsResponse, IncrementalAlterConfigsRequest,
+    IncrementalAlterConfigsResponse, ShareAcknowledgeRequest, ShareAcknowledgeResponse, ShareFetchRequest,
+    ShareFetchResponse, ShareGroupHeartbeatRequest, ShareGroupHeartbeatResponse,
 };
 use crate::wire::{Decode, Encode};
 
@@ -304,6 +306,37 @@ impl<R: Runtime> ShareConsumer<R> {
             self.link.forget_coordinator();
         }
         Ok(r)
+    }
+
+    /// `DescribeShareGroupOffsets` (version 1) of every partition its group has a state of, asked of the coordinator:
+    /// topic, partition, start offset and lag, or the first code that is not 0.
+    pub async fn offsets(&mut self) -> Result<Vec<(String, i32, i64, i64)>, KafkaError> {
+        let req = DescribeShareGroupOffsetsRequest {
+            groups: vec![DescribeShareGroupOffsetsRequestGroup {
+                group_id: self.group.clone(),
+                topics: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let wait = self.link.config.request_timeout;
+        let key = DescribeShareGroupOffsetsRequest::API_KEY;
+        let r: DescribeShareGroupOffsetsResponse =
+            self.link.ask(key, 1, DescribeShareGroupOffsetsRequest::FLEXIBLE_FROM, &req, wait).await?;
+        let mut out = Vec::new();
+        for g in r.groups {
+            let codes = g.topics.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code));
+            if let Some(code) = std::iter::once(g.error_code).chain(codes).find(|c| *c != 0) {
+                self.link.forget_coordinator();
+                return Err(KafkaError::Refused { code, maybe_written: false });
+            }
+            for t in g.topics {
+                out.extend(
+                    t.partitions.iter().map(|p| (t.topic_name.clone(), p.partition_index, p.start_offset, p.lag)),
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// Its partitions by the broker that leads them, as `Metadata` says; one without a known leader is left out.

@@ -82,6 +82,7 @@ fn only_nodes_read_and_write_share_states() {
         partition: 0,
         leader_epoch: 1,
         state_epoch: 0,
+        write: 1,
         start_offset: 0,
         batches: vec![],
     });

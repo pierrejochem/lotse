@@ -104,6 +104,9 @@ pub(crate) struct Settled {
     pub(crate) start_offset: i64,
     /// The state epoch, raised when the state is reset.
     pub(crate) state_epoch: i32,
+    /// The number of the write that set it, 0 while its leader wrote
+    /// nothing at these epochs yet.
+    pub(crate) write: u64,
     /// Offsets at or above the start in a settled state, in order, not
     /// overlapping; offsets not named are not known to have been delivered.
     pub(crate) batches: Vec<StateBatch>,
@@ -295,7 +298,7 @@ pub(crate) fn merge_adjacent(settled: &Settled) -> Settled {
             _ => batches.push(*x),
         }
     }
-    Settled { start_offset: settled.start_offset, state_epoch: settled.state_epoch, batches }
+    Settled { batches, ..*settled }
 }
 
 #[cfg(test)]

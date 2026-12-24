@@ -1428,6 +1428,7 @@ fn share_state_requests_round_trip_at_keys_85_and_86() {
             partition: 2,
             leader_epoch: 3,
             state_epoch: 1,
+            write: 7,
             start_offset: -1,
             batches: batches.clone(),
         }),
@@ -1444,6 +1445,7 @@ fn share_state_requests_round_trip_at_keys_85_and_86() {
         found: true,
         leader_epoch: 3,
         state_epoch: 1,
+        write: 7,
         start_offset: 0,
         batches,
     });

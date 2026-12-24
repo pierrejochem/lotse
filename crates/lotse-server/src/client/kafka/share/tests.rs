@@ -20,7 +20,7 @@ fn with_letters(rt: &SimRuntime, n: u32) -> SharePartitions {
     let config =
         ShareConfig { dlq: Some(DlqConfig { topic: "dlq.x".into(), copy_record: false }), ..ShareConfig::default() };
     for p in 0..n {
-        let settled = Settled { start_offset: 0, state_epoch: 0, batches: Vec::new() };
+        let settled = Settled { start_offset: 0, state_epoch: 0, write: 0, batches: Vec::new() };
         let mut partition = SharePartition::new(config.clone(), settled, 1);
         partition.acquire(0, "m1", &[Range { first: 0, last: 4 }], 500, AcquireMode::BatchOptimized);
         let reject = AckBatch { first: 0, last: 4, types: vec![AckType::Reject] };
@@ -34,6 +34,8 @@ fn with_letters(rt: &SimRuntime, n: u32) -> SharePartitions {
             generation: u64::from(p),
             partition,
             start_unwritten: false,
+            unwritten: false,
+            written: 0,
             writing: None,
             waiting: Vec::new(),
             members: BTreeSet::new(),

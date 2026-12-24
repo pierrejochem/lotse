@@ -11,7 +11,8 @@
 //! Layout, little endian, after a version byte of 1 and a tag byte (0 write,
 //! 1 delete, 2 alter, 3 gone, 4 init): a string is a `u16` length and UTF-8 bytes. A write holds the
 //! group, resource (`u64`), partition (`u32`), leader epoch (`i32`), start
-//! offset (`i64`), state epoch (`i32`) and a `u32` count of batches, each
+//! offset (`i64`), state epoch (`i32`), the write's number (`u64`) and a
+//! `u32` count of batches, each
 //! first (`i64`), last (`i64`), delivery count (`u16`) and state (`u8`). A
 //! delete holds the group and a flag, then the resource (`u64`) if the flag
 //! is set. An alter holds the group and a `u32` count of start offsets, each
@@ -55,7 +56,7 @@ pub(crate) enum ShareRecord {
         partition: u32,
         /// The data partition's leader epoch when the leader wrote it.
         leader_epoch: i32,
-        /// The state; its `state_epoch` is the one [`supersedes`] compares.
+        /// The state; [`supersedes`] compares its `state_epoch` and `write`.
         settled: Settled,
     },
     /// Removes the states of one resource of the group, or of all of it.
@@ -247,6 +248,7 @@ pub(crate) fn put_write(
     b.put_i32_le(leader_epoch);
     b.put_i64_le(settled.start_offset);
     b.put_i32_le(settled.state_epoch);
+    b.put_u64_le(settled.write);
     b.put_u32_le(u32::try_from(settled.batches.len()).map_err(|_| RecordError::TooLarge)?);
     for x in &settled.batches {
         b.put_i64_le(x.first);
@@ -261,12 +263,13 @@ pub(crate) fn put_write(
 /// what it would not write.
 pub(crate) fn get_write(b: &mut &[u8]) -> Result<ShareRecord, RecordError> {
     let group = get_str(b)?;
-    need(b, 8 + 4 + 4 + 8 + 4 + 4)?;
+    need(b, 8 + 4 + 4 + 8 + 4 + 8 + 4)?;
     let resource = b.get_u64_le();
     let partition = b.get_u32_le();
     let leader_epoch = b.get_i32_le();
     let start_offset = b.get_i64_le();
     let state_epoch = b.get_i32_le();
+    let write = b.get_u64_le();
     let n = b.get_u32_le() as usize;
     // The count is checked against the bytes left before anything is
     // reserved for it.
@@ -284,7 +287,7 @@ pub(crate) fn get_write(b: &mut &[u8]) -> Result<ShareRecord, RecordError> {
         resource,
         partition,
         leader_epoch,
-        settled: Settled { start_offset, state_epoch, batches },
+        settled: Settled { start_offset, state_epoch, write, batches },
     })
 }
 
@@ -342,10 +345,14 @@ pub(crate) fn parse_share(payload: &[u8]) -> Result<ShareRecord, RecordError> {
 /// Whether a write of state `new` by a leader of `leader_epoch` may replace
 /// the state `held`, written by a leader of `held_leader_epoch`: neither
 /// epoch is lower than the one held, as Kafka's share coordinator checks a
-/// write (`FENCED_LEADER_EPOCH`, then `FENCED_STATE_EPOCH`). Equal epochs
-/// write: the same leader writes again and again in one epoch. A lower
+/// write (`FENCED_LEADER_EPOCH`, then `FENCED_STATE_EPOCH`). A lower
 /// leader epoch is a partition leader that was deposed and does not know
-/// it yet; a lower state epoch was written before the state was reset.
+/// it yet; a lower state epoch was written before the state was reset. At
+/// equal epochs the same leader writes again and again, and only a later
+/// write counts: one sent again after a lost answer may arrive twice, the
+/// second time after writes that followed it, and would take the state back
+/// to before them, with what was accepted since.
 pub(crate) fn supersedes(held_leader_epoch: i32, held: &Settled, leader_epoch: i32, new: &Settled) -> bool {
-    leader_epoch >= held_leader_epoch && new.state_epoch >= held.state_epoch
+    let (at, by) = ((held_leader_epoch, held.state_epoch), (leader_epoch, new.state_epoch));
+    by.0 >= at.0 && by.1 >= at.1 && (by != at || new.write > held.write)
 }

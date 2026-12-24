@@ -17,11 +17,18 @@
 //! one-at-a-time rule and answered once applied. A write of an earlier
 //! leader is then fenced wherever it is: applied before the claim, it is
 //! in the state the reader gets; after it, it is ignored. A claim at the
-//! leader epoch held (the same leader loading again) raises the state epoch
-//! instead, which fences that leader's own earlier writes. Without the
-//! claim, such a write could apply between the read and the reader's own
+//! leader epoch held is one that arrives again, late or because its answer
+//! was lost, or the same leader loading again: its record changes nothing,
+//! or it would fence the leader that has loaded meanwhile, but is written all
+//! the same, so that the answer names what a newer leader of the coordinator
+//! group may have applied. Without the claim, such a write could apply between the read and the reader's own
 //! first write and be answered as written, and the new leader would deliver
 //! again what a member had accepted.
+//!
+//! Writes are numbered by their leader, and one that is not later than the
+//! one held at the same epochs changes nothing: a write sent again after a
+//! lost answer may arrive twice, the second time after others that followed
+//! it. The write held already is answered as written.
 //!
 //! A write of a state that was deleted since its writer loaded it (its group
 //! or stream was deleted, or its offsets) is fenced as well, whether nothing
@@ -90,6 +97,7 @@ fn read_answer(held: &Held) -> ReadShareStateResponse {
         found: true,
         leader_epoch: held.leader_epoch,
         state_epoch: held.settled.state_epoch,
+        write: held.settled.write,
         start_offset: held.settled.start_offset,
         batches: held
             .settled
@@ -116,7 +124,7 @@ pub(super) fn settled_of_answer(resp: &ReadShareStateResponse) -> Option<Settled
             Some(StateBatch { first: b.first, last: b.last, delivery_count: b.delivery_count, state })
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Settled { start_offset: resp.start_offset, state_epoch: resp.state_epoch, batches })
+    Some(Settled { start_offset: resp.start_offset, state_epoch: resp.state_epoch, write: resp.write, batches })
 }
 
 /// The batches of a write of `settled`.
@@ -174,7 +182,7 @@ fn settled_of(req: &WriteShareStateRequest) -> Option<Settled> {
             batches.push(StateBatch { first: b.first, last: b.last, delivery_count: b.delivery_count, state });
         }
     }
-    Some(Settled { start_offset: req.start_offset, state_epoch: req.state_epoch, batches })
+    Some(Settled { start_offset: req.start_offset, state_epoch: req.state_epoch, write: req.write, batches })
 }
 
 impl Clients {
@@ -213,22 +221,15 @@ impl Clients {
             Some(held) if req.leader_epoch < held.leader_epoch => {
                 return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
             }
-            // The same leader loading again, after a write it gave up on: that write may still be on its way
-            // and would apply over what the new load writes, both at the same epochs. A raised state epoch fences
-            // it. (A claim sent again after a lost answer raises it once more, which fences nothing it should not.)
-            Some(held) if req.leader_epoch == held.leader_epoch => {
-                let Some(state_epoch) = held.settled.state_epoch.checked_add(1) else {
-                    return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE));
-                };
-                Settled { state_epoch, ..held.settled.clone() }
-            }
-            Some(held) => held.settled.clone(),
+            // Claimed for this leader already: the reader goes on from the number of its last write.
+            Some(held) if req.leader_epoch == held.leader_epoch => held.settled.clone(),
+            Some(held) => Settled { write: 0, ..held.settled.clone() },
             // Not initialised: without a start offset the reader resolves it and writes it.
             None => {
                 let shares = replica.coordinator().shares();
                 let start_offset = shares.first_start(&req.group, req.resource);
                 init = (start_offset < 0).then_some((req.group.clone(), req.resource));
-                Settled { start_offset, state_epoch: shares.floor(), batches: Vec::new() }
+                Settled { start_offset, state_epoch: shares.floor(), write: 0, batches: Vec::new() }
             }
         };
         if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
@@ -308,6 +309,12 @@ impl Clients {
         };
         // The same rule apply follows, on the state applied: a fenced writer is told so with nothing written.
         let states = replica.coordinator().shares();
+        if states
+            .get(&req.group, req.resource, req.partition)
+            .is_some_and(|h| h.leader_epoch == req.leader_epoch && h.settled == settled)
+        {
+            return outbox.push(id, &refuse(ErrorCode::NONE));
+        }
         if states.fences(&req.group, req.resource, req.partition, req.leader_epoch, &settled) {
             return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
         }

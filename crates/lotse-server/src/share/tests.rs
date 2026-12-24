@@ -7,7 +7,7 @@ fn config(max_record_locks: u32) -> ShareConfig {
 }
 
 fn settled(start_offset: i64, batches: Vec<StateBatch>) -> Settled {
-    Settled { start_offset, state_epoch: 0, batches }
+    Settled { start_offset, state_epoch: 0, write: 0, batches }
 }
 
 fn batch(first: i64, last: i64, delivery_count: u16, state: BatchState) -> StateBatch {
@@ -577,7 +577,7 @@ mod record_tests {
             resource: 7,
             partition: 2,
             leader_epoch: 3,
-            settled: Settled { start_offset: 1, state_epoch: 4, batches },
+            settled: Settled { start_offset: 1, state_epoch: 4, write: u64::MAX, batches },
         }
     }
 
@@ -616,9 +616,15 @@ mod record_tests {
 
     #[test]
     fn a_write_with_an_older_state_epoch_is_ignored_by_the_state() {
-        let s = |e| Settled { start_offset: 0, state_epoch: e, batches: vec![] };
+        let s = |e| Settled { start_offset: 0, state_epoch: e, write: 2, batches: vec![] };
+        let at = |e, write| Settled { write, ..s(e) };
         assert!(!supersedes(3, &s(5), 3, &s(4)));
-        assert!(supersedes(3, &s(5), 3, &s(5)));
+        // At the same epochs only a later write.
+        assert!(supersedes(3, &s(5), 3, &at(5, 3)));
+        assert!(!supersedes(3, &s(5), 3, &s(5)));
+        assert!(!supersedes(3, &s(5), 3, &at(5, 1)));
+        assert!(supersedes(3, &s(5), 3, &at(6, 0)));
+        assert!(supersedes(3, &s(5), 4, &at(5, 0)));
         assert!(supersedes(3, &s(5), 3, &s(6)));
         // The leader epoch too, whatever the state epoch.
         assert!(!supersedes(3, &s(5), 2, &s(5)));
@@ -666,7 +672,7 @@ mod record_tests {
             resource: 7,
             partition: 2,
             leader_epoch: 3,
-            settled: Settled { start_offset: start, state_epoch: 4, batches },
+            settled: Settled { start_offset: start, state_epoch: 4, write: 0, batches },
         };
         let ok = at(-1, vec![b(0, 3, 1, BatchState::Available)]);
         assert_eq!(parse_share(&payload(&share_batch(&ok).unwrap())).unwrap(), ok, "−1: not initialised");
@@ -747,6 +753,7 @@ mod record_tests {
         let s = Settled {
             start_offset: 1,
             state_epoch: 9,
+            write: 3,
             batches: vec![
                 b(1, 2, 1, Available),
                 b(3, 4, 1, Available),  // contiguous, equal: joins
@@ -763,7 +770,9 @@ mod record_tests {
             vec![b(1, 4, 1, Available), b(5, 5, 2, Available), b(6, 6, 2, Archived), b(8, 10, 2, Archived)]
         );
         assert_eq!(merge_adjacent(&m), m, "idempotent");
-        assert!(merge_adjacent(&Settled { start_offset: 0, state_epoch: 0, batches: vec![] }).batches.is_empty());
+        assert!(
+            merge_adjacent(&Settled { start_offset: 0, state_epoch: 0, write: 0, batches: vec![] }).batches.is_empty()
+        );
     }
 }
 
