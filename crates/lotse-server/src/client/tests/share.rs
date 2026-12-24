@@ -3255,3 +3255,85 @@ fn a_change_of_a_group_that_was_not_written_is_not_audited() {
         assert_eq!(changes(&d), 0);
     });
 }
+
+/// Stream 7 with this many partitions, all of group `G`.
+fn wide(d: &mut CoordDriver, partitions: usize) {
+    let orders = StreamConfig { name: "orders".into(), resource_id: 7, partitions: vec![G; partitions] };
+    d.streams = Some(vec![orders].leak());
+}
+
+/// `who`'s `DescribeMetrics` answer and the length of its frame.
+fn described(d: &CoordDriver, groups: &Groups, who: &Principal) -> (lotse_proto::DescribeMetricsResponse, usize) {
+    let conn = Outbox::default();
+    d.clients.describe_metrics(&conn, 1, &d.view(), groups, who);
+    let len = conn.queue.lock().unwrap()[0].len();
+    match drain(&conn, ApiKey::DESCRIBE_METRICS).0.remove(0) {
+        Response::DescribeMetrics(r) => (*r, len),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Group ids are the clients' to choose, 32,767 bytes at most: however many partitions such groups are on, every node
+/// and user gets an answer, and other groups stay in it.
+#[test]
+fn long_share_group_ids_do_not_keep_a_node_s_metrics_from_anyone() {
+    Sim::new(175).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        wide(&mut d, 600);
+        let one = crate::client::kafka::share::ShareCounts { archived: 1, ..Default::default() };
+        for p in 0..600 {
+            d.clients.shares.count(&(DEFAULT_TENANT.into(), "g".repeat(32_767), 7, p), one);
+        }
+        d.clients.shares.count(&(DEFAULT_TENANT.into(), "short".into(), 7, 599), one);
+        let (r, len) = described(&d, &groups, &Principal::Anonymous);
+        assert!(len < 3 << 20, "well under a frame of {}: {len}", lotse_rt::MAX_FRAME);
+        assert_eq!(r.shares.len() as u64 + r.shares_left_out, 601);
+        assert!(r.shares.len() > 10 && r.shares.iter().any(|s| s.group_id == "short"), "{}", r.shares.len());
+        // A node reads sizes and terms, and gets them.
+        let (r, len) = described(&d, &groups, &Principal::Node(2));
+        assert_eq!((r.shares.len(), r.shares_left_out, r.partitions.len()), (0, 0, groups.len()));
+        assert!(len < 10_000, "{len}");
+        // The operator's page has the same bound.
+        let obs = d.clients.observe(&d.view(), &groups);
+        let bytes: usize = obs.metrics.shares.iter().map(|s| s.group_id.len()).sum();
+        assert!(bytes <= 1 << 20 && obs.metrics.shares_left_out > 500, "{bytes}");
+        // What is kept is bounded with the next round, which knows which of them the coordinator has.
+        d.rounds(&mut groups).await;
+        assert!(d.clients.shares.observe().count() < 200);
+    });
+}
+
+#[test]
+fn a_node_s_metrics_list_a_bounded_number_of_share_groups() {
+    Sim::new(176).run(|rt| async move {
+        let groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        wide(&mut d, 10_005);
+        let one = crate::client::kafka::share::ShareCounts { archived: 1, ..Default::default() };
+        for p in 0..10_005 {
+            d.clients.shares.count(&(DEFAULT_TENANT.into(), "g".into(), 7, p), one);
+        }
+        let (r, _) = described(&d, &groups, &Principal::Anonymous);
+        assert_eq!((r.shares.len(), r.shares_left_out), (10_000, 5));
+    });
+}
+
+/// At the bound the counts of a deleted group go, not those of one the coordinator still has.
+#[test]
+fn counts_of_a_deleted_group_make_room_for_the_others() {
+    Sim::new(177).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        wide(&mut d, 10_001);
+        let one = crate::client::kafka::share::ShareCounts { archived: 1, ..Default::default() };
+        // `g` is there and changed first; `gone` is not.
+        d.clients.shares.count(&key(), one);
+        for p in 0..10_000 {
+            d.clients.shares.count(&(DEFAULT_TENANT.into(), "gone".into(), 7, p), one);
+        }
+        d.rounds(&mut groups).await;
+        let left: Vec<_> = d.clients.shares.observe().map(|(k, ..)| k.clone()).collect();
+        assert_eq!(left, [key()]);
+    });
+}

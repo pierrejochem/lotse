@@ -285,8 +285,10 @@ struct Loaded {
     giving_up: u64,
 }
 
-/// The most share partitions a node keeps counts for: groups come and go, and nothing tells every node when.
+/// The most share partitions a node keeps counts for, and the most bytes of tenants and group ids in their keys:
+/// groups come and go, and nothing tells every node when. Checked once a round ([`SharePartitions::trim_counts`]).
 const MAX_COUNTED: usize = 10_000;
+const MAX_COUNTED_BYTES: usize = 4 << 20;
 
 /// What a node counts of a share partition while it leads it, for `DescribeMetrics` and `/metrics`; kept when the
 /// partition is dropped from memory.
@@ -299,6 +301,18 @@ pub(crate) struct ShareCounts {
     /// Of those, records archived without a copy because the topic did not take them, Kafka's failed produces to it
     /// that were not tried again.
     pub(crate) letters_failed: u64,
+}
+
+/// The counts of one share partition and when they last changed, by [`SharePartitions::changes`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Counted {
+    counts: ShareCounts,
+    at: u64,
+}
+
+/// The bytes a key of a share partition takes, but for what is the same in all of them.
+fn key_bytes(key: &ShareKey) -> usize {
+    key.0.len() + key.1.len()
 }
 
 /// What an outcome decided for dead letters ([`decide_letters`]).
@@ -348,7 +362,10 @@ pub(crate) struct SharePartitions {
     /// The partition whose dead letters went last: the others come before it again.
     letters_after: Option<ShareKey>,
     /// What was counted so far; only partitions with something to count.
-    counts: BTreeMap<ShareKey, ShareCounts>,
+    counts: BTreeMap<ShareKey, Counted>,
+    /// [`key_bytes`] of `counts`, and how often one of them changed.
+    counted_bytes: usize,
+    changes: u64,
 }
 
 /// The group that replicates `partition` of `resource`.
@@ -791,6 +808,14 @@ impl SharePartitions {
         for key in outdated {
             self.drop_slot(&key, ErrorCode::NOT_LEADER);
         }
+
+        self.trim_counts(|(tenant, group, stream, partition)| {
+            // A state that may be behind may not know what is new.
+            let no_stream = !view.metadata_behind && data_group(view, *stream, *partition).is_none();
+            // Only a deletion takes a share group away; without a current replica nobody can tell.
+            let key = ids::key(tenant, view.access.incarnation(tenant), group);
+            no_stream || (current && coordinator.is_some_and(|c| !c.groups().groups.contains_key(&key)))
+        });
     }
 
     /// The partitions with dead letters due, the one after the partition served last first.
@@ -882,20 +907,40 @@ impl SharePartitions {
         }
     }
 
-    /// Adds `more` to what is counted of `key`. At [`MAX_COUNTED`] partitions one that is not loaded makes room, or,
-    /// if all are, the new one is not counted.
-    fn count(&mut self, key: &ShareKey, more: ShareCounts) {
+    /// Adds `more` to what is counted of `key`.
+    pub(crate) fn count(&mut self, key: &ShareKey, more: ShareCounts) {
         if more == ShareCounts::default() {
             return;
         }
-        if !self.counts.contains_key(key) && self.counts.len() >= MAX_COUNTED {
-            let Some(old) = self.counts.keys().find(|k| !self.slots.contains_key(*k)).cloned() else { return };
-            self.counts.remove(&old);
+        if !self.counts.contains_key(key) {
+            self.counted_bytes += key_bytes(key);
         }
+        self.changes += 1;
         let c = self.counts.entry(key.clone()).or_default();
-        c.archived += more.archived;
-        c.letters += more.letters;
-        c.letters_failed += more.letters_failed;
+        c.at = self.changes;
+        c.counts.archived += more.archived;
+        c.counts.letters += more.letters;
+        c.counts.letters_failed += more.letters_failed;
+    }
+
+    /// Drops counts while there are more than [`MAX_COUNTED`] or [`MAX_COUNTED_BYTES`]: first those `gone` says are of
+    /// a deleted group or stream, then those that changed longest ago, down to nine tenths of both, so that it is not
+    /// done again with every new one.
+    fn trim_counts(&mut self, gone: impl Fn(&ShareKey) -> bool) {
+        if self.counts.len() <= MAX_COUNTED && self.counted_bytes <= MAX_COUNTED_BYTES {
+            return;
+        }
+        let mut order: Vec<(bool, u64, ShareKey)> =
+            self.counts.iter().map(|(key, c)| (!gone(key), c.at, key.clone())).collect();
+        order.sort();
+        for (live, _, key) in order {
+            let fits = self.counts.len() <= MAX_COUNTED / 10 * 9 && self.counted_bytes <= MAX_COUNTED_BYTES / 10 * 9;
+            if live && fits {
+                break;
+            }
+            self.counts.remove(&key);
+            self.counted_bytes -= key_bytes(&key);
+        }
     }
 
     /// Every share partition this node holds or counted something of: its offsets in flight, 0 while it is not
@@ -906,7 +951,7 @@ impl SharePartitions {
             _ => None,
         });
         let mut all: BTreeMap<&ShareKey, (u64, ShareCounts)> =
-            self.counts.iter().map(|(key, c)| (key, (0, *c))).collect();
+            self.counts.iter().map(|(key, c)| (key, (0, c.counts))).collect();
         for (key, in_flight) in held {
             all.entry(key).or_default().0 = in_flight;
         }

@@ -390,9 +390,20 @@ fn metrics_round_trip_in_full() {
         dead_letters_failed: 2,
     };
     metrics_round_trip(DescribeMetricsResponse {
-        shares: vec![share.clone(), ShareMetrics { partition: 4, ..share }],
+        shares: vec![share.clone(), ShareMetrics { partition: 4, ..share.clone() }],
+        shares_left_out: 3,
         ..samples::metrics()
     });
+    metrics_round_trip(DescribeMetricsResponse { shares_left_out: 1, ..DescribeMetricsResponse::default() });
+    let len = |shares| {
+        encode_response(
+            3,
+            &Response::DescribeMetrics(Box::new(DescribeMetricsResponse { shares, ..samples::metrics() })),
+        )
+        .len()
+    };
+    let more = len(vec![share.clone(); 3]) - len(vec![share.clone(); 2]);
+    assert_eq!(more, ShareMetrics::encoded_len(&share.tenant, &share.group_id));
     // Tags of ADR 0122 only for what has something to say: a partition
     // without an oldest record or open transactions, a consumer holding no
     // bytes and a node that cannot tell its disk add nothing.

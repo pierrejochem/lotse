@@ -326,13 +326,14 @@ fn share_group_metrics_are_rendered() {
     let orders = ResourceName { kind: "stream", tenant: "shop".into(), name: "orders".into() };
     let obs = Observation {
         node_id: 1,
-        metrics: DescribeMetricsResponse { shares: vec![share], ..Default::default() },
+        metrics: DescribeMetricsResponse { shares: vec![share], shares_left_out: 6, ..Default::default() },
         resources: BTreeMap::from([(7, orders)]),
         ..Observation::default()
     };
     let text = render(&obs);
     let labels = r#"node="1",tenant="shop",share_group="workers",resource="orders",partition="3""#;
     for line in [
+        "lotse_share_metrics_left_out{node=\"1\"} 6".to_string(),
         "# TYPE lotse_share_in_flight_records gauge".to_string(),
         format!("lotse_share_in_flight_records{{{labels}}} 40"),
         "# TYPE lotse_share_archived counter".to_string(),

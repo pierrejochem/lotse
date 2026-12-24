@@ -2015,6 +2015,7 @@ pub fn metrics() -> DescribeMetricsResponse {
         disk: Some(DiskMetrics { free_limit_bytes: 1 << 30, low: true }),
         // Tag 7, which the SDKs skip as one they do not know.
         shares: Vec::new(),
+        shares_left_out: 0,
     }
 }
 

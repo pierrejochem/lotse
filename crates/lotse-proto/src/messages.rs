@@ -2736,15 +2736,21 @@ pub struct DescribeMetricsResponse {
     /// The node's free space limit on its data volume and whether it is
     /// below it (ADR 0122); `None` while it cannot tell. A tag.
     pub disk: Option<DiskMetrics>,
-    /// Kafka share groups on the partitions this node leads, each group and
-    /// partition with something to say. A tag.
+    /// Kafka share groups on the partitions this node leads, or led since it
+    /// started, as many as the answer has room for: the ones with the
+    /// shortest ids first. Not told to other nodes, which do not need them.
+    /// A tag, with `shares_left_out`.
     pub shares: Vec<ShareMetrics>,
+    /// How many more of them the asker may see, left out for want of room.
+    pub shares_left_out: u64,
 }
 
 /// A Kafka share group (KIP-932) on one stream partition, from the
-/// partition's leader. The counters run since the node started, as far as
-/// it led the partition; a node keeps them for a bounded number of
-/// partitions, so one may start again at 0.
+/// partition's leader and from every node that led it since it started: a
+/// former leader has nothing in flight and still reports what it counted,
+/// so summing over the nodes counts every record once. The counters run
+/// since the node started, as far as it led the partition; a node keeps
+/// them for a bounded number of partitions, so one may start again at 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShareMetrics {
     /// The group's tenant.
@@ -2766,6 +2772,14 @@ pub struct ShareMetrics {
     /// Of those, records archived without a copy in it, because the topic
     /// did not take them.
     pub dead_letters_failed: u64,
+}
+
+impl ShareMetrics {
+    /// The bytes one takes in the answer, for ids of these lengths.
+    pub fn encoded_len(tenant: &str, group_id: &str) -> usize {
+        // Two lengths, the stream, the partition and four counts.
+        2 + tenant.len() + 2 + group_id.len() + 8 + 4 + 4 * 8
+    }
 }
 
 /// A node's free space limit (ADR 0122).
@@ -3132,7 +3146,7 @@ impl DescribeMetricsResponse {
             v.u8(u8::from(d.low));
             tags.push((TAG_DISK, v.finish()));
         }
-        if !self.shares.is_empty() {
+        if !self.shares.is_empty() || self.shares_left_out > 0 {
             let mut v = Writer::new();
             v.array(&self.shares, |w, s| {
                 w.string(&s.tenant);
@@ -3143,6 +3157,7 @@ impl DescribeMetricsResponse {
                     w.u64(n);
                 }
             });
+            v.u64(self.shares_left_out);
             tags.push((TAG_SHARES, v.finish()));
         }
         if tags.is_empty() {
@@ -3249,7 +3264,7 @@ impl DescribeMetricsResponse {
         let mut removed_through = None;
         let mut responsive = Vec::new();
         let (mut queues, mut partitions, mut disk) = (queues, partitions, None);
-        let mut shares = Vec::new();
+        let (mut shares, mut shares_left_out) = (Vec::new(), 0);
         for (tag, value) in r.tags()? {
             let mut v = Reader::new(value);
             match tag {
@@ -3311,7 +3326,8 @@ impl DescribeMetricsResponse {
                             dead_letters: r.u64()?,
                             dead_letters_failed: r.u64()?,
                         })
-                    })?
+                    })?;
+                    shares_left_out = v.u64()?;
                 }
                 // Unknown tags come from newer versions: skipped.
                 _ => continue,
@@ -3339,6 +3355,7 @@ impl DescribeMetricsResponse {
             responsive,
             disk,
             shares,
+            shares_left_out,
         })
     }
 }

@@ -207,36 +207,44 @@ fn a_failed_write_counts_for_all_that_were_due_for_the_same_partition_of_the_top
     });
 }
 
+/// Whether something is counted of partition `p`.
+fn has_counts(shares: &SharePartitions, p: u32) -> bool {
+    shares.counts.contains_key(&key(p))
+}
+
 #[test]
-fn counts_are_kept_for_a_bounded_number_of_partitions() {
+fn counts_of_what_is_gone_go_first_and_then_the_least_recently_changed() {
     let one = ShareCounts { archived: 1, ..Default::default() };
     let mut shares = SharePartitions::default();
-    for p in 0..MAX_COUNTED as u32 {
+    let n = MAX_COUNTED as u32;
+    for p in 0..n {
         shares.count(&key(p), one);
     }
-    shares.count(&key(3), ShareCounts::default());
-    // Partition 0 is loaded again, so 1, which is not, makes room.
-    let settled = Settled { start_offset: 0, state_epoch: 0, batches: Vec::new() };
-    let rt_now = Instant::ZERO;
-    let l = Loaded {
-        group: 1,
-        term: 1,
-        generation: 0,
-        partition: SharePartition::new(ShareConfig::default(), settled, 1),
-        start_unwritten: false,
-        writing: None,
-        waiting: Vec::new(),
-        members: BTreeSet::new(),
-        check: None,
-        background: None,
-        asked_at: rt_now,
-        idle: None,
-        dead: DeadLetters::default(),
-        giving_up: 0,
-    };
-    shares.slots.insert(key(0), Slot::Ready(Box::new(l)));
-    shares.count(&key(MAX_COUNTED as u32), one);
-    assert_eq!(shares.counts.len(), MAX_COUNTED);
-    assert!(shares.counts.contains_key(&key(0)) && !shares.counts.contains_key(&key(1)));
-    assert!(shares.counts.contains_key(&key(MAX_COUNTED as u32)));
+    // The smallest key changed last, and one that did not change is not touched by it.
+    shares.count(&key(0), one);
+    shares.count(&key(1), ShareCounts::default());
+    let gone = |k: &ShareKey| k.3 == n - 1 || k.3 == n - 2;
+    shares.trim_counts(gone);
+    assert_eq!(shares.counts.len(), MAX_COUNTED, "nothing goes at the limit");
+    shares.count(&key(n), one);
+    shares.trim_counts(gone);
+    assert_eq!(shares.counts.len(), MAX_COUNTED / 10 * 9);
+    assert!(!has_counts(&shares, n - 1) && !has_counts(&shares, n - 2), "deleted, though they changed lately");
+    assert!(has_counts(&shares, 0) && has_counts(&shares, n) && has_counts(&shares, n - 3));
+    assert!(!has_counts(&shares, 1), "the one that changed longest ago");
+    let bytes: usize = shares.counts.keys().map(key_bytes).sum();
+    assert_eq!(shares.counted_bytes, bytes);
+}
+
+#[test]
+fn counts_are_bounded_by_the_bytes_of_their_keys_too() {
+    let mut shares = SharePartitions::default();
+    let long = |p: u32| ("t".to_string(), "g".repeat(32_767), 7, p);
+    for p in 0..200 {
+        shares.count(&long(p), ShareCounts { archived: 1, ..Default::default() });
+    }
+    shares.trim_counts(|_| false);
+    assert!(shares.counted_bytes <= MAX_COUNTED_BYTES, "{}", shares.counted_bytes);
+    assert_eq!(shares.counted_bytes, shares.counts.len() * 32_768);
+    assert!(shares.counts.len() > 100 && shares.counts.contains_key(&long(199)));
 }

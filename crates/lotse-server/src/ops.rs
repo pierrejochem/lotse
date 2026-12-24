@@ -691,7 +691,7 @@ pub fn render(obs: &Observation) -> String {
         }
     }
 
-    // Kafka share groups, on the leader of each partition.
+    // Kafka share groups, on the leader of each partition and on those that led it before.
     let share_labels = |s: &lotse_proto::ShareMetrics| -> Vec<(&'static str, String)> {
         vec![
             ("node", obs.node_id.to_string()),
@@ -701,6 +701,13 @@ pub fn render(obs: &Observation) -> String {
             ("partition", s.partition.to_string()),
         ]
     };
+    out.family(
+        "lotse_share_metrics_left_out",
+        "gauge",
+        "Share groups on a partition that are not listed here because there are too many or their ids are too long.",
+        "",
+    );
+    out.sample("lotse_share_metrics_left_out", &node, m.shares_left_out);
     out.family(
         "lotse_share_in_flight_records",
         "gauge",
