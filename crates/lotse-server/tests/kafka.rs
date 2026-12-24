@@ -21810,7 +21810,7 @@ fn an_accept_survives_leader_changes_only_once_it_was_answered() {
                     root.move_leader("far", 0, Some(new)).await.unwrap();
                 })
             };
-            let code = ack_far(&mut m, ALL[old as usize - 1], &[at[0]], ack::ACCEPT).await;
+            let code = ack_far(&mut m, ALL[old as usize - 1], &[at[1]], ack::ACCEPT).await;
             assert!(matches!(code, None | Some(NOT_LEADER_OR_FOLLOWER)), "not taken: {code:?}");
             moved.await;
             led_by(&rt, &w.nodes, &[2, 3, 4], w.g, new).await;
@@ -21821,7 +21821,8 @@ fn an_accept_survives_leader_changes_only_once_it_was_answered() {
             let got = collect(&rt, &mut other, 2).await;
             let seen: Vec<(i64, &str)> = got.iter().map(|(o, _, v, _)| (*o, v.as_str())).collect();
             assert_eq!(seen, [(at[0], "a"), (at[1], "b")]);
-            // The old leader's write may get through now, and changes nothing: the new one claimed the state.
+            // The old leader's write, which says that b was accepted and a was not, gets through now and changes
+            // nothing: the new one claimed the state.
             rt.net().heal();
             rt.sleep(TICK * 50).await;
             assert_eq!(ack_far(&mut other, &got[0].3, &[at[0]], ack::ACCEPT).await, Some(0));
@@ -22202,7 +22203,8 @@ mod kafka_share_groups_simulation {
     //!   there or not;
     //! - (6) on one leader in one term no two members hold a record at once: one that is delivered again was given
     //!   back or acknowledged by its holder, or its lock ran out, or the holder's session ended with its connection;
-    //! - (7) and the holder's acknowledgement of a record is not refused as not held (121) unless one of these happened.
+    //! - (7) and the holder's acknowledgement of a record is not refused as not held (121) unless one of these happened;
+    //! - (8) nor is anyone else's taken: now and then a member acknowledges a record that another one holds.
     //!
     //! Counted per run and printed with the seed under `LOTSE_SIM_STATS`; `LOTSE_SIM_TRACE` prints what the clients do.
 
@@ -22318,8 +22320,7 @@ mod kafka_share_groups_simulation {
     /// One record received by one member.
     #[derive(Debug, Clone)]
     struct Delivery {
-        /// The member, by a number no other member has, for the messages, and its host.
-        #[allow(dead_code)]
+        /// The member, by a number no other member has, and its host.
         member: usize,
         host: String,
         /// The broker that handed it out and its share session there, that for the messages.
@@ -22386,6 +22387,7 @@ mod kafka_share_groups_simulation {
         stalled: u64,
         moves: u64,
         gaps: u64,
+        strays: u64,
     }
 
     /// Everything the clients were told, and the oracle's running checks.
@@ -22773,6 +22775,9 @@ mod kafka_share_groups_simulation {
                 if !renewed.is_empty() {
                     self.acknowledge(&broker, &renewed).await;
                 }
+                if !honest && self.rt.chance(1, 40) {
+                    self.stray(&broker).await;
+                }
                 let mut these = self.done_at(&broker, honest);
                 if !these.is_empty() && self.rt.chance(1, 2) {
                     self.acknowledge(&broker, &these).await;
@@ -22780,6 +22785,42 @@ mod kafka_share_groups_simulation {
                 }
                 self.fetch(&broker, &these).await;
             }
+        }
+
+        /// Accepts, at `broker`, a record another member holds there, as a client that lost its place would.
+        async fn stray(&mut self, broker: &str) {
+            let others: Vec<(i32, i64, usize)> = {
+                let b = self.book.lock().unwrap();
+                let now = self.rt.now();
+                let held = |d: &Delivery| {
+                    d.broker == broker
+                        && d.member != self.number
+                        && !d.may_be_over(now + Duration::from_secs(1), &b.cuts)
+                };
+                let of = b.deliveries.iter().filter(|((g, ..), _)| *g == self.g);
+                of.filter_map(|((_, p, o), ds)| ds.last().filter(|d| held(d)).map(|_| (*p, *o, ds.len() - 1))).collect()
+            };
+            if others.is_empty() || self.consumer.session(broker).is_none() {
+                return;
+            }
+            let (partition, offset, nth) = others[self.rt.below(others.len() as u64) as usize];
+            let ack = ShareAck { topic: WORK.into(), partition, first: offset, last: offset, types: vec![ack::ACCEPT] };
+            let sent = self.rt.now();
+            let r = self.consumer.acknowledge(broker, &[ack]).await;
+            self.say(format!("strays to {partition}@{offset} at {broker}: {r:?}"));
+            self.forget_lost(sent);
+            let now = self.rt.now();
+            let mut b = self.book.lock().unwrap();
+            b.note_terms(now);
+            b.stats.strays += 1;
+            let d = &b.deliveries[&(self.g, partition, offset)][nth];
+            let taken = r.is_ok_and(|a| a.parts.first().and_then(|p| p.acknowledged) == Some(0));
+            assert!(
+                !taken || d.may_be_over(now, &b.cuts) || b.led_anew(partition, broker, d.from, now),
+                "(8) {} {partition}@{offset}: member {} accepted what another holds: {d:?}",
+                GROUPS[self.g].0,
+                self.number
+            );
         }
 
         async fn acknowledge(&mut self, broker: &str, these: &[(Held, i8)]) {
