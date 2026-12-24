@@ -157,6 +157,7 @@ pub struct ShareConsumer<R: Runtime> {
     names: BTreeMap<[u8; 16], String>,
     sessions: BTreeMap<String, Session<R>>,
     next_session: u64,
+    asked: Option<(Instant, BTreeSet<Tp>)>,
     correlation_id: i32,
 }
 
@@ -195,6 +196,7 @@ impl<R: Runtime> ShareConsumer<R> {
             names: BTreeMap::new(),
             sessions: BTreeMap::new(),
             next_session: 0,
+            asked: None,
             correlation_id: 0,
             rt,
         }
@@ -238,6 +240,14 @@ impl<R: Runtime> ShareConsumer<R> {
     /// The number of its share session with `broker`, if it has one.
     pub fn session(&self, broker: &str) -> Option<u64> {
         self.sessions.get(broker).map(|s| s.serial)
+    }
+
+    /// When it last sent a `ShareFetch`, and the partitions of its session then, which are what the broker may have
+    /// handed out records of if the answer did not come.
+    pub fn asked(&self) -> Option<(Instant, Vec<(String, i32)>)> {
+        let (sent, partitions) = self.asked.as_ref()?;
+        let named = partitions.iter().filter_map(|(id, p)| Some((self.names.get(id)?.clone(), *p)));
+        Some((*sent, named.collect()))
     }
 
     /// The brokers it has share sessions with.
@@ -411,6 +421,7 @@ impl<R: Runtime> ShareConsumer<R> {
             ..Default::default()
         };
         let (sent, serial) = (self.rt.now(), session.serial);
+        self.asked = Some((sent, want.clone()));
         let r: ShareFetchResponse = self.exchange(broker, ShareFetchRequest::API_KEY, 2, &req).await?;
         self.answered(broker, r.error_code);
         if let Some(s) = self.sessions.get_mut(broker) {

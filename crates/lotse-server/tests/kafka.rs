@@ -22186,8 +22186,10 @@ mod kafka_share_groups_simulation {
     //! - (2) each group gets past the marker of every partition, and every record below it that the group is to read
     //!   was accepted by a member that asked to, or given up: rejected by a member, or delivered as often as
     //!   `share.delivery.count.limit` allows. A delivery nobody received counts too, as in Kafka, where it happens once
-    //!   the broker acquired the records; so the count last seen may fall short of the limit by one for each fetch of
-    //!   the partition whose answer never came;
+    //!   the broker acquired the records; so the highest count seen may fall short of the limit by one for each fetch
+    //!   whose answer never came and that could have delivered the record after that ([`Book::may_have_delivered`]): one of its
+    //!   partition, to a broker that had led it, not over before the delivery with that count, or before the record was
+    //!   there to read if nobody received it;
     //! - (3) no delivery count exceeds the limit; on one leader in one term a record's count rises with every delivery;
     //!   a release that was answered 0 has its delivery counted for good, whoever leads after; and a record is received
     //!   at most as often as the limit says, and once more for each change of the partition's leader meanwhile. Kafka
@@ -22390,6 +22392,18 @@ mod kafka_share_groups_simulation {
         strays: u64,
     }
 
+    /// A fetch whose answer never came.
+    #[derive(Debug)]
+    struct Lost {
+        g: usize,
+        broker: String,
+        partitions: Vec<i32>,
+        /// The latest the broker can have decided it: when the member gave up, its connection gone with that, or when a
+        /// frame sent then arrived at last. It counts from here and not from when it was sent, since a fetch waits: one
+        /// sent before another member's delivery may be decided after it.
+        until: Instant,
+    }
+
     /// Everything the clients were told, and the oracle's running checks.
     #[derive(Default)]
     struct Book {
@@ -22398,8 +22412,10 @@ mod kafka_share_groups_simulation {
         deliveries: BTreeMap<(usize, i32, i64), Vec<Delivery>>,
         /// Offsets a member was given without a record in the answer.
         gaps: Vec<(usize, i32, i64)>,
-        /// Fetches whose answer never came: the group, the partitions they may have asked for, and when they were sent.
-        lost: Vec<(usize, Instant)>,
+        /// Fetches whose answer never came.
+        lost: Vec<Lost>,
+        /// When each value was first sent, but those from before the faults.
+        sent: BTreeMap<String, Instant>,
         /// Values a transactional producer sent, to their transaction; when it asked to commit it, and whether the
         /// answer said it aborted.
         txn_of: BTreeMap<String, usize>,
@@ -22441,6 +22457,15 @@ mod kafka_share_groups_simulation {
         fn failovers(&self, p: i32, a: Instant, b: Instant) -> usize {
             let of = self.terms.iter().filter(|((q, _), _)| *q == p);
             of.flat_map(|(_, seen)| seen.iter().filter(|(t, _)| *t > a && *t <= b)).count()
+        }
+
+        /// How many of the lost fetches may have delivered a record of partition `p` to group `g` after `from`.
+        fn may_have_delivered(&self, g: usize, p: i32, from: Instant) -> usize {
+            let led = |l: &Lost| {
+                let seen = self.terms.get(&(p, host_of(&l.broker)));
+                seen.is_some_and(|terms| terms.iter().any(|(t, _)| *t <= l.until + TICK))
+            };
+            self.lost.iter().filter(|l| l.g == g && l.partitions.contains(&p) && l.until >= from && led(l)).count()
         }
 
         /// How long before `now` a frame that arrives now can have been sent.
@@ -22845,7 +22870,11 @@ mod kafka_share_groups_simulation {
                 Ok(a) => self.received(these, a),
                 Err(e) if e.maybe_written() => {
                     let mut b = self.book.lock().unwrap();
-                    b.lost.push((self.g, sent));
+                    let (_, asked) = self.consumer.asked().expect("sent");
+                    let partitions = asked.into_iter().map(|(_, p)| p).collect();
+                    let now = self.rt.now();
+                    let until = now + b.latency(now) + TICK * 3;
+                    b.lost.push(Lost { g: self.g, broker: broker.into(), partitions, until });
                     b.stats.lost_fetches += 1;
                 }
                 Err(_) => {}
@@ -22967,6 +22996,9 @@ mod kafka_share_groups_simulation {
         while !stop.load(Ordering::SeqCst) {
             let values: Vec<Bytes> = (0..1 + rt.below(5)).map(|i| Bytes::from(format!("p-{}", seq + i))).collect();
             seq += values.len() as u64;
+            let now = rt.now();
+            let text = |v: &Bytes| String::from_utf8(v.to_vec()).expect("text");
+            book.lock().unwrap().sent.extend(values.iter().map(|v| (text(v), now)));
             if client.produce(WORK, rt.below(PARTITIONS as u64) as i32, &values).await.is_ok() {
                 book.lock().unwrap().stats.produced += values.len() as u64;
             }
@@ -23002,7 +23034,11 @@ mod kafka_share_groups_simulation {
             for _ in 0..1 + rt.below(3) {
                 let values: Vec<String> = (0..1 + rt.below(4)).map(|i| format!("t{id}-{}", seq + i)).collect();
                 seq += values.len() as u64;
-                book.lock().unwrap().txn_of.extend(values.iter().map(|v| (v.clone(), id)));
+                {
+                    let (mut b, now) = (book.lock().unwrap(), rt.now());
+                    b.txn_of.extend(values.iter().map(|v| (v.clone(), id)));
+                    b.sent.extend(values.iter().map(|v| (v.clone(), now)));
+                }
                 let bytes: Vec<Bytes> = values.into_iter().map(Bytes::from).collect();
                 failed = p.produce(WORK, rt.below(PARTITIONS as u64) as i32, &bytes).await.is_err();
                 if failed {
@@ -23376,6 +23412,7 @@ mod kafka_share_groups_simulation {
         let mut markers: BTreeMap<i32, i64> = BTreeMap::new();
         for p in 0..PARTITIONS {
             for attempt in 0..20 {
+                book.lock().unwrap().sent.insert(format!("marker-{p}-{attempt}"), rt.now());
                 match checker.produce(WORK, p, &[Bytes::from(format!("marker-{p}-{attempt}"))]).await {
                     Ok(offset) => {
                         markers.insert(p, offset);
@@ -23457,11 +23494,24 @@ mod kafka_share_groups_simulation {
                     let maybe_accepted = acks().any(|a| a.kind == ack::ACCEPT && a.outcome != Outcome::Refused);
                     let rejected = acks().any(|a| a.kind == ack::REJECT && a.outcome != Outcome::Refused);
                     let most = got.iter().map(|d| d.count).max().unwrap_or(0);
-                    let lost = b.lost.iter().filter(|(lg, _)| *lg == g).count();
+                    let since = if let Some(last) = got.iter().filter(|d| d.count == most).map(|d| d.from).max() {
+                        last
+                    } else if let Some(t) = b.txn_of.get(value) {
+                        // Read_committed members can get it once its transaction was asked to commit, others at once.
+                        let (asked, begun) = (b.txns[*t].0, b.sent[value]);
+                        if *committed_only { asked.expect("(4)") } else { begun }
+                    } else if value.starts_with("first-") {
+                        Instant::ZERO
+                    } else {
+                        b.sent[value]
+                    };
+                    let lost = b.may_have_delivered(g, *p, since);
                     let may_be_given_up = rejected || usize::try_from(b.limit - most).expect("(3)") <= lost;
                     assert!(
                         maybe_accepted || may_be_given_up,
-                        "(2) {at}: passed, but neither accepted nor given up: {got:?}"
+                        "(2) {at}: passed, but neither accepted nor given up, with {lost} fetches lost since {since:?} \
+                         and a limit of {}: {got:?}",
+                        b.limit
                     );
                     // (5)
                     match letter {
