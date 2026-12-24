@@ -21549,3 +21549,118 @@ fn share_group_metrics_are_in_describe_metrics_and_on_the_metrics_page() {
         })
     });
 }
+
+// The share consumer test client (`lotse_kafka::testing::ShareConsumer`), and what needs more than one node of share
+// groups: leaders of partitions and of the coordinator group that change while records are held.
+
+use lotse_kafka::testing::{ShareAck, ShareAnswer, ShareConsumer, ack};
+
+/// A share consumer of `group` on `topics` at `host` that knows every broker of `addrs`.
+fn share_consumer(
+    rt: &SimRuntime,
+    host: &str,
+    addrs: &[&str],
+    group: &str,
+    topics: &[&str],
+) -> ShareConsumer<SimRuntime> {
+    let config = testing::Config {
+        share_isolation: Some("read_committed".into()),
+        ..testing::Config::new(addrs.iter().map(|a| a.to_string()).collect(), "alice", "alice-pw")
+    };
+    ShareConsumer::new(rt.node(host), config, group, topics)
+}
+
+/// Heartbeats until it has `n` partitions.
+async fn share_joined(rt: &SimRuntime, c: &mut ShareConsumer<SimRuntime>, n: usize) {
+    for _ in 0..300 {
+        if let Ok(r) = c.heartbeat().await {
+            assert!(r.error_code == 0 || retriable(r.error_code), "{r:?}");
+        }
+        if c.assignment().len() == n {
+            return;
+        }
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("the share consumer gets {n} partitions: {c:?}");
+}
+
+/// What an answer handed out: topic, partition, offset, delivery count and value, a record each.
+fn handed_out(a: &ShareAnswer) -> Vec<(String, i32, i64, i16, String)> {
+    let count = |p: &testing::SharePart, o: i64| {
+        p.acquired.iter().find(|(first, last, _)| (*first..=*last).contains(&o)).expect("acquired").2
+    };
+    let value = |r: &testing::KafkaRecord| String::from_utf8(r.value.clone().unwrap_or_default()).unwrap();
+    a.parts
+        .iter()
+        .flat_map(|p| p.records.iter().map(|r| (p.topic.clone(), p.partition, r.offset, count(p, r.offset), value(r))))
+        .collect()
+}
+
+/// Fetches from every leader until something was handed out; the answer that did.
+async fn share_poll(rt: &SimRuntime, c: &mut ShareConsumer<SimRuntime>) -> ShareAnswer {
+    for _ in 0..200 {
+        for broker in c.leaders().await {
+            if let Ok(a) = c.fetch(&broker, &[]).await
+                && !handed_out(&a).is_empty()
+            {
+                return a;
+            }
+        }
+        rt.sleep(TICK * 5).await;
+    }
+    panic!("the share consumer gets nothing: {c:?}");
+}
+
+/// Offset `offset` of partition `partition` of `topic`, acknowledged with `kind`.
+fn one_ack(topic: &str, partition: i32, offset: i64, kind: i8) -> ShareAck {
+    ShareAck { topic: topic.into(), partition, first: offset, last: offset, types: vec![kind] }
+}
+
+#[test]
+fn a_share_consumer_accepts_releases_and_rejects_over_its_session() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = kip848_node(&rt).await;
+            let mut a = share_consumer(&rt, "c1", &[KAFKA_ADDR], "workers", &["orders"]);
+            assert_eq!(a.configure(&[("share.auto.offset.reset", "earliest")]).await.unwrap(), 0);
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = describe_group_with_synonyms(&conn, 1, "workers").await;
+            assert_eq!(shown(&r, "share.isolation.level").0.as_deref(), Some("read_committed"), "from the config");
+            let mut p = kafka_client(&rt, "p1");
+            for v in ["a", "b", "c", "d"] {
+                p.produce("orders", 1, &[Bytes::from(v)]).await.unwrap();
+            }
+            share_joined(&rt, &mut a, 6).await;
+
+            let mut held = Vec::new();
+            while held.len() < 4 {
+                let got = share_poll(&rt, &mut a).await;
+                assert_eq!((got.broker.as_str(), got.error_code), (KAFKA_ADDR, 0));
+                held.extend(handed_out(&got));
+            }
+            let values: Vec<(i32, i16, &str)> = held.iter().map(|(_, p, _, n, v)| (*p, *n, v.as_str())).collect();
+            assert_eq!(values, [(1, 1, "a"), (1, 1, "b"), (1, 1, "c"), (1, 1, "d")]);
+            let at: Vec<i64> = held.iter().map(|h| h.2).collect();
+            // By itself, with a fetch, and, for the last record, by closing the session.
+            let r = a.acknowledge(KAFKA_ADDR, &[one_ack("orders", 1, at[0], ack::ACCEPT)]).await.unwrap();
+            assert_eq!((r.error_code, r.parts[0].acknowledged), (0, Some(0)), "{r:?}");
+            let more = [one_ack("orders", 1, at[1], ack::RELEASE), one_ack("orders", 1, at[2], ack::REJECT)];
+            let r = a.fetch(KAFKA_ADDR, &more).await.unwrap();
+            assert_eq!((r.error_code, r.parts[0].acknowledged), (0, Some(0)), "{r:?}");
+            assert_eq!(handed_out(&r), [("orders".to_string(), 1, at[1], 2, "b".to_string())], "released, once more");
+            let r = a.close(KAFKA_ADDR, &[]).await.unwrap();
+            assert_eq!((r.error_code, a.session(KAFKA_ADDR)), (0, None));
+
+            let mut b = share_consumer(&rt, "c2", &[KAFKA_ADDR], "workers", &["orders"]);
+            assert_eq!(a.leave().await.unwrap().error_code, 0);
+            share_joined(&rt, &mut b, 6).await;
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                got.extend(handed_out(&share_poll(&rt, &mut b).await));
+            }
+            let got: Vec<(i64, i16, &str)> = got.iter().map(|(_, _, o, n, v)| (*o, *n, v.as_str())).collect();
+            assert_eq!(got, [(at[1], 3, "b"), (at[3], 2, "d")], "what the closed session held");
+            stop(node).await;
+        })
+    });
+}
