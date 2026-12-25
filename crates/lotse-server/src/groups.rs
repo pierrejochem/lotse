@@ -127,7 +127,9 @@ pub(crate) const ASSIGNORS: [&str; 2] = ["uniform", "range"];
 
 impl GroupMeta {
     /// Whether this is a share group without members, which only waits for
-    /// some, or to be deleted, or for another kind of group to take its id.
+    /// some, or to be deleted, or, once it holds no share states, for another
+    /// kind of group to take its id.
+    #[cfg(test)]
     pub(crate) fn is_empty_share(&self) -> bool {
         self.kind == GroupKind::Share && self.members.is_empty()
     }
@@ -750,10 +752,16 @@ impl GroupsState {
     /// A group without members is dropped, but for a share group, which
     /// stays, empty, until it is deleted, as in Kafka: its share states
     /// outlive its members.
-    pub(crate) fn apply_group(&mut self, mut b: &[u8]) -> Result<String, String> {
+    ///
+    /// Whether an id may change to or from a share group is decided here
+    /// too, not only where the record is made, since another may apply
+    /// between: a record of a share group changes nothing where another kind
+    /// has members, nor one of another kind where a share group has members
+    /// or share states (`holds`, by the group's id).
+    pub(crate) fn apply_group(&mut self, mut b: &[u8], holds: impl Fn(&str) -> bool) -> Result<String, String> {
         let version = if b.has_remaining() { b.get_u8() } else { 0 };
         if version == VERSION_DELTA || version == VERSION_KAFKA {
-            return self.apply_change(b, version == VERSION_KAFKA);
+            return self.apply_change(b, version == VERSION_KAFKA, holds);
         }
         if !(VERSION..=VERSION_EXTRAS).contains(&version) {
             return Err("group record has an unknown version".into());
@@ -775,7 +783,7 @@ impl GroupsState {
 
     /// Applies a record of what changed in a group (ADR 0125), of version 5
     /// if `kafka` (ADR 0154).
-    fn apply_change(&mut self, mut b: &[u8], kafka: bool) -> Result<String, String> {
+    fn apply_change(&mut self, mut b: &[u8], kafka: bool, holds: impl Fn(&str) -> bool) -> Result<String, String> {
         let id = get_str(&mut b)?;
         let (flags, kind) = if kafka {
             need(&b, 2)?;
@@ -815,6 +823,15 @@ impl GroupsState {
         if existed && !self.groups.contains_key(&id) {
             return Ok(id);
         }
+        let taken = if kind == GroupKind::Share {
+            self.has_members_of_another_kind_than_share(&id)
+        } else {
+            let share = self.groups.get(&id).filter(|g| g.kind == GroupKind::Share);
+            share.is_some_and(|s| !s.members.is_empty()) || holds(&id)
+        };
+        if taken {
+            return Ok(id);
+        }
         let g = self.groups.entry(id.clone()).or_default();
         g.epoch = epoch;
         g.kind = kind;
@@ -828,7 +845,15 @@ impl GroupsState {
         Ok(id)
     }
 
-    /// Applies a `GroupOffsets` record.
+    /// Whether the group `id` has members and is no share group.
+    pub(crate) fn has_members_of_another_kind_than_share(&self, id: &str) -> bool {
+        self.groups.get(id).is_some_and(|g| g.kind != GroupKind::Share && !g.members.is_empty())
+            || self.classic.get(id).is_some_and(|g| !g.members.is_empty())
+    }
+
+    /// Applies a `GroupOffsets` record. A share group has no committed
+    /// offsets: a commit made before the group became one leaves none, as
+    /// one in a transaction does not.
     pub(crate) fn apply_offsets(&mut self, mut b: &[u8]) -> Result<(), String> {
         let version = if b.has_remaining() { b.get_u8() } else { 0 };
         if version == VERSION_OFFSETS_DELETE {
@@ -839,9 +864,12 @@ impl GroupsState {
         }
         let id = get_str(&mut b)?;
         need(&b, 4)?;
+        let share = self.groups.get(&id).is_some_and(|g| g.kind == GroupKind::Share);
         for _ in 0..b.get_u32_le() {
             let ((r, p), c) = get_offset(&mut b)?;
-            self.offsets.insert((id.clone(), r, p), c);
+            if !share {
+                self.offsets.insert((id.clone(), r, p), c);
+            }
         }
         Ok(())
     }

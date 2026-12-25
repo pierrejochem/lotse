@@ -420,7 +420,9 @@ impl Clients {
     /// (ADR 0154) or a share member's `ShareGroupHeartbeat` (KIP-932). A group is of one kind at a time and changes
     /// kind only while it has no members: a heartbeat of another kind, or any while the id has classic members, is
     /// refused and the members are left alone, with `INCONSISTENT_GROUP_PROTOCOL`, or `GROUP_NOT_FOUND` for a Kafka
-    /// heartbeat where a share group is one of the two kinds, as Kafka answers.
+    /// heartbeat where a share group is one of the two kinds, as Kafka answers. A share group without members keeps
+    /// its id the same way for as long as it holds share states, which would go with it: until it is deleted, or
+    /// its offsets are.
     ///
     /// A share member is a KIP-848 member with Kafka's share rules: the group's assignor is `simple`
     /// ([`GroupMeta::assignor`]), its assignment is its target at once ([`GroupMeta::reconcile`]), its topic names need
@@ -471,7 +473,9 @@ impl Clients {
         // itself.
         let classic = replica.coordinator().groups().classic.get(&req.group_id).is_some_and(|g| !g.members.is_empty())
             || self.classic.has_members(&req.group_id);
-        let other = applied.filter(|g| g.kind != kind && !g.members.is_empty());
+        // Share states, too, belong to a share group whether or not it has members.
+        let states = replica.coordinator().shares().holds(&req.group_id);
+        let other = applied.filter(|g| g.kind != kind && (!g.members.is_empty() || states));
         if classic || other.is_some() {
             // Kafka 4.4.0 tells a heartbeat of either modern protocol that a group of another type is not found
             // where a share group is one of the two (`getOrMaybeCreateShareGroup`: "Group g is not a share group.";
@@ -686,7 +690,14 @@ impl Clients {
                     Ok(record) => record,
                     Err(code) => return outbox.push(id, &refuse(code)),
                 };
-                return self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
+                return self.propose_record(
+                    replica,
+                    view.now,
+                    record,
+                    key,
+                    Some((outbox, id)),
+                    Then::Heartbeat(resp, kind),
+                );
             }
             epoch => {
                 let Some(m) = g.members.get_mut(&req.member_id) else {
@@ -752,7 +763,7 @@ impl Clients {
             Ok(record) => record,
             Err(code) => return outbox.push(id, &refuse(code)),
         };
-        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
+        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp, kind));
     }
 
     pub(super) fn commit_offsets<R: Runtime, S: StateMachine>(
@@ -786,7 +797,8 @@ impl Clients {
             set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
             return outbox.push(id, &Response::CommitOffsets(resp));
         };
-        self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), Then::Offsets(resp));
+        let then = Then::Committed(resp, req.group_id);
+        self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), then);
     }
 
     pub(super) fn offset_fetch<R: Runtime, S: StateMachine>(

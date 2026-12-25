@@ -614,6 +614,7 @@ mod record_tests {
             ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 12), (9, 1, -1)] },
             ShareRecord::Gone { resources: vec![9, 12] },
             ShareRecord::Init { group: "g".into(), resource: 9, partitions: 3 },
+            ShareRecord::Claim { group: "g".into(), resource: 9, partition: 1, leader_epoch: 4, state_epoch: 2 },
         ] {
             assert_eq!(parse_share(&payload(&share_batch(&r).unwrap())).unwrap(), r);
         }
@@ -704,6 +705,7 @@ mod record_tests {
             ShareRecord::Alter { group: "g".into(), starts: vec![(9, 0, 12)] },
             ShareRecord::Gone { resources: vec![9] },
             ShareRecord::Init { group: "g".into(), resource: 9, partitions: 3 },
+            ShareRecord::Claim { group: "g".into(), resource: 9, partition: 1, leader_epoch: 4, state_epoch: 2 },
         ] {
             let bytes = payload(&share_batch(&r).unwrap());
             for cut in 0..bytes.len() {

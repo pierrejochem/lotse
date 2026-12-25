@@ -62,6 +62,12 @@ impl ShareStates {
         self.states.get(key)?.get(&(resource, partition))
     }
 
+    /// Whether any state of group `key` is held: its id then stays a share
+    /// group's.
+    pub(crate) fn holds(&self, key: &str) -> bool {
+        self.states.contains_key(key)
+    }
+
     /// Whether there is nothing to keep in a snapshot: no state is held and
     /// none was ever deleted.
     pub(crate) fn is_empty(&self) -> bool {
@@ -135,7 +141,8 @@ impl ShareStates {
     /// Applies a record: a write replaces what is held unless it is fenced
     /// ([`ShareStates::fences`]), and is ignored if it is; an alter sets
     /// start offsets, whatever is held; an init adds what is missing of a
-    /// stream; a delete drops what it names.
+    /// stream; a claim raises the leader epoch of whatever is held; a delete
+    /// drops what it names.
     pub(crate) fn apply(&mut self, record: ShareRecord) {
         match record {
             ShareRecord::Write { group, resource, partition, leader_epoch, settled } => {
@@ -181,6 +188,17 @@ impl ShareStates {
                 }
                 if states.is_empty() {
                     self.states.remove(&group);
+                }
+            }
+            ShareRecord::Claim { group, resource, partition, leader_epoch, state_epoch } => {
+                let start_offset = self.first_start(&group, resource);
+                let held = self.states.get_mut(&group).and_then(|held| held.get_mut(&(resource, partition)));
+                if let Some(held) = held {
+                    // Decided here, as for an alter: what applied since the claim was made stands.
+                    held.leader_epoch = held.leader_epoch.max(leader_epoch);
+                } else if state_epoch >= self.floor {
+                    let settled = Settled { start_offset, state_epoch: self.floor, write: 0, batches: Vec::new() };
+                    self.states.entry(group).or_default().insert((resource, partition), Held { leader_epoch, settled });
                 }
             }
             ShareRecord::Gone { resources } => resources.into_iter().for_each(|r| self.drop_resource(r)),

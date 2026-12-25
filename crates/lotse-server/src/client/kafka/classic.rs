@@ -22,7 +22,8 @@
 //!
 //! A group is native, classic or KIP-848 at a time: a classic join for a group that has members of another kind is
 //! refused with `INCONSISTENT_GROUP_PROTOCOL`, as is a native heartbeat for a group with classic members (in the
-//! state or only in a machine, during its first rebalance) or KIP-848 ones ([`Clients::group_heartbeat`]).
+//! state or only in a machine, during its first rebalance) or KIP-848 ones ([`Clients::group_heartbeat`]). A share
+//! group that holds share states keeps its id also without members (ADR 0166).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,7 +44,7 @@ use crate::classic::group::{ClassicGroup, ClassicState, Completion, JoinArgs};
 use crate::classic::{ClassicStable, classic_record};
 use crate::client::coord::Busy;
 use crate::client::{Clients, ClusterView, Outbox, Version, ids};
-use crate::groups::Unwritten;
+use crate::groups::{GroupKind, Unwritten};
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
 use crate::throttle::millis;
 use crate::wire::GroupId;
@@ -266,8 +267,11 @@ impl Clients {
         let out = match call {
             ClassicCall::Join(r) => {
                 let replica = &groups[&view.coordinator.expect("ready")];
-                // A group of another kind with members keeps them (ADR 0154).
-                if replica.coordinator().groups().groups.get(&key).is_some_and(|g| !g.members.is_empty()) {
+                // A group of another kind with members keeps them (ADR 0154), and a share group its states, whether or
+                // not it has members (ADR 0166).
+                let state = replica.coordinator();
+                let members = state.groups().groups.get(&key).is_some_and(|g| !g.members.is_empty());
+                if members || state.shares().holds(&key) {
                     return waiter.refuse(INCONSISTENT_GROUP_PROTOCOL);
                 }
                 // A native change on its way may give the group its first native member: ask again once it is
@@ -377,6 +381,15 @@ impl Clients {
         for key in written {
             let w = self.classic.writes.remove(&key).expect("listed");
             self.busy.remove(&Busy::Group(key.clone()));
+            // A share group had the id when the record applied, so it changed nothing: the members are told as if they
+            // had joined after it.
+            let state = groups[&view.coordinator.expect("ready")].coordinator();
+            let share = state.groups().groups.get(&key).filter(|g| g.kind == GroupKind::Share);
+            let kept = share.is_some_and(|g| !g.members.is_empty() || state.shares().holds(&key));
+            if kept && self.classic.has_members(&key) {
+                self.classic_reset(&key, INCONSISTENT_GROUP_PROTOCOL, true, view, groups);
+                continue;
+            }
             let out = match self.classic.groups.get_mut(&key) {
                 Some(g) => g.persisted(now, w.generation, w.seq),
                 None => Vec::new(),

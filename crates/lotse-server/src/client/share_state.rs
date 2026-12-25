@@ -13,10 +13,16 @@
 //!
 //! A read that names the reader's leader epoch claims the state for it
 //! first, as Kafka's `readStateAndMaybeUpdateLeaderEpoch`: a record that
-//! keeps the state and raises its leader epoch, written under the same
-//! one-at-a-time rule and answered once applied. A write of an earlier
-//! leader is then fenced wherever it is: applied before the claim, it is
-//! in the state the reader gets; after it, it is ignored. A claim at the
+//! raises the state's leader epoch and keeps the state as it is when the
+//! record applies, not as it was when the claim was made, written under the
+//! same one-at-a-time rule and answered once applied, with what is held then.
+//! A write of an earlier leader is then fenced wherever it is: applied before
+//! the claim, it is in the state the reader gets; after it, it is ignored. A
+//! write may be ahead of the claim in the log although none counts as in
+//! flight: one that takes longer than 5 s to commit is no longer waited for.
+//! Its leader may be told that it is written until the claim applies, so a
+//! claim that brought the state it was made from would take back what a
+//! member was answered. A claim at the
 //! leader epoch held is one that arrives again, late or because its answer
 //! was lost, or the same leader loading again: its record changes nothing,
 //! or it would fence the leader that has loaded meanwhile, but is written all
@@ -83,11 +89,21 @@ pub(super) struct ShareWrite {
     held: Held,
 }
 
-/// The answer to a read whose claim applied: the state as written, or `FENCED_STATE_EPOCH`.
-pub(super) fn claimed_answer(states: &ShareStates, w: &ShareWrite) -> ReadShareStateResponse {
-    match written_code(states, w) {
-        ErrorCode::NONE => read_answer(&w.held),
-        error => ReadShareStateResponse { error, ..ReadShareStateResponse::default() },
+/// A claim waiting for its record to apply: the coordinator key, the partition and the leader epoch it claims for.
+#[derive(Debug, Clone)]
+pub(super) struct ShareClaim {
+    key: String,
+    resource: u64,
+    partition: u32,
+    leader_epoch: i32,
+}
+
+/// The answer to a read whose claim applied: the state held now if it is claimed for the reader, else
+/// `FENCED_STATE_EPOCH`: a newer leader claimed it, or it was altered or deleted.
+pub(super) fn claimed_answer(states: &ShareStates, c: &ShareClaim) -> ReadShareStateResponse {
+    match states.get(&c.key, c.resource, c.partition).filter(|held| held.leader_epoch == c.leader_epoch) {
+        Some(held) => read_answer(held),
+        None => ReadShareStateResponse { error: ErrorCode::FENCED_STATE_EPOCH, ..ReadShareStateResponse::default() },
     }
 }
 
@@ -217,19 +233,17 @@ impl Clients {
         }
         // The partitions a stream new to the group has, all but the one claimed to be initialised beside the claim.
         let mut init = None;
-        let settled = match held {
+        let state_epoch = match held {
             Some(held) if req.leader_epoch < held.leader_epoch => {
                 return outbox.push(id, &refuse(ErrorCode::FENCED_STATE_EPOCH));
             }
-            // Claimed for this leader already: the reader goes on from the number of its last write.
-            Some(held) if req.leader_epoch == held.leader_epoch => held.settled.clone(),
-            Some(held) => Settled { write: 0, ..held.settled.clone() },
+            Some(held) => held.settled.state_epoch,
             // Not initialised: without a start offset the reader resolves it and writes it.
             None => {
                 let shares = replica.coordinator().shares();
-                let start_offset = shares.first_start(&req.group, req.resource);
-                init = (start_offset < 0).then_some((req.group.clone(), req.resource));
-                Settled { start_offset, state_epoch: shares.floor(), write: 0, batches: Vec::new() }
+                let new = shares.first_start(&req.group, req.resource) < 0;
+                init = new.then(|| (req.group.clone(), req.resource));
+                shares.floor()
             }
         };
         if let Some(code) = version.refusal(ErrorCode::UNSUPPORTED_VERSION, ErrorCode::COORDINATOR_NOT_AVAILABLE) {
@@ -258,20 +272,24 @@ impl Clients {
                 self.propose_record(replica, view.now, record, Busy::Free, None, Then::Nothing);
             }
         }
-        let record = ShareRecord::Write {
+        let record = ShareRecord::Claim {
             group: req.group.clone(),
             resource: req.resource,
             partition: req.partition,
             leader_epoch: req.leader_epoch,
-            settled: settled.clone(),
+            state_epoch,
         };
         let bytes = match share_batch(&record) {
             Ok(bytes) => bytes,
-            // It was written once, so it fits; should it not, the reader is told it cannot load, not a panic.
+            // Its group id fits, as it is held; should it not, the reader is told it cannot load, not a panic.
             Err(_) => return outbox.push(id, &refuse(ErrorCode::COORDINATOR_NOT_AVAILABLE)),
         };
-        let held = Held { leader_epoch: req.leader_epoch, settled };
-        let claim = ShareWrite { key: req.group.clone(), resource: req.resource, partition: req.partition, held };
+        let claim = ShareClaim {
+            key: req.group.clone(),
+            resource: req.resource,
+            partition: req.partition,
+            leader_epoch: req.leader_epoch,
+        };
         self.propose_record(replica, view.now, bytes, busy, Some((outbox, id)), Then::ShareClaimed(claim));
     }
 

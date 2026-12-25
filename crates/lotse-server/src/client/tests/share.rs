@@ -708,7 +708,7 @@ fn a_read_with_a_leader_epoch_claims_the_state() {
         assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 10)).await, ErrorCode::NONE);
         let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(3))).await else { panic!() };
         assert_eq!((r.error, r.leader_epoch, r.state_epoch, r.start_offset), (ErrorCode::NONE, 3, 1, 10));
-        assert_eq!((r.batches.len(), r.write), (2, 0));
+        assert_eq!((r.batches.len(), r.write), (2, 10), "it goes on from the number held");
         assert_eq!(share_write_code(&mut d, &mut groups, share_write(2, 1, 11)).await, ErrorCode::FENCED_STATE_EPOCH);
         // While a write is in flight a claim waits: it would overtake it.
         let view = d.view();
@@ -1169,6 +1169,13 @@ fn a_claim_for_no_share_group_with_members_is_refused_and_writes_nothing() {
             r.process().await.unwrap();
         }
         assert_eq!(claim(&mut d, &mut groups).await, (ErrorCode::GROUP_NOT_FOUND, 0), "of another kind");
+        // Its member leaves: only then may a share group take the id.
+        let none = GroupMeta { members: BTreeMap::new(), ..g.clone() };
+        let r = groups.get_mut(&G).unwrap();
+        r.propose_internal(crate::groups::group_change_record("g", Some(&g), &none, true).unwrap()).unwrap();
+        for _ in 0..3 {
+            r.process().await.unwrap();
+        }
         put_share_group(&mut groups, &["m1"]).await;
         assert_eq!(claim(&mut d, &mut groups).await, (ErrorCode::NONE, 1), "one record");
         put_share_group(&mut groups, &[]).await;
@@ -2328,9 +2335,19 @@ async fn kafka_request(
     api_key: i16,
     request: lotse_kafka::frame::KafkaRequest,
 ) -> Bytes {
+    kafka_request_at(d, groups, (api_key, 0), request).await
+}
+
+/// [`kafka_request`] at a (flexible) version.
+async fn kafka_request_at(
+    d: &mut CoordDriver,
+    groups: &mut Groups,
+    (api_key, api_version): (i16, i16),
+    request: lotse_kafka::frame::KafkaRequest,
+) -> Bytes {
     let conn = kafka_outbox();
     assert!(conn.kafka_reserve(1));
-    let header = lotse_kafka::frame::RequestHeader { api_key, api_version: 0, correlation_id: 1, client_id: None };
+    let header = lotse_kafka::frame::RequestHeader { api_key, api_version, correlation_id: 1, client_id: None };
     let call = crate::kafka::KafkaCall { header, request, listener: listener() };
     let view = d.view();
     d.clients.handle(ClientRequest::kafka(conn.clone(), call, Principal::Anonymous, 0), &view, groups).await.unwrap();
@@ -3547,5 +3564,217 @@ fn counts_of_a_deleted_group_make_room_for_the_others() {
         d.rounds(&mut groups).await;
         let left: Vec<_> = d.clients.shares.observe().map(|(k, ..)| k.clone()).collect();
         assert_eq!(left, [key()]);
+    });
+}
+
+/// A write that commits more slowly than the coordinator waits (5 s) leaves its partition free while its record is still
+/// in the log, so the next leader's claim is made from a state without it. The claim must not take it back: the old
+/// leader may ask for the write again, find it applied and tell a member that its accept was taken.
+#[test]
+fn a_claim_keeps_what_applied_after_it_was_asked_for() {
+    Sim::new(178).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        assert!(matches!(
+            d.ask(&mut groups, Some(share_read_at(4))).await,
+            Some(Response::ReadShareState(r)) if r.error == ErrorCode::NONE
+        ));
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(4, 0, 9)).await, ErrorCode::NONE);
+        let Request::WriteShareState(w) = share_write(4, 0, 12) else { unreachable!() };
+        let slow = Arc::new(Outbox::default());
+        d.clients.write_share_state(slow.clone(), 1, w, &d.view(), &mut groups);
+        d.now = d.now + Duration::from_secs(5);
+        let view = d.view();
+        d.clients.after_round(&view, &mut groups).await.unwrap();
+        match &drain(&slow, ApiKey::WRITE_SHARE_STATE).0[..] {
+            [Response::Outcome(o)] => assert_eq!(o.error, ErrorCode::REQUEST_TIMED_OUT),
+            other => panic!("{other:?}"),
+        }
+        assert!(d.clients.busy.is_empty(), "the partition is free, the write still in the log");
+        let before = groups[&G].coordinator().shares().get("g", 7, 0).unwrap().settled.start_offset;
+        assert_eq!(before, 9, "and not applied");
+
+        let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(5))).await else { panic!() };
+        assert_eq!((r.error, r.leader_epoch, r.start_offset, r.batches.len()), (ErrorCode::NONE, 5, 12, 2), "{r:?}");
+        let state = held(&mut d, &mut groups).await;
+        assert_eq!((state.leader_epoch, state.start_offset, state.write), (5, 12, 12), "{state:?}");
+        // The old leader is fenced from here on, and the new one goes on from the number held.
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(4, 0, 13)).await, ErrorCode::FENCED_STATE_EPOCH);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(5, 0, 13)).await, ErrorCode::NONE);
+
+        // Altered offsets on their way are kept the same.
+        let alter = crate::share::record::ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 3)] };
+        let alter = crate::share::record::share_batch(&alter).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(alter).unwrap();
+        let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(6))).await else { panic!() };
+        assert_eq!((r.error, r.leader_epoch, r.state_epoch, r.start_offset), (ErrorCode::NONE, 6, 1, 3), "{r:?}");
+
+        // Altered after the claim, but before its answer: the state held is not the claimer's.
+        let Request::ReadShareState(claim) = share_read_at(7) else { unreachable!() };
+        let claims = Arc::new(Outbox::default());
+        d.clients.read_share_state(claims.clone(), 1, &claim, &d.view(), &mut groups);
+        let alter = crate::share::record::ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 4)] };
+        let alter = crate::share::record::share_batch(&alter).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(alter).unwrap();
+        d.rounds(&mut groups).await;
+        match &drain(&claims, ApiKey::READ_SHARE_STATE).0[..] {
+            [Response::ReadShareState(r)] => assert_eq!(r.error, ErrorCode::FENCED_STATE_EPOCH),
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+/// A claim whose state was deleted while it was on its way brings nothing back, and its leader loads again.
+#[test]
+fn a_claim_of_a_state_deleted_meanwhile_is_fenced() {
+    Sim::new(179).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(4, 0, 9)).await, ErrorCode::NONE);
+        let gone = crate::share::record::ShareRecord::Delete { group: "g".into(), resource: Some(7) };
+        let gone = crate::share::record::share_batch(&gone).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(gone).unwrap();
+        let Some(Response::ReadShareState(r)) = d.ask(&mut groups, Some(share_read_at(5))).await else { panic!() };
+        assert_eq!((r.error, r.found), (ErrorCode::FENCED_STATE_EPOCH, false));
+        assert!(!held(&mut d, &mut groups).await.found);
+    });
+}
+
+/// A native member's `GroupHeartbeat` that joins group `g`.
+fn native_joins() -> Request {
+    Request::GroupHeartbeat(lotse_proto::GroupHeartbeatRequest {
+        group_id: "g".into(),
+        tenant: DEFAULT_TENANT.into(),
+        member_id: String::new(),
+        member_epoch: 0,
+        rebalance_timeout_ms: 10_000,
+        subscribed: Some(vec![7]),
+        owned: None,
+        instance_id: None,
+        subscribed_pattern: None,
+    })
+}
+
+async fn native_join_code(d: &mut CoordDriver, groups: &mut Groups) -> ErrorCode {
+    match d.ask(groups, Some(native_joins())).await {
+        Some(Response::GroupHeartbeat(h)) => h.error,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The id of an empty share group is another kind's only once its share states are gone.
+#[test]
+fn a_share_group_with_states_keeps_its_id() {
+    Sim::new(180).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        let mut d = CoordDriver::new(&rt);
+        assert_eq!(share_write_code(&mut d, &mut groups, share_write(3, 0, 10)).await, ErrorCode::NONE);
+        put_share_group(&mut groups, &[]).await;
+        let at = groups[&G].raft_ref().last_index();
+        assert_eq!(native_join_code(&mut d, &mut groups).await, ErrorCode::INCONSISTENT_GROUP_PROTOCOL);
+        assert_eq!(groups[&G].raft_ref().last_index(), at, "nothing written");
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, 10);
+        assert_eq!(delete_orders(&mut d, &mut groups).await, 0);
+        assert_eq!(native_join_code(&mut d, &mut groups).await, ErrorCode::NONE, "nothing is lost with it now");
+    });
+}
+
+/// A join computed before the id came to hold share states does nothing when it applies, and is not answered as done.
+#[test]
+fn a_join_overtaken_by_altered_share_offsets_changes_nothing() {
+    Sim::new(181).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let alter = crate::share::record::ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 3)] };
+        let alter = crate::share::record::share_batch(&alter).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(alter).unwrap();
+        assert_eq!(native_join_code(&mut d, &mut groups).await, ErrorCode::CONCURRENT_GROUP_CHANGE, "asked again");
+        let state = groups[&G].coordinator();
+        assert!(state.groups().groups["g"].is_empty_share(), "{:?}", state.groups());
+        assert_eq!(state.shares().get("g", 7, 0).unwrap().settled.start_offset, 3);
+        assert_eq!(native_join_code(&mut d, &mut groups).await, ErrorCode::INCONSISTENT_GROUP_PROTOCOL);
+    });
+}
+
+/// The other way round: offsets altered for an id that another kind of group took meanwhile.
+#[test]
+fn altered_share_offsets_overtaken_by_a_join_change_nothing() {
+    Sim::new(182).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let mut g = GroupMeta { epoch: 1, ..Default::default() };
+        g.members.insert("n1".into(), MemberMeta { epoch: 1, ..Default::default() });
+        let join = crate::groups::group_change_record("g", None, &g, true).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(join).unwrap();
+        assert_eq!(alter_to(&mut d, &mut groups, 20).await, 14, "asked again by Kafka's clients");
+        let state = groups[&G].coordinator();
+        assert_eq!(state.groups().groups["g"], g, "the members keep their group");
+        assert!(state.shares().is_empty());
+        assert_eq!(alter_to(&mut d, &mut groups, 20).await, 69, "no share group");
+    });
+}
+
+/// A share member's join that another kind of group overtook, whose member even has the same id: not answered as done.
+#[test]
+fn a_share_join_overtaken_by_another_kind_s_changes_nothing() {
+    use lotse_kafka::messages::{ShareGroupHeartbeatRequest, ShareGroupHeartbeatResponse};
+    use lotse_kafka::wire::Decode;
+    Sim::new(184).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let mut g = GroupMeta { epoch: 1, kind: GroupKind::Kafka, ..Default::default() };
+        g.members.insert("m1".into(), MemberMeta { epoch: 1, ..Default::default() });
+        let join = crate::groups::group_change_record("g", None, &g, true).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(join).unwrap();
+        for expected in [14, 69] {
+            let r = ShareGroupHeartbeatRequest {
+                group_id: "g".into(),
+                member_id: "m1".into(),
+                member_epoch: 0,
+                subscribed_topic_names: Some(vec!["orders".into()]),
+                ..Default::default()
+            };
+            let request = lotse_kafka::frame::KafkaRequest::ShareGroupHeartbeat(r);
+            let mut body = kafka_request_at(&mut d, &mut groups, (76, 1), request).await;
+            let r = ShareGroupHeartbeatResponse::decode(&mut body, 1).unwrap();
+            assert_eq!(r.error_code, expected, "{r:?}");
+            assert_eq!(groups[&G].coordinator().groups().groups["g"], g, "the member keeps its group");
+        }
+    });
+}
+
+/// A simple consumer's commit (no member, generation -1) for an id that a share group took before the commit applied:
+/// refused as one after it, and nothing stays under the share group's key.
+#[test]
+fn a_commit_overtaken_by_a_share_group_is_refused_and_leaves_no_offset() {
+    use lotse_kafka::messages::*;
+    use lotse_kafka::wire::Decode;
+    async fn commit(d: &mut CoordDriver, groups: &mut Groups) -> i16 {
+        let partition =
+            offset_commit_request::OffsetCommitRequestPartition { committed_offset: 5, ..Default::default() };
+        let topic = offset_commit_request::OffsetCommitRequestTopic {
+            name: "orders".into(),
+            partitions: vec![partition],
+            ..Default::default()
+        };
+        let r = OffsetCommitRequest {
+            group_id: "g".into(),
+            generation_id_or_member_epoch: -1,
+            topics: vec![topic],
+            ..Default::default()
+        };
+        let request = lotse_kafka::frame::KafkaRequest::OffsetCommit(r);
+        let mut body = kafka_request_at(d, groups, (8, 8), request).await;
+        OffsetCommitResponse::decode(&mut body, 8).unwrap().topics[0].partitions[0].error_code
+    }
+    Sim::new(183).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let mut d = CoordDriver::new(&rt);
+        let share = GroupMeta { epoch: 1, kind: GroupKind::Share, ..Default::default() };
+        let join = crate::groups::group_change_record("g", None, &share, true).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(join).unwrap();
+        assert_eq!(commit(&mut d, &mut groups).await, 69);
+        assert!(groups[&G].coordinator().groups().offsets.is_empty());
+        assert_eq!(commit(&mut d, &mut groups).await, 69, "as one that comes after");
     });
 }

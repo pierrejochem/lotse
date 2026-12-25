@@ -229,3 +229,37 @@ fn an_init_adds_the_partitions_missing_and_keeps_what_is_held() {
     s.apply(ShareRecord::Init { group: "none".into(), resource: 7, partitions: 0 });
     assert_eq!(s.of_group("none").count(), 0);
 }
+
+#[test]
+fn a_claim_raises_the_leader_epoch_of_what_is_held_when_it_applies() {
+    let claim = |leader_epoch, state_epoch| ShareRecord::Claim {
+        group: "g".into(),
+        resource: 7,
+        partition: 0,
+        leader_epoch,
+        state_epoch,
+    };
+    let mut s = ShareStates::default();
+    s.apply(claim(2, 0));
+    let new = Settled { start_offset: -1, state_epoch: 0, write: 0, batches: vec![] };
+    assert_eq!(s.get("g", 7, 0), Some(&Held { leader_epoch: 2, settled: new }), "made where none is held");
+    s.apply(write("g", 7, 0, 2, settled(3, 40)));
+    // Whatever state epoch it was made from.
+    s.apply(claim(5, 0));
+    assert_eq!(s.get("g", 7, 0), Some(&Held { leader_epoch: 5, settled: settled(3, 40) }), "the state stays");
+    for leader_epoch in [4, 5] {
+        s.apply(claim(leader_epoch, 3));
+        assert_eq!(s.get("g", 7, 0), Some(&Held { leader_epoch: 5, settled: settled(3, 40) }), "never lowered");
+    }
+    // A partition added to a stream the group knows starts at its first record.
+    s.apply(ShareRecord::Claim { group: "g".into(), resource: 7, partition: 1, leader_epoch: 1, state_epoch: 0 });
+    assert_eq!(s.get("g", 7, 1).unwrap().settled.start_offset, 0);
+    // Deleted since it was made: nothing comes back until a claim made after.
+    s.apply(ShareRecord::Delete { group: "g".into(), resource: None });
+    let deleted = s.clone();
+    s.apply(claim(6, 3));
+    assert_eq!(s, deleted);
+    s.apply(claim(6, s.floor()));
+    let held = s.get("g", 7, 0).unwrap();
+    assert_eq!((held.leader_epoch, held.settled.state_epoch, held.settled.start_offset), (6, 4, -1));
+}

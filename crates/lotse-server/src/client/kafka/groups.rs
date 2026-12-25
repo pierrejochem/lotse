@@ -482,6 +482,8 @@ impl OffsetCommitCtx {
             ErrorCode::NONE => code::NONE,
             ErrorCode::NOT_LEADER => code::NOT_COORDINATOR,
             ErrorCode::REQUEST_TIMED_OUT | ErrorCode::COORDINATOR_NOT_AVAILABLE => code::COORDINATOR_NOT_AVAILABLE,
+            // A share group took the id before the commit applied, as the check before it answers.
+            ErrorCode::GROUP_NOT_FOUND => code::GROUP_ID_NOT_FOUND,
             _ => code::UNKNOWN_SERVER_ERROR,
         };
         self.reply(code)
@@ -939,6 +941,7 @@ impl Clients {
             }],
         };
         outbox.expect(id, super::KafkaCtx::OffsetCommit(ctx));
-        self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), Written::Offsets(written));
+        let then = Written::Committed(written, key);
+        self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), then);
     }
 }

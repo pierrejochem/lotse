@@ -20782,6 +20782,43 @@ fn delete_groups_removes_a_share_group_with_its_state_and_keeps_its_configs() {
 }
 
 #[test]
+fn a_share_group_that_read_keeps_its_id_until_it_is_deleted() {
+    // Kafka never changes a share group's kind. Lotse lets another kind take the id of a share group without members, but
+    // not while the group has offsets, which would go with it.
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (mut m, _, conn, first) = one_accepted(&rt, &root).await;
+            assert_eq!(m.leave().await.error_code, 0);
+            let refused = async |rt: &SimRuntime, hosts: [&str; 3]| {
+                let modern = kip848(rt, hosts[0], "workers", &["orders"]).heartbeat().await.unwrap().error_code;
+                let classic = classic_member(rt, hosts[1], "workers", 1).join().await.unwrap().error_code;
+                let native = native_conn(rt, hosts[2], "n1:9000").await;
+                (modern, classic, native_join(&native, 1, "workers").await.error)
+            };
+            assert_eq!(
+                refused(&rt, ["k1", "k2", "k3"]).await,
+                (
+                    GROUP_ID_NOT_FOUND_CODE,
+                    INCONSISTENT_GROUP_PROTOCOL,
+                    lotse_proto::ErrorCode::INCONSISTENT_GROUP_PROTOCOL
+                )
+            );
+            let g = describe_share_offsets(&conn, 100, "workers", Some(&[("orders", &[0])])).await;
+            assert_eq!(share_offsets(&g)[0].2, first + 1, "nothing is lost: {g:?}");
+            // Its own members come back to it.
+            m.epoch = 0;
+            share_rounds(&rt, &mut [&mut m], |m| !m[0].assignment.is_empty()).await;
+            assert_eq!(m.leave().await.error_code, 0);
+            assert_eq!(delete_groups_kafka(&conn, 101, &["workers"]).await, [("workers".to_string(), 0)]);
+            let mut k = kip848(&rt, "k4", "workers", &["orders"]);
+            rounds_until_split(&rt, &mut [&mut k], 6).await;
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
 fn a_stream_deleted_and_created_again_starts_afresh() {
     lotse_sim::check_few_seeds(2, |seed| {
         Sim::new(seed).run(|rt| async move {

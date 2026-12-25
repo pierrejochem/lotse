@@ -9,7 +9,7 @@
 //! carries no tenant fields of its own.
 //!
 //! Layout, little endian, after a version byte of 1 and a tag byte (0 write,
-//! 1 delete, 2 alter, 3 gone, 4 init): a string is a `u16` length and UTF-8 bytes. A write holds the
+//! 1 delete, 2 alter, 3 gone, 4 init, 5 claim): a string is a `u16` length and UTF-8 bytes. A write holds the
 //! group, resource (`u64`), partition (`u32`), leader epoch (`i32`), start
 //! offset (`i64`), state epoch (`i32`), the write's number (`u64`) and a
 //! `u32` count of batches, each
@@ -18,7 +18,9 @@
 //! is set. An alter holds the group and a `u32` count of start offsets, each
 //! resource (`u64`), partition (`u32`) and offset (`i64`). A gone holds a
 //! `u32` count of resources (`u64`). An init holds the group, a resource
-//! (`u64`) and its number of partitions (`u32`).
+//! (`u64`) and its number of partitions (`u32`). A claim holds the group, a
+//! resource (`u64`), a partition (`u32`), the claimer's leader epoch (`i32`)
+//! and a state epoch (`i32`).
 //!
 //! The start offset is −1 (not initialised, as Kafka's persister has it) or
 //! an offset; batches name offsets (never negative) and none lies wholly
@@ -38,6 +40,7 @@ const DELETE: u8 = 1;
 const ALTER: u8 = 2;
 const GONE: u8 = 3;
 const INIT: u8 = 4;
+const CLAIM: u8 = 5;
 /// Bytes one start offset takes in an alter.
 const START_LEN: usize = 8 + 4 + 8;
 /// Bytes one batch takes in the record.
@@ -92,6 +95,25 @@ pub(crate) enum ShareRecord {
         resource: u64,
         /// How many partitions it has.
         partitions: u32,
+    },
+    /// Raises the leader epoch of one partition's state to that of a leader
+    /// that loads it, and keeps the state as it is when this applies: a
+    /// write or an alter that was still on its way when the claim was made
+    /// may be answered before the claim applies, and must stand. Where no
+    /// state is held it makes one, unless it was deleted since.
+    Claim {
+        /// The group, as the coordinator keys it.
+        group: String,
+        /// The stream's resource id.
+        resource: u64,
+        /// The partition's index.
+        partition: u32,
+        /// The data partition's leader epoch.
+        leader_epoch: i32,
+        /// The state epoch held when the claim was made, or the floor where
+        /// no state was: below the floor when it applies, the state was
+        /// deleted since.
+        state_epoch: i32,
     },
 }
 
@@ -226,6 +248,14 @@ pub(crate) fn share_batch(r: &ShareRecord) -> Result<Bytes, RecordError> {
             b.put_u64_le(*resource);
             b.put_u32_le(*partitions);
         }
+        ShareRecord::Claim { group, resource, partition, leader_epoch, state_epoch } => {
+            b.put_u8(CLAIM);
+            put_str(&mut b, group)?;
+            b.put_u64_le(*resource);
+            b.put_u32_le(*partition);
+            b.put_i32_le(*leader_epoch);
+            b.put_i32_le(*state_epoch);
+        }
     }
     lotse_record::internal_control_batch(lotse_record::InternalControl::ShareState, &b)
         .map_err(|_| RecordError::TooLarge)
@@ -333,6 +363,17 @@ pub(crate) fn parse_share(payload: &[u8]) -> Result<ShareRecord, RecordError> {
             let group = get_str(&mut b)?;
             need(&b, 8 + 4)?;
             ShareRecord::Init { group, resource: b.get_u64_le(), partitions: b.get_u32_le() }
+        }
+        CLAIM => {
+            let group = get_str(&mut b)?;
+            need(&b, 8 + 4 + 4 + 4)?;
+            ShareRecord::Claim {
+                group,
+                resource: b.get_u64_le(),
+                partition: b.get_u32_le(),
+                leader_epoch: b.get_i32_le(),
+                state_epoch: b.get_i32_le(),
+            }
         }
         _ => return Err(RecordError::Malformed("unknown tag")),
     };

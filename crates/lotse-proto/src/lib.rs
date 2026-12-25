@@ -479,7 +479,8 @@ impl ErrorCode {
     pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: ErrorCode = ErrorCode(38);
     /// The group is of another kind and has members: a native group joined
     /// by a Kafka consumer, or a Kafka group by a native one (ADR 0154). A
-    /// group changes kind only once its members are gone; Kafka calls this
+    /// group changes kind only once its members are gone, and a share group
+    /// only once its share states are too (ADR 0166); Kafka calls this
     /// `INCONSISTENT_GROUP_PROTOCOL`.
     pub const INCONSISTENT_GROUP_PROTOCOL: ErrorCode = ErrorCode(39);
     /// The group has members (ADR 0154): a group is deleted only once they

@@ -4,7 +4,7 @@
 //! `ShareGroupDescribe`, answered by the coordinator's leader from its applied state ([`describe_share`]).
 //!
 //! A share group is the third kind of group on the native group state (ADR 0154's rule: a group changes kind only
-//! while it has no members). Its members name topics only, never a regular expression (Kafka's request has no field
+//! while it has no members, and a share group only while it holds no share states either). Its members name topics only, never a regular expression (Kafka's request has no field
 //! for one), and no assignor: the group's is Kafka's `simple` ([`crate::groups::simple`]).
 
 use std::collections::BTreeSet;

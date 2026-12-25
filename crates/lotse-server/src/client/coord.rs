@@ -33,7 +33,7 @@ use lotse_rt::{Instant, Runtime};
 use super::{Clients, ClusterView, Outbox, Version, hint, ids, outcome, write_applied};
 use crate::audit::Event;
 use crate::coordinator::{Phase, TxnMeta};
-use crate::groups::Unwritten;
+use crate::groups::{GroupKind, GroupsState, Unwritten};
 use crate::replica::{ProposeError, Proposed, Replica, StateMachine};
 use crate::share::record::{ShareRecord, share_batch};
 use crate::share::states::ShareStates;
@@ -377,10 +377,12 @@ pub(super) enum Then {
     End { producer_id: Option<u64>, epoch: u16 },
     /// `VerifyTxn` with `add`: `NONE` once the partition is written into the transaction.
     Verified,
-    /// `GroupHeartbeat`: the answer once the group's record is written.
-    Heartbeat(GroupHeartbeatResponse),
-    /// `CommitOffsets` or `AddOffsetsToTxn`: the answer, `NONE` once written.
+    /// `GroupHeartbeat` for a group of this kind: the answer once the group's record applied and the member is in it.
+    Heartbeat(GroupHeartbeatResponse, GroupKind),
+    /// `AddOffsetsToTxn`: the answer, `NONE` once written.
     Offsets(CommitOffsetsResponse),
+    /// `CommitOffsets` for the group under this key: the answer once applied, unless a share group took the id.
+    Committed(CommitOffsetsResponse, String),
     /// `DeleteGroups`: the answer once its last group's record is written, which commits after the others; the
     /// groups refused before anything was written keep their codes.
     DeleteGroups(DeleteGroupsResponse, Box<Event>),
@@ -390,13 +392,14 @@ pub(super) enum Then {
     /// `FENCED_STATE_EPOCH`: apply ignored it.
     ShareWritten(super::share_state::ShareWrite),
     /// Kafka's `AlterShareGroupOffsets` or `DeleteShareGroupOffsets`: `NONE` once applied. Its group is busy until
-    /// then and no share write was in flight when it was proposed, so applying it did what it says.
+    /// then and no share write was in flight when it was proposed, so applying it did what it says, unless another
+    /// kind of group had the id by then.
     ShareOffsets(Box<Event>),
     /// A change of a request that needs several records, whose last one is answered: only its event for the audit
     /// log, once written.
     Changed(Box<Event>),
-    /// `ReadShareState` with a leader epoch: the state as claimed once applied, else `FENCED_STATE_EPOCH`.
-    ShareClaimed(super::share_state::ShareWrite),
+    /// `ReadShareState` with a leader epoch: the state held once the claim applied, else `FENCED_STATE_EPOCH`.
+    ShareClaimed(super::share_state::ShareClaim),
     /// The coordinator's own record (completion, timeout): nobody waits.
     Nothing,
 }
@@ -407,6 +410,37 @@ impl Then {
     fn event(&self) -> Option<&Event> {
         match self {
             Then::DeleteGroups(_, e) | Then::ShareOffsets(e) | Then::Changed(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Whether the answer depends on what applying the record did, not only on its being written.
+    fn waits_to_apply(&self) -> bool {
+        matches!(
+            self,
+            Then::ShareWritten(_)
+                | Then::ShareClaimed(_)
+                | Then::ShareOffsets(_)
+                | Then::Heartbeat(..)
+                | Then::Committed(..)
+        )
+    }
+
+    /// Why the record of the change `key` did nothing when it applied, from the state after it. A change is computed
+    /// from the applied state, one at a time per group, but one that takes longer than [`WRITE_TIMEOUT`] to commit is no
+    /// longer waited for, and offsets wait for nothing: a record ahead in the log may have given the id to a share
+    /// group, or to another kind before a share group's came ([`crate::groups::GroupsState::apply_group`]). The next
+    /// try is refused for what the group is by then.
+    fn undone(&self, key: &Busy, state: &GroupsState) -> Option<ErrorCode> {
+        let share = |key: &str| state.groups.get(key).is_some_and(|g| g.kind == GroupKind::Share);
+        match (self, key) {
+            (Then::Heartbeat(r, kind), Busy::Group(key)) if r.member_epoch > 0 => {
+                let group = state.groups.get(key).filter(|g| g.kind == *kind);
+                let joined = group.is_some_and(|g| g.members.contains_key(&r.member_id));
+                (!joined).then_some(ErrorCode::CONCURRENT_GROUP_CHANGE)
+            }
+            (Then::ShareOffsets(_), Busy::Group(key)) => (!share(key)).then_some(ErrorCode::CONCURRENT_GROUP_CHANGE),
+            (Then::Committed(_, key), _) => share(key).then_some(ErrorCode::GROUP_NOT_FOUND),
             _ => None,
         }
     }
@@ -480,13 +514,13 @@ fn error_response(then: &Then, error: ErrorCode, leader_hint: Option<lotse_proto
         Then::ShareClaimed(_) => {
             Response::ReadShareState(lotse_proto::ReadShareStateResponse { error, leader_hint, ..Default::default() })
         }
-        Then::Heartbeat(resp) => Response::GroupHeartbeat(GroupHeartbeatResponse {
+        Then::Heartbeat(resp, _) => Response::GroupHeartbeat(GroupHeartbeatResponse {
             error,
             assignment: None,
             member_epoch: 0,
             ..resp.clone()
         }),
-        Then::Offsets(resp) => {
+        Then::Offsets(resp) | Then::Committed(resp, _) => {
             let mut resp = resp.clone();
             resp.resources.iter_mut().flat_map(|r| r.partitions.iter_mut()).for_each(|p| p.error = error);
             Response::CommitOffsets(resp)
@@ -897,13 +931,13 @@ impl Clients {
             };
             let raft = replica.raft_ref();
             let code = match outcome(raft, w.last, w.term) {
-                // A share write is answered by what applying it did, so it waits for that.
-                Some(ErrorCode::NONE)
-                    if matches!(w.then, Then::ShareWritten(_) | Then::ShareClaimed(_) | Then::ShareOffsets(_))
-                        && replica.applied() < w.last =>
-                {
+                // Answered by what applying it did, so it waits for that.
+                Some(ErrorCode::NONE) if w.then.waits_to_apply() && replica.applied() < w.last => {
                     self.writes.push(w);
                     continue;
+                }
+                Some(ErrorCode::NONE) => {
+                    w.then.undone(&w.key, replica.coordinator().groups()).unwrap_or(ErrorCode::NONE)
                 }
                 Some(code) => code,
                 None if view.now >= w.deadline => ErrorCode::REQUEST_TIMED_OUT,
@@ -943,8 +977,8 @@ impl Clients {
                     Then::ShareClaimed(w) => {
                         Response::ReadShareState(super::share_state::claimed_answer(replica.coordinator().shares(), &w))
                     }
-                    Then::Heartbeat(resp) => Response::GroupHeartbeat(resp),
-                    Then::Offsets(resp) => Response::CommitOffsets(resp),
+                    Then::Heartbeat(resp, _) => Response::GroupHeartbeat(resp),
+                    Then::Offsets(resp) | Then::Committed(resp, _) => Response::CommitOffsets(resp),
                     Then::DeleteGroups(resp, _) => Response::DeleteGroups(resp),
                     Then::DeleteOffsets(resp) => Response::DeleteOffsets(resp),
                     Then::Nothing | Then::Changed(_) => continue,
