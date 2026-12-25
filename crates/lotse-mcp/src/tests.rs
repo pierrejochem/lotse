@@ -108,6 +108,35 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
     }
 }
 
+/// The cluster keeps every group config Kafka defines and acts on ten of
+/// them. An agent that reads another back as set must know it does nothing.
+#[test]
+fn group_config_tools_say_which_keys_have_an_effect() {
+    for name in ["describe_group_configs", "set_group_config"] {
+        let specs = Tools::<lotse_sim::SimRuntime>::list();
+        let d = specs.iter().find(|s| s.name == name).expect("listed").description;
+        let (acts, inert) = d.split_once("Every other key").unwrap_or_else(|| panic!("{name} tells them apart: {d}"));
+        for key in [
+            "share.session.timeout.ms",
+            "share.heartbeat.interval.ms",
+            "share.record.lock.duration.ms",
+            "share.delivery.count.limit",
+            "share.partition.max.record.locks",
+            "share.auto.offset.reset",
+            "share.isolation.level",
+            "share.renew.acknowledge.enable",
+            "errors.deadletterqueue.topic.name",
+            "errors.deadletterqueue.copy.record.enable",
+        ] {
+            assert!(acts.contains(key), "{name}: {key} acts");
+        }
+        for key in ["consumer.*", "streams.*", "share.assignment.interval.ms", "share.assignor.offload.enable"] {
+            assert!(inert.contains(key) && !acts.contains(key), "{name}: {key} does nothing");
+        }
+        assert!(inert.contains("no effect"), "{name}: {d}");
+    }
+}
+
 #[test]
 fn a_token_id_is_sixteen_lowercase_hex_digits_in_every_tool() {
     assert_eq!(tokens::token_id(0xab12), json!("000000000000ab12"));

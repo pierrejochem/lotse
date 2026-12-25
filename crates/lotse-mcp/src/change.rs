@@ -179,15 +179,20 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "set_group_config",
-            "Sets one Kafka group config of a consumer or share group of your tenant, or returns it to its default, \
-             such as share.delivery.count.limit, share.record.lock.duration.ms or \
-             errors.deadletterqueue.topic.name; describe_group_configs lists every key. The group need not exist \
-             yet, and its other configs stay as they are. Needs the tenant admin role on the group's name or a \
-             Kafka ACL alter_configs on the group, and cluster version 0.5.",
+            "Sets one Kafka group config of a group of your tenant, or returns it to its default. Lotse acts on \
+             these, for share groups only: share.session.timeout.ms, share.heartbeat.interval.ms, \
+             share.record.lock.duration.ms, share.delivery.count.limit, share.partition.max.record.locks, \
+             share.auto.offset.reset, share.isolation.level, share.renew.acknowledge.enable, \
+             errors.deadletterqueue.topic.name and errors.deadletterqueue.copy.record.enable. Every other key \
+             (consumer.*, streams.*, share.assignment.interval.ms, share.assignor.offload.enable) is stored for \
+             compatibility with Kafka's tools and has no effect: setting consumer.session.timeout.ms does not change \
+             a consumer group's session timeout. The group need not exist yet, and its other configs stay as they \
+             are. Needs the tenant admin role on the group's name or a Kafka ACL alter_configs on the group, and \
+             cluster version 0.5.",
             json!({
                 "group": {"type": "string", "description": "The group's id."},
                 "key": {"type": "string", "description": "The config's key."},
-                "value": {"type": "string", "description": "The new value, a number or true and false as a string too; leave out to return the config to its default."},
+                "value": {"type": "string", "description": "The new value as a string, for example \"3\" or \"true\"; leave out to return the config to its default."},
             }),
             &["group", "key"],
             false,

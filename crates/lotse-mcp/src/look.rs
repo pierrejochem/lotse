@@ -161,11 +161,16 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "describe_group_configs",
-            "The Kafka group configs in force for one consumer or share group of your tenant, such as \
-             share.delivery.count.limit or errors.deadletterqueue.topic.name: each key with its value (null where \
-             nothing sets one) and its source: group (set for the group), cluster (the cluster file's default) or \
-             kafka (Kafka's default). A group that does not exist yet has configs too. Needs a role that sees the \
-             group, or a Kafka ACL describe_configs on it.",
+            "The Kafka group configs of one group of your tenant: each key with its value (null where nothing sets \
+             one) and its source: group (set for the group), cluster (the cluster file's default) or kafka (Kafka's \
+             default). Lotse acts on these, for share groups only: share.session.timeout.ms, \
+             share.heartbeat.interval.ms, share.record.lock.duration.ms, share.delivery.count.limit, \
+             share.partition.max.record.locks, share.auto.offset.reset, share.isolation.level, \
+             share.renew.acknowledge.enable, errors.deadletterqueue.topic.name and \
+             errors.deadletterqueue.copy.record.enable. Every other key (consumer.*, streams.*, \
+             share.assignment.interval.ms, share.assignor.offload.enable) is stored for compatibility with Kafka's \
+             tools and has no effect, whatever value is shown. A group that does not exist yet has configs too. Needs \
+             a role that sees the group, or a Kafka ACL describe_configs on it.",
             json!({
                 "group": {"type": "string", "description": "The group's id."},
             }),
