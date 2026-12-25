@@ -1177,8 +1177,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// Internal, used by a share partition's leader (KIP-932): writes a
     /// share group's whole settled state on a partition into the
     /// coordinator group, answered once applied. Sending it again is safe:
-    /// the coordinator replaces what it holds. Retried as
-    /// [`Client::read_share_state`] is.
+    /// writes are numbered, so the one held already is answered as written
+    /// and a copy that comes after a later write changes nothing. Retried
+    /// as [`Client::read_share_state`] is.
     pub async fn write_share_state(&self, req: lotse_proto::WriteShareStateRequest) -> Result<(), ClientError> {
         self.retrying(|| self.write_share_state_once(&req)).await
     }
