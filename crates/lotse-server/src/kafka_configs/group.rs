@@ -5,9 +5,12 @@
 //!
 //! A group's configs are kept in the metadata group per tenant and group id
 //! ([`crate::metadata::Change::AlterGroupConfig`]), only the keys set. Lotse
-//! acts on the share group's keys ([`share_config`]); the consumer and
-//! streams keys are known and kept so that Kafka's tools that set them do
-//! not fail, though they change nothing.
+//! acts on the share group's keys and the two of the dead-letter topic
+//! ([`share_config`], [`share_reset`], [`share_session`]), but not on
+//! `share.assignment.interval.ms` and `share.assignor.offload.enable`: the
+//! coordinator assigns in the heartbeat that changes a group. Those two and
+//! the consumer and streams keys are known and kept so that Kafka's tools
+//! that set them do not fail, though they change nothing.
 //!
 //! Kafka bounds several keys by broker configs (`group.share.min.*`,
 //! `group.share.max.*`, `group.consumer.min.*`, ...). Lotse has no such
@@ -17,9 +20,8 @@
 
 // The native requests that set and read group configs use this
 // (`client/group_configs.rs`), and Kafka's config requests for groups
-// (`client/kafka/topics/group_configs.rs`); the share partitions and
-// heartbeats come in later changes. Items only they will use carry
-// `#[allow(dead_code)]` of their own.
+// (`client/kafka/topics/group_configs.rs`); share partitions and heartbeats
+// take what they act on from it.
 
 use std::collections::BTreeMap;
 

@@ -353,6 +353,10 @@ fn the_smallest_described_configs_decode() {
     }
 }
 
+fn kind_name(kind: GroupKind) -> String {
+    kind.name().into()
+}
+
 fn metrics_round_trip(resp: DescribeMetricsResponse) {
     let resp = Response::DescribeMetrics(Box::new(resp));
     let frame = encode_response(3, &resp);
@@ -395,6 +399,11 @@ fn metrics_round_trip_in_full() {
         ..samples::metrics()
     });
     metrics_round_trip(DescribeMetricsResponse { shares_left_out: 1, ..DescribeMetricsResponse::default() });
+    let of = |kind| GroupMetrics { group_id: kind_name(kind), kind, ..GroupMetrics::default() };
+    metrics_round_trip(DescribeMetricsResponse {
+        groups: vec![of(GroupKind::Native), of(GroupKind::Share), of(GroupKind::Consumer)],
+        ..samples::metrics()
+    });
     let len = |shares| {
         encode_response(
             3,

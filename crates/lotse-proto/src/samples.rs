@@ -2008,6 +2008,9 @@ pub fn metrics() -> DescribeMetricsResponse {
                 owned: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
             }],
             offsets: vec![CommittedOffset { resource_id: 7, partition: 0, offset: 42 }],
+            // Tag 8, which the SDKs skip as unknown, is written only for
+            // a kind of Kafka's.
+            kind: GroupKind::Native,
         }],
         // Between nodes only: the SDKs need not know the tags (ADR 0100,
         // ADR 0117).

@@ -327,6 +327,7 @@ fn a_consumer_group_shows_its_members_and_lag() {
             let described = ok(&t, "describe_consumer_group", json!({"group_id": "g"})).await;
             let g = &described["groups"][0];
             assert_eq!(g["members"].as_array().unwrap().len(), 1, "{described}");
+            assert_eq!(g["kind"], "native", "{described}");
             assert_eq!(g["members"][0]["partitions"][0]["stream"], "events", "{described}");
             assert_eq!(g["partitions"][0]["committed_offset"], committed, "{described}");
             assert_eq!(g["partitions"][0]["lag"], latest - committed, "lag is the end less the committed offset");
@@ -1218,6 +1219,9 @@ fn delete_consumer_group_deletes_a_share_group() {
                 rt.sleep(TICK * 5).await;
             }
             assert_eq!(m.assignment(), [("work".to_string(), 0)], "a member of the share group");
+            let described = ok(&root, "describe_consumer_group", json!({"group_id": "sg"})).await;
+            let g = &described["groups"][0];
+            assert_eq!((g["kind"].as_str(), g["total_lag"].is_null()), (Some("share"), true), "{described}");
             let delete = json!({"group_id": "sg", "confirm": "sg"});
             fails(&root, "delete_consumer_group", json!({"group_id": "sg", "confirm": "s"}), "CONFIRMATION_MISMATCH")
                 .await;

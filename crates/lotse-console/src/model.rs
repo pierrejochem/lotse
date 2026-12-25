@@ -363,8 +363,12 @@ pub struct Group {
     pub state: Chip,
     /// Assignment epoch.
     pub epoch: u32,
-    /// Records behind, summed over partitions.
-    pub lag: u64,
+    /// Whose group it is: `native`, `consumer` (Kafka consumers) or `share`
+    /// (Kafka share consumers, who read a partition together).
+    pub kind: String,
+    /// Records behind, summed over partitions; `None` for a share group,
+    /// which commits no offsets.
+    pub lag: Option<u64>,
     /// Lag samples over the last hour, oldest first.
     pub lag_trend: Vec<u64>,
 }
@@ -374,6 +378,8 @@ pub struct Group {
 pub struct Assignment {
     /// Group ID.
     pub group: String,
+    /// Whose group it is, as in the group list.
+    pub kind: String,
     /// Coordinator partition and node.
     pub coordinator: String,
     /// One entry per member.

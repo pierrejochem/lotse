@@ -147,7 +147,7 @@ function Partitions({ d, cluster }: { d: S['StreamDetail']; cluster: string }) {
   );
 }
 
-function Groups({ d }: { d: S['StreamDetail'] }) {
+export function Groups({ d }: { d: S['StreamDetail'] }) {
   if (d.groups.length === 0) return <p className="empty">No consumer group reads this stream.</p>;
   const a = d.assignment;
   return (
@@ -157,6 +157,7 @@ function Groups({ d }: { d: S['StreamDetail'] }) {
           <thead>
             <tr>
               <th scope="col">Group</th>
+              <th scope="col">Kind</th>
               <th scope="col" className="r">Members</th>
               <th scope="col">State</th>
               <th scope="col" className="r">Epoch</th>
@@ -170,11 +171,12 @@ function Groups({ d }: { d: S['StreamDetail'] }) {
               return (
                 <tr key={g.id} className={a?.group === g.id ? 'selected' : undefined}>
                   <th scope="row" className="mono">{g.id}</th>
+                  <td>{g.kind}</td>
                   <td className="r">{g.members}</td>
                   <td><Chip chip={g.state} /></td>
                   <td className="r">{g.epoch}</td>
                   <td className="r" style={{ fontWeight: 600 }}>{count(g.lag)}</td>
-                  <td><Sparkline values={g.lag_trend} tone={rising ? 'warn' : undefined} label={rising ? 'Lag rising over the last hour' : 'Lag steady or falling'} /></td>
+                  <td>{g.kind === 'share' ? NONE : <Sparkline values={g.lag_trend} tone={rising ? 'warn' : undefined} label={rising ? 'Lag rising over the last hour' : 'Lag steady or falling'} />}</td>
                 </tr>
               );
             })}
@@ -185,7 +187,7 @@ function Groups({ d }: { d: S['StreamDetail'] }) {
         <aside className="card stack" aria-labelledby="assign-title" style={{ flex: '2 1 340px', '--gap': '14px' } as React.CSSProperties}>
           <div>
             <h3 id="assign-title" className="h3"><span className="mono" style={{ fontSize: 15 }}>{a.group}</span> assignment</h3>
-            <p className="small muted" style={{ margin: '4px 0 0' }}>Cooperative, assigned by the coordinator on <code>{a.coordinator}</code>.</p>
+            <p className="small muted" style={{ margin: '4px 0 0' }}>{a.kind === 'share' ? 'Share group: members read a partition together. Assigned' : 'Cooperative, assigned'} by the coordinator on <code>{a.coordinator}</code>.</p>
           </div>
           {a.members.map((m) => (
             <div key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 12 }}>

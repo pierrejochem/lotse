@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use lotse_client::{Client, ClientError};
 use lotse_proto::{
-    ConfigEntry, DescribeMetricsResponse, DescribeUpgradeResponse, ErrorCode, GroupMetrics, MetadataResponse,
-    PartitionMetrics, QueueMetrics, ResourceMetadata, group_config_source, kind,
+    ConfigEntry, DescribeMetricsResponse, DescribeUpgradeResponse, ErrorCode, GroupKind, GroupMetrics,
+    MetadataResponse, PartitionMetrics, QueueMetrics, ResourceMetadata, group_config_source, kind,
 };
 use lotse_rt::{Clock, Net, Rng, Spawn};
 use serde_json::{Value, json};
@@ -62,7 +62,8 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "describe_consumer_group",
-            "One consumer group: its members and the partitions each owns, and per partition the committed offset, \
+            "One consumer group: its kind (native, consumer for Kafka consumers, share for a Kafka share group, which \
+             commits no offsets and so has no lag here), its members and the partitions each owns, and per partition the committed offset, \
              the last stable offset, the high watermark and the lag in offsets: to the last stable offset (what a \
              read_committed group can read, `lag`) and to the high watermark.",
             json!({
@@ -598,6 +599,8 @@ pub(crate) async fn describe_consumer_group<R: Net + Clock + Spawn + Rng>(c: &Cl
                     json!({"member_id": mm.member_id, "partitions": owned})
                 })
                 .collect();
+            // A share group commits no offsets: 0 would say it is up to date.
+            let commits = g.kind != GroupKind::Share;
             let mut total = 0u64;
             let mut total_high = 0u64;
             let partitions: Vec<Value> = g
@@ -622,11 +625,12 @@ pub(crate) async fn describe_consumer_group<R: Net + Clock + Spawn + Rng>(c: &Cl
             json!({
                 "group_id": g.group_id,
                 "tenant": g.tenant,
+                "kind": g.kind.name(),
                 "epoch": g.epoch,
                 "members": members,
                 "partitions": partitions,
-                "total_lag": total,
-                "total_lag_to_high_watermark": total_high,
+                "total_lag": commits.then_some(total),
+                "total_lag_to_high_watermark": commits.then_some(total_high),
                 "lag_against": "last_stable_offset",
             })
         })
@@ -639,12 +643,14 @@ pub(crate) async fn describe_consumer_group<R: Net + Clock + Spawn + Rng>(c: &Cl
     let text = groups
         .iter()
         .map(|g| {
+            let lag = g["total_lag"]
+                .as_u64()
+                .map_or("no lag, as a share group commits no offsets".into(), |n| format!("lag {n} offsets"));
             format!(
-                "Group {} in {}: {} members, lag {} offsets.",
+                "Group {} in {}: {} members, {lag}.",
                 group_id,
                 g["tenant"].as_str().unwrap_or_default(),
                 g["members"].as_array().map_or(0, Vec::len),
-                g["total_lag"]
             )
         })
         .collect::<Vec<_>>()

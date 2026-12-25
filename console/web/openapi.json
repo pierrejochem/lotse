@@ -2592,6 +2592,7 @@
         "description": "Who owns which partition in a group.",
         "required": [
           "group",
+          "kind",
           "coordinator",
           "members"
         ],
@@ -2603,6 +2604,10 @@
           "group": {
             "type": "string",
             "description": "Group ID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Whose group it is, as in the group list."
           },
           "members": {
             "type": "array",
@@ -3359,7 +3364,7 @@
           "members",
           "state",
           "epoch",
-          "lag",
+          "kind",
           "lag_trend"
         ],
         "properties": {
@@ -3373,10 +3378,17 @@
             "type": "string",
             "description": "Group ID."
           },
+          "kind": {
+            "type": "string",
+            "description": "Whose group it is: `native`, `consumer` (Kafka consumers) or `share`\n(Kafka share consumers, who read a partition together)."
+          },
           "lag": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Records behind, summed over partitions.",
+            "description": "Records behind, summed over partitions; `None` for a share group,\nwhich commits no offsets.",
             "minimum": 0
           },
           "lag_trend": {

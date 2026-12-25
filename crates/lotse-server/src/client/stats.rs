@@ -24,6 +24,7 @@ use lotse_rt::{HostStats, Instant, Runtime};
 
 use super::{Clients, ClusterView, Outbox, ids, queues};
 use crate::auth::Principal;
+use crate::groups::GroupKind;
 use crate::replica::{Replica, StateMachine};
 use crate::wire::GroupId;
 use lotse_auth::roles::Operation;
@@ -449,6 +450,11 @@ impl Clients {
                     epoch: g.epoch,
                     members,
                     offsets,
+                    kind: match g.kind {
+                        GroupKind::Native => lotse_proto::GroupKind::Native,
+                        GroupKind::Kafka => lotse_proto::GroupKind::Consumer,
+                        GroupKind::Share => lotse_proto::GroupKind::Share,
+                    },
                 });
             }
         }

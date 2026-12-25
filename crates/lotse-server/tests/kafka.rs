@@ -21530,6 +21530,17 @@ fn share_group_metrics_are_in_describe_metrics_and_on_the_metrics_page() {
                 m.unwrap().shares
             };
             assert_eq!(shares(&root).await, std::slice::from_ref(&want));
+            // Each group says its kind, which the console and `lotse mcp` show.
+            let mut consumer = kip848(&rt, "c2", "readers", &["orders"]);
+            assert_eq!(consumer.heartbeat().await.unwrap().error_code, 0);
+            let native_group = lotse_client::GroupConfig::default();
+            let mut member = root.join_group("own", &["orders"], native_group).await.unwrap();
+            member.poll(TICK).await.unwrap();
+            let (_, metrics) = root.node_metrics().await.unwrap().remove(0);
+            let kinds: Vec<_> = metrics.unwrap().groups.into_iter().map(|g| (g.group_id, g.kind)).collect();
+            let of = |id: &str, kind| (id.to_string(), kind);
+            use lotse_proto::GroupKind::{Consumer, Native, Share};
+            assert_eq!(kinds, [of("own", Native), of("readers", Consumer), of("workers", Share)]);
             // Bob sees the tenant; carol the stream alone, and so no group on it.
             let bob = native(&rt, "bob-n", "bob", "bob-pw", lotse_server::DEFAULT_TENANT);
             assert_eq!(shares(&bob).await, [want]);

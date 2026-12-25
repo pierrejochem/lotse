@@ -52,6 +52,8 @@ const TAG_IN_FLIGHT_BYTES: u64 = 5;
 const TAG_DISK: u64 = 6;
 /// `DescribeMetrics`: Kafka share groups on the partitions the node leads.
 const TAG_SHARES: u64 = 7;
+/// `DescribeMetrics`: the kind of each consumer group, in the groups' order.
+const TAG_GROUP_KINDS: u64 = 8;
 /// `DescribeSessions`: the access token a session signed in with.
 const TAG_TOKEN_ID: u64 = 0;
 
@@ -2967,8 +2969,53 @@ pub struct GroupMetrics {
     pub epoch: i32,
     /// Members and what they own.
     pub members: Vec<GroupMemberMetrics>,
-    /// Committed offsets.
+    /// Committed offsets; a share group has none.
     pub offsets: Vec<CommittedOffset>,
+    /// Whose group it is. A tag: other clients may ignore it.
+    pub kind: GroupKind,
+}
+
+/// The consumers a group is for: a group has members of one kind at a time
+/// (ADR 0154, ADR 0166).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupKind {
+    /// Native consumers.
+    #[default]
+    Native,
+    /// Kafka consumers of the KIP-848 protocol.
+    Consumer,
+    /// Kafka share consumers (KIP-932).
+    Share,
+}
+
+impl GroupKind {
+    /// The code on the wire.
+    pub fn code(self) -> u8 {
+        match self {
+            GroupKind::Native => 0,
+            GroupKind::Consumer => 1,
+            GroupKind::Share => 2,
+        }
+    }
+
+    /// The kind a code stands for; a code from a newer version reads as
+    /// native.
+    pub fn from_code(code: u8) -> GroupKind {
+        match code {
+            1 => GroupKind::Consumer,
+            2 => GroupKind::Share,
+            _ => GroupKind::Native,
+        }
+    }
+
+    /// As the console and `lotse mcp` name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupKind::Native => "native",
+            GroupKind::Consumer => "consumer",
+            GroupKind::Share => "share",
+        }
+    }
 }
 
 /// A member of a consumer group.
@@ -3160,6 +3207,11 @@ impl DescribeMetricsResponse {
             v.u64(self.shares_left_out);
             tags.push((TAG_SHARES, v.finish()));
         }
+        if self.groups.iter().any(|g| g.kind != GroupKind::Native) {
+            let mut v = Writer::new();
+            v.array(&self.groups, |w, g| w.u8(g.kind.code()));
+            tags.push((TAG_GROUP_KINDS, v.finish()));
+        }
         if tags.is_empty() {
             w.no_tags();
         } else {
@@ -3259,11 +3311,11 @@ impl DescribeMetricsResponse {
             let offsets = r.array(8 + 4 + 8, |r| {
                 Ok(CommittedOffset { resource_id: r.u64()?, partition: r.u32()?, offset: r.u64()? })
             })?;
-            Ok(GroupMetrics { group_id, tenant, epoch, members, offsets })
+            Ok(GroupMetrics { group_id, tenant, epoch, members, offsets, kind: GroupKind::Native })
         })?;
         let mut removed_through = None;
         let mut responsive = Vec::new();
-        let (mut queues, mut partitions, mut disk) = (queues, partitions, None);
+        let (mut queues, mut partitions, mut groups, mut disk) = (queues, partitions, groups, None);
         let (mut shares, mut shares_left_out) = (Vec::new(), 0);
         for (tag, value) in r.tags()? {
             let mut v = Reader::new(value);
@@ -3328,6 +3380,15 @@ impl DescribeMetricsResponse {
                         })
                     })?;
                     shares_left_out = v.u64()?;
+                }
+                TAG_GROUP_KINDS => {
+                    let kinds = v.array(1, Reader::u8)?;
+                    if kinds.len() != groups.len() {
+                        return Err(DecodeError::Malformed("group kinds"));
+                    }
+                    for (g, kind) in groups.iter_mut().zip(kinds) {
+                        g.kind = GroupKind::from_code(kind);
+                    }
                 }
                 // Unknown tags come from newer versions: skipped.
                 _ => continue,
