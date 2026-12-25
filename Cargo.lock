@@ -1231,6 +1231,7 @@ dependencies = [
  "bytes",
  "lotse-auth",
  "lotse-client",
+ "lotse-kafka",
  "lotse-log",
  "lotse-proto",
  "lotse-raft",

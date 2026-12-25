@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const NAMES: [&str; 35] = [
+const NAMES: [&str; 37] = [
     "cluster_overview",
     "list_resources",
     "describe_stream",
@@ -15,6 +15,7 @@ const NAMES: [&str; 35] = [
     "describe_limits",
     "describe_audit",
     "describe_acls",
+    "describe_group_configs",
     "read_stream",
     "produce",
     "publish",
@@ -30,6 +31,7 @@ const NAMES: [&str; 35] = [
     "set_rate",
     "set_connection_limit",
     "create_acl",
+    "set_group_config",
     "delete_resource",
     "purge_queue",
     "requeue_dead_letters",
@@ -63,6 +65,7 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
         "describe_limits",
         "describe_audit",
         "describe_acls",
+        "describe_group_configs",
         "read_stream",
         "list_offsets",
         "list_tokens",
