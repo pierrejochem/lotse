@@ -454,8 +454,8 @@ fn who_may_alter_a_group_s_configs_still_removes_and_repeats_its_dead_letter_top
         for who in ["pre", "acl"] {
             set_dlq(&mut groups, Some("dlq.a"));
             settle(&mut groups).await;
-            // Every other config, the copy among them, is as before.
-            let request = alter("shop", &[(LIMIT, "7"), (DLQ_COPY, "true")], &[], false);
+            // Every other config is as before; switching the copy off only takes away.
+            let request = alter("shop", &[(LIMIT, "7"), (DLQ_COPY, "false")], &[], false);
             assert_eq!(error_of(&ask(&mut clients, &mut groups, &view, user(who), request).await.0), ErrorCode::NONE);
             // Repeated, as Kafka reads it: trimmed.
             for (same, limit) in [("dlq.a", "8"), (" dlq.a ", "9")] {
@@ -482,6 +482,54 @@ fn who_may_alter_a_group_s_configs_still_removes_and_repeats_its_dead_letter_top
                         .await;
                 assert_eq!(error_of(&r), ErrorCode::UNAUTHORIZED, "{who}: {r:?}");
             }
+        }
+    });
+}
+
+#[test]
+fn only_an_admin_of_the_whole_tenant_switches_the_dead_letter_copy_on() {
+    Sim::new(10).run(|rt| async move {
+        let mut groups = world(&rt, crate::version::KAFKA_SINCE).await;
+        let parts = Parts::new(access_of(&groups, true));
+        let view = parts.view(rt.now());
+        let mut clients = Clients::default();
+        clients.audit_sink.set_active(true);
+        for who in ["pre", "acl"] {
+            // As Kafka reads a boolean: any case, trimmed.
+            for on in ["true", " TRUE "] {
+                for validate_only in [false, true] {
+                    let request = alter("shop", &[(LIMIT, "7"), (DLQ_COPY, on)], &[], validate_only);
+                    let (r, proposed) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+                    match &r {
+                        Response::Refused { code: ErrorCode::UNAUTHORIZED, message } => {
+                            assert!(message.contains(DLQ_COPY), "says what: {message}")
+                        }
+                        other => panic!("{who}: refused as every denial is: {other:?}"),
+                    }
+                    assert_eq!(proposed, 0, "{who}: nothing written");
+                    assert_eq!(clients.audit_sink.take(0).len(), 1, "{who}: audited");
+                }
+            }
+        }
+        assert_eq!((held(&groups, DLQ_COPY), held(&groups, LIMIT)), (None, None));
+        for who in ["adm", "root"] {
+            let request = alter("shop", &[(DLQ_COPY, "true")], &[], false);
+            let (r, _) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+            assert_eq!(error_of(&r), ErrorCode::NONE, "{who}: {r:?}");
+        }
+        // Whoever may alter the group repeats it, which writes nothing, and switches it off or removes it.
+        for who in ["pre", "acl"] {
+            let request = alter("shop", &[(DLQ_COPY, "true")], &[], false);
+            let (r, proposed) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+            assert_eq!((error_of(&r), proposed), (ErrorCode::NONE, 0), "{who}: {r:?}");
+            let request = alter("shop", &[], &[DLQ_COPY], false);
+            let (r, _) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+            assert_eq!((error_of(&r), held(&groups, DLQ_COPY)), (ErrorCode::NONE, None), "{who}: {r:?}");
+            let request = alter("shop", &[(DLQ_COPY, "true")], &[], false);
+            let (r, _) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+            assert_eq!(error_of(&r), ErrorCode::UNAUTHORIZED, "{who}: no longer held");
+            let request = alter("shop", &[(DLQ_COPY, "true")], &[], false);
+            let _ = ask(&mut clients, &mut groups, &view, user("adm"), request).await;
         }
     });
 }

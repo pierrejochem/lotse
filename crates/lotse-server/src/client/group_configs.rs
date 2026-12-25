@@ -10,11 +10,12 @@
 //! configs are kept by tenant and group, and go with the tenant
 //! (`DeleteTenant`), so a tenant created again starts without them.
 //!
-//! One key asks for more (ADR 0166, stricter than Kafka): only an admin of
+//! Two keys ask for more (ADR 0166, stricter than Kafka): only an admin of
 //! the whole tenant or of the cluster, by role, names a share group's
-//! dead-letter topic, [`DLQ_TOPIC_NAME`]. That depends on what the group
-//! holds, since whoever may alter its configs may still remove the topic
-//! or repeat it, so `alter_change` judges it here, on the metadata leader's
+//! dead-letter topic, [`DLQ_TOPIC_NAME`], or switches on the copy of key and
+//! value into it, [`DLQ_COPY_RECORD_ENABLE`]. Both depend on what the group
+//! holds, since whoever may alter its configs may still take either away or
+//! repeat it, so `alter_change` judges them here, on the metadata leader's
 //! applied state, for every way the change comes in. Another node only
 //! refuses early what its own state does not allow.
 //!
@@ -37,7 +38,9 @@ use super::admin::{AdminThen, admin_response};
 use super::{Clients, ClusterView, Outbox};
 use crate::access::Access;
 use crate::auth::Principal;
-use crate::kafka_configs::group::{self, DLQ_TOPIC_NAME, GROUP_CONFIGS, GroupConfigError, Source};
+use crate::kafka_configs::group::{
+    self, DLQ_COPY_RECORD_ENABLE, DLQ_TOPIC_NAME, GROUP_CONFIGS, GroupConfigError, Source,
+};
 use crate::metadata::{self, Change, MetadataState};
 use crate::replica::{Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
@@ -73,11 +76,11 @@ fn too_early() -> Refusal {
 /// `group::alter_change` does not look: the access check lets an anonymous
 /// principal through to this. Each key is named once, set or removed.
 ///
-/// `UNAUTHORIZED` if `principal` names a dead-letter topic it may not
-/// (`Access::names_dead_letter_topics`). The topic the group holds is no
-/// change and is let through, but left out of the record: a change of an
-/// admin's that is ahead of this one in the log and has not applied yet may
-/// remove or replace the topic, and this one must not bring it back.
+/// `UNAUTHORIZED` if `principal` names a dead-letter topic, or switches the
+/// copy on, and may not (`Access::sets_dead_letters`). What the group holds
+/// is no change and is let through, but left out of the record: a change of
+/// an admin's that is ahead of this one in the log and has not applied yet
+/// may remove or replace it, and this one must not bring it back.
 pub(crate) fn alter_change(
     access: &Access,
     principal: &Principal,
@@ -97,19 +100,32 @@ pub(crate) fn alter_change(
             return Err((ErrorCode::INVALID_REQUEST, format!("the group config {key:?} is named twice")));
         }
     }
-    // Blank is Kafka's default, no topic; a value is read trimmed (`group::share_config`).
-    if let Some(Some(topic)) = changes.get(DLQ_TOPIC_NAME)
-        && !topic.trim().is_empty()
-        && let Err(why) = access.names_dead_letter_topics(principal, &req.tenant)
-    {
-        let held = state.group_config(&req.tenant, &req.group).get(DLQ_TOPIC_NAME);
-        if held.is_none_or(|h| h.trim() != topic.trim()) {
+    let held = state.group_config(&req.tenant, &req.group);
+    for key in [DLQ_TOPIC_NAME, DLQ_COPY_RECORD_ENABLE] {
+        let Some(Some(value)) = changes.get(key) else { continue };
+        if !gives_away(key, value) {
+            continue;
+        }
+        let Err(why) = access.sets_dead_letters(principal, &req.tenant, key) else { continue };
+        // A value is read trimmed, a boolean in any case (`group::share_config`).
+        if held.get(key).is_none_or(|h| !gives_away(key, h) || (key == DLQ_TOPIC_NAME && h.trim() != value.trim())) {
             return Err((ErrorCode::UNAUTHORIZED, why));
         }
-        changes.remove(DLQ_TOPIC_NAME);
+        changes.remove(key);
     }
     let change = group::alter_change(state, &req.tenant, &req.group, &changes).map_err(refusal)?;
     Ok((!changes.is_empty()).then_some(change))
+}
+
+/// Whether setting `key` to `value` sends records somewhere: a dead-letter
+/// topic (blank is Kafka's default, none), or the copy of key and value into
+/// it. Whatever else is set only takes away, which is not restricted.
+pub(crate) fn gives_away(key: &str, value: &str) -> bool {
+    match key {
+        DLQ_TOPIC_NAME => !value.trim().is_empty(),
+        DLQ_COPY_RECORD_ENABLE => value.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// The source of a value as the protocol carries it.

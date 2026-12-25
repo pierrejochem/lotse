@@ -112,7 +112,7 @@ impl Window<'_> {
             sum += counter(now).saturating_sub(counter(then));
             any = true;
         }
-        (any && secs > 0.0).then(|| sum as f64 / secs)
+        (any && secs > 0.0).then_some(sum as f64 / secs)
     }
 
     /// p99 of the produces acknowledged in the window, as the upper bound

@@ -797,17 +797,15 @@ impl Access {
         }
     }
 
-    /// Whether `p` may name a share group's dead-letter topic in `tenant`:
-    /// the cluster itself copies what the group gives up there, so an ACL
-    /// or a role on the group alone is not enough (ADR 0166).
-    pub(crate) fn names_dead_letter_topics(&self, p: &Principal, tenant: &str) -> Result<(), String> {
+    /// Whether `p` may set `key`, a share group's dead-letter topic or the
+    /// copy of key and value into it, in `tenant`: the cluster itself writes
+    /// there what the group gives up, so an ACL or a role on the group alone
+    /// is not enough (ADR 0166).
+    pub(crate) fn sets_dead_letters(&self, p: &Principal, tenant: &str, key: &str) -> Result<(), String> {
         if self.administers(p, tenant) {
             Ok(())
         } else {
-            Err(format!(
-                "{p} is no admin of tenant {tenant} and may not set {}; removing it is allowed",
-                crate::kafka_configs::group::DLQ_TOPIC_NAME
-            ))
+            Err(format!("{p} is no admin of tenant {tenant} and may not set {key}; removing it is allowed"))
         }
     }
 

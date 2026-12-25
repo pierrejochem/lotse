@@ -18826,6 +18826,14 @@ fn only_a_tenant_admin_names_a_group_s_dead_letter_topic() {
                     assert_eq!(code, GROUP_AUTHORIZATION_FAILED, "{user} at {node}: gone, not held");
                     let gone = [(DLQ_TOPIC, DELETE, None)];
                     assert_eq!(alter_group_incrementally(&conn, id + 6, "workers", &gone, false).await.0, 0);
+                    // The copy of key and value into the topic is switched on by the same principals only.
+                    let on = [(DLQ_COPY, SET, Some("true"))];
+                    for (k, validate_only) in [true, false].into_iter().enumerate() {
+                        let (code, why) =
+                            alter_group_incrementally(&conn, id + 7 + k as i32, "workers", &on, validate_only).await;
+                        assert_eq!(code, GROUP_AUTHORIZATION_FAILED, "{user} at {node}: {why:?}");
+                        assert!(why.is_some_and(|w| w.contains(DLQ_COPY)), "the message says what");
+                    }
                 }
             }
             stop_all(nodes).await;

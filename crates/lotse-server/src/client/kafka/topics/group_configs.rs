@@ -36,9 +36,9 @@
 //! the metadata leader, which judges it again against its own state.
 //!
 //! Stricter than Kafka, only an admin of the whole tenant names a group's
-//! dead-letter topic (ADR 0166). Whether a request does depends on the
-//! topic the group holds, which this node may know too late, so the leader
-//! alone judges it: a request that names one is forwarded with
+//! dead-letter topic or switches the copy into it on (ADR 0166). Whether a
+//! request does depends on what the group holds, which this node may know
+//! too late, so the leader alone judges it: a request with either is forwarded with
 //! `validate_only` too, and a refusal comes back as 30.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +47,7 @@ use lotse_kafka::messages::describe_configs_response::{DescribeConfigsResourceRe
 use lotse_proto::{AlterGroupConfigsRequest, DescribeGroupConfigsRequest, Request};
 
 use super::{APPEND, DELETE, Decided, Forwarded, How, Op, SET, SUBTRACT, Translating, VERSION_UNKNOWN, code};
+use crate::client::group_configs::gives_away;
 use crate::kafka_configs::Kind;
 use crate::kafka_configs::group::{self, GROUP_CONFIGS, GroupConfig, GroupConfigs, Source};
 use crate::replica::StateMachine;
@@ -247,9 +248,8 @@ pub(super) fn alter<R: lotse_rt::Runtime, S: StateMachine>(
     if let Err(e) = group::alter_change(state, &tenant, name, &changes) {
         return Decided::fail(e.code(), e.to_string());
     }
-    let names_dlq =
-        changes.get(group::DLQ_TOPIC_NAME).is_some_and(|v| v.as_ref().is_some_and(|v| !v.trim().is_empty()));
-    if (validate_only && !names_dlq) || changes.is_empty() {
+    let restricted = changes.iter().any(|(k, v)| v.as_ref().is_some_and(|v| gives_away(k, v)));
+    if (validate_only && !restricted) || changes.is_empty() {
         return Decided::ok();
     }
     let (mut set, mut delete) = (Vec::new(), Vec::new());
