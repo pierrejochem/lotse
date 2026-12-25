@@ -21340,7 +21340,9 @@ fn share_fetch_bytes_are_throttled_like_fetch_bytes() {
             assert_eq!(acquired_values(&r), ["small"], "{r:?}");
             assert!(rt.now() - paused < pause, "while the first is still held");
             let r: ShareFetchResponse = answer(&conn, 101, 1, true).await;
-            assert!(rt.now() - paused >= pause, "held for the pause");
+            // The pause runs from when the first answer was sent, not from when it came: up to the simulated network's
+            // latency (5 ms) earlier, by which this answer may be the faster one.
+            assert!(rt.now() - paused + Duration::from_millis(5) >= pause, "held for the pause");
             assert_eq!((r.error_code, acquired_of(&r)), (0, vec![]), "{r:?}");
             let r: ShareAcknowledgeResponse = answer(&conn, 102, 1, true).await;
             assert_eq!(r.error_code, 0, "in the order they were sent: {r:?}");
