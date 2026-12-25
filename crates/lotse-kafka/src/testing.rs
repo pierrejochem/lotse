@@ -5,8 +5,8 @@
 //! leadership moves, produces idempotently (an id from `InitProducerId`, a sequence per partition, the same batch
 //! sent again until it is answered or time runs out) and fetches from the leader. It is not a production client:
 //! one request at a time per connection, no compression. [`ClassicMember`] is a member of a classic consumer group,
-//! [`ConsumerMember`] one of a group of Kafka's consumer protocol (KIP-848), [`TxnProducer`] a transactional
-//! producer.
+//! [`ConsumerMember`] one of a group of Kafka's consumer protocol (KIP-848), [`ShareConsumer`] one of a share group
+//! (KIP-932), [`TxnProducer`] a transactional producer.
 //!
 //! The pieces it is built from are public too, for tests that write requests byte by byte:
 //! [`encode_request`], [`decode_answer`], [`sign_in`] and [`raw_batch`].
@@ -67,9 +67,11 @@ pub type Reassignment = (i32, Option<Vec<i32>>);
 
 mod classic;
 mod consumer;
+mod share;
 mod txn;
 pub use classic::*;
 pub use consumer::*;
+pub use share::*;
 pub use txn::*;
 
 /// Kafka's error numbers this client acts on.
@@ -201,6 +203,9 @@ pub struct Config {
     /// Sign in with a delegation token: `user` is the token's id, `password` its HMAC in base64, and the first
     /// SCRAM message carries `tokenauth=true`.
     pub token_auth: bool,
+    /// The `share.isolation.level` a [`ShareConsumer`] gives its group when it configures it; `None` leaves the
+    /// group's.
+    pub share_isolation: Option<String>,
 }
 
 impl Config {
@@ -215,6 +220,7 @@ impl Config {
             backoff: Duration::from_millis(20),
             produce_timeout: Duration::from_millis(600),
             token_auth: false,
+            share_isolation: None,
         }
     }
 }

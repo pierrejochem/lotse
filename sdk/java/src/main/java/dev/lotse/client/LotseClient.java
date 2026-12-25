@@ -1724,6 +1724,42 @@ public final class LotseClient implements AutoCloseable {
     }
 
     /**
+     * Changes Kafka group configs of the consumer or share group {@code group} in the client's tenant, such as
+     * {@code share.delivery.count.limit}, all in one change: {@code set} gives keys new values, {@code reset} returns
+     * keys to their default. With {@code validateOnly} the change is checked as if it were made, and nothing is
+     * written. A key Kafka does not define, a value it refuses or a key named twice is
+     * {@link ErrorCode#INVALID_REQUEST}, with Kafka's reason. Needs the tenant admin role on the group's name (or a
+     * Kafka ACL {@code AlterConfigs} on the group) and cluster version 0.5 ({@link ErrorCode#UNSUPPORTED_VERSION}
+     * before).
+     */
+    public void alterGroupConfigs(String group, Map<String, String> set, List<String> reset, boolean validateOnly) {
+        checkOpen();
+        List<Config> configs = new ArrayList<>();
+        new TreeMap<>(set).forEach((k, v) -> configs.add(new Config(k, v)));
+        adminChange(new Request.AlterGroupConfigs(group, configs, reset, validateOnly, cfg.tenant()));
+    }
+
+    /**
+     * The Kafka group configs in force for {@code groups} of the client's tenant, in their order: every config Kafka
+     * defines, with its value and where it comes from ({@link Messages.GroupConfigSource}); a group nothing was set for
+     * has the defaults. Read where {@link #describeConfigs} reads. Needs a role that sees every group named (or a Kafka
+     * ACL {@code DescribeConfigs} on each). A group id that names no group, the empty one, has its own error and no
+     * configs.
+     */
+    public List<Messages.GroupConfigsResult> describeGroupConfigs(List<String> groups) {
+        checkOpen();
+        Request req = new Request.DescribeGroupConfigs(groups, cfg.tenant());
+        return retrying(() -> {
+            Response r = callAdminRead(req);
+            if (!(r instanceof Response.DescribeGroupConfigs d)) {
+                throw Attempt.retry("unexpected response " + r);
+            }
+            adminAnswer(d.error(), d.leaderHint(), d.errorMsg());
+            return d.groups();
+        });
+    }
+
+    /**
      * Sets {@code user}'s password, creating the user if needed: SCRAM-SHA-512's credential and, beside it,
      * SCRAM-SHA-256's for Kafka clients (ADR 0157; a node keeps it from cluster version 0.5), as {@code lotse-client}
      * sets both. Only salted credentials leave the client (a fresh 16-byte salt for each); the password does not.

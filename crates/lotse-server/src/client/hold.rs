@@ -68,6 +68,17 @@ impl<T> Hold<T> {
         Some(item)
     }
 
+    /// A request that a pause does not hold, but that must not overtake a
+    /// request held in `dir`: returned to be served at once, or held behind
+    /// that one.
+    pub(crate) fn follow(&mut self, dir: Dir, item: T) -> Option<T> {
+        if self.held.iter().any(|(d, _)| *d == dir) {
+            self.held.push_back((dir, item));
+            return None;
+        }
+        Some(item)
+    }
+
     /// The held requests to serve at `now`, in order: each direction's
     /// first ones up to one still paused.
     pub(crate) fn due(&mut self, pauses: Pauses, now: Instant) -> Vec<T> {

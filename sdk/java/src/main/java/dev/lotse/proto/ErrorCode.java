@@ -119,6 +119,11 @@ public record ErrorCode(int code) {
     public static final ErrorCode GROUP_NOT_FOUND = new ErrorCode(41);
     /** A member of the group subscribes to the partition's stream, so its committed offset stays (ADR 0154). */
     public static final ErrorCode GROUP_SUBSCRIBED_TO_TOPIC = new ErrorCode(42);
+    /**
+     * A share group's state was written, or claimed, with an older epoch than the one held; nothing changed. Between
+     * nodes only: a client never gets it.
+     */
+    public static final ErrorCode FENCED_STATE_EPOCH = new ErrorCode(43);
 
     private static final List<String> NAMES = List.of(
             "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -131,7 +136,7 @@ public record ErrorCode(int code) {
             "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
             "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE",
             "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "INCONSISTENT_GROUP_PROTOCOL", "GROUP_NOT_EMPTY", "GROUP_NOT_FOUND",
-            "GROUP_SUBSCRIBED_TO_TOPIC");
+            "GROUP_SUBSCRIBED_TO_TOPIC", "FENCED_STATE_EPOCH");
 
     /** Creates a code. */
     public ErrorCode {

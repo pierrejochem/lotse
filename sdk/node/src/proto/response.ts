@@ -143,6 +143,13 @@ export interface DescribeMetricsResponse {
   readonly groups: readonly m.GroupMetrics[];
   /** The node's free space limit and whether it is below it; `null` while it cannot tell (ADR 0122). */
   readonly disk: m.DiskMetrics | null;
+  /**
+   * Kafka share groups on the partitions the node leads or led since it started, as many as the answer has room for.
+   * Empty from a node of an earlier release.
+   */
+  readonly shares: readonly m.ShareMetrics[];
+  /** How many more of them the asker may see, left out for want of room. */
+  readonly sharesLeftOut: bigint;
 }
 export interface SaslHandshakeResponse {
   readonly type: "SaslHandshake";
@@ -292,6 +299,30 @@ export interface DeleteRecordsResponse {
     readonly partitions: readonly DeleteRecordsPartitionResponse[];
   }[];
 }
+/** `DescribeGroupConfigs` (key 84): the Kafka group configs in force, from the metadata group. */
+export interface DescribeGroupConfigsResponse {
+  readonly type: "DescribeGroupConfigs";
+  readonly error: ErrorCodeValue;
+  readonly errorMsg: string | null;
+  readonly leaderHint: m.LeaderHint | null;
+  /** Per group, in the request's order; none with an error. */
+  readonly groups: readonly m.GroupConfigsResult[];
+}
+/** `ReadShareState` (key 85): between nodes only, here for the vectors. */
+export interface ReadShareStateResponse {
+  readonly type: "ReadShareState";
+  readonly error: ErrorCodeValue;
+  readonly leaderHint: m.LeaderHint | null;
+  /** Whether the group has a state for the partition; the rest is zero without one. */
+  readonly found: boolean;
+  readonly leaderEpoch: number;
+  readonly stateEpoch: number;
+  /** The number of the write that set it, 0 for none at these epochs. */
+  readonly write: bigint;
+  /** The share-partition start offset; -1 for one not initialised. */
+  readonly startOffset: bigint;
+  readonly batches: readonly m.ShareStateBatch[];
+}
 /** `DescribeQuotas` (key 70): storage limits and usage, from the metadata leader (ADR 0147). */
 export interface DescribeQuotasResponse {
   readonly type: "DescribeQuotas";
@@ -405,6 +436,8 @@ export type Response =
   | DescribeAclsResponse
   | DeleteAclsResponse
   | DeleteRecordsResponse
+  | DescribeGroupConfigsResponse
+  | ReadShareStateResponse
   | RenewCertificateResponse
   | DescribeCertificateRequestsResponse
   | DescribeTenantsResponse
@@ -633,6 +666,12 @@ export function writeResponse(w: Writer, res: Response): void {
           v.u64(res.disk.freeLimitBytes).bool(res.disk.low);
           tags.push({ tag: m.TAG_DISK, value: v.toBytes() });
         }
+        if (res.shares.length > 0 || res.sharesLeftOut !== 0n) {
+          const v = new Writer();
+          v.array(res.shares, m.putShareMetrics);
+          v.u64(res.sharesLeftOut);
+          tags.push({ tag: m.TAG_SHARES, value: v.toBytes() });
+        }
         if (tags.length === 0) {
           w.noTags();
         } else {
@@ -765,6 +804,20 @@ export function writeResponse(w: Writer, res: Response): void {
         w1.noTags();
       });
       w.noTags();
+      return;
+    case "DescribeGroupConfigs":
+      w.u16(res.error).optString(res.errorMsg);
+      w.array(res.groups, (w1, g) => {
+        w1.string(g.group).u16(g.error);
+        w1.array(g.configs, (w2, c) => w2.string(c.key).optString(c.value).u8(c.source).noTags());
+        w1.noTags();
+      });
+      m.putHint(w, res.leaderHint);
+      return;
+    case "ReadShareState":
+      w.u16(res.error).bool(res.found).i32(res.leaderEpoch).i32(res.stateEpoch).u64(res.write).i64(res.startOffset);
+      m.putShareBatches(w, res.batches);
+      m.putHint(w, res.leaderHint);
       return;
     case "DescribeTokens":
       w.u16(res.error);
@@ -1031,6 +1084,7 @@ export function readResponse(apiKey: number, r: Reader): Response {
     case ApiKey.UNSUBSCRIBE:
     case ApiKey.BIND:
     case ApiKey.UNBIND:
+    case ApiKey.WRITE_SHARE_STATE: // between nodes
     case 44: // DeadLetter, between nodes: answered like an outcome
       return { type: "Outcome", error: r.u16(), leaderHint: m.getHint(r) };
     case ApiKey.CREATE_STREAM:
@@ -1066,6 +1120,7 @@ export function readResponse(apiKey: number, r: Reader): Response {
     case ApiKey.ALTER_RATE:
     case ApiKey.ALTER_CONNECTION_LIMIT:
     case ApiKey.CREATE_ACLS:
+    case ApiKey.ALTER_GROUP_CONFIGS:
       return { type: "Admin", error: r.u16(), errorMsg: r.optString(), leaderHint: m.getHint(r) };
     case ApiKey.DESCRIBE_NODES: {
       const error = r.u16();
@@ -1233,6 +1288,35 @@ export function readResponse(apiKey: number, r: Reader): Response {
       });
       r.tags();
       return { type: "DeleteRecords", resources };
+    }
+    case ApiKey.DESCRIBE_GROUP_CONFIGS: {
+      const error = r.u16();
+      const errorMsg = r.optString();
+      // group, error, an empty array of configs, no tags
+      const groups = r.array(2 + 2 + 1 + 1, (r1) => {
+        const group = r1.string();
+        const groupError = r1.u16();
+        // key, a null value, source, no tags
+        const configs = r1.array(2 + 2 + 1 + 1, (r2) => {
+          const c = { key: r2.string(), value: r2.optString(), source: r2.u8() };
+          r2.tags();
+          return c;
+        });
+        r1.tags();
+        return { group, error: groupError, configs };
+      });
+      return { type: "DescribeGroupConfigs", error, errorMsg, leaderHint: m.getHint(r), groups };
+    }
+    case ApiKey.READ_SHARE_STATE: {
+      const error = r.u16();
+      const found = r.bool();
+      const leaderEpoch = r.i32();
+      const stateEpoch = r.i32();
+      const write = r.u64();
+      const startOffset = r.i64();
+      const batches = m.getShareBatches(r);
+      const leaderHint = m.getHint(r);
+      return { type: "ReadShareState", error, leaderHint, found, leaderEpoch, stateEpoch, write, startOffset, batches };
     }
     case ApiKey.DESCRIBE_AUDIT: {
       const error = r.u16();
@@ -1608,6 +1692,8 @@ function readMetrics(r: Reader): DescribeMetricsResponse {
   let withDetails: m.QueueMetrics[] = queues;
   let withPartitions: m.PartitionMetrics[] = partitions;
   let disk: m.DiskMetrics | null = null;
+  let shares: m.ShareMetrics[] = [];
+  let sharesLeftOut = 0n;
   for (const t of r.tags()) {
     const vr = new Reader(t.value);
     if (t.tag === m.TAG_PARTITION_DETAILS) {
@@ -1642,6 +1728,12 @@ function readMetrics(r: Reader): DescribeMetricsResponse {
     }
     if (t.tag === m.TAG_DISK) {
       disk = { freeLimitBytes: vr.u64(), low: vr.bool() };
+      vr.finish();
+      continue;
+    }
+    if (t.tag === m.TAG_SHARES) {
+      shares = vr.array(m.SHARE_METRICS_MIN, m.getShareMetrics);
+      sharesLeftOut = vr.u64();
       vr.finish();
       continue;
     }
@@ -1687,5 +1779,7 @@ function readMetrics(r: Reader): DescribeMetricsResponse {
     queues: withDetails,
     groups,
     disk,
+    shares,
+    sharesLeftOut,
   };
 }

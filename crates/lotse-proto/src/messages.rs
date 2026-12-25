@@ -50,6 +50,10 @@ const TAG_IN_FLIGHT_BYTES: u64 = 5;
 /// `DescribeMetrics`: the node's free disk limit and whether it is below it
 /// (ADR 0122).
 const TAG_DISK: u64 = 6;
+/// `DescribeMetrics`: Kafka share groups on the partitions the node leads.
+const TAG_SHARES: u64 = 7;
+/// `DescribeMetrics`: the kind of each consumer group, in the groups' order.
+const TAG_GROUP_KINDS: u64 = 8;
 /// `DescribeSessions`: the access token a session signed in with.
 const TAG_TOKEN_ID: u64 = 0;
 
@@ -2734,6 +2738,50 @@ pub struct DescribeMetricsResponse {
     /// The node's free space limit on its data volume and whether it is
     /// below it (ADR 0122); `None` while it cannot tell. A tag.
     pub disk: Option<DiskMetrics>,
+    /// Kafka share groups on the partitions this node leads, or led since it
+    /// started, as many as the answer has room for: the ones with the
+    /// shortest ids first. Not told to other nodes, which do not need them.
+    /// A tag, with `shares_left_out`.
+    pub shares: Vec<ShareMetrics>,
+    /// How many more of them the asker may see, left out for want of room.
+    pub shares_left_out: u64,
+}
+
+/// A Kafka share group (KIP-932) on one stream partition, from the
+/// partition's leader and from every node that led it since it started: a
+/// former leader has nothing in flight and still reports what it counted,
+/// so summing over the nodes counts every record once. The counters run
+/// since the node started, as far as it led the partition; a node keeps
+/// them for a bounded number of partitions, so one may start again at 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareMetrics {
+    /// The group's tenant.
+    pub tenant: String,
+    /// Group id.
+    pub group_id: String,
+    /// The stream.
+    pub resource_id: u64,
+    /// The partition.
+    pub partition: u32,
+    /// Offsets from the group's start offset to its end offset, Kafka's
+    /// in-flight count: what `share.partition.max.record.locks` limits.
+    pub in_flight: u64,
+    /// Records the group gave up, once written: rejected, or delivered as
+    /// often as it allows.
+    pub archived: u64,
+    /// Of those, records written to the group's dead-letter topic.
+    pub dead_letters: u64,
+    /// Of those, records archived without a copy in it, because the topic
+    /// did not take them.
+    pub dead_letters_failed: u64,
+}
+
+impl ShareMetrics {
+    /// The bytes one takes in the answer, for ids of these lengths.
+    pub fn encoded_len(tenant: &str, group_id: &str) -> usize {
+        // Two lengths, the stream, the partition and four counts.
+        2 + tenant.len() + 2 + group_id.len() + 8 + 4 + 4 * 8
+    }
 }
 
 /// A node's free space limit (ADR 0122).
@@ -2921,8 +2969,53 @@ pub struct GroupMetrics {
     pub epoch: i32,
     /// Members and what they own.
     pub members: Vec<GroupMemberMetrics>,
-    /// Committed offsets.
+    /// Committed offsets; a share group has none.
     pub offsets: Vec<CommittedOffset>,
+    /// Whose group it is. A tag: other clients may ignore it.
+    pub kind: GroupKind,
+}
+
+/// The consumers a group is for: a group has members of one kind at a time
+/// (ADR 0154, ADR 0166).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupKind {
+    /// Native consumers.
+    #[default]
+    Native,
+    /// Kafka consumers of the KIP-848 protocol.
+    Consumer,
+    /// Kafka share consumers (KIP-932).
+    Share,
+}
+
+impl GroupKind {
+    /// The code on the wire.
+    pub fn code(self) -> u8 {
+        match self {
+            GroupKind::Native => 0,
+            GroupKind::Consumer => 1,
+            GroupKind::Share => 2,
+        }
+    }
+
+    /// The kind a code stands for; a code from a newer version reads as
+    /// native.
+    pub fn from_code(code: u8) -> GroupKind {
+        match code {
+            1 => GroupKind::Consumer,
+            2 => GroupKind::Share,
+            _ => GroupKind::Native,
+        }
+    }
+
+    /// As the console and `lotse mcp` name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupKind::Native => "native",
+            GroupKind::Consumer => "consumer",
+            GroupKind::Share => "share",
+        }
+    }
 }
 
 /// A member of a consumer group.
@@ -3100,6 +3193,25 @@ impl DescribeMetricsResponse {
             v.u8(u8::from(d.low));
             tags.push((TAG_DISK, v.finish()));
         }
+        if !self.shares.is_empty() || self.shares_left_out > 0 {
+            let mut v = Writer::new();
+            v.array(&self.shares, |w, s| {
+                w.string(&s.tenant);
+                w.string(&s.group_id);
+                w.u64(s.resource_id);
+                w.u32(s.partition);
+                for n in [s.in_flight, s.archived, s.dead_letters, s.dead_letters_failed] {
+                    w.u64(n);
+                }
+            });
+            v.u64(self.shares_left_out);
+            tags.push((TAG_SHARES, v.finish()));
+        }
+        if self.groups.iter().any(|g| g.kind != GroupKind::Native) {
+            let mut v = Writer::new();
+            v.array(&self.groups, |w, g| w.u8(g.kind.code()));
+            tags.push((TAG_GROUP_KINDS, v.finish()));
+        }
         if tags.is_empty() {
             w.no_tags();
         } else {
@@ -3199,11 +3311,12 @@ impl DescribeMetricsResponse {
             let offsets = r.array(8 + 4 + 8, |r| {
                 Ok(CommittedOffset { resource_id: r.u64()?, partition: r.u32()?, offset: r.u64()? })
             })?;
-            Ok(GroupMetrics { group_id, tenant, epoch, members, offsets })
+            Ok(GroupMetrics { group_id, tenant, epoch, members, offsets, kind: GroupKind::Native })
         })?;
         let mut removed_through = None;
         let mut responsive = Vec::new();
-        let (mut queues, mut partitions, mut disk) = (queues, partitions, None);
+        let (mut queues, mut partitions, mut groups, mut disk) = (queues, partitions, groups, None);
+        let (mut shares, mut shares_left_out) = (Vec::new(), 0);
         for (tag, value) in r.tags()? {
             let mut v = Reader::new(value);
             match tag {
@@ -3252,6 +3365,31 @@ impl DescribeMetricsResponse {
                     }
                 }
                 TAG_DISK => disk = Some(DiskMetrics { free_limit_bytes: v.u64()?, low: v.u8()? != 0 }),
+                // an empty tenant and id, resource, partition, four counts.
+                TAG_SHARES => {
+                    shares = v.array(2 + 2 + 8 + 4 + 4 * 8, |r| {
+                        Ok(ShareMetrics {
+                            tenant: r.string()?,
+                            group_id: r.string()?,
+                            resource_id: r.u64()?,
+                            partition: r.u32()?,
+                            in_flight: r.u64()?,
+                            archived: r.u64()?,
+                            dead_letters: r.u64()?,
+                            dead_letters_failed: r.u64()?,
+                        })
+                    })?;
+                    shares_left_out = v.u64()?;
+                }
+                TAG_GROUP_KINDS => {
+                    let kinds = v.array(1, Reader::u8)?;
+                    if kinds.len() != groups.len() {
+                        return Err(DecodeError::Malformed("group kinds"));
+                    }
+                    for (g, kind) in groups.iter_mut().zip(kinds) {
+                        g.kind = GroupKind::from_code(kind);
+                    }
+                }
                 // Unknown tags come from newer versions: skipped.
                 _ => continue,
             }
@@ -3277,6 +3415,8 @@ impl DescribeMetricsResponse {
             removed_through,
             responsive,
             disk,
+            shares,
+            shares_left_out,
         })
     }
 }
@@ -6538,5 +6678,348 @@ impl DeleteRecordsResponse {
         })?;
         r.tags()?;
         Ok(DeleteRecordsResponse { resources })
+    }
+}
+
+/// Sets and removes a consumer or share group's Kafka group configs, such
+/// as `share.delivery.count.limit`. Needs the tenant admin role on the
+/// group's name or a Kafka ACL `AlterConfigs` on the group, and cluster
+/// version 0.5 (`UNSUPPORTED_VERSION` before, nothing written). Answered
+/// with an [`AdminResponse`] once applied; with `validate_only`, once
+/// checked, and nothing is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterGroupConfigsRequest {
+    /// The group.
+    pub group: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// Configs to set, `key = value`.
+    pub set: Vec<(String, String)>,
+    /// Configs to return to their default.
+    pub delete: Vec<String>,
+    /// Check the change as if it were made, and make nothing.
+    pub validate_only: bool,
+}
+
+impl AlterGroupConfigsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group);
+        put_configs(w, &self.set);
+        w.array(&self.delete, |w, k| w.string(k));
+        w.u8(u8::from(self.validate_only));
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (group, set, delete) = (r.string()?, get_configs(r)?, r.array(2, Reader::string)?);
+        let validate_only = r.u8()? != 0;
+        Ok(AlterGroupConfigsRequest { group, tenant: get_tenant(r)?, set, delete, validate_only })
+    }
+}
+
+/// The group configs in force for some groups, every config Kafka defines
+/// with its value and where that comes from. Needs the consumer or viewer
+/// role on every group named, or a Kafka ACL `DescribeConfigs` on it, all
+/// or nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeGroupConfigsRequest {
+    /// The groups.
+    pub groups: Vec<String>,
+    /// The tenant the group ids live in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+}
+
+impl DescribeGroupConfigsRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.array(&self.groups, |w, g| w.string(g));
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let groups = r.array(2, Reader::string)?;
+        Ok(DescribeGroupConfigsRequest { groups, tenant: get_tenant(r)? })
+    }
+}
+
+/// Where a group config's value in force comes from
+/// ([`GroupConfigEntry::source`]).
+pub mod group_config_source {
+    /// Set for the group.
+    pub const GROUP: u8 = 1;
+    /// The cluster's default for share groups (`[kafka]` in the cluster
+    /// file).
+    pub const CLUSTER: u8 = 2;
+    /// Kafka's default.
+    pub const KAFKA: u8 = 3;
+}
+
+/// One group config in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupConfigEntry {
+    /// Its key.
+    pub key: String,
+    /// Its value; `None` where Kafka's default is `null` and nothing sets
+    /// one.
+    pub value: Option<String>,
+    /// Where the value comes from ([`group_config_source`]).
+    pub source: u8,
+}
+
+/// One group's configs in a [`DescribeGroupConfigsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupConfigsResult {
+    /// The group, as the request named it.
+    pub group: String,
+    /// `NONE`, or `INVALID_REQUEST` for the empty group id, which names no
+    /// group.
+    pub error: ErrorCode,
+    /// Every config Kafka defines, in Kafka's order; none with an error.
+    pub configs: Vec<GroupConfigEntry>,
+}
+
+/// The answer to [`DescribeGroupConfigsRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DescribeGroupConfigsResponse {
+    /// Whether the request could be served here at all.
+    pub error: ErrorCode,
+    /// Why, for a refusal.
+    pub error_msg: Option<String>,
+    /// The metadata group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// Per group, in the request's order; none with an error.
+    pub groups: Vec<GroupConfigsResult>,
+}
+
+impl DescribeGroupConfigsResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.opt_string(self.error_msg.as_deref());
+        w.array(&self.groups, |w, g| {
+            w.string(&g.group);
+            w.u16(g.error.0);
+            w.array(&g.configs, |w, c| {
+                w.string(&c.key);
+                w.opt_string(c.value.as_deref());
+                w.u8(c.source);
+                w.no_tags();
+            });
+            w.no_tags();
+        });
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, error_msg) = (ErrorCode(r.u16()?), r.opt_string()?);
+        // group, error, an empty configs array, no tags: 2 + 2 + 1 + 1 bytes.
+        let groups = r.array(6, |r| {
+            let (group, error) = (r.string()?, ErrorCode(r.u16()?));
+            // key, a null value, source, no tags: 2 + 2 + 1 + 1 bytes.
+            let configs = r.array(6, |r| {
+                let c = GroupConfigEntry { key: r.string()?, value: r.opt_string()?, source: r.u8()? };
+                r.tags()?;
+                Ok(c)
+            })?;
+            r.tags()?;
+            Ok(GroupConfigsResult { group, error, configs })
+        })?;
+        Ok(DescribeGroupConfigsResponse { error, error_msg, leader_hint: get_hint(r)?, groups })
+    }
+}
+
+/// What one run of offsets in a share state is ([`ShareStateBatch::state`]),
+/// as Kafka's `RecordState` numbers them; acquired offsets are never written.
+pub mod share_batch_state {
+    /// May be delivered again.
+    pub const AVAILABLE: u8 = 0;
+    /// Accepted by a member: done.
+    pub const ACKNOWLEDGED: u8 = 2;
+    /// Rejected or delivered too often: done.
+    pub const ARCHIVED: u8 = 3;
+    /// On its way to the group's dead-letter topic, then archived.
+    pub const ARCHIVING: u8 = 4;
+}
+
+/// A run of offsets of a share partition in one settled state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareStateBatch {
+    /// Its first offset.
+    pub first: i64,
+    /// Its last offset, inclusive.
+    pub last: i64,
+    /// How often its offsets were delivered.
+    pub delivery_count: u16,
+    /// [`share_batch_state`].
+    pub state: u8,
+}
+
+fn put_share_batches(w: &mut Writer, batches: &[ShareStateBatch]) {
+    w.array(batches, |w, b| {
+        w.i64(b.first);
+        w.i64(b.last);
+        w.u16(b.delivery_count);
+        w.u8(b.state);
+    });
+}
+
+fn get_share_batches(r: &mut Reader) -> Result<Vec<ShareStateBatch>, DecodeError> {
+    // first, last, delivery count, state: 8 + 8 + 2 + 1 bytes.
+    r.array(19, |r| Ok(ShareStateBatch { first: r.i64()?, last: r.i64()?, delivery_count: r.u16()?, state: r.u8()? }))
+}
+
+/// The settled state of a share group on one stream partition, as the
+/// coordinator group keeps it (internal: only nodes send it, the
+/// partition's leader when it loads the partition for the group). Served
+/// by the coordinator's leader once it applied an entry of its term.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadShareStateRequest {
+    /// The share group.
+    pub group: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// The stream.
+    pub resource: u64,
+    /// The partition.
+    pub partition: u32,
+    /// The data partition's leader epoch of the leader that loads the
+    /// state, or −1 to read only. With one, the coordinator raises the
+    /// state's leader epoch to it with a record before it answers (a state
+    /// not found is written not initialised, start offset −1), so no write
+    /// of an earlier leader applies after the answer: Kafka's
+    /// `readStateAndMaybeUpdateLeaderEpoch`. With the leader epoch held
+    /// already the record changes nothing: the request arriving again, late
+    /// or after a lost answer, does not disturb the leader that has loaded
+    /// meanwhile. An epoch below the one held is refused with
+    /// [`ErrorCode::FENCED_STATE_EPOCH`], and a group that is not a share
+    /// group with members with [`ErrorCode::GROUP_NOT_FOUND`]: nothing is
+    /// written for either.
+    pub leader_epoch: i32,
+}
+
+impl ReadShareStateRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group);
+        w.u64(self.resource);
+        w.u32(self.partition);
+        w.i32(self.leader_epoch);
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (group, resource, partition, leader_epoch) = (r.string()?, r.u64()?, r.u32()?, r.i32()?);
+        Ok(ReadShareStateRequest { group, tenant: get_tenant(r)?, resource, partition, leader_epoch })
+    }
+}
+
+/// The answer to [`ReadShareStateRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadShareStateResponse {
+    /// `NONE`, or why it was not served here.
+    pub error: ErrorCode,
+    /// The coordinator group's leader, with [`ErrorCode::NOT_LEADER`].
+    pub leader_hint: Option<LeaderHint>,
+    /// Whether the group has a state for the partition; the rest is zero
+    /// without one.
+    pub found: bool,
+    /// The data partition's leader epoch the state was last written with.
+    pub leader_epoch: i32,
+    /// The state epoch.
+    pub state_epoch: i32,
+    /// The number of the write that set it
+    /// ([`WriteShareStateRequest::write`]), 0 for none at these epochs.
+    pub write: u64,
+    /// The share-partition start offset; −1 for one not initialised.
+    pub start_offset: i64,
+    /// The settled runs at or above the start, in order.
+    pub batches: Vec<ShareStateBatch>,
+}
+
+impl ReadShareStateResponse {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.u16(self.error.0);
+        w.u8(u8::from(self.found));
+        w.i32(self.leader_epoch);
+        w.i32(self.state_epoch);
+        w.u64(self.write);
+        w.i64(self.start_offset);
+        put_share_batches(w, &self.batches);
+        put_hint(w, self.leader_hint);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (error, found) = (ErrorCode(r.u16()?), r.u8()? != 0);
+        let (leader_epoch, state_epoch) = (r.i32()?, r.i32()?);
+        let (write, start_offset) = (r.u64()?, r.i64()?);
+        let batches = get_share_batches(r)?;
+        Ok(ReadShareStateResponse {
+            error,
+            leader_hint: get_hint(r)?,
+            found,
+            leader_epoch,
+            state_epoch,
+            write,
+            start_offset,
+            batches,
+        })
+    }
+}
+
+/// Sets the settled state of a share group on one stream partition
+/// (internal: only nodes send it, the partition's leader). Answered with
+/// an [`OutcomeResponse`] once applied: `FENCED_STATE_EPOCH` when the
+/// state held has a higher state epoch or leader epoch, or a later write
+/// at the same ones, and nothing changes; `NONE`, with nothing written, when
+/// it is the write held already, sent again after a lost answer; `MESSAGE_TOO_LARGE` when the state does not fit one batch;
+/// `UNSUPPORTED_VERSION` below cluster version 0.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteShareStateRequest {
+    /// The share group.
+    pub group: String,
+    /// The tenant the group id lives in (ADR 0062); sent as a tag, absent
+    /// for [`DEFAULT_TENANT`].
+    pub tenant: String,
+    /// The stream.
+    pub resource: u64,
+    /// The partition.
+    pub partition: u32,
+    /// The data partition's leader epoch (its Raft term) of the writer.
+    pub leader_epoch: i32,
+    /// The state epoch.
+    pub state_epoch: i32,
+    /// The number of this write, higher than that of any the writer sent
+    /// before at the same epochs, so that a copy of an earlier one that
+    /// arrives late does not take the state back.
+    pub write: u64,
+    /// The share-partition start offset; −1 for one not initialised.
+    pub start_offset: i64,
+    /// The settled runs at or above the start, in order, not overlapping.
+    pub batches: Vec<ShareStateBatch>,
+}
+
+impl WriteShareStateRequest {
+    pub(crate) fn put(&self, w: &mut Writer) {
+        w.string(&self.group);
+        w.u64(self.resource);
+        w.u32(self.partition);
+        w.i32(self.leader_epoch);
+        w.i32(self.state_epoch);
+        w.u64(self.write);
+        w.i64(self.start_offset);
+        put_share_batches(w, &self.batches);
+        put_tenant(w, &self.tenant);
+    }
+    pub(crate) fn get(r: &mut Reader) -> Result<Self, DecodeError> {
+        let (group, resource, partition) = (r.string()?, r.u64()?, r.u32()?);
+        let (leader_epoch, state_epoch) = (r.i32()?, r.i32()?);
+        let (write, start_offset) = (r.u64()?, r.i64()?);
+        let batches = get_share_batches(r)?;
+        Ok(WriteShareStateRequest {
+            group,
+            tenant: get_tenant(r)?,
+            resource,
+            partition,
+            leader_epoch,
+            state_epoch,
+            write,
+            start_offset,
+            batches,
+        })
     }
 }

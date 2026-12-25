@@ -312,6 +312,14 @@ pub(crate) enum Change {
     /// applied the first, does nothing, so every node holds the same key.
     /// Written only from cluster version 0.5, as tag 51.
     ScramSaltKey { key: SaltKey },
+    /// Kafka group configs of `group` in `tenant` set (`Some`) or removed
+    /// (`None`); those not named stay (Kafka's group configs,
+    /// [`crate::kafka_configs::group`]). Checked when proposed
+    /// ([`crate::kafka_configs::group::alter_change`]); applied as written.
+    /// Does nothing in a deleted tenant, nor for a group new to the
+    /// tenant's configs while it holds [`MAX_CONFIGURED_GROUPS_PER_TENANT`].
+    /// Written only from cluster version 0.5, as tag 53.
+    AlterGroupConfig { tenant: String, group: String, configs: BTreeMap<String, Option<String>> },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -649,6 +657,13 @@ pub(crate) const MAX_CONNECTION_LIMITS: usize = 10_000;
 /// The most Kafka ACLs a tenant holds (ADR 0156).
 pub(crate) const MAX_ACLS_PER_TENANT: usize = 10_000;
 
+/// The most groups of one tenant that hold Kafka group configs, so that the
+/// metadata state, which every snapshot holds whole, stays bounded.
+pub(crate) const MAX_CONFIGURED_GROUPS_PER_TENANT: usize = 10_000;
+
+/// A group's configs where it has none.
+static NO_GROUP_CONFIGS: crate::kafka_configs::group::GroupConfigs = BTreeMap::new();
+
 /// What [`MetadataState::acls_of`] gives for a tenant without ACLs.
 const NO_ACLS: &Acls = &Acls { acls: BTreeSet::new() };
 
@@ -768,6 +783,9 @@ pub(crate) struct MetadataState {
     pub(crate) kafka_configs: BTreeMap<u64, BTreeMap<String, String>>,
     /// Kafka ACLs (ADR 0156), by tenant; a tenant without any has no entry.
     pub(crate) acls: BTreeMap<String, Acls>,
+    /// Kafka group configs, by tenant and group id: the keys set, name to
+    /// value; a group without any has no entry. They go with their tenant.
+    pub(crate) group_configs: BTreeMap<(String, String), crate::kafka_configs::group::GroupConfigs>,
     /// The index of the `AuditCopied` record that said so: itself nothing
     /// the audit log waits for.
     pub(crate) audit_copied_at: u64,
@@ -913,6 +931,24 @@ impl MetadataState {
     /// one that does not exist.
     pub(crate) fn acls_of(&self, tenant: &str) -> &Acls {
         self.acls.get(tenant).unwrap_or(NO_ACLS)
+    }
+
+    /// The Kafka group configs set for `group` in `tenant`: none for a group
+    /// without any, or a tenant that does not exist.
+    pub(crate) fn group_config(&self, tenant: &str, group: &str) -> &crate::kafka_configs::group::GroupConfigs {
+        self.group_configs.get(&(tenant.to_string(), group.to_string())).unwrap_or(&NO_GROUP_CONFIGS)
+    }
+
+    /// How many groups of `tenant` hold Kafka group configs.
+    pub(crate) fn configured_groups_in(&self, tenant: &str) -> usize {
+        self.configured_groups(tenant).count()
+    }
+
+    /// The ids of `tenant`'s groups that hold Kafka group configs, in order:
+    /// what Kafka's `ListConfigResources` lists for resource type `GROUP`.
+    pub(crate) fn configured_groups<'a>(&'a self, tenant: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        let from = (tenant.to_string(), String::new());
+        self.group_configs.range(from..).take_while(move |((t, _), _)| t == tenant).map(|((_, g), _)| g.as_str())
     }
 
     /// Whether a format introduced by cluster version `since` may be
@@ -1258,6 +1294,8 @@ impl MetadataState {
                     self.quotas.retain(|(t, _), _| *t != name);
                     self.rates.retain(|(t, _), _| *t != name);
                     self.acls.remove(&name);
+                    // A tenant created again starts without them.
+                    self.group_configs.retain(|(t, _), _| *t != name);
                 }
             }
             Change::AddAcls { tenant, acls } => {
@@ -1273,6 +1311,29 @@ impl MetadataState {
                 }
                 if !new.is_empty() {
                     self.acls.entry(tenant).or_default().acls.extend(new);
+                }
+            }
+            Change::AlterGroupConfig { tenant, group, configs } => {
+                // Checked when proposed; a delete of the tenant, or other
+                // groups' configs, may have come in between.
+                if !self.tenant_open(&tenant) {
+                    return Ok(());
+                }
+                let key = (tenant, group);
+                if !self.group_configs.contains_key(&key)
+                    && self.configured_groups_in(&key.0) >= MAX_CONFIGURED_GROUPS_PER_TENANT
+                {
+                    return Ok(());
+                }
+                let own = self.group_configs.entry(key.clone()).or_default();
+                for (name, value) in configs {
+                    match value {
+                        Some(v) => own.insert(name, v),
+                        None => own.remove(&name),
+                    };
+                }
+                if own.is_empty() {
+                    self.group_configs.remove(&key);
                 }
             }
             Change::RemoveAcls { tenant, acls } => {
@@ -1779,7 +1840,8 @@ impl MetadataState {
         // credentials (ADR 0157, the same), Kafka delegation tokens' SCRAM
         // credentials (ADR 0159, the same), the made-up salt key (ADR
         // 0163, the same), the pins a Kafka preferred election set, which
-        // go once their node leads (ADR 0160, the same). A later section needs
+        // go once their node leads (ADR 0160, the same), Kafka group configs
+        // (part 5a, the same). A later section needs
         // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
@@ -1806,7 +1868,9 @@ impl MetadataState {
             self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
         let token_scram: Vec<(&u64, &TokenScram)> =
             self.tokens.iter().filter_map(|(id, t)| Some((id, t.scram.as_deref()?))).collect();
-        let sections = if !self.releasing_pins.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let sections = if !self.group_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            30
+        } else if !self.releasing_pins.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             29
         } else if self.scram_salt_key.is_some() && self.writes(crate::version::SCRAM_SALT_KEY_SINCE) {
             28
@@ -2108,6 +2172,14 @@ impl MetadataState {
             b.put_u32_le(self.releasing_pins.len() as u32);
             for g in &self.releasing_pins {
                 b.put_u64_le(*g);
+            }
+        }
+        if sections >= 30 {
+            b.put_u32_le(self.group_configs.len() as u32);
+            for ((tenant, group), configs) in &self.group_configs {
+                put_str(&mut b, tenant);
+                put_str(&mut b, group);
+                put_str_map(&mut b, configs);
             }
         }
         b.freeze()
@@ -2471,6 +2543,16 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
+            for _ in 0..count(b)? {
+                let key = (get_str(b)?, get_str(b)?);
+                let configs = get_str_map(b)?;
+                if configs.is_empty() {
+                    return Err("a group with no configs".into());
+                }
+                s.group_configs.insert(key, configs);
+            }
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2805,6 +2887,20 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(47);
             put_str(&mut b, tenant);
             put_acls(&mut b, acls.iter());
+        }
+        Change::AlterGroupConfig { tenant, group, configs } => {
+            b.put_u8(53);
+            put_str(&mut b, tenant);
+            put_str(&mut b, group);
+            b.put_u32_le(configs.len() as u32);
+            for (name, value) in configs {
+                put_str(&mut b, name);
+                // Whether it is set, then its value.
+                b.put_u8(u8::from(value.is_some()));
+                if let Some(v) = value {
+                    put_str(&mut b, v);
+                }
+            }
         }
         Change::AlterScram { user, hash, credential } => {
             b.put_u8(48);
@@ -3349,6 +3445,21 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
             b.copy_to_slice(&mut key);
             Change::ScramSaltKey { key: SaltKey::from_bytes(key) }
         }
+        53 => {
+            let (tenant, group) = (get_str(b)?, get_str(b)?);
+            let mut configs = BTreeMap::new();
+            for _ in 0..count(b)? {
+                let name = get_str(b)?;
+                need(b, 1)?;
+                let value = match b.get_u8() {
+                    0 => None,
+                    1 => Some(get_str(b)?),
+                    _ => return Err("bad group config flag".into()),
+                };
+                configs.insert(name, value);
+            }
+            Change::AlterGroupConfig { tenant, group, configs }
+        }
         _ => return Err("unknown metadata change".into()),
     };
     if b.has_remaining() {
@@ -3480,6 +3591,23 @@ fn get_flags(b: &mut &[u8]) -> Result<(bool, u8, u64, lotse_queue::LengthLimit),
 
 fn need(b: &&[u8], n: usize) -> Result<(), String> {
     if b.remaining() < n { Err("metadata is truncated".into()) } else { Ok(()) }
+}
+
+/// Names and values, each a string, after their count.
+fn put_str_map(b: &mut BytesMut, map: &BTreeMap<String, String>) {
+    b.put_u32_le(map.len() as u32);
+    for (name, value) in map {
+        put_str(b, name);
+        put_str(b, value);
+    }
+}
+
+fn get_str_map(b: &mut &[u8]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for _ in 0..count(b)? {
+        map.insert(get_str(b)?, get_str(b)?);
+    }
+    Ok(map)
 }
 
 fn count(b: &mut &[u8]) -> Result<u32, String> {

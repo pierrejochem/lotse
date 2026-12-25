@@ -44,6 +44,7 @@ mod code {
     pub(super) const NON_EMPTY_GROUP: i16 = 68;
     pub(super) const GROUP_ID_NOT_FOUND: i16 = 69;
     pub(super) const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
+    pub(super) const FENCED_STATE_EPOCH: i16 = 124;
     pub(super) const NONE: i16 = 0;
     pub(super) const OFFSET_OUT_OF_RANGE: i16 = 1;
     pub(super) const CORRUPT_MESSAGE: i16 = 2;
@@ -113,6 +114,10 @@ mod code {
     pub(super) const UNACCEPTABLE_CREDENTIAL: i16 = 93;
     pub(super) const UNSUPPORTED_ENDPOINT_TYPE: i16 = 115;
     pub(super) const TRANSACTION_ABORTABLE: i16 = 120;
+    pub(super) const INVALID_RECORD_STATE: i16 = 121;
+    pub(super) const SHARE_SESSION_NOT_FOUND: i16 = 122;
+    pub(super) const INVALID_SHARE_SESSION_EPOCH: i16 = 123;
+    pub(super) const SHARE_SESSION_LIMIT_REACHED: i16 = 133;
 }
 
 /// Kafka's `DescribeCluster` endpoint type of brokers; 2 asks for KRaft
@@ -285,6 +290,14 @@ impl Outbox {
         true
     }
 
+    /// Whether every request before `correlation_id` is answered, so that an
+    /// answer to it is written at once.
+    pub(crate) fn kafka_next(&self, correlation_id: u32) -> bool {
+        let Some(k) = &self.kafka else { return true };
+        let k = k.lock().expect("kafka outbox lock");
+        k.order.front().is_some_and(|(id, answer)| *id == correlation_id && answer.is_none())
+    }
+
     /// Gives the request `correlation_id` what it gets back, and writes
     /// every answer no earlier request holds back any more.
     pub(crate) fn kafka_fulfil(&self, correlation_id: u32, reply: Reply) {
@@ -380,6 +393,10 @@ pub(crate) enum KafkaCtx {
     OffsetCommit(groups::OffsetCommitCtx),
     /// `ConsumerGroupHeartbeat`.
     ConsumerGroupHeartbeat(groups::ConsumerHeartbeatCtx),
+    /// `ShareGroupHeartbeat`.
+    ShareGroupHeartbeat(share_groups::ShareHeartbeatCtx),
+    /// `AlterShareGroupOffsets` or `DeleteShareGroupOffsets`.
+    ShareOffsets(share_offsets::ShareOffsetsCtx),
     /// `DeleteGroups`.
     DeleteGroups(group_admin::DeleteGroupsCtx),
     /// `OffsetDelete`.
@@ -407,6 +424,8 @@ impl KafkaCtx {
             KafkaCtx::ListOffsets(c) => return c.answer(response),
             KafkaCtx::OffsetCommit(c) => return c.answer(response),
             KafkaCtx::ConsumerGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::ShareGroupHeartbeat(c) => return c.answer(response),
+            KafkaCtx::ShareOffsets(c) => return c.answer(response),
             KafkaCtx::Txn(c) => return c.answer(response),
             KafkaCtx::DeleteRecords(c) => return c.answer(response),
             KafkaCtx::DeleteGroups(c) => (c.header().clone(), KafkaResponse::DeleteGroups(c.answer(response))),
@@ -460,17 +479,23 @@ enum Then {
     Classic(Box<classic::ClassicRequest>),
     /// An offset commit for the coordinator ([`groups`]).
     Commit(Box<groups::KafkaCommit>),
-    /// A KIP-848 member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the member
-    /// tells of itself ([`groups`]).
+    /// A KIP-848 or share member's heartbeat: the native `GroupHeartbeat`, handled as the principal with what the
+    /// member tells of itself ([`groups`], [`share_groups`]).
     Member(Box<(Request, super::groups::KafkaMember, KafkaCtx)>),
-    /// `ListGroups`, `DescribeGroups` or `ConsumerGroupDescribe`, answered by the coordinator's leader from its
-    /// state and classic groups ([`group_admin`]).
+    /// `ListGroups`, `DescribeGroups`, `ConsumerGroupDescribe` or `ShareGroupDescribe`, answered by the coordinator's
+    /// leader from its state and classic groups ([`group_admin`]).
     GroupAdmin(Box<group_admin::GroupAdmin>),
     /// A transaction request for the coordinator's leader ([`txn`]).
     Txn(Box<txn::KafkaTxnCall>),
     /// A describe request the node finishes: from the coordinator's state, or refused on Kafka's Cluster resource
     /// ([`describe`]).
     Describe(Box<describe::DescribeCall>),
+    /// A `ShareFetch` for the node's share sessions and share partitions ([`share_fetch`]).
+    ShareFetch(Box<share_fetch::ShareFetchCall>),
+    /// A `ShareAcknowledge` for the same ([`share_acks`]).
+    ShareAcknowledge(Box<share_acks::ShareAckCall>),
+    /// A share group offsets request for the coordinator's leader ([`share_offsets`]).
+    ShareOffsets(Box<share_offsets::ShareOffsetsCall>),
 }
 
 /// What a translation reads.
@@ -582,6 +607,13 @@ impl Clients {
             KafkaRequest::ListGroups(r) => group_admin::list_groups(at, r),
             KafkaRequest::DescribeGroups(r) => group_admin::describe_groups(at, r),
             KafkaRequest::ConsumerGroupDescribe(r) => group_admin::consumer_group_describe(at, r),
+            KafkaRequest::ShareGroupHeartbeat(r) => share_groups::share_group_heartbeat(at, r),
+            KafkaRequest::ShareGroupDescribe(r) => group_admin::share_group_describe(at, r),
+            KafkaRequest::ShareFetch(r) => share_fetch::share_fetch(at, r),
+            KafkaRequest::ShareAcknowledge(r) => share_acks::share_acknowledge(at, r),
+            KafkaRequest::DescribeShareGroupOffsets(r) => share_offsets::describe(at, r),
+            KafkaRequest::AlterShareGroupOffsets(r) => share_offsets::alter(at, r),
+            KafkaRequest::DeleteShareGroupOffsets(r) => share_offsets::delete(at, r),
             KafkaRequest::DeleteGroups(r) => group_admin::delete_groups(at, r),
             KafkaRequest::OffsetDelete(r) => group_admin::offset_delete(at, r),
             KafkaRequest::DescribeCluster(d) => describe_cluster(at, d),
@@ -703,6 +735,15 @@ impl Clients {
                 self.kafka_describe(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
             }
+            Then::ShareFetch(call) => self.share_fetch(outbox, *call, (&principal, mechanism), view, groups).await,
+            Then::ShareAcknowledge(call) => {
+                self.share_acknowledge(outbox, *call, (&principal, mechanism), view, groups);
+                Ok(())
+            }
+            Then::ShareOffsets(call) => {
+                self.share_offsets(outbox, *call, (&principal, mechanism), view, groups);
+                Ok(())
+            }
             Then::GroupAdmin(call) => {
                 self.kafka_group_admin(outbox, *call, &principal, mechanism, view, groups);
                 Ok(())
@@ -801,6 +842,7 @@ fn kafka_error(native: ErrorCode, unauthorized: i16) -> i16 {
         ErrorCode::GROUP_NOT_EMPTY => code::NON_EMPTY_GROUP,
         ErrorCode::GROUP_NOT_FOUND => code::GROUP_ID_NOT_FOUND,
         ErrorCode::GROUP_SUBSCRIBED_TO_TOPIC => code::GROUP_SUBSCRIBED_TO_TOPIC,
+        ErrorCode::FENCED_STATE_EPOCH => code::FENCED_STATE_EPOCH,
         ErrorCode::PRODUCER_LIMIT | ErrorCode::CONNECTION_LIMIT => code::THROTTLING_QUOTA_EXCEEDED,
         _ => code::UNKNOWN_SERVER_ERROR,
     }
@@ -1293,6 +1335,13 @@ mod producer_id;
 mod quotas;
 mod records;
 pub(crate) mod sessions;
+pub(crate) mod share;
+pub(crate) mod share_acks;
+pub(crate) mod share_dlq;
+pub(crate) mod share_fetch;
+mod share_groups;
+pub(crate) mod share_offsets;
+pub(crate) mod share_sessions;
 pub(crate) mod tokens;
 pub(super) mod topics;
 pub(super) mod txn;

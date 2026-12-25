@@ -509,6 +509,78 @@ fn alter_and_describe_quotas_reach_the_metadata_leader() {
     });
 }
 
+/// `alter_group_configs` and `describe_group_configs` reach the metadata
+/// leader with the group, what the caller gave and the client's tenant.
+#[test]
+fn group_configs_reach_the_metadata_leader_in_the_client_s_tenant() {
+    use lotse_proto::{
+        AdminResponse, DescribeGroupConfigsResponse, GroupConfigEntry, GroupConfigsResult, MetadataResponse, Request,
+        Response, group_config_source,
+    };
+    use std::sync::{Arc, Mutex};
+    lotse_sim::Sim::new(1).run(|rt| async move {
+        let all = brokers(&[(1, "a")]);
+        let asked: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let log = asked.clone();
+        let pipe = GroupConfigsResult {
+            group: "pipe".into(),
+            error: ErrorCode::NONE,
+            configs: vec![GroupConfigEntry {
+                key: "share.delivery.count.limit".into(),
+                value: Some("7".into()),
+                source: group_config_source::GROUP,
+            }],
+        };
+        let answer = pipe.clone();
+        serve(&rt, "a", move |r| match r {
+            Request::AlterGroupConfigs(_) => {
+                log.lock().unwrap().push(r.clone());
+                Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None })
+            }
+            Request::DescribeGroupConfigs(_) => {
+                log.lock().unwrap().push(r.clone());
+                Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+                    error: ErrorCode::NONE,
+                    error_msg: None,
+                    leader_hint: None,
+                    groups: vec![answer.clone()],
+                })
+            }
+            _ => Response::Metadata(MetadataResponse { brokers: all.clone(), resources: vec![] }),
+        });
+        let mut cfg = crate::ClientConfig::new(vec!["a:9000".into()]);
+        cfg.tenant = "shop".into();
+        let client = crate::Client::new(rt.node("client"), cfg);
+        client
+            .alter_group_configs(
+                "pipe",
+                &[("share.delivery.count.limit", "7")],
+                &["share.record.lock.duration.ms"],
+                true,
+            )
+            .await
+            .expect("altered");
+        assert_eq!(client.describe_group_configs(&["pipe"]).await.expect("described"), vec![pipe]);
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            asked[..],
+            [
+                Request::AlterGroupConfigs(lotse_proto::AlterGroupConfigsRequest {
+                    group: "pipe".into(),
+                    tenant: "shop".into(),
+                    set: vec![("share.delivery.count.limit".into(), "7".into())],
+                    delete: vec!["share.record.lock.duration.ms".into()],
+                    validate_only: true,
+                }),
+                Request::DescribeGroupConfigs(lotse_proto::DescribeGroupConfigsRequest {
+                    groups: vec!["pipe".into()],
+                    tenant: "shop".into(),
+                }),
+            ]
+        );
+    });
+}
+
 /// What `create_token` sends is the hash of the secret and nothing else of
 /// it: the cluster never sees the secret, and the text the caller gets
 /// carries the id the cluster chose.
@@ -747,6 +819,20 @@ mod zone_reads {
                     bindings: vec![],
                 })
             }
+            Request::DescribeGroupConfigs(_) => {
+                Response::DescribeGroupConfigs(lotse_proto::DescribeGroupConfigsResponse {
+                    error,
+                    error_msg: None,
+                    leader_hint: hint,
+                    groups: vec![],
+                })
+            }
+            Request::DescribeAcls(_) => Response::DescribeAcls(lotse_proto::DescribeAclsResponse {
+                error,
+                error_msg: None,
+                leader_hint: hint,
+                acls: vec![],
+            }),
             Request::OffsetFetch(o) => Response::OffsetFetch(OffsetFetchResponse {
                 resources: o
                     .resources
@@ -820,6 +906,35 @@ mod zone_reads {
         )
     }
 
+    /// A partition's end is asked of the resource named by id, never of one that took its name since: a route to an
+    /// older one is looked up again, and an id that is gone is `UNKNOWN_RESOURCE`.
+    #[test]
+    fn the_high_watermark_is_of_the_resource_asked_for() {
+        use lotse_rt::Clock as _;
+        lotse_sim::Sim::new(41).run(|rt| async move {
+            let heard = Heard::default();
+            serve(&rt, "a", &heard, |r| (vec![], common(r)));
+            rt.sleep(Duration::from_millis(1)).await;
+            let c = client(&rt, None);
+            assert_eq!(c.high_watermark(7, 0).await.unwrap(), 0);
+            let asked = |heard: &Heard| heard_of(heard, lotse_proto::ApiKey::LIST_OFFSETS).len();
+            assert_eq!(asked(&heard), 1);
+            // The route was made for an earlier stream of the name.
+            let stale = crate::Route { resource_id: 5, leader: 1, term: 1 };
+            c.routes.lock().unwrap().insert(("s".into(), 0), stale);
+            assert_eq!(c.high_watermark(7, 0).await.unwrap(), 0);
+            assert_eq!(asked(&heard), 2);
+            // The stream asked for is gone, its name another's now.
+            c.names.lock().unwrap().insert(5, "s".into());
+            let gone = c.high_watermark(5, 0).await;
+            assert!(
+                matches!(gone, Err(crate::ClientError::Broker { code: ErrorCode::UNKNOWN_RESOURCE, .. })),
+                "{gone:?}"
+            );
+            assert_eq!(asked(&heard), 2, "the other stream is not asked");
+        });
+    }
+
     /// The requests of kind `key` that were heard, as (host, read_at_least).
     fn heard_of(heard: &Heard, key: lotse_proto::ApiKey) -> Vec<(String, Vec<GroupIndex>)> {
         let heard = heard.lock().unwrap();
@@ -874,7 +989,7 @@ mod zone_reads {
         });
     }
 
-    /// Each of the nine admin reads goes to the lowest-id node in the
+    /// Each of the eleven admin reads goes to the lowest-id node in the
     /// client's zone with both groups' indexes, 0 for one not heard of.
     #[test]
     fn an_admin_read_goes_to_the_zone_with_read_at_least() {
@@ -898,9 +1013,11 @@ mod zone_reads {
             client.describe_upgrade().await.expect("upgrade");
             client.describe_tenants().await.expect("tenants");
             client.describe_role_bindings().await.expect("bindings");
+            client.describe_group_configs(&["g"]).await.expect("group configs");
+            client.describe_acls("default", lotse_auth::acl::AclFilter::default()).await.expect("acls");
             let heard = heard.lock().unwrap();
             let reads: Vec<_> = heard.iter().filter(|(_, _, r)| !matches!(r, Request::Metadata(_))).collect();
-            assert_eq!(reads.len(), 9, "{reads:?}");
+            assert_eq!(reads.len(), 11, "{reads:?}");
             for (host, tags, r) in reads {
                 assert_eq!((host.as_str(), tags), ("b", &at(&[(1, 4), (2, 0)])), "{r:?}");
             }

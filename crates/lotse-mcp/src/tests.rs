@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const NAMES: [&str; 35] = [
+const NAMES: [&str; 37] = [
     "cluster_overview",
     "list_resources",
     "describe_stream",
@@ -15,6 +15,7 @@ const NAMES: [&str; 35] = [
     "describe_limits",
     "describe_audit",
     "describe_acls",
+    "describe_group_configs",
     "read_stream",
     "produce",
     "publish",
@@ -30,6 +31,7 @@ const NAMES: [&str; 35] = [
     "set_rate",
     "set_connection_limit",
     "create_acl",
+    "set_group_config",
     "delete_resource",
     "purge_queue",
     "requeue_dead_letters",
@@ -63,6 +65,7 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
         "describe_limits",
         "describe_audit",
         "describe_acls",
+        "describe_group_configs",
         "read_stream",
         "list_offsets",
         "list_tokens",
@@ -102,6 +105,37 @@ fn tools_are_listed_in_a_fixed_order_with_schemas() {
         if s.destructive {
             assert!(props.contains_key("confirm"), "{} takes confirm", s.name);
         }
+    }
+}
+
+/// The cluster keeps every group config Kafka defines and acts on ten of
+/// them. An agent that reads another back as set must know it does nothing.
+#[test]
+fn group_config_tools_say_which_keys_have_an_effect() {
+    for name in ["describe_group_configs", "set_group_config"] {
+        let specs = Tools::<lotse_sim::SimRuntime>::list();
+        let d = specs.iter().find(|s| s.name == name).expect("listed").description;
+        let (acts, inert) = d.split_once("Every other key").unwrap_or_else(|| panic!("{name} tells them apart: {d}"));
+        for key in [
+            "share.session.timeout.ms",
+            "share.heartbeat.interval.ms",
+            "share.record.lock.duration.ms",
+            "share.delivery.count.limit",
+            "share.partition.max.record.locks",
+            "share.auto.offset.reset",
+            "share.isolation.level",
+            "share.renew.acknowledge.enable",
+            "errors.deadletterqueue.topic.name",
+            "errors.deadletterqueue.copy.record.enable",
+        ] {
+            assert!(acts.contains(key), "{name}: {key} acts");
+        }
+        for key in ["consumer.*", "streams.*", "share.assignment.interval.ms", "share.assignor.offload.enable"] {
+            assert!(inert.contains(key) && !acts.contains(key), "{name}: {key} does nothing");
+        }
+        assert!(inert.contains("no effect"), "{name}: {d}");
+        // Who may alter the configs may not name the topic (ADR 0166).
+        assert_eq!(name == "set_group_config", d.contains("admin of the whole tenant"), "{name}: {d}");
     }
 }
 

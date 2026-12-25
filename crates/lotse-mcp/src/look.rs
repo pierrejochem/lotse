@@ -1,14 +1,14 @@
 //! Tools that look: the cluster, its resources, consumer groups, nodes,
-//! sessions, the upgrade, limits, the audit log and Kafka ACLs. Each sees
-//! what the principal may see: the cluster filters `Metadata` and
-//! `DescribeMetrics` by role.
+//! sessions, the upgrade, limits, the audit log, Kafka ACLs and group
+//! configs. Each sees what the principal may see: the cluster filters
+//! `Metadata` and `DescribeMetrics` by role.
 
 use std::collections::BTreeMap;
 
 use lotse_client::{Client, ClientError};
 use lotse_proto::{
-    ConfigEntry, DescribeMetricsResponse, DescribeUpgradeResponse, ErrorCode, GroupMetrics, MetadataResponse,
-    PartitionMetrics, QueueMetrics, ResourceMetadata, kind,
+    ConfigEntry, DescribeMetricsResponse, DescribeUpgradeResponse, ErrorCode, GroupKind, GroupMetrics,
+    MetadataResponse, PartitionMetrics, QueueMetrics, ResourceMetadata, group_config_source, kind,
 };
 use lotse_rt::{Clock, Net, Rng, Spawn};
 use serde_json::{Value, json};
@@ -62,7 +62,8 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "describe_consumer_group",
-            "One consumer group: its members and the partitions each owns, and per partition the committed offset, \
+            "One consumer group: its kind (native, consumer for Kafka consumers, share for a Kafka share group, which \
+             commits no offsets and so has no lag here), its members and the partitions each owns, and per partition the committed offset, \
              the last stable offset, the high watermark and the lag in offsets: to the last stable offset (what a \
              read_committed group can read, `lag`) and to the high watermark.",
             json!({
@@ -156,6 +157,25 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
              tenant or a cluster admin's.",
             crate::acls::props(json!({"tenant": {"type": "string", "description": "The tenant."}}), true),
             &["tenant"],
+            true,
+            false,
+        ),
+        spec(
+            "describe_group_configs",
+            "The Kafka group configs of one group of your tenant: each key with its value (null where nothing sets \
+             one) and its source: group (set for the group), cluster (the cluster file's default) or kafka (Kafka's \
+             default). Lotse acts on these, for share groups only: share.session.timeout.ms, \
+             share.heartbeat.interval.ms, share.record.lock.duration.ms, share.delivery.count.limit, \
+             share.partition.max.record.locks, share.auto.offset.reset, share.isolation.level, \
+             share.renew.acknowledge.enable, errors.deadletterqueue.topic.name and \
+             errors.deadletterqueue.copy.record.enable. Every other key (consumer.*, streams.*, \
+             share.assignment.interval.ms, share.assignor.offload.enable) is stored for compatibility with Kafka's \
+             tools and has no effect, whatever value is shown. A group that does not exist yet has configs too. Needs \
+             a role that sees the group, or a Kafka ACL describe_configs on it.",
+            json!({
+                "group": {"type": "string", "description": "The group's id."},
+            }),
+            &["group"],
             true,
             false,
         ),
@@ -579,6 +599,8 @@ pub(crate) async fn describe_consumer_group<R: Net + Clock + Spawn + Rng>(c: &Cl
                     json!({"member_id": mm.member_id, "partitions": owned})
                 })
                 .collect();
+            // A share group commits no offsets: 0 would say it is up to date.
+            let commits = g.kind != GroupKind::Share;
             let mut total = 0u64;
             let mut total_high = 0u64;
             let partitions: Vec<Value> = g
@@ -603,11 +625,12 @@ pub(crate) async fn describe_consumer_group<R: Net + Clock + Spawn + Rng>(c: &Cl
             json!({
                 "group_id": g.group_id,
                 "tenant": g.tenant,
+                "kind": g.kind.name(),
                 "epoch": g.epoch,
                 "members": members,
                 "partitions": partitions,
-                "total_lag": total,
-                "total_lag_to_high_watermark": total_high,
+                "total_lag": commits.then_some(total),
+                "total_lag_to_high_watermark": commits.then_some(total_high),
                 "lag_against": "last_stable_offset",
             })
         })
@@ -620,12 +643,14 @@ pub(crate) async fn describe_consumer_group<R: Net + Clock + Spawn + Rng>(c: &Cl
     let text = groups
         .iter()
         .map(|g| {
+            let lag = g["total_lag"]
+                .as_u64()
+                .map_or("no lag, as a share group commits no offsets".into(), |n| format!("lag {n} offsets"));
             format!(
-                "Group {} in {}: {} members, lag {} offsets.",
+                "Group {} in {}: {} members, {lag}.",
                 group_id,
                 g["tenant"].as_str().unwrap_or_default(),
                 g["members"].as_array().map_or(0, Vec::len),
-                g["total_lag"]
             )
         })
         .collect::<Vec<_>>()
@@ -881,4 +906,30 @@ pub(crate) async fn describe_acls<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a
         n => format!("{n} ACLs in tenant {tenant}."),
     };
     done(json!({"tenant": tenant, "acls": acls.iter().map(crate::acls::json).collect::<Vec<_>>()}), text)
+}
+
+/// Where a group config's value comes from, as the tools write it.
+fn config_source(source: u8) -> &'static str {
+    match source {
+        group_config_source::GROUP => "group",
+        group_config_source::CLUSTER => "cluster",
+        group_config_source::KAFKA => "kafka",
+        _ => "unknown",
+    }
+}
+
+pub(crate) async fn describe_group_configs<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let group = a.str("group")?;
+    let Some(d) = c.describe_group_configs(&[group]).await?.into_iter().next() else {
+        return Err(ToolError::new("NO_ANSWER", "the cluster named no group"));
+    };
+    if d.error != ErrorCode::NONE {
+        let why = format!("the cluster refused describing the configs of group {group:?} ({})", d.error);
+        return Err(ToolError::new(d.error.name(), why));
+    }
+    let own = d.configs.iter().filter(|e| e.source == group_config_source::GROUP).count();
+    let configs: Vec<Value> =
+        d.configs.iter().map(|e| json!({"key": e.key, "value": e.value, "source": config_source(e.source)})).collect();
+    let text = format!("{} configs of group {group}, {own} set for the group.", configs.len());
+    done(json!({"group": group, "configs": configs}), text)
 }

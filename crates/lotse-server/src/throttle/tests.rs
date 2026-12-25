@@ -201,3 +201,19 @@ mod addresses {
         assert_eq!(r.tracked(), 1, "only this second's addresses are kept");
     }
 }
+
+#[test]
+fn a_window_takes_the_tightest_rate_for_its_length() {
+    let mut s = MetadataState::default();
+    let rate = |out_bps| Rate { in_bps: None, out_bps, by_cluster_admin: true };
+    let ann = Principal::User { name: "ann".into(), groups: Vec::new() };
+    let of = |s: &MetadataState| Limits::of(s).window_bytes("t", &ann, Dir::Out);
+    assert_eq!(of(&s), None, "no rate, no cap");
+    s.rates.insert(("t".into(), None), rate(Some(500)));
+    assert_eq!(of(&s), Some(5_000), "ten samples of a second");
+    s.rates.insert(("t".into(), Some(Subject::User("ann".into()))), rate(Some(100)));
+    assert_eq!(of(&s), Some(1_000));
+    s.rates.insert(("t".into(), Some(Subject::User("ann".into()))), rate(Some(0)));
+    assert_eq!(of(&s), Some(5_000), "0 is no limit");
+    assert_eq!(Limits::of(&s).window_bytes("t", &ann, Dir::In), None);
+}

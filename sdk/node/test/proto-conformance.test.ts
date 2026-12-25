@@ -13,10 +13,13 @@ import {
   ErrorCode,
   errorName,
   Flags,
+  GroupConfigSource,
   IMPLEMENTED_KEYS,
   isPush,
   isRetriable,
   type Request,
+  type Response,
+  ShareBatchState,
   responseCorrelationId,
   Writer,
 } from "../src/proto/index.js";
@@ -225,7 +228,7 @@ test("a frame with a byte too many is refused as malformed", () => {
 
 test("error codes have the broker's names and retry classes", () => {
   const vectors = lines("error-codes.txt");
-  assert.equal(vectors.length, 44, "codes 0 to 42 and an unknown one");
+  assert.equal(vectors.length, 45, "codes 0 to 43 and an unknown one");
   for (const v of vectors) {
     const code = Number(field(v, 0));
     assert.equal(errorName(code), field(v, 1), field(v, 0));
@@ -308,6 +311,30 @@ test("tag 3 of a metrics answer is read into its queues (ADR 0120)", () => {
       assert.equal(q.consumers[0]!.inFlightBytes, 2048n);
       assert.equal(q.consumers[1]!.inFlightBytes, 0n);
       assert.deepEqual(r.disk, { freeLimitBytes: 1n << 30n, low: true });
+      // Tag 7: Kafka share groups.
+      assert.deepEqual(r.shares, [
+        {
+          tenant: "default",
+          groupId: "pipe",
+          resourceId: 7n,
+          partition: 2,
+          inFlight: 12n,
+          archived: 1n << 33n,
+          deadLetters: 5n,
+          deadLettersFailed: 1n,
+        },
+        {
+          tenant: "shop",
+          groupId: "pipe",
+          resourceId: 9n,
+          partition: 0,
+          inFlight: 0n,
+          archived: 3n,
+          deadLetters: 0n,
+          deadLettersFailed: 0n,
+        },
+      ]);
+      assert.equal(r.sharesLeftOut, 4n);
     }
   }
   assert.ok(found);
@@ -422,4 +449,110 @@ test("the_vector_round_trips", () => {
       [0, "ACLs need cluster version 0.5"],
     ],
   );
+});
+
+/** The group config and share state requests (keys 83 to 86) read as the broker's samples wrote them, field by field. */
+test("group configs and share states read as the broker wrote them", () => {
+  const requests = lines("requests.hex").map((v) => decodeRequest(hex(field(v, 1))).request);
+  const sent = requests.filter((r) =>
+    ["AlterGroupConfigs", "DescribeGroupConfigs", "ReadShareState", "WriteShareState"].includes(r.type),
+  );
+  assert.deepEqual(sent, [
+    {
+      type: "AlterGroupConfigs",
+      group: "pipe",
+      set: [{ key: "share.delivery.count.limit", value: "7" }],
+      delete: ["share.record.lock.duration.ms"],
+      validateOnly: false,
+      tenant: "shop",
+    },
+    {
+      type: "AlterGroupConfigs",
+      group: "pipe",
+      set: [{ key: "share.auto.offset.reset", value: "earliest" }],
+      delete: [],
+      validateOnly: true,
+      tenant: "default",
+    },
+    { type: "DescribeGroupConfigs", groups: ["pipe", "batch"], tenant: "shop" },
+    { type: "ReadShareState", group: "pipe", resourceId: 1n << 40n, partition: 3, leaderEpoch: 4, tenant: "shop" },
+    {
+      type: "WriteShareState",
+      group: "pipe",
+      resourceId: 1n << 40n,
+      partition: 3,
+      leaderEpoch: 4,
+      stateEpoch: 1,
+      write: 7n,
+      startOffset: 120n,
+      batches: [
+        { first: 120n, last: 124n, deliveryCount: 1, state: ShareBatchState.ACKNOWLEDGED },
+        { first: 125n, last: 125n, deliveryCount: 5, state: ShareBatchState.ARCHIVED },
+        { first: 126n, last: 130n, deliveryCount: 2, state: ShareBatchState.AVAILABLE },
+      ],
+      tenant: "default",
+    },
+  ]);
+
+  const answers = (key: number): Response[] =>
+    lines("responses.hex")
+      .filter((v) => !tagged(v) && Number(field(v, 1)) === key)
+      .map((v) => decodeResponse(hex(field(v, 2)), key).response);
+  assert.deepEqual(answers(ApiKey.ALTER_GROUP_CONFIGS), [
+    {
+      type: "Admin",
+      error: ErrorCode.UNSUPPORTED_VERSION,
+      errorMsg: "group configs need cluster version 0.5",
+      leaderHint: null,
+    },
+  ]);
+  const hint = { leader: 3, term: 4n };
+  assert.deepEqual(answers(ApiKey.DESCRIBE_GROUP_CONFIGS), [
+    {
+      type: "DescribeGroupConfigs",
+      error: ErrorCode.NONE,
+      errorMsg: null,
+      leaderHint: null,
+      groups: [
+        {
+          group: "pipe",
+          error: ErrorCode.NONE,
+          configs: [
+            { key: "share.delivery.count.limit", value: "7", source: GroupConfigSource.GROUP },
+            { key: "share.record.lock.duration.ms", value: "15000", source: GroupConfigSource.CLUSTER },
+            { key: "streams.assignor.name", value: null, source: GroupConfigSource.KAFKA },
+          ],
+        },
+        { group: "", error: ErrorCode.INVALID_REQUEST, configs: [] },
+      ],
+    },
+    { type: "DescribeGroupConfigs", error: ErrorCode.NOT_LEADER, errorMsg: null, leaderHint: hint, groups: [] },
+  ]);
+  assert.deepEqual(answers(ApiKey.READ_SHARE_STATE), [
+    {
+      type: "ReadShareState",
+      error: ErrorCode.NONE,
+      leaderHint: null,
+      found: true,
+      leaderEpoch: 4,
+      stateEpoch: 1,
+      write: 7n,
+      startOffset: 120n,
+      batches: [{ first: 125n, last: 125n, deliveryCount: 5, state: ShareBatchState.ARCHIVING }],
+    },
+    {
+      type: "ReadShareState",
+      error: ErrorCode.NOT_LEADER,
+      leaderHint: hint,
+      found: false,
+      leaderEpoch: 0,
+      stateEpoch: 0,
+      write: 0n,
+      startOffset: 0n,
+      batches: [],
+    },
+  ]);
+  assert.deepEqual(answers(ApiKey.WRITE_SHARE_STATE), [
+    { type: "Outcome", error: ErrorCode.FENCED_STATE_EPOCH, leaderHint: null },
+  ]);
 });

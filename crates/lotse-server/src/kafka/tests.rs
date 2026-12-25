@@ -88,7 +88,8 @@ fn without_tls_the_listener_without_names_serves_a_shared_port() {
 
 #[test]
 fn listeners_sharing_a_port_need_names() {
-    let config = |listeners: Vec<KafkaListener>| KafkaConfig { port: Some(9092), listeners };
+    let config =
+        |listeners: Vec<KafkaListener>| KafkaConfig { port: Some(9092), listeners, share_defaults: Default::default() };
     let two = config(vec![listener("payments", None, &["payments.example.com"]), listener("billing", None, &[])]);
     let e = two.check(true).unwrap_err();
     assert!(e.contains("9092") && e.contains("billing") && e.contains("server_names"), "{e}");
@@ -99,7 +100,11 @@ fn listeners_sharing_a_port_need_names() {
     assert!(apart.check(true).is_ok(), "a port of its own needs no names");
     let twice = config(vec![listener("a", None, &["x.example.com"]), listener("b", None, &["X.example.com"])]);
     assert!(twice.check(true).unwrap_err().contains("twice"));
-    let portless = KafkaConfig { port: None, listeners: vec![listener("payments", None, &[])] };
+    let portless = KafkaConfig {
+        port: None,
+        listeners: vec![listener("payments", None, &[])],
+        share_defaults: Default::default(),
+    };
     assert!(portless.check(true).unwrap_err().contains("no port"));
     let nameless = config(vec![listener("", None, &[])]);
     assert!(nameless.check(true).unwrap_err().contains("tenant"));
@@ -122,6 +127,25 @@ fn transaction_requests_are_never_held() {
         KafkaRequest::EndTxn(EndTxnRequest::default()),
     ];
     for request in &requests {
-        assert_eq!(direction(request), None, "{request:?} is held by a throttled connection");
+        assert_eq!(turn(request), Turn::Free, "{request:?} is held by a throttled connection");
+    }
+}
+
+/// What a pause for the byte rate out does to share requests (ADR 0148): only one that asks for data is held, and
+/// none overtakes it.
+#[test]
+fn a_share_fetch_is_held_and_acknowledgements_only_stay_behind_it() {
+    use lotse_kafka::messages::{ShareAcknowledgeRequest, ShareFetchRequest};
+    let fetch = || ShareFetchRequest { max_bytes: 1, max_records: 1, ..Default::default() };
+    assert_eq!(turn(&KafkaRequest::ShareFetch(fetch())), Turn::Data(Dir::Out));
+    let ack = KafkaRequest::ShareAcknowledge(ShareAcknowledgeRequest::default());
+    assert_eq!(turn(&ack), Turn::After(Dir::Out));
+    for r in [
+        ShareFetchRequest { is_renew_ack: true, ..fetch() },
+        ShareFetchRequest { share_session_epoch: -1, ..fetch() },
+        ShareFetchRequest { max_bytes: 0, ..fetch() },
+        ShareFetchRequest { max_records: 0, ..fetch() },
+    ] {
+        assert_eq!(turn(&KafkaRequest::ShareFetch(r.clone())), Turn::After(Dir::Out), "{r:?}");
     }
 }

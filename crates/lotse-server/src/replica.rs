@@ -791,6 +791,12 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         self.state.txns.last_stable_offset(self.applied).max(self.log_start()).min(hw)
     }
 
+    /// Whether transactional data of `producer_id` at `offset`, below the
+    /// last stable offset, belongs to an aborted transaction.
+    pub(crate) fn aborted_at(&self, producer_id: u64, offset: u64) -> bool {
+        self.state.txns.aborted_at(producer_id, offset)
+    }
+
     /// The batch that holds `offset`, which the log holds.
     async fn batch_at(&self, offset: u64) -> Result<Batch, Error> {
         batches(self.log.read(offset, 1).await?)?

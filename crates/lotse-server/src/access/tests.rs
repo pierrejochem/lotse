@@ -66,6 +66,34 @@ fn an_auditor_reads_metadata_but_changes_nothing() {
 }
 
 #[test]
+fn only_nodes_read_and_write_share_states() {
+    let a = access();
+    let read = Request::ReadShareState(ReadShareStateRequest {
+        group: "g".into(),
+        tenant: DEFAULT_TENANT.into(),
+        resource: 7,
+        partition: 0,
+        leader_epoch: -1,
+    });
+    let write = Request::WriteShareState(WriteShareStateRequest {
+        group: "g".into(),
+        tenant: DEFAULT_TENANT.into(),
+        resource: 7,
+        partition: 0,
+        leader_epoch: 1,
+        state_epoch: 0,
+        write: 1,
+        start_offset: 0,
+        batches: vec![],
+    });
+    for r in [&read, &write] {
+        assert!(a.check(&Principal::Node(2), "h", r).is_ok(), "a node sends {r:?}");
+        assert!(a.check(&principal("root"), "h", r).is_err(), "a cluster admin may not send {r:?}");
+        assert!(a.check(&principal("mon"), "h", r).is_err());
+    }
+}
+
+#[test]
 fn binding_an_auditor_needs_0_4() {
     let auditor = RoleBinding {
         subject: Subject::User("aud".into()),
@@ -189,6 +217,50 @@ mod acls {
 
     fn ok(a: &Access, who: &str, r: &Request) -> bool {
         a.check(&user(who), HOST, r).is_ok()
+    }
+
+    /// A group's configs as a topic's (ADR 0156's table): changed by the tenant admin role on the group's name or
+    /// an ACL `AlterConfigs` on the group, seen by any role that sees the group or an ACL `DescribeConfigs`; an
+    /// ACL deny refuses either.
+    #[test]
+    fn group_configs_need_alter_configs_and_describe_configs_on_the_group() {
+        let alter = |group: &str| {
+            Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+                group: group.into(),
+                tenant: "shop".into(),
+                set: vec![],
+                delete: vec![],
+                validate_only: false,
+            })
+        };
+        let describe = |groups: &[&str]| {
+            Request::DescribeGroupConfigs(DescribeGroupConfigsRequest {
+                groups: groups.iter().map(|g| g.to_string()).collect(),
+                tenant: "shop".into(),
+            })
+        };
+        let a = access(vec![], vec![]);
+        assert!(ok(&a, "ta", &alter("pipe")) && ok(&a, "root", &alter("pipe")));
+        for refused in ["c", "p", "alice"] {
+            assert!(!ok(&a, refused, &alter("pipe")), "{refused} may not change a group's configs");
+        }
+        for seen in ["ta", "c", "p", "root"] {
+            assert!(ok(&a, seen, &describe(&["pipe", "batch"])), "{seen} sees the groups' configs");
+        }
+        assert!(!ok(&a, "alice", &describe(&["pipe"])));
+        let a = access(
+            vec![
+                allow(Rt::Group, "pipe", "User:alice", Op::AlterConfigs),
+                allow(Rt::Group, "pipe", "User:alice", Op::DescribeConfigs),
+                deny(Rt::Group, "pipe", "User:ta", Op::AlterConfigs),
+                deny(Rt::Group, "pipe", "User:c", Op::DescribeConfigs),
+            ],
+            vec![],
+        );
+        assert!(ok(&a, "alice", &alter("pipe")) && ok(&a, "alice", &describe(&["pipe"])), "the ACLs allow");
+        assert!(!ok(&a, "alice", &alter("batch")) && !ok(&a, "alice", &describe(&["pipe", "batch"])), "all or nothing");
+        assert!(!ok(&a, "ta", &alter("pipe")) && ok(&a, "ta", &alter("batch")), "a deny refuses a tenant admin");
+        assert!(!ok(&a, "c", &describe(&["pipe"])));
     }
 
     #[test]

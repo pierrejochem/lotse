@@ -21,6 +21,7 @@ lotse-auth.workspace = true
 [dev-dependencies]
 lotse-sim.workspace = true
 lotse-server.workspace = true
+lotse-kafka = { workspace = true, features = ["testing"] }
 lotse-log.workspace = true
 lotse-raft.workspace = true
 

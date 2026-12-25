@@ -12,6 +12,8 @@ import {
   type ErrorCodeValue,
   ExchangeType,
   GaveUpError,
+  GroupConfigSource,
+  type GroupConfigsResult,
   type LeaderHint,
   LotseClient,
   NoAnswerError,
@@ -71,6 +73,8 @@ function notLeader(r: Request): Response {
       return { type: "DescribeUpgrade", error, leaderHint, clusterVersion: null, held: false, turn: null, nodes: [] };
     case "DescribeQuotas":
       return { type: "DescribeQuotas", error, leaderHint, countedAtMs: null, quotas: [] };
+    case "DescribeGroupConfigs":
+      return { type: "DescribeGroupConfigs", error, errorMsg: null, leaderHint, groups: [] };
     case "QueueAction":
       return { type: "QueueAction", error, errorMsg: null, count: 0n, upTo: 0n, more: false, leaderHint };
     default:
@@ -445,6 +449,68 @@ describe("admin calls against scripted brokers", () => {
     assert.equal(a.requests().filter((r) => r.type.startsWith("Describe")).length, 1, "node 1 was asked once, then node 2 directly");
   });
 
+  test("group configs are changed and read in the client's tenant, and a refusal keeps its reason", async () => {
+    const pipe: GroupConfigsResult = {
+      group: "pipe",
+      error: ErrorCode.NONE,
+      configs: [{ key: "share.delivery.count.limit", value: "7", source: GroupConfigSource.GROUP }],
+    };
+    const nowhere: GroupConfigsResult = { group: "", error: ErrorCode.INVALID_REQUEST, configs: [] };
+    serve((r) => {
+      switch (r.type) {
+        case "AlterGroupConfigs":
+          return r.group === "bad" ? admin(ErrorCode.INVALID_REQUEST, "Unknown group config name: x") : ok();
+        case "DescribeGroupConfigs":
+          return r.groups.includes("secret")
+            ? { type: "DescribeGroupConfigs", error: ErrorCode.UNAUTHORIZED, errorMsg: "not yours", leaderHint: null, groups: [] }
+            : { type: "DescribeGroupConfigs", error: ErrorCode.NONE, errorMsg: null, leaderHint: null, groups: [pipe, nowhere] };
+        default:
+          throw new Error(`unexpected ${r.type}`);
+      }
+    });
+    client.close();
+    client = new LotseClient(fx.config([a], { tenant: "shop" }));
+    await client.alterGroupConfigs(
+      "pipe",
+      { "share.session.timeout.ms": "45000", "share.delivery.count.limit": "7" },
+      ["share.record.lock.duration.ms"],
+    );
+    await client.alterGroupConfigs("pipe", { "share.auto.offset.reset": "earliest" }, [], { validateOnly: true });
+    assert.deepEqual(b.requests().filter((r) => r.type === "AlterGroupConfigs"), [
+      {
+        type: "AlterGroupConfigs",
+        group: "pipe",
+        set: [
+          { key: "share.delivery.count.limit", value: "7" },
+          { key: "share.session.timeout.ms", value: "45000" },
+        ],
+        delete: ["share.record.lock.duration.ms"],
+        validateOnly: false,
+        tenant: "shop",
+      },
+      {
+        type: "AlterGroupConfigs",
+        group: "pipe",
+        set: [{ key: "share.auto.offset.reset", value: "earliest" }],
+        delete: [],
+        validateOnly: true,
+        tenant: "shop",
+      },
+    ]);
+    // A group's own refusal is its entry's, not the call's.
+    assert.deepEqual(await client.describeGroupConfigs(["pipe", ""]), [pipe, nowhere]);
+    assert.deepEqual(b.requests().filter((r) => r.type === "DescribeGroupConfigs"), [
+      { type: "DescribeGroupConfigs", groups: ["pipe", ""], tenant: "shop" },
+    ]);
+    const refused = (code: ErrorCodeValue, reason: string) => (e: unknown) =>
+      e instanceof BrokerResponseError && e.code === code && e.brokerMessage === reason;
+    await assert.rejects(
+      client.alterGroupConfigs("bad", { x: "1" }),
+      refused(ErrorCode.INVALID_REQUEST, "Unknown group config name: x"),
+    );
+    await assert.rejects(client.describeGroupConfigs(["secret"]), refused(ErrorCode.UNAUTHORIZED, "not yours"));
+  });
+
   test("certificate requests are made, listed and answered through the leader", async () => {
     const entry: CertificateRequestEntry = {
       id: Buffer.alloc(32, 3),
@@ -624,6 +690,8 @@ describe("admin calls against scripted brokers", () => {
       queues: [],
       groups: [],
       disk: null,
+      shares: [],
+      sharesLeftOut: 0n,
     };
     a.on((_n, r) => (r.type === "Metadata" ? metadata() : m));
     b.on((_n, r) => (r.type === "Metadata" ? metadata() : { ...m, error: ErrorCode.UNAUTHORIZED, nodeId: 2 }));
@@ -700,6 +768,8 @@ describe("admin calls against scripted brokers", () => {
       client.nodeMetrics(),
       client.deleteGroups(["g"]),
       client.deleteOffsets("g", [{ stream: "s", partition: 0 }]),
+      client.alterGroupConfigs("g", {}, []),
+      client.describeGroupConfigs(["g"]),
     ];
     for (const c of calls) {
       await assert.rejects(c, ClientClosedError);

@@ -216,6 +216,21 @@ public class Lotse(public val java: LotseClient) : AutoCloseable {
     public suspend fun describeConfigs(name: String): List<Messages.ConfigEntry> = io { java.describeConfigs(name) }
 
     /**
+     * Changes Kafka group configs of the consumer or share group [group], all in one change: [set] gives keys values,
+     * [reset] returns keys to their default; with [validateOnly] checked only. See [LotseClient.alterGroupConfigs].
+     */
+    public suspend fun alterGroupConfigs(
+        group: String,
+        set: Map<String, String>,
+        reset: List<String> = emptyList(),
+        validateOnly: Boolean = false,
+    ): Unit = io { java.alterGroupConfigs(group, set, reset, validateOnly) }
+
+    /** The Kafka group configs in force for [groups], in their order; see [LotseClient.describeGroupConfigs]. */
+    public suspend fun describeGroupConfigs(groups: List<String>): List<Messages.GroupConfigsResult> =
+        io { java.describeGroupConfigs(groups) }
+
+    /**
      * Sets a user's password: SCRAM-SHA-512's credential and SCRAM-SHA-256's beside it for Kafka clients (ADR 0157),
      * as the Java client sets both; only salted credentials leave the client.
      */

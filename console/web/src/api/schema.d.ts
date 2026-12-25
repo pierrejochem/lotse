@@ -757,6 +757,8 @@ export interface components {
             coordinator: string;
             /** @description Group ID. */
             group: string;
+            /** @description Whose group it is, as in the group list. */
+            kind: string;
             /** @description One entry per member. */
             members: components["schemas"]["AssignedMember"][];
             /** @description Explanation of a handover in progress. */
@@ -1139,10 +1141,16 @@ export interface components {
             /** @description Group ID. */
             id: string;
             /**
-             * Format: int64
-             * @description Records behind, summed over partitions.
+             * @description Whose group it is: `native`, `consumer` (Kafka consumers) or `share`
+             *     (Kafka share consumers, who read a partition together).
              */
-            lag: number;
+            kind: string;
+            /**
+             * Format: int64
+             * @description Records behind, summed over partitions; `None` for a share group,
+             *     which commits no offsets.
+             */
+            lag?: number | null;
             /** @description Lag samples over the last hour, oldest first. */
             lag_trend: number[];
             /**

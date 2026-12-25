@@ -73,11 +73,16 @@ mod coord;
 mod empty;
 mod forward;
 pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT, Forwarded};
+mod group_configs;
 mod groups;
 pub(crate) mod hold;
 mod ids;
 mod kafka;
 pub(crate) use kafka::ProducerIdJob;
+pub(crate) use kafka::share::{LetterOutcome, ShareAnswer, ShareJob, ShareKey, ShareRequest};
+pub(crate) use kafka::share_dlq::{LetterJob, outcome_of};
+pub(crate) use kafka::share_fetch::fetches_nothing;
+pub(crate) use kafka::share_offsets::{SHARE_ENDS_TIMEOUT, ShareEndsJob};
 mod length;
 mod limits;
 mod nodes;
@@ -90,6 +95,7 @@ mod records;
 mod retire;
 pub(crate) mod session;
 mod sessions;
+mod share_state;
 mod stats;
 mod tokens;
 mod upgrade;
@@ -669,6 +675,7 @@ fn zone_read_group(request: &Request, view: &ClusterView<'_>) -> Option<GroupId>
         | Request::DescribeTenants(_)
         | Request::DescribeLimits(_)
         | Request::DescribeAcls(_)
+        | Request::DescribeGroupConfigs(_)
         | Request::DescribeRoleBindings(_) => view.admin.metadata,
         _ => None,
     }
@@ -756,6 +763,8 @@ fn request_resource(request: &Request, access: &crate::access::Access) -> (Strin
         Request::CreateAcls(r) => (String::new(), r.tenant.clone()),
         Request::DescribeAcls(r) => (String::new(), r.tenant.clone()),
         Request::DeleteAcls(r) => (String::new(), r.tenant.clone()),
+        Request::AlterGroupConfigs(r) => (r.group.clone(), r.tenant.clone()),
+        Request::DescribeGroupConfigs(r) => (r.groups.first().cloned().unwrap_or_default(), r.tenant.clone()),
         _ => (String::new(), String::new()),
     }
 }
@@ -815,11 +824,15 @@ fn answer_groups(request: &Request, view: &ClusterView<'_>) -> Vec<GroupId> {
         | Request::DescribeLimits(_)
         | Request::CreateAcls(_)
         | Request::DescribeAcls(_)
-        | Request::DeleteAcls(_) => [metadata, None],
+        | Request::DeleteAcls(_)
+        | Request::AlterGroupConfigs(_)
+        | Request::DescribeGroupConfigs(_) => [metadata, None],
         Request::AppendAudit(_) | Request::DescribeAudit(_) => [None, None],
         Request::InitProducer(_)
         | Request::AddPartitionsToTxn(_)
         | Request::VerifyTxn(_)
+        | Request::ReadShareState(_)
+        | Request::WriteShareState(_)
         | Request::EndTxn(_)
         | Request::AddOffsetsToTxn(_)
         | Request::GroupHeartbeat(_)
@@ -995,6 +1008,20 @@ pub(crate) struct Clients {
     fetch_sessions: kafka::SharedSessions,
     /// Kafka's classic groups while this node coordinates (ADR 0154).
     classic: kafka::classic::ClassicGroups,
+    /// Kafka's share partitions this node leads (KIP-932).
+    shares: kafka::share::SharePartitions,
+    /// Writes to share groups' dead-letter topics for the node to make.
+    letter_jobs: Vec<LetterJob>,
+    /// Kafka's share sessions on this node (KIP-932).
+    share_sessions: kafka::share_sessions::ShareSessions,
+    /// Descriptions of share groups' offsets waiting for partitions' end offsets.
+    share_descriptions: kafka::share_offsets::ShareDescriptions,
+    /// Share fetches waiting for data, their wait or their partitions' loads.
+    share_fetches: Vec<kafka::share_fetch::PendingShareFetch>,
+    /// Share acknowledgements waiting for their partitions' loads or writes.
+    share_acks: Vec<kafka::share_acks::PendingShareAck>,
+    /// What this round's share fetches decoded to find holes compaction left.
+    share_scan: kafka::share_fetch::GapDecode,
 }
 
 impl Clients {
@@ -1120,6 +1147,8 @@ impl Clients {
             },
             Request::AddPartitionsToTxn(req) => self.add_partitions(outbox, id, req, view, groups, false),
             Request::VerifyTxn(req) => self.verify_txn(outbox, id, req, view, groups),
+            Request::ReadShareState(req) => self.read_share_state(outbox.clone(), id, &req, view, groups),
+            Request::WriteShareState(req) => self.write_share_state(outbox, id, req, view, groups),
             Request::EndTxn(req) => self.end_txn(outbox, id, req, view, groups, None),
             Request::WriteTxnMarkers(req) => self.write_markers(outbox, id, req, view, groups),
             Request::Subscribe(req) => self.subscribe(outbox, id, req, &principal, view, groups),
@@ -1192,6 +1221,10 @@ impl Clients {
             Request::CreateAcls(req) => self.create_acls(outbox, id, req, view, groups),
             Request::DescribeAcls(req) => self.describe_acls(&outbox, id, req, at_least, view, groups),
             Request::DeleteAcls(req) => self.delete_acls(outbox, id, req, view, groups),
+            Request::AlterGroupConfigs(req) => {
+                self.alter_group_configs(outbox, id, req, (&principal, mechanism), view, groups)
+            }
+            Request::DescribeGroupConfigs(req) => self.describe_group_configs(&outbox, id, req, at_least, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,
             Request::Forward(req) => self.serve_forward(outbox, id, req, (&principal, mechanism), view, groups).await?,
@@ -1509,6 +1542,10 @@ impl Clients {
         self.settle_queue_writes(view.now, groups);
         self.serve_queues(view, groups).await?;
         self.replay_nacks(view, groups);
+        // A closed connection's share sessions end first, so what their members held is written with the round.
+        self.end_closed_share_sessions(view);
+        self.shares.round(view, groups);
+        self.dead_letters(view, groups).await?;
 
         // Commits bring new data, applying moves the last stable offset.
         let commits: u64 = groups.values().map(|g| g.raft_ref().commit() + g.applied()).sum();
@@ -1524,6 +1561,10 @@ impl Clients {
                 self.fetches.push(f);
             }
         }
+        // Acknowledgements whose writes ended. What is left over belonged to requests whose connections closed.
+        let mut decided = self.shares.take_acks().into_iter().collect();
+        self.settle_share_acks(&mut decided, view, groups);
+        self.retry_share_fetches(committed, &mut decided, view, groups).await?;
         Ok(jobs)
     }
 }

@@ -589,6 +589,8 @@ describe("zone reads against scripted nodes", () => {
         return { type: "DescribeTenants", error, leaderHint, tenants: [] };
       case "DescribeRoleBindings":
         return { type: "DescribeRoleBindings", error, leaderHint, bindings: [] };
+      case "DescribeGroupConfigs":
+        return { type: "DescribeGroupConfigs", error, errorMsg: null, leaderHint, groups: [] };
       case "OffsetFetch":
         return {
           type: "OffsetFetch",
@@ -712,7 +714,7 @@ describe("zone reads against scripted nodes", () => {
     );
   });
 
-  /** Each of the nine admin reads goes to the lowest-id node in the client's zone with both groups' indexes. */
+  /** Each of the ten admin reads goes to the lowest-id node in the client's zone with both groups' indexes. */
   test("anAdminReadGoesToTheZoneWithReadAtLeast", async () => {
     zoneNodes();
     a.applied((r) => (r.type === "Metadata" ? at(1, 4) : []));
@@ -727,8 +729,9 @@ describe("zone reads against scripted nodes", () => {
     await cl.describeUpgrade();
     await cl.describeTenants();
     await cl.describeRoleBindings();
+    await cl.describeGroupConfigs(["g"]);
     const reads = heard.filter((h) => h.request.type !== "Metadata");
-    assert.equal(reads.length, 9, reads.map((h) => h.request.type).join(" "));
+    assert.equal(reads.length, 10, reads.map((h) => h.request.type).join(" "));
     for (const h of reads) {
       assert.equal(`${h.node} [${text(h.readAtLeast)}]`, "2 [1:4 2:0]", h.request.type);
     }
@@ -768,6 +771,21 @@ describe("zone reads against scripted nodes", () => {
     await cl.describeUpgrade();
     await cl.describeUpgrade();
     assert.deepEqual(nodesOf("DescribeUpgrade"), [2, 1, 2, 1]);
+  });
+
+  /** The leader a zone node names when it refuses is asked next, not whichever broker comes first. */
+  test("aRefusedGroupConfigReadGoesToTheLeaderItNames", async () => {
+    zoneNodes();
+    const leaderHint = { leader: 3, term: 2n };
+    b.on((_node, r) =>
+      r.type === "DescribeGroupConfigs"
+        ? { type: "DescribeGroupConfigs", error: ErrorCode.NOT_LEADER, errorMsg: null, leaderHint, groups: [] }
+        : common(r),
+    );
+    const cl = zoneClient("y");
+    await cl.metadata();
+    await cl.describeGroupConfigs(["g"]);
+    assert.deepEqual(nodesOf("DescribeGroupConfigs"), [2, 3]);
   });
 
   /** A group member reads its committed offsets from the lowest-id coordinator voter in its zone. */

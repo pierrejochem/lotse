@@ -59,6 +59,8 @@ export const TAG_PARTITION_DETAILS = 4;
 export const TAG_IN_FLIGHT_BYTES = 5;
 /** The node's free disk limit, in a `DescribeMetrics` answer (ADR 0122). */
 export const TAG_DISK = 6;
+/** Kafka share groups on the partitions the node leads or led, in a `DescribeMetrics` answer. */
+export const TAG_SHARES = 7;
 
 /** Where a new leader is, after `NOT_LEADER` or `FENCED_LEADER_TERM`. */
 export interface LeaderHint {
@@ -799,6 +801,110 @@ export interface DiskMetrics {
   readonly freeLimitBytes: bigint;
   /** Whether it is below the limit now: it goes below when free space falls under the limit and back once it is a tenth above it. */
   readonly low: boolean;
+}
+
+/**
+ * A Kafka share group on one stream partition, from its leader and from every node that led it since it started: a
+ * former leader has nothing in flight and still reports what it counted, so summing over the nodes counts every record
+ * once. The counters run since the node started, for a bounded number of partitions, so one may start again at 0.
+ */
+export interface ShareMetrics {
+  /** The group's tenant. */
+  readonly tenant: string;
+  readonly groupId: string;
+  /** The stream. */
+  readonly resourceId: bigint;
+  readonly partition: number;
+  /** Offsets from the group's start offset to its end offset: what `share.partition.max.record.locks` limits. */
+  readonly inFlight: bigint;
+  /** Records the group gave up: rejected, or delivered as often as it allows. */
+  readonly archived: bigint;
+  /** Of those, records written to the group's dead-letter topic. */
+  readonly deadLetters: bigint;
+  /** Of those, records archived without a copy in it, because the topic did not take them. */
+  readonly deadLettersFailed: bigint;
+}
+
+export function putShareMetrics(w: Writer, s: ShareMetrics): void {
+  w.string(s.tenant).string(s.groupId).u64(s.resourceId).u32(s.partition);
+  w.u64(s.inFlight).u64(s.archived).u64(s.deadLetters).u64(s.deadLettersFailed);
+}
+
+export function getShareMetrics(r: Reader): ShareMetrics {
+  return {
+    tenant: r.string(),
+    groupId: r.string(),
+    resourceId: r.u64(),
+    partition: r.u32(),
+    inFlight: r.u64(),
+    archived: r.u64(),
+    deadLetters: r.u64(),
+    deadLettersFailed: r.u64(),
+  };
+}
+
+/** The fewest bytes a `ShareMetrics` takes: an empty tenant and id, the stream, the partition, four counts. */
+export const SHARE_METRICS_MIN = 2 + 2 + 8 + 4 + 4 * 8;
+
+/** Where a group config's value in force comes from (`GroupConfigEntry.source`). */
+export const GroupConfigSource = {
+  /** Set for the group. */
+  GROUP: 1,
+  /** The cluster's default for share groups (`[kafka]` in the cluster file). */
+  CLUSTER: 2,
+  /** Kafka's default. */
+  KAFKA: 3,
+} as const;
+
+/** One Kafka group config in force. */
+export interface GroupConfigEntry {
+  readonly key: string;
+  /** Its value; `null` where Kafka's default is `null` and nothing sets one. */
+  readonly value: string | null;
+  /** Where the value comes from (`GroupConfigSource`). */
+  readonly source: number;
+}
+
+/** One group's configs in a `DescribeGroupConfigs` answer. */
+export interface GroupConfigsResult {
+  /** The group, as the request named it. */
+  readonly group: string;
+  /** `NONE`, or `INVALID_REQUEST` for the empty group id, which names no group. */
+  readonly error: ErrorCodeValue;
+  /** Every config Kafka defines, in Kafka's order; none with an error. */
+  readonly configs: readonly GroupConfigEntry[];
+}
+
+/** What a run of offsets in a share state is (`ShareStateBatch.state`), as Kafka numbers it. */
+export const ShareBatchState = {
+  /** May be delivered again. */
+  AVAILABLE: 0,
+  /** Accepted by a member: done. */
+  ACKNOWLEDGED: 2,
+  /** Rejected or delivered too often: done. */
+  ARCHIVED: 3,
+  /** On its way to the group's dead-letter topic, then archived. */
+  ARCHIVING: 4,
+} as const;
+
+/** A run of offsets of a share partition in one settled state (between nodes only). */
+export interface ShareStateBatch {
+  readonly first: bigint;
+  /** Its last offset, inclusive. */
+  readonly last: bigint;
+  /** How often its offsets were delivered. */
+  readonly deliveryCount: number;
+  /** One of `ShareBatchState`. */
+  readonly state: number;
+}
+
+export function putShareBatches(w: Writer, batches: readonly ShareStateBatch[]): void {
+  w.array(batches, (w1, b) => w1.i64(b.first).i64(b.last).u16(b.deliveryCount).u8(b.state));
+}
+
+export function getShareBatches(r: Reader): ShareStateBatch[] {
+  // first, last, delivery count, state
+  return r.array(8 + 8 + 2 + 1, (r1) => ({ first: r1.i64(), last: r1.i64(), deliveryCount: r1.u16(), state: r1.u8() }));
 }
 
 export interface ReplicaProgress {

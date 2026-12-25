@@ -130,7 +130,7 @@ fn records_and_state_round_trip() {
     let rec = group_record("billing", &g);
     let batch = lotse_record::Batch::parse(&rec).unwrap().0;
     let Ok(Some(lotse_record::Control::Internal(_, payload))) = lotse_record::control(&batch) else { panic!() };
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert_eq!(s.groups["billing"], g);
     let c = Committed { offset: 42, leader_term: 3, metadata: Some("x".into()) };
     let rec = offsets_record("billing", &[((7, 0), c.clone())]).unwrap();
@@ -149,7 +149,7 @@ fn records_and_state_round_trip() {
     let rec = group_record("billing", &GroupMeta { epoch: 4, ..GroupMeta::default() });
     let batch = lotse_record::Batch::parse(&rec).unwrap().0;
     let Ok(Some(lotse_record::Control::Internal(_, payload))) = lotse_record::control(&batch) else { panic!() };
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert!(!s.groups.contains_key("billing"));
 }
 
@@ -170,7 +170,7 @@ fn instance_ids_and_patterns_round_trip_and_old_forms_stay_readable() {
         other => panic!("{other:?}"),
     };
     assert_eq!(payload[0], VERSION_EXTRAS);
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert_eq!(s.groups["g"], g, "a record carries both");
     let mut b = BytesMut::new();
     s.encode(&mut b);
@@ -192,7 +192,7 @@ fn instance_ids_and_patterns_round_trip_and_old_forms_stay_readable() {
     };
     assert_eq!(payload[0], VERSION);
     let mut only = GroupsState::default();
-    only.apply_group(&payload).unwrap();
+    only.apply_group(&payload, |_| false).unwrap();
     let mut b = BytesMut::new();
     only.encode_instances(&mut b);
     assert!(b.is_empty());
@@ -211,7 +211,7 @@ fn payload_of(record: &Bytes) -> Bytes {
 fn step(s: &mut GroupsState, id: &str, after: &GroupMeta) -> usize {
     let before = s.groups.get(id).cloned();
     let record = group_change_record(id, before.as_ref(), after, false).expect("a native group");
-    s.apply_group(&payload_of(&record)).unwrap();
+    s.apply_group(&payload_of(&record), |_| false).unwrap();
     record.len()
 }
 
@@ -293,11 +293,11 @@ fn a_change_to_a_forgotten_group_leaves_it_forgotten() {
     // Computed while the group existed; applied after a Forget dropped it.
     let record = group_change_record("g", Some(&g), &after, false).unwrap();
     let mut s = GroupsState::default();
-    s.apply_group(&payload_of(&record)).unwrap();
+    s.apply_group(&payload_of(&record), |_| false).unwrap();
     assert!(!s.groups.contains_key("g"), "not back with only member a");
     // A group that did not exist is created by its first record.
     let record = group_change_record("g", None, &after, false).unwrap();
-    s.apply_group(&payload_of(&record)).unwrap();
+    s.apply_group(&payload_of(&record), |_| false).unwrap();
     assert_eq!(s.groups["g"], after);
 }
 
@@ -310,11 +310,11 @@ fn a_damaged_change_record_is_refused() {
     let payload = payload_of(&group_change_record("g", Some(&before), &g, false).unwrap());
     for cut in 1..payload.len() {
         let mut s = GroupsState { groups: [("g".to_string(), before.clone())].into(), ..GroupsState::default() };
-        assert!(s.apply_group(&payload[..cut]).is_err(), "cut at {cut}");
+        assert!(s.apply_group(&payload[..cut], |_| false).is_err(), "cut at {cut}");
     }
     let mut longer = payload.to_vec();
     longer.push(0);
-    assert!(GroupsState::default().apply_group(&longer).is_err(), "trailing bytes");
+    assert!(GroupsState::default().apply_group(&longer, |_| false).is_err(), "trailing bytes");
 }
 
 /// A KIP-848 member as Kafka describes it (ADR 0154).
@@ -349,12 +349,12 @@ fn group_record_version_5_round_trips_kind_and_member_details() {
     let record = group_change_record("g", None, &g, true).expect("written from 0.5");
     let payload = payload_of(&record);
     assert_eq!(payload[0], VERSION_KAFKA);
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert_eq!(s.groups["g"], g, "kind and every member detail come back");
     // A later change writes only the member it changes, details and all.
     let mut after = g.clone();
     after.members.get_mut("other").expect("other").client_host = "/10.0.0.8".into();
-    s.apply_group(&payload_of(&group_change_record("g", Some(&g), &after, true).unwrap())).unwrap();
+    s.apply_group(&payload_of(&group_change_record("g", Some(&g), &after, true).unwrap()), |_| false).unwrap();
     assert_eq!(s.groups["g"], after);
     // A native group is written as version 5 too once 0.5 is in force, and
     // stays native.
@@ -362,16 +362,16 @@ fn group_record_version_5_round_trips_kind_and_member_details() {
     native.members.insert("n".into(), member(&[7]));
     let payload = payload_of(&group_change_record("n", None, &native, true).unwrap());
     assert_eq!(payload[0], VERSION_KAFKA);
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert_eq!(s.groups["n"], native);
     // Damaged: every cut is refused, as are trailing bytes.
     let payload = payload_of(&record);
     for cut in 1..payload.len() {
-        assert!(GroupsState::default().apply_group(&payload[..cut]).is_err(), "cut at {cut}");
+        assert!(GroupsState::default().apply_group(&payload[..cut], |_| false).is_err(), "cut at {cut}");
     }
     let mut longer = payload.to_vec();
     longer.push(0);
-    assert!(GroupsState::default().apply_group(&longer).is_err(), "trailing bytes");
+    assert!(GroupsState::default().apply_group(&longer, |_| false).is_err(), "trailing bytes");
 }
 
 #[test]
@@ -390,13 +390,13 @@ fn a_deleted_group_record_removes_the_group_and_its_offsets() {
     let record = group_delete_record("g", true).expect("written from 0.5");
     let payload = payload_of(&record);
     assert_eq!(payload[0], VERSION_KAFKA);
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert!(!s.groups.contains_key("g") && !s.classic.contains_key("g"), "the group is gone, whatever its kind");
     assert_eq!(s.offsets.keys().collect::<Vec<_>>(), [&("h".to_string(), 7, 0)], "only its own offsets go");
     assert!(s.groups.contains_key("h"));
     // Deleting a group that is not there changes nothing.
     let before = s.clone();
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert_eq!(s, before);
 }
 
@@ -412,7 +412,7 @@ fn group_records_before_version_5_read_as_native() {
         let mut kafka = g.clone();
         kafka.kind = GroupKind::Kafka;
         let mut s = GroupsState { groups: [("g".to_string(), kafka)].into(), ..GroupsState::default() };
-        s.apply_group(&payload).unwrap();
+        s.apply_group(&payload, |_| false).unwrap();
         let back = &s.groups["g"];
         assert_eq!(back.kind, GroupKind::Native);
         assert!(back.members.values().all(|m| m.client_id.is_empty() && m.rack.is_none()));
@@ -426,7 +426,7 @@ fn a_native_group_is_written_as_version_4_while_0_4_is_in_force() {
     let payload = payload_of(&group_change_record("g", None, &g, false).expect("a native group is written"));
     assert_eq!(payload[0], VERSION_DELTA);
     let mut s = GroupsState::default();
-    s.apply_group(&payload).unwrap();
+    s.apply_group(&payload, |_| false).unwrap();
     assert_eq!(s.groups["g"], g);
 }
 
@@ -566,4 +566,67 @@ fn an_offsets_delete_record_removes_only_the_partitions_it_names() {
 fn an_offsets_delete_record_too_long_for_a_batch_is_not_made() {
     let many: Vec<Tp> = (0..200_000).map(|p| (7, p)).collect();
     assert_eq!(offsets_delete_record("g", &many, true), Err(Unwritten::TooLarge));
+}
+
+/// A share group of two members of stream 7, in the state a change leaves it.
+fn share_group() -> GroupMeta {
+    let mut g = GroupMeta { epoch: 3, kind: GroupKind::Share, ..GroupMeta::default() };
+    g.members.insert("a".into(), kafka_member(&[7], None));
+    g.members.insert("b".into(), kafka_member(&[7], None));
+    g.retarget_by_assignor(seven);
+    for id in ["a", "b"] {
+        g.reconcile(id, None);
+    }
+    g
+}
+
+#[test]
+fn a_share_group_is_kind_2_of_version_5_and_reads_back() {
+    let g = share_group();
+    let payload = payload_of(&group_change_record("g", None, &g, true).expect("written while 0.5 is in force"));
+    assert_eq!(payload[0], VERSION_KAFKA, "no new version: the kind byte carries it");
+    let mut s = GroupsState::default();
+    s.apply_group(&payload, |_| false).unwrap();
+    assert_eq!(s.groups["g"], g);
+    assert_eq!(s.groups["g"].kind, GroupKind::Share);
+    // And in a snapshot.
+    assert!(s.needs_kafka_form());
+    let mut b = BytesMut::new();
+    s.encode_kafka(&mut b);
+    assert_eq!(GroupsState::decode_kafka(&mut &b[..]).unwrap(), s);
+}
+
+#[test]
+fn a_share_group_is_not_written_while_0_4_is_in_force() {
+    let g = share_group();
+    assert!(group_change_record("g", None, &g, false) == Err(Unwritten::BeforeKafka), "a new share group");
+    let mut after = g.clone();
+    after.members.remove("b");
+    assert!(group_change_record("g", Some(&g), &after, false) == Err(Unwritten::BeforeKafka), "a change to one");
+}
+
+#[test]
+fn a_share_member_takes_its_target_at_once_and_revokes_nothing() {
+    let mut g = share_group();
+    assert_eq!(g.assignor(), "simple");
+    // Seven partitions over two members: four and three, each partition held once.
+    let (a, b) = (&g.members["a"], &g.members["b"]);
+    assert_eq!((a.assigned.len(), b.assigned.len()), (4, 3), "{g:?}");
+    assert!(a.assigned.is_disjoint(&b.assigned));
+    // `b` leaves: `a`'s target is everything, and it holds everything at its next heartbeat, nothing revoked first.
+    g.members.remove("b");
+    g.retarget_by_assignor(seven);
+    let epoch = g.members["a"].epoch;
+    assert!(g.reconcile("a", None));
+    let a = &g.members["a"];
+    assert_eq!(a.assigned.len(), 7);
+    assert!(a.revoking.is_empty());
+    assert_eq!(a.epoch, epoch + 1, "the assignment changed");
+    // Three join: `a` gives up what its new target leaves out at its next heartbeat, nothing kept back.
+    for id in ["c", "d", "e"] {
+        g.members.insert(id.into(), kafka_member(&[7], None));
+    }
+    g.retarget_by_assignor(seven);
+    g.reconcile("a", None);
+    assert!(g.members["a"].revoking.is_empty() && g.members["a"].assigned == g.members["a"].target);
 }

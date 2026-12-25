@@ -223,6 +223,18 @@ impl ApiKey {
     /// [`Request::DeleteRecords`]: stream partitions' log starts moved
     /// forward (ADR 0161).
     pub const DELETE_RECORDS: ApiKey = ApiKey(82);
+    /// [`Request::AlterGroupConfigs`]: a group's Kafka group configs set
+    /// and removed.
+    pub const ALTER_GROUP_CONFIGS: ApiKey = ApiKey(83);
+    /// [`Request::DescribeGroupConfigs`]: groups' Kafka group configs in
+    /// force.
+    pub const DESCRIBE_GROUP_CONFIGS: ApiKey = ApiKey(84);
+    /// [`Request::ReadShareState`]: a share group's settled state on a
+    /// partition; only nodes send it.
+    pub const READ_SHARE_STATE: ApiKey = ApiKey(85);
+    /// [`Request::WriteShareState`]: a share group's settled state on a
+    /// partition written; only nodes send it.
+    pub const WRITE_SHARE_STATE: ApiKey = ApiKey(86);
     /// Publishes messages through exchanges; the node routes (ADR 0079).
     pub const PUBLISH: ApiKey = ApiKey(9);
     /// Subscribes to a queue.
@@ -247,7 +259,7 @@ impl ApiKey {
     pub const WRITE_TXN_MARKERS: ApiKey = ApiKey(1000);
 
     /// The keys this crate encodes, with their version range.
-    pub const SUPPORTED: [ApiVersionRange; 81] = [
+    pub const SUPPORTED: [ApiVersionRange; 85] = [
         ApiVersionRange { api_key: ApiKey::API_VERSIONS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::METADATA, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::FIND_COORDINATOR, min: 0, max: 0 },
@@ -328,6 +340,10 @@ impl ApiKey {
         ApiVersionRange { api_key: ApiKey::DESCRIBE_ACLS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::DELETE_ACLS, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::DELETE_RECORDS, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::ALTER_GROUP_CONFIGS, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::DESCRIBE_GROUP_CONFIGS, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::READ_SHARE_STATE, min: 0, max: 0 },
+        ApiVersionRange { api_key: ApiKey::WRITE_SHARE_STATE, min: 0, max: 0 },
         ApiVersionRange { api_key: ApiKey::PUBLISH, min: 0, max: 0 },
     ];
 }
@@ -463,7 +479,8 @@ impl ErrorCode {
     pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: ErrorCode = ErrorCode(38);
     /// The group is of another kind and has members: a native group joined
     /// by a Kafka consumer, or a Kafka group by a native one (ADR 0154). A
-    /// group changes kind only once its members are gone; Kafka calls this
+    /// group changes kind only once its members are gone, and a share group
+    /// only once its share states are too (ADR 0166); Kafka calls this
     /// `INCONSISTENT_GROUP_PROTOCOL`.
     pub const INCONSISTENT_GROUP_PROTOCOL: ErrorCode = ErrorCode(39);
     /// The group has members (ADR 0154): a group is deleted only once they
@@ -475,10 +492,14 @@ impl ErrorCode {
     /// A member of the group subscribes to the partition's stream, so its
     /// committed offset is in use and stays (ADR 0154).
     pub const GROUP_SUBSCRIBED_TO_TOPIC: ErrorCode = ErrorCode(42);
+    /// A share state was written with a lower state epoch or leader epoch
+    /// than the one held: the writer is fenced and nothing changed. Kafka
+    /// calls this `FENCED_STATE_EPOCH` (and `FENCED_LEADER_EPOCH`).
+    pub const FENCED_STATE_EPOCH: ErrorCode = ErrorCode(43);
 
     /// The name used in documentation and logs.
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 43] = [
+        const NAMES: [&str; 44] = [
             "NONE",
             "NOT_LEADER",
             "FENCED_LEADER_TERM",
@@ -522,6 +543,7 @@ impl ErrorCode {
             "GROUP_NOT_EMPTY",
             "GROUP_NOT_FOUND",
             "GROUP_SUBSCRIBED_TO_TOPIC",
+            "FENCED_STATE_EPOCH",
         ];
         NAMES.get(usize::from(self.0)).copied().unwrap_or("UNKNOWN")
     }
@@ -740,6 +762,14 @@ pub enum Request {
     DeleteAcls(DeleteAclsRequest),
     /// [`ApiKey::DELETE_RECORDS`].
     DeleteRecords(DeleteRecordsRequest),
+    /// [`ApiKey::ALTER_GROUP_CONFIGS`].
+    AlterGroupConfigs(AlterGroupConfigsRequest),
+    /// [`ApiKey::DESCRIBE_GROUP_CONFIGS`].
+    DescribeGroupConfigs(DescribeGroupConfigsRequest),
+    /// [`ApiKey::READ_SHARE_STATE`].
+    ReadShareState(ReadShareStateRequest),
+    /// [`ApiKey::WRITE_SHARE_STATE`].
+    WriteShareState(WriteShareStateRequest),
     /// [`ApiKey::PUBLISH`].
     Publish(PublishRequest),
     /// [`ApiKey::FORWARD`].
@@ -830,6 +860,10 @@ impl Request {
             Request::DescribeAcls(_) => ApiKey::DESCRIBE_ACLS,
             Request::DeleteAcls(_) => ApiKey::DELETE_ACLS,
             Request::DeleteRecords(_) => ApiKey::DELETE_RECORDS,
+            Request::AlterGroupConfigs(_) => ApiKey::ALTER_GROUP_CONFIGS,
+            Request::DescribeGroupConfigs(_) => ApiKey::DESCRIBE_GROUP_CONFIGS,
+            Request::ReadShareState(_) => ApiKey::READ_SHARE_STATE,
+            Request::WriteShareState(_) => ApiKey::WRITE_SHARE_STATE,
             Request::Publish(_) => ApiKey::PUBLISH,
             Request::Forward(_) => ApiKey::FORWARD,
         }
@@ -907,6 +941,10 @@ pub enum Response {
     DeleteAcls(DeleteAclsResponse),
     /// Answer to [`Request::DeleteRecords`].
     DeleteRecords(DeleteRecordsResponse),
+    /// Answer to [`Request::DescribeGroupConfigs`].
+    DescribeGroupConfigs(DescribeGroupConfigsResponse),
+    /// Answer to [`Request::ReadShareState`].
+    ReadShareState(ReadShareStateResponse),
     /// Answer to [`Request::Forward`].
     Forward(ForwardResponse),
     /// Answer to [`Request::RenewCertificate`].
@@ -1098,6 +1136,10 @@ pub fn encode_request_tagged(correlation_id: u32, tags: &FrameTags, request: &Re
         Request::DescribeAcls(r) => r.put(&mut w),
         Request::DeleteAcls(r) => r.put(&mut w),
         Request::DeleteRecords(r) => r.put(&mut w),
+        Request::AlterGroupConfigs(r) => r.put(&mut w),
+        Request::DescribeGroupConfigs(r) => r.put(&mut w),
+        Request::ReadShareState(r) => r.put(&mut w),
+        Request::WriteShareState(r) => r.put(&mut w),
         Request::Publish(r) => r.put(&mut w),
         Request::Forward(r) => r.put(&mut w),
     }
@@ -1212,6 +1254,10 @@ pub fn decode_request_tagged(frame: Bytes) -> Result<(RequestHeader, FrameTags, 
         ApiKey::DESCRIBE_ACLS => Request::DescribeAcls(DescribeAclsRequest::get(&mut r)?),
         ApiKey::DELETE_ACLS => Request::DeleteAcls(DeleteAclsRequest::get(&mut r)?),
         ApiKey::DELETE_RECORDS => Request::DeleteRecords(DeleteRecordsRequest::get(&mut r)?),
+        ApiKey::ALTER_GROUP_CONFIGS => Request::AlterGroupConfigs(AlterGroupConfigsRequest::get(&mut r)?),
+        ApiKey::DESCRIBE_GROUP_CONFIGS => Request::DescribeGroupConfigs(DescribeGroupConfigsRequest::get(&mut r)?),
+        ApiKey::READ_SHARE_STATE => Request::ReadShareState(ReadShareStateRequest::get(&mut r)?),
+        ApiKey::WRITE_SHARE_STATE => Request::WriteShareState(WriteShareStateRequest::get(&mut r)?),
         ApiKey::PUBLISH => Request::Publish(PublishRequest::get(&mut r)?),
         ApiKey::FORWARD => Request::Forward(ForwardRequest::get(&mut r)?),
         _ => unreachable!("checked against SUPPORTED and INTERNAL"),
@@ -1265,6 +1311,8 @@ pub fn encode_response_tagged(correlation_id: u32, tags: &FrameTags, response: &
         Response::DescribeAcls(r) => r.put(&mut w),
         Response::DeleteAcls(r) => r.put(&mut w),
         Response::DeleteRecords(r) => r.put(&mut w),
+        Response::DescribeGroupConfigs(r) => r.put(&mut w),
+        Response::ReadShareState(r) => r.put(&mut w),
         Response::Forward(r) => r.put(&mut w),
         Response::RenewCertificate(r) => r.put(&mut w),
         Response::DescribeCertificateRequests(r) => r.put(&mut w),
@@ -1368,6 +1416,7 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         | ApiKey::UNBIND
         | ApiKey::DEAD_LETTER
         | ApiKey::VERIFY_TXN
+        | ApiKey::WRITE_SHARE_STATE
         | ApiKey::CHECK_EMPTY => Response::Outcome(OutcomeResponse::get(&mut r)?),
         ApiKey::PURGE_QUEUE | ApiKey::REQUEUE => Response::QueueAction(QueueActionResponse::get(&mut r)?),
         ApiKey::CREATE_STREAM | ApiKey::CREATE_QUEUE | ApiKey::DECLARE_EXCHANGE => {
@@ -1375,6 +1424,7 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         }
         ApiKey::DELETE_RESOURCE
         | ApiKey::ALTER_CONFIGS
+        | ApiKey::ALTER_GROUP_CONFIGS
         | ApiKey::ALTER_USER
         | ApiKey::CREATE_TENANT
         | ApiKey::DELETE_TENANT
@@ -1419,6 +1469,8 @@ pub fn decode_response_tagged(frame: Bytes, api_key: ApiKey) -> Result<(u32, Fra
         ApiKey::DESCRIBE_ACLS => Response::DescribeAcls(DescribeAclsResponse::get(&mut r)?),
         ApiKey::DELETE_ACLS => Response::DeleteAcls(DeleteAclsResponse::get(&mut r)?),
         ApiKey::DELETE_RECORDS => Response::DeleteRecords(DeleteRecordsResponse::get(&mut r)?),
+        ApiKey::DESCRIBE_GROUP_CONFIGS => Response::DescribeGroupConfigs(DescribeGroupConfigsResponse::get(&mut r)?),
+        ApiKey::READ_SHARE_STATE => Response::ReadShareState(ReadShareStateResponse::get(&mut r)?),
         ApiKey::RENEW_CERTIFICATE => Response::RenewCertificate(RenewCertificateResponse::get(&mut r)?),
         ApiKey::DESCRIBE_CERTIFICATE_REQUESTS => {
             Response::DescribeCertificateRequests(DescribeCertificateRequestsResponse::get(&mut r)?)

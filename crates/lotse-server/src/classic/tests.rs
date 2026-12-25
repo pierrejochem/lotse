@@ -42,22 +42,22 @@ fn classic_record_round_trips() {
     let g = stable();
     let record = classic_record("billing", &g, true).unwrap();
     let mut s = GroupsState::default();
-    s.apply_classic(&payload_of(&record)).unwrap();
+    s.apply_classic(&payload_of(&record), |_| false).unwrap();
     assert_eq!(s.classic["billing"], g);
     // A later generation replaces it whole.
     let mut next = g.clone();
     next.generation = 8;
     next.members.remove("rdkafka-2");
-    s.apply_classic(&payload_of(&classic_record("billing", &next, true).unwrap())).unwrap();
+    s.apply_classic(&payload_of(&classic_record("billing", &next, true).unwrap()), |_| false).unwrap();
     assert_eq!(s.classic["billing"], next);
     // Damaged: every cut is refused, as are trailing bytes.
     let payload = payload_of(&record);
     for cut in 0..payload.len() {
-        assert!(GroupsState::default().apply_classic(&payload[..cut]).is_err(), "cut at {cut}");
+        assert!(GroupsState::default().apply_classic(&payload[..cut], |_| false).is_err(), "cut at {cut}");
     }
     let mut longer = payload.to_vec();
     longer.push(0);
-    assert!(GroupsState::default().apply_classic(&longer).is_err(), "trailing bytes");
+    assert!(GroupsState::default().apply_classic(&longer, |_| false).is_err(), "trailing bytes");
     // And so is the snapshot form.
     let mut b = BytesMut::new();
     put_classic(&mut b, "billing", &g);
@@ -67,14 +67,14 @@ fn classic_record_round_trips() {
 #[test]
 fn an_empty_classic_record_with_generation_minus_1_deletes_the_group() {
     let mut s = GroupsState::default();
-    s.apply_classic(&payload_of(&classic_record("billing", &stable(), true).unwrap())).unwrap();
+    s.apply_classic(&payload_of(&classic_record("billing", &stable(), true).unwrap()), |_| false).unwrap();
     // Its members gone, the group stays empty with its generation, as
     // Kafka keeps an empty group.
     let empty = ClassicStable { members: BTreeMap::new(), leader: None, generation: 8, ..stable() };
-    s.apply_classic(&payload_of(&classic_record("billing", &empty, true).unwrap())).unwrap();
+    s.apply_classic(&payload_of(&classic_record("billing", &empty, true).unwrap()), |_| false).unwrap();
     assert_eq!(s.classic["billing"], empty);
     let gone = ClassicStable { generation: -1, ..empty };
-    s.apply_classic(&payload_of(&classic_record("billing", &gone, true).unwrap())).unwrap();
+    s.apply_classic(&payload_of(&classic_record("billing", &gone, true).unwrap()), |_| false).unwrap();
     assert!(!s.classic.contains_key("billing"));
 }
 

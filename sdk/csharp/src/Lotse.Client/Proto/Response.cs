@@ -591,6 +591,15 @@ public abstract record Response
         IReadOnlyList<GroupMetrics> Groups,
         DiskMetrics? Disk = null) : Response
     {
+        /// <summary>
+        /// Kafka share groups on the partitions the node leads or led since it started, as many as the answer has room for.
+        /// Empty from a node of an earlier release.
+        /// </summary>
+        public IReadOnlyList<ShareMetrics> Shares { get; init; } = System.Array.Empty<ShareMetrics>();
+
+        /// <summary>How many more of them the asker may see, left out for want of room.</summary>
+        public ulong SharesLeftOut { get; init; }
+
         /// <inheritdoc/>
         public override void Write(Writer w)
         {
@@ -671,6 +680,13 @@ public abstract record Response
                 var v = new Writer();
                 v.U64(Disk.FreeLimitBytes).Bool(Disk.Low);
                 tags.Add(new Tag(TagDisk, ByteString.CopyOf(v.ToByteArray())));
+            }
+            if (Shares.Count > 0 || SharesLeftOut != 0)
+            {
+                var v = new Writer();
+                v.Array(Shares, ShareMetrics.Write);
+                v.U64(SharesLeftOut);
+                tags.Add(new Tag(TagShares, ByteString.CopyOf(v.ToByteArray())));
             }
             if (tags.Count == 0)
             {
@@ -806,6 +822,8 @@ public abstract record Response
                 return new GroupMetrics(groupId, tenant, epoch, members, offsets);
             });
             DiskMetrics? disk = null;
+            IReadOnlyList<ShareMetrics> shares = System.Array.Empty<ShareMetrics>();
+            ulong sharesLeftOut = 0;
             foreach (Tag t in r.Tags())
             {
                 var vr = new Reader(t.Value.ToByteArray());
@@ -856,6 +874,11 @@ public abstract record Response
                 {
                     disk = new DiskMetrics(vr.U64(), vr.Bool());
                 }
+                else if (t.Number == TagShares)
+                {
+                    shares = vr.Array(ShareMetrics.MinSize, ShareMetrics.Read);
+                    sharesLeftOut = vr.U64();
+                }
                 else
                 {
                     continue; // between nodes, or from a newer version: skipped
@@ -864,7 +887,11 @@ public abstract record Response
             }
             return new DescribeMetrics(
                 error, nodeId, version, uptime, metadataGroup, coordinatorGroup, connections, clientIn, clientOut,
-                peerIn, peerOut, latency, host, partitions, queues, groups, disk);
+                peerIn, peerOut, latency, host, partitions, queues, groups, disk)
+            {
+                Shares = shares,
+                SharesLeftOut = sharesLeftOut,
+            };
         }
     }
 
@@ -1583,6 +1610,93 @@ public abstract record Response
             string? errorMsg = r.OptString();
             List<IReadOnlyList<AclBinding>> results = r.Array<IReadOnlyList<AclBinding>>(1, GetAcls);
             return new DeleteAcls(error, errorMsg, GetHint(r), results);
+        }
+    }
+
+    /// <summary>
+    /// <c>DescribeGroupConfigs</c> (84): the Kafka group configs in force, from the metadata group. The leader hint is the
+    /// structure's block of tagged fields, after the groups.
+    /// </summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="ErrorMsg">Why, for a refusal, or <c>null</c>.</param>
+    /// <param name="LeaderHint">The metadata group's leader, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Groups">Per group, in the request's order; none with an error.</param>
+    public sealed record DescribeGroupConfigs(
+        ErrorCode Error, string? ErrorMsg, LeaderHint? LeaderHint, IReadOnlyList<GroupConfigsResult> Groups) : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code).OptString(ErrorMsg);
+            w.Array(Groups, (w1, g) =>
+            {
+                w1.String(g.Group).U16(g.Error.Code);
+                w1.Array(g.Configs, (w2, c) => w2.String(c.Key).OptString(c.Value).U8(c.Source).NoTags());
+                w1.NoTags();
+            });
+            PutHint(w, LeaderHint);
+        }
+
+        internal static DescribeGroupConfigs Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            string? errorMsg = r.OptString();
+            // group, error, an empty array of configs, no tags
+            List<GroupConfigsResult> groups = r.Array(2 + 2 + 1 + 1, r1 =>
+            {
+                string group = r1.String();
+                var groupError = new ErrorCode(r1.U16());
+                // key, a null value, source, no tags
+                List<GroupConfigEntry> configs = r1.Array(2 + 2 + 1 + 1, r2 =>
+                {
+                    var c = new GroupConfigEntry(r2.String(), r2.OptString(), r2.U8());
+                    r2.Tags();
+                    return c;
+                });
+                r1.Tags();
+                return new GroupConfigsResult(group, groupError, configs);
+            });
+            return new DescribeGroupConfigs(error, errorMsg, GetHint(r), groups);
+        }
+    }
+
+    /// <summary><c>ReadShareState</c> (85): between nodes only, here for the golden vectors.</summary>
+    /// <param name="Error">The outcome.</param>
+    /// <param name="LeaderHint">The coordinator group's leader, after <c>NOT_LEADER</c>.</param>
+    /// <param name="Found">Whether the group has a state for the partition; the rest is zero without one.</param>
+    /// <param name="LeaderEpoch">The leader epoch the state was last written with.</param>
+    /// <param name="StateEpoch">The state epoch.</param>
+    /// <param name="WriteNumber">The number of the write that set it, 0 for none at these epochs.</param>
+    /// <param name="StartOffset">The share-partition start offset; -1 for one not initialised.</param>
+    /// <param name="Batches">The settled runs at or above the start, in order.</param>
+    public sealed record ReadShareState(
+        ErrorCode Error,
+        LeaderHint? LeaderHint,
+        bool Found,
+        int LeaderEpoch,
+        int StateEpoch,
+        ulong WriteNumber,
+        long StartOffset,
+        IReadOnlyList<ShareStateBatch> Batches) : Response
+    {
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.U16(Error.Code).Bool(Found).I32(LeaderEpoch).I32(StateEpoch).U64(WriteNumber).I64(StartOffset);
+            PutShareBatches(w, Batches);
+            PutHint(w, LeaderHint);
+        }
+
+        internal static ReadShareState Read(Reader r)
+        {
+            var error = new ErrorCode(r.U16());
+            bool found = r.Bool();
+            int leaderEpoch = r.I32();
+            int stateEpoch = r.I32();
+            ulong write = r.U64();
+            long startOffset = r.I64();
+            List<ShareStateBatch> batches = GetShareBatches(r);
+            return new ReadShareState(error, GetHint(r), found, leaderEpoch, stateEpoch, write, startOffset, batches);
         }
     }
 

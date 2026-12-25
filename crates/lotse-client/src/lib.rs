@@ -721,8 +721,32 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// a partition. Returns the offset of its first record once the batch is
     /// committed.
     pub async fn produce(&self, stream: &str, partition: u32, batch: Bytes) -> Result<u64, ClientError> {
+        self.produce_pinned(stream, None, partition, batch).await
+    }
+
+    /// [`Client::produce`] to `stream` only while that name is the resource
+    /// `resource_id`: if it was deleted and created again, perhaps by
+    /// another tenant, the produce ends with [`ClientError::UnknownStream`]
+    /// and nothing is written.
+    pub async fn produce_to(
+        &self,
+        stream: &str,
+        resource_id: u64,
+        partition: u32,
+        batch: Bytes,
+    ) -> Result<u64, ClientError> {
+        self.produce_pinned(stream, Some(resource_id), partition, batch).await
+    }
+
+    async fn produce_pinned(
+        &self,
+        stream: &str,
+        pin: Option<u64>,
+        partition: u32,
+        batch: Bytes,
+    ) -> Result<u64, ClientError> {
         if !self.cfg.idempotent {
-            return self.retrying(|| self.produce_once(stream, partition, batch.clone(), false, None)).await;
+            return self.retrying(|| self.produce_once_to(stream, partition, batch.clone(), false, None, pin)).await;
         }
         let records = lotse_record::Batch::parse(&batch)
             .map_err(|e| ClientError::Broker { code: ErrorCode::CORRUPT_BATCH, message: Some(e.to_string()) })?
@@ -734,6 +758,11 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         // The sequence belongs to the incarnation the stream has now; the
         // produce stays with it (ADR 0107).
         let resource_id = self.retrying(|| async { Ok(self.route(stream, partition).await?.0.resource_id) }).await?;
+        if pin.is_some_and(|p| p != resource_id) {
+            // What this client remembers may be the older one: it asks again next time.
+            self.forget(stream, partition);
+            return Err(ClientError::UnknownStream(stream.into(), partition));
+        }
         let key = (resource_id, partition);
         let (producer_id, epoch, seq) = self.next_sequence(&key).await?;
         let mut stamped = bytes::BytesMut::from(&batch[..]);
@@ -1117,6 +1146,68 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Internal, used by a share partition's leader (KIP-932): a share
+    /// group's settled state on a partition from the coordinator group,
+    /// claimed for the leader epoch the request names (`-1` reads only).
+    /// Retried while the coordinator answers a retriable code, as a write
+    /// of the same partition in flight is answered, or
+    /// `UNSUPPORTED_VERSION`, which it answers until it has applied the
+    /// version the caller has in force.
+    pub async fn read_share_state(
+        &self,
+        req: lotse_proto::ReadShareStateRequest,
+    ) -> Result<lotse_proto::ReadShareStateResponse, ClientError> {
+        self.retrying(|| self.read_share_state_once(&req)).await
+    }
+
+    async fn read_share_state_once(
+        &self,
+        req: &lotse_proto::ReadShareStateRequest,
+    ) -> Result<lotse_proto::ReadShareStateResponse, Attempt> {
+        let request = Request::ReadShareState(req.clone());
+        let Response::ReadShareState(r) = self.call_coordinator(&req.group, &request).await? else {
+            return Err(Attempt::Retry("unexpected response".into()));
+        };
+        match r.error {
+            ErrorCode::NONE => Ok(r),
+            code => Err(self.share_state_refused(code)),
+        }
+    }
+
+    /// Internal, used by a share partition's leader (KIP-932): writes a
+    /// share group's whole settled state on a partition into the
+    /// coordinator group, answered once applied. Sending it again is safe:
+    /// writes are numbered, so the one held already is answered as written
+    /// and a copy that comes after a later write changes nothing. Retried
+    /// as [`Client::read_share_state`] is.
+    pub async fn write_share_state(&self, req: lotse_proto::WriteShareStateRequest) -> Result<(), ClientError> {
+        self.retrying(|| self.write_share_state_once(&req)).await
+    }
+
+    async fn write_share_state_once(&self, req: &lotse_proto::WriteShareStateRequest) -> Result<(), Attempt> {
+        let request = Request::WriteShareState(req.clone());
+        let Response::Outcome(r) = self.call_coordinator(&req.group, &request).await? else {
+            return Err(Attempt::Retry("unexpected response".into()));
+        };
+        match r.error {
+            ErrorCode::NONE => Ok(()),
+            code => Err(self.share_state_refused(code)),
+        }
+    }
+
+    /// A coordinator's refusal of a share-state request. A node sends one
+    /// only once cluster version 0.5 is in force, which never goes back, so
+    /// a coordinator that answers `UNSUPPORTED_VERSION` has not applied that
+    /// yet (ADR 0164): it wrote nothing and is asked again.
+    fn share_state_refused(&self, code: ErrorCode) -> Attempt {
+        if code.retriable() || code == ErrorCode::UNSUPPORTED_VERSION {
+            self.forget_coordinator();
+            Attempt::Retry(code.to_string())
+        } else {
+            Attempt::Fail(ClientError::Broker { code, message: None })
+        }
+    }
+
     /// Internal, used by a node serving a Kafka client's `InitProducerId`:
     /// a new producer id and its epoch from the transaction coordinator, as
     /// an idempotent producer gets one, for a producer without a
@@ -1429,13 +1520,45 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// [`OffsetAt::Time`] the first offset of the first batch with a record
     /// at or after that time, or the latest offset if there is none yet.
     pub async fn list_offset(&self, stream: &str, partition: u32, at: OffsetAt) -> Result<u64, ClientError> {
-        self.retrying(|| self.list_offset_once(stream, partition, at)).await
+        self.retrying(|| self.list_offset_once(stream, partition, at, isolation::COMMITTED, None)).await
     }
 
-    async fn list_offset_once(&self, stream: &str, partition: u32, at: OffsetAt) -> Result<u64, Attempt> {
+    /// Internal, used by a node's group coordinator for a share group's lag
+    /// (KIP-932): the high watermark of a partition, asked of its leader.
+    /// The answer is always that resource's: a stream deleted whose name
+    /// another has taken since is [`ErrorCode::UNKNOWN_RESOURCE`].
+    pub async fn high_watermark(&self, resource_id: u64, partition: u32) -> Result<u64, ClientError> {
+        let name = self.name_of(resource_id).await?;
+        let looked_up_again = AtomicBool::new(false);
+        let of = Some((resource_id, &looked_up_again));
+        self.retrying(|| self.list_offset_once(&name, partition, OffsetAt::Latest, isolation::UNCOMMITTED, of)).await
+    }
+
+    async fn list_offset_once(
+        &self,
+        stream: &str,
+        partition: u32,
+        at: OffsetAt,
+        isolation: u8,
+        only: Option<(u64, &AtomicBool)>,
+    ) -> Result<u64, Attempt> {
         let (route, leader_addr) = self.route(stream, partition).await?;
+        // The route goes by name. One to another incarnation may only be
+        // old: it is made once more before the id counts as gone.
+        if let Some((id, looked_up_again)) = only
+            && route.resource_id != id
+        {
+            self.forget(stream, partition);
+            let why = format!("{stream} is resource {}, not {id}", route.resource_id);
+            if looked_up_again.swap(true, Ordering::Relaxed) {
+                let code = ErrorCode::UNKNOWN_RESOURCE;
+                return Err(Attempt::Fail(ClientError::Broker { code, message: Some(why) }));
+            }
+            return Err(Attempt::Retry(why));
+        }
         // Like a fetch, from the replica in this client's zone, which may
         // lag the leader (ADR 0116); one that fails is left for the leader.
+        // (A node's own client has no zone, so it always asks the leader.)
         let replica = self.replica_in_zone(stream, partition, route.leader);
         let allow_follower = replica.is_some();
         let addr = replica.unwrap_or(leader_addr);
@@ -1449,7 +1572,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
             OffsetAt::Time(ms) => ms.max(0),
         };
         let req = Request::ListOffsets(lotse_proto::ListOffsetsRequest {
-            isolation: isolation::COMMITTED,
+            isolation,
             resources: vec![lotse_proto::ListOffsetsResource {
                 resource_id: route.resource_id,
                 partitions: vec![lotse_proto::ListOffsetsPartition { partition, timestamp }],

@@ -40,7 +40,8 @@ pub(crate) type Then = Box<dyn FnOnce(Response) + Send>;
 /// (ADR 0156), a change of one SCRAM mechanism (ADR 0157), a byte rate
 /// a client quota sets (ADR 0158), a Kafka delegation token made or
 /// expired (ADR 0159), and a leader pinned or a partition placed for
-/// Kafka's `ElectLeaders` and `AlterPartitionReassignments` (ADR 0160).
+/// Kafka's `ElectLeaders` and `AlterPartitionReassignments` (ADR 0160), and
+/// a group's configs set for Kafka's `IncrementalAlterConfigs` on a group.
 pub(crate) fn forwardable(request: &Request) -> bool {
     matches!(
         request,
@@ -54,6 +55,7 @@ pub(crate) fn forwardable(request: &Request) -> bool {
             | Request::RevokeToken(_)
             | Request::MoveLeader(_)
             | Request::ReassignPartition(_)
+            | Request::AlterGroupConfigs(_)
     ) || matches!(request, Request::AlterUser(r) if r.mechanisms.is_some())
         || matches!(request, Request::CreateToken(r) if r.kafka.is_some())
 }
@@ -341,7 +343,7 @@ impl Clients {
         if !forwardable(&inner) {
             let why = "only CreateStream, DeleteResource, CreatePartitions, AlterConfigs, CreateAcls, DeleteAcls, \
                        AlterUser of named mechanisms, AlterRate, CreateToken of a Kafka token, RevokeToken, \
-                       MoveLeader and ReassignPartition are forwarded";
+                       MoveLeader, ReassignPartition and AlterGroupConfigs are forwarded";
             refuse(ErrorCode::INVALID_REQUEST, why);
             return Ok(());
         }

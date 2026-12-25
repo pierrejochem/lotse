@@ -1348,6 +1348,127 @@ public abstract record Request
     }
 
     /// <summary>
+    /// <c>AlterGroupConfigs</c> (83): sets and removes a group's Kafka group configs, all in one change. Needs the tenant
+    /// admin role on the group's name (or a Kafka ACL <c>AlterConfigs</c> on the group) and cluster version 0.5. Answered
+    /// with <see cref="Response.Admin"/> once applied or, with <paramref name="ValidateOnly"/>, once checked.
+    /// </summary>
+    /// <param name="Group">The group.</param>
+    /// <param name="Set">Configs to set.</param>
+    /// <param name="Delete">Configs to return to their default.</param>
+    /// <param name="ValidateOnly">Check the change as if it were made, and make nothing.</param>
+    /// <param name="Tenant">The tenant the group id lives in (sent as a tag, absent for <c>default</c>).</param>
+    public sealed record AlterGroupConfigs(
+        string Group, IReadOnlyList<Config> Set, IReadOnlyList<string> Delete, bool ValidateOnly, string Tenant = DefaultTenant)
+        : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.AlterGroupConfigs;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Group);
+            PutConfigs(w, Set);
+            w.Array(Delete, (w1, k) => w1.String(k)).Bool(ValidateOnly);
+            PutTenant(w, Tenant);
+        }
+
+        internal static AlterGroupConfigs Read(Reader r) =>
+            new(r.String(), GetConfigs(r), r.Array(2, r1 => r1.String()), r.Bool(), GetTenant(r));
+    }
+
+    /// <summary>
+    /// <c>DescribeGroupConfigs</c> (84): the Kafka group configs in force for some groups. Needs a role that sees every
+    /// group named (or a Kafka ACL <c>DescribeConfigs</c> on it), all or nothing. Answered with
+    /// <see cref="Response.DescribeGroupConfigs"/>.
+    /// </summary>
+    /// <param name="Groups">The groups.</param>
+    /// <param name="Tenant">The tenant the group ids live in (sent as a tag, absent for <c>default</c>).</param>
+    public sealed record DescribeGroupConfigs(IReadOnlyList<string> Groups, string Tenant = DefaultTenant) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.DescribeGroupConfigs;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.Array(Groups, (w1, g) => w1.String(g));
+            PutTenant(w, Tenant);
+        }
+
+        internal static DescribeGroupConfigs Read(Reader r)
+        {
+            List<string> groups = r.Array(2, r1 => r1.String());
+            return new DescribeGroupConfigs(groups, GetTenant(r));
+        }
+    }
+
+    /// <summary>
+    /// <c>ReadShareState</c> (85): between nodes only, here for the golden vectors: a share group's settled state on a
+    /// partition. Answered with <see cref="Response.ReadShareState"/>.
+    /// </summary>
+    /// <param name="Group">The share group.</param>
+    /// <param name="ResourceId">The stream.</param>
+    /// <param name="Partition">The partition.</param>
+    /// <param name="LeaderEpoch">The leader epoch the state is claimed for, or -1 to read only.</param>
+    /// <param name="Tenant">The tenant the group id lives in (sent as a tag, absent for <c>default</c>).</param>
+    public sealed record ReadShareState(
+        string Group, ulong ResourceId, uint Partition, int LeaderEpoch, string Tenant = DefaultTenant) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.ReadShareState;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Group).U64(ResourceId).U32(Partition).I32(LeaderEpoch);
+            PutTenant(w, Tenant);
+        }
+
+        internal static ReadShareState Read(Reader r) => new(r.String(), r.U64(), r.U32(), r.I32(), GetTenant(r));
+    }
+
+    /// <summary>
+    /// <c>WriteShareState</c> (86): between nodes only, here for the golden vectors: sets a share group's settled state
+    /// on a partition. Answered with <see cref="Response.Outcome"/>.
+    /// </summary>
+    /// <param name="Group">The share group.</param>
+    /// <param name="ResourceId">The stream.</param>
+    /// <param name="Partition">The partition.</param>
+    /// <param name="LeaderEpoch">The writer's leader epoch.</param>
+    /// <param name="StateEpoch">The state epoch.</param>
+    /// <param name="WriteNumber">The write's number, higher than any the writer sent before at the same epochs.</param>
+    /// <param name="StartOffset">The share-partition start offset; -1 for one not initialised.</param>
+    /// <param name="Batches">The settled runs at or above the start, in order.</param>
+    /// <param name="Tenant">The tenant the group id lives in (sent as a tag, absent for <c>default</c>).</param>
+    public sealed record WriteShareState(
+        string Group,
+        ulong ResourceId,
+        uint Partition,
+        int LeaderEpoch,
+        int StateEpoch,
+        ulong WriteNumber,
+        long StartOffset,
+        IReadOnlyList<ShareStateBatch> Batches,
+        string Tenant = DefaultTenant) : Request
+    {
+        /// <inheritdoc/>
+        public override ApiKey ApiKey => ApiKey.WriteShareState;
+
+        /// <inheritdoc/>
+        public override void Write(Writer w)
+        {
+            w.String(Group).U64(ResourceId).U32(Partition).I32(LeaderEpoch).I32(StateEpoch);
+            w.U64(WriteNumber).I64(StartOffset);
+            PutShareBatches(w, Batches);
+            PutTenant(w, Tenant);
+        }
+
+        internal static WriteShareState Read(Reader r) => new(
+            r.String(), r.U64(), r.U32(), r.I32(), r.I32(), r.U64(), r.I64(), GetShareBatches(r), GetTenant(r));
+    }
+
+    /// <summary>
     /// <c>DescribeQuotas</c> (70): the storage limits and usage the asker may see (ADR 0147). Answered with
     /// <see cref="Response.DescribeQuotas"/>.
     /// </summary>

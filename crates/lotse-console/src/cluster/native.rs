@@ -112,7 +112,7 @@ impl Window<'_> {
             sum += counter(now).saturating_sub(counter(then));
             any = true;
         }
-        (any && secs > 0.0).then(|| sum as f64 / secs)
+        (any && secs > 0.0).then_some(sum as f64 / secs)
     }
 
     /// p99 of the produces acknowledged in the window, as the upper bound
@@ -894,35 +894,17 @@ impl Cluster for NativeCluster {
             .flat_map(|m| &m.groups)
             .filter(|g| {
                 g.offsets.iter().any(|o| o.resource_id == id)
+                    || shares(s.answered().flat_map(|m| &m.shares), g, id)
                     || g.members.iter().any(|m| m.owned.iter().any(|o| o.resource_id == id))
             })
             .collect();
-        let groups = reading
-            .iter()
-            .map(|g| {
-                let lag = g
-                    .offsets
-                    .iter()
-                    .filter(|o| o.resource_id == id)
-                    .map(|o| hw.get(&o.partition).copied().unwrap_or(0).saturating_sub(o.offset))
-                    .sum();
-                let state =
-                    if g.members.is_empty() { chip(Tone::Info, "No members") } else { chip(Tone::Ok, "Stable") };
-                Group {
-                    id: g.group_id.clone(),
-                    members: g.members.len() as u32,
-                    state,
-                    epoch: g.epoch.max(0) as u32,
-                    lag,
-                    lag_trend: Vec::new(),
-                }
-            })
-            .collect();
+        let groups = reading.iter().map(|g| group_row(g, id, &hw)).collect();
         let coordinator = s
             .answered()
             .find_map(|m| m.partitions.iter().find(|p| p.leader && p.group == m.coordinator_group).map(|_| m.node_id));
         let assignment = reading.iter().find(|g| !g.members.is_empty()).map(|g| Assignment {
             group: g.group_id.clone(),
+            kind: g.kind.name().into(),
             coordinator: coordinator.map_or_else(|| "none".into(), node_name),
             members: g
                 .members
@@ -1624,6 +1606,36 @@ impl Cluster for NativeCluster {
     }
 }
 
+/// Group `g` as stream `id`, whose partitions end at `hw`, lists it.
+fn group_row(g: &lotse_proto::GroupMetrics, id: u64, hw: &BTreeMap<u32, u64>) -> Group {
+    // A share group commits no offsets: 0 would say it is up to date.
+    let lag = (g.kind != lotse_proto::GroupKind::Share).then(|| {
+        let read = g.offsets.iter().filter(|o| o.resource_id == id);
+        read.map(|o| hw.get(&o.partition).copied().unwrap_or(0).saturating_sub(o.offset)).sum()
+    });
+    let state = if g.members.is_empty() { chip(Tone::Info, "No members") } else { chip(Tone::Ok, "Stable") };
+    Group {
+        id: g.group_id.clone(),
+        members: g.members.len() as u32,
+        state,
+        epoch: g.epoch.max(0) as u32,
+        kind: g.kind.name().into(),
+        lag,
+        lag_trend: Vec::new(),
+    }
+}
+
+/// Whether share group `g` reads stream `id`: it commits no offsets, so
+/// without members only the partitions' leaders know it.
+fn shares<'a>(
+    known: impl IntoIterator<Item = &'a lotse_proto::ShareMetrics>,
+    g: &lotse_proto::GroupMetrics,
+    id: u64,
+) -> bool {
+    g.kind == lotse_proto::GroupKind::Share
+        && known.into_iter().any(|x| x.resource_id == id && x.group_id == g.group_id && x.tenant == g.tenant)
+}
+
 /// Whether a role holds in every tenant.
 fn cluster_wide(r: u8) -> bool {
     r == role::CLUSTER_ADMIN || r == role::CLUSTER_VIEWER || r == role::CLUSTER_AUDITOR
@@ -1765,6 +1777,40 @@ fn views(batch: &Batch, last_stable: u64, aborting: &mut BTreeMap<u64, u64>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_shows_its_kind_and_a_share_group_no_lag() {
+        use lotse_proto::{CommittedOffset, GroupKind, GroupMetrics};
+        let hw = BTreeMap::from([(0, 100), (1, 50)]);
+        let at = |resource_id, partition, offset| CommittedOffset { resource_id, partition, offset };
+        let mut g = GroupMetrics { group_id: "g".into(), epoch: 3, ..Default::default() };
+        g.offsets = vec![at(7, 0, 90), at(7, 1, 45), at(8, 0, 1)];
+        let row = group_row(&g, 7, &hw);
+        assert_eq!((row.kind.as_str(), row.lag, row.epoch), ("native", Some(15), 3));
+        g.kind = GroupKind::Consumer;
+        assert_eq!(group_row(&g, 7, &hw).kind, "consumer");
+        let share = GroupMetrics { kind: GroupKind::Share, offsets: Vec::new(), ..g };
+        let row = group_row(&share, 7, &hw);
+        assert_eq!((row.kind.as_str(), row.lag), ("share", None));
+    }
+
+    #[test]
+    fn a_share_group_without_members_reads_the_streams_their_leaders_know_it_on() {
+        use lotse_proto::{GroupKind, GroupMetrics, ShareMetrics};
+        let of = |tenant: &str, kind| GroupMetrics {
+            group_id: "g".into(),
+            tenant: tenant.into(),
+            kind,
+            ..Default::default()
+        };
+        let known =
+            [ShareMetrics { tenant: "shop".into(), group_id: "g".into(), resource_id: 7, ..Default::default() }];
+        assert!(shares(&known, &of("shop", GroupKind::Share), 7));
+        assert!(!shares(&known, &of("shop", GroupKind::Share), 8), "another stream");
+        assert!(!shares(&known, &of("lab", GroupKind::Share), 7), "another tenant's group of that id");
+        // The id was a share group's once: counts stay a while.
+        assert!(!shares(&known, &of("shop", GroupKind::Native), 7));
+    }
 
     #[test]
     fn p99_is_the_bound_of_the_bucket_that_holds_it() {

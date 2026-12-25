@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BrokerResponseError, ErrorCode, type GroupConsumer, LotseClient } from "../src/index.js";
+import { BrokerResponseError, ErrorCode, type GroupConsumer, GroupConfigSource, LotseClient } from "../src/index.js";
 import { createStreamEverywhere, PlainCluster } from "./support/cluster.js";
 import { binary, skipWithoutBinary } from "./support/lotse.js";
 
 /**
  * The group admin calls against three real `lotse` processes (ADR 0154): `deleteGroups` and `deleteOffsets`, as the
- * Rust client's `delete_groups` and `delete_offsets`. Both need cluster version 0.5, which a new cluster reaches once
+ * Rust client's `delete_groups` and `delete_offsets`, and the group configs. The changes need cluster version 0.5, which a new cluster reaches once
  * every node has reported its release, so the first call is retried while it is refused for the version. Skipped, with
  * the reason, when no `lotse` executable is found (set LOTSE_BIN).
  */
@@ -110,5 +110,32 @@ describe("group admin calls against three real nodes", { skip }, () => {
       () => client.deleteOffsets("no-such-group", [{ stream: "go-old", partition: 0 }]),
       (e: unknown) => e instanceof BrokerResponseError && e.code === ErrorCode.GROUP_NOT_FOUND,
     );
+  });
+
+  test("group_configs_are_checked_set_read_and_returned_to_their_default", async () => {
+    const limit = "share.delivery.count.limit";
+    const inForce = async (): Promise<{ value: string | null; source: number }> => {
+      const groups = await client.describeGroupConfigs(["gc-g"]);
+      assert.deepEqual(groups.map((g) => [g.group, g.error]), [["gc-g", ErrorCode.NONE]]);
+      const c = groups[0]?.configs.find((x) => x.key === limit);
+      assert.ok(c !== undefined, "every config Kafka defines is listed");
+      return { value: c.value, source: c.source };
+    };
+    const byDefault = { value: "5", source: GroupConfigSource.KAFKA };
+    await atVersion05(() => client.alterGroupConfigs("gc-g", { [limit]: "7" }, [], { validateOnly: true }));
+    assert.deepEqual(await inForce(), byDefault, "checked, not made");
+    await client.alterGroupConfigs("gc-g", { [limit]: "7" });
+    assert.deepEqual(await inForce(), { value: "7", source: GroupConfigSource.GROUP });
+    await client.alterGroupConfigs("gc-g", {}, [limit]);
+    assert.deepEqual(await inForce(), byDefault);
+    await assert.rejects(
+      () => client.alterGroupConfigs("gc-g", { "no.such.config": "1" }),
+      (e: unknown) =>
+        e instanceof BrokerResponseError && e.code === ErrorCode.INVALID_REQUEST && e.brokerMessage !== null,
+    );
+    // Tag 7 of the metrics is read; without a share group it says nothing.
+    for (const n of await client.nodeMetrics()) {
+      assert.deepEqual([n.metrics?.shares, n.metrics?.sharesLeftOut], [[], 0n]);
+    }
   });
 });

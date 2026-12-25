@@ -1,6 +1,6 @@
 //! Tools that create and change: streams, queues, exchanges, bindings,
-//! settings, partition counts, limits and Kafka ACLs (ADR 0156). New
-//! resources go to the client's tenant.
+//! settings, partition counts, limits, Kafka ACLs (ADR 0156) and group
+//! configs. New resources go to the client's tenant.
 
 use lotse_client::Client;
 use lotse_route::ExchangeKind;
@@ -174,6 +174,29 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
              admin role of the whole tenant or a cluster admin's, never an ACL.",
             crate::acls::props(json!({"tenant": {"type": "string", "description": "The tenant."}}), false),
             &["tenant", "resource_type", "resource_name", "principal", "operation", "permission"],
+            false,
+            false,
+        ),
+        spec(
+            "set_group_config",
+            "Sets one Kafka group config of a group of your tenant, or returns it to its default. Lotse acts on \
+             these, for share groups only: share.session.timeout.ms, share.heartbeat.interval.ms, \
+             share.record.lock.duration.ms, share.delivery.count.limit, share.partition.max.record.locks, \
+             share.auto.offset.reset, share.isolation.level, share.renew.acknowledge.enable, \
+             errors.deadletterqueue.topic.name and errors.deadletterqueue.copy.record.enable. Every other key \
+             (consumer.*, streams.*, share.assignment.interval.ms, share.assignor.offload.enable) is stored for \
+             compatibility with Kafka's tools and has no effect: setting consumer.session.timeout.ms does not change \
+             a consumer group's session timeout. The group need not exist yet, and its other configs stay as they \
+             are. Needs the tenant admin role on the group's name or a Kafka ACL alter_configs on the group, and \
+             cluster version 0.5. Setting errors.deadletterqueue.topic.name to another topic, or switching \
+             errors.deadletterqueue.copy.record.enable on, needs an admin of the whole tenant or of the cluster, by \
+             role; no ACL is enough. Switching it off or returning either to its default does not.",
+            json!({
+                "group": {"type": "string", "description": "The group's id."},
+                "key": {"type": "string", "description": "The config's key."},
+                "value": {"type": "string", "description": "The new value as a string, for example \"3\" or \"true\"; leave out to return the config to its default."},
+            }),
+            &["group", "key"],
             false,
             false,
         ),
@@ -360,4 +383,24 @@ pub(crate) async fn create_acl<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &
     c.create_acls(tenant, vec![acl.clone()]).await?;
     let text = format!("Tenant {tenant} has the ACL: {}.", crate::acls::describe(&acl));
     done(json!({"tenant": tenant, "acl": crate::acls::json(&acl)}), text)
+}
+
+/// No group config asks for `confirm`: none deletes data of a stream. A
+/// lower delivery limit or no dead-letter topic only makes a share group
+/// give up a record, which stays in its stream.
+pub(crate) async fn set_group_config<R: Net + Clock + Spawn + Rng>(c: &Client<R>, a: &Args<'_>) -> Outcome {
+    let group = a.str("group")?;
+    let key = a.str("key")?;
+    let value = a.opt_str("value")?;
+    let text = match value {
+        Some(v) => {
+            c.alter_group_configs(group, &[(key, v)], &[], false).await?;
+            format!("{key} of group {group} is {v:?}.")
+        }
+        None => {
+            c.alter_group_configs(group, &[], &[key], false).await?;
+            format!("{key} of group {group} is back to its default.")
+        }
+    };
+    done(json!({"group": group, "key": key, "value": value}), text)
 }

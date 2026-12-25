@@ -870,6 +870,24 @@ enum Command {
         key: crate::client::VerifyKey,
         error: lotse_proto::ErrorCode,
     },
+    /// What the leaders asked for a share group's lag answered (KIP-932).
+    ShareEndsKnown {
+        key: u64,
+        ends: Vec<(crate::groups::Tp, Result<u64, lotse_proto::ErrorCode>)>,
+    },
+    /// The coordinator's leader answered a share partition's read or
+    /// write, or could not be reached (KIP-932).
+    ShareAnswered {
+        key: crate::client::ShareKey,
+        generation: u64,
+        answer: crate::client::ShareAnswer,
+    },
+    /// A share group's dead letters were written to their topic, or not
+    /// (KIP-1191).
+    LettersWritten {
+        write: u64,
+        outcome: crate::client::LetterOutcome,
+    },
     /// The transaction coordinator handed out a producer id for a Kafka
     /// client's `InitProducerId`, or refused.
     ProducerIdGot {
@@ -1612,6 +1630,87 @@ async fn verify_txn<R: Runtime>(
     shared.work.set();
 }
 
+/// Sends a share partition's read or write to the coordinator's leader and
+/// hands the answer to the main loop (KIP-932). A refusal that is not
+/// retriable is passed on as it is (`FENCED_STATE_EPOCH` above all); a
+/// coordinator not reached in time counts as `COORDINATOR_NOT_AVAILABLE`,
+/// and a write so answered may still apply, which the main loop allows for.
+async fn share_state<R: Runtime>(
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::ShareJob,
+    shared: Arc<Shared>,
+) {
+    use crate::client::{ShareAnswer, ShareRequest};
+    let stop = [&shared.stop];
+    let code = |e: lotse_client::ClientError| match e {
+        lotse_client::ClientError::Broker { code, .. } if !code.retriable() => code,
+        _ => lotse_proto::ErrorCode::COORDINATOR_NOT_AVAILABLE,
+    };
+    let answer = match job.request {
+        ShareRequest::Read(req) => {
+            let Some(result) = race(client.read_share_state(req), &stop).await else { return };
+            ShareAnswer::Read(result.map_err(code))
+        }
+        ShareRequest::Write(req) => {
+            let Some(result) = race(client.write_share_state(req), &stop).await else { return };
+            ShareAnswer::Written(result.map_or_else(code, |()| lotse_proto::ErrorCode::NONE))
+        }
+    };
+    let command = Command::ShareAnswered { key: job.key, generation: job.generation, answer };
+    shared.commands.lock().expect("commands lock").push_back(command);
+    shared.work.set();
+}
+
+/// Writes a share group's dead letters to their topic and hands the outcome
+/// to the main loop, which tries again what may be (KIP-1191). The batch is
+/// built here, not in the main loop: it may have to decompress what it
+/// copies.
+async fn write_letters<R: Runtime>(
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::LetterJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let outcome = match job.letters.batch() {
+        Err(e) => crate::client::LetterOutcome::RefusedBatch(job.letters.first(), e.to_string()),
+        Ok((batch, through)) => {
+            let write = client.produce_to(&job.stream, job.resource_id, job.partition, batch);
+            let Some(result) = race(write, &stop).await else { return };
+            crate::client::outcome_of(result, through)
+        }
+    };
+    let command = Command::LettersWritten { write: job.write, outcome };
+    shared.commands.lock().expect("commands lock").push_back(command);
+    shared.work.set();
+}
+
+/// Asks partitions' leaders where they end, for a description of a share
+/// group's offsets, one after another, and hands the answers to the main
+/// loop; a partition the time does not reach is `REQUEST_TIMED_OUT`.
+async fn share_ends<R: Runtime>(
+    rt: R,
+    client: Arc<lotse_client::Client<R>>,
+    job: crate::client::ShareEndsJob,
+    shared: Arc<Shared>,
+) {
+    let stop = [&shared.stop];
+    let deadline = rt.now() + crate::client::SHARE_ENDS_TIMEOUT;
+    let mut ends = Vec::with_capacity(job.partitions.len());
+    for (resource, partition) in job.partitions {
+        let left = deadline.saturating_duration_since(rt.now());
+        let ask = before(client.high_watermark(resource, partition), rt.sleep(left));
+        let Some(end) = race(ask, &stop).await else { return };
+        let end = match end {
+            Some(Ok(end)) => Ok(end),
+            Some(Err(lotse_client::ClientError::Broker { code, .. })) => Err(code),
+            _ => Err(lotse_proto::ErrorCode::REQUEST_TIMED_OUT),
+        };
+        ends.push(((resource, partition), end));
+    }
+    shared.commands.lock().expect("commands lock").push_back(Command::ShareEndsKnown { key: job.key, ends });
+    shared.work.set();
+}
+
 /// Gets a producer id from the transaction coordinator for a Kafka client's
 /// `InitProducerId`, and hands it to the main loop. A failure to ask
 /// counts as retriable: nothing was handed out that anyone holds.
@@ -2010,6 +2109,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 quota_usage: quota_usage.as_deref(),
                 limits: &known.limits,
                 tokens: auth.cfg.tokens,
+                kafka_group_defaults: cfg.kafka.as_ref().map(|k| k.share_defaults).unwrap_or_default(),
             },
             now: rt.now(),
             unix_ms: rt.unix_time().as_millis() as u64,
@@ -2053,6 +2153,18 @@ async fn main_loop<R: Runtime, S: StateMachine>(
                 }
                 Command::ProducerIdGot { key, result } => {
                     clients.producer_id_got(key, result);
+                    continue;
+                }
+                Command::ShareEndsKnown { key, ends } => {
+                    clients.share_ends_known(key, ends);
+                    continue;
+                }
+                Command::ShareAnswered { key, generation, answer } => {
+                    clients.share_answered(&key, generation, answer, &view, groups).await?;
+                    continue;
+                }
+                Command::LettersWritten { write, outcome } => {
+                    clients.letters_written(write, &outcome, &view);
                     continue;
                 }
                 Command::AdminForwarded { key, forwarded } => {
@@ -2165,6 +2277,19 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         for job in clients.take_producer_id_jobs() {
             jobs.spawn(rt, init_producer_id(marker_client.clone(), job, shared.clone()));
+        }
+        if clients.share_fetches_deferred() {
+            // They have used up this round's share of the loop's time: on with the next, elections and all.
+            shared.work.set();
+        }
+        for job in clients.take_share_jobs() {
+            jobs.spawn(rt, share_state(marker_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_letter_jobs() {
+            jobs.spawn(rt, write_letters(publish_client.clone(), job, shared.clone()));
+        }
+        for job in clients.take_share_ends_jobs() {
+            jobs.spawn(rt, share_ends(rt.clone(), marker_client.clone(), job, shared.clone()));
         }
         for job in clients.take_admin_forward_jobs() {
             jobs.spawn(rt, forward_admin(rt.clone(), marker_client.clone(), job, shared.clone()));

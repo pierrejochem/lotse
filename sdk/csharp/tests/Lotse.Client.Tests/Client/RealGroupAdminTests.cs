@@ -8,8 +8,8 @@ namespace Lotse.Client.Tests.Client;
 
 /// <summary>
 /// The group admin calls against three real <c>lotse</c> processes (ADR 0154): <c>DeleteGroupsAsync</c> and
-/// <c>DeleteOffsetsAsync</c>, as the Rust client's <c>delete_groups</c> and <c>delete_offsets</c>. Both need cluster
-/// version 0.5, which a new cluster reaches once every node has reported its release, so the first call is retried
+/// <c>DeleteOffsetsAsync</c>, as the Rust client's <c>delete_groups</c> and <c>delete_offsets</c>, and the group
+/// configs. The changes need cluster version 0.5, which a new cluster reaches once every node has reported its release, so the first call is retried
 /// while it is refused for the version. Skipped, with a message, when <c>LOTSE_BIN</c> is not set.
 /// </summary>
 [Collection("real cluster")]
@@ -127,5 +127,42 @@ public sealed class RealGroupAdminTests : IClassFixture<RealCluster>, IAsyncLife
         BrokerErrorException e = await Assert.ThrowsAsync<BrokerErrorException>(
             () => client.DeleteOffsetsAsync("no-such-group", new[] { new StreamPartition("go-old", 0) }));
         Assert.Equal(ErrorCode.GroupNotFound, e.Code);
+    }
+
+    [LotseFact]
+    public async Task group_configs_are_checked_set_read_and_returned_to_their_default()
+    {
+        const string limit = "share.delivery.count.limit";
+        LotseClient client = NewClient();
+        async Task<(string?, byte)> InForceAsync()
+        {
+            Messages.GroupConfigsResult g = Assert.Single(await client.DescribeGroupConfigsAsync(new[] { "gc-g" }));
+            Assert.Equal(("gc-g", ErrorCode.None), (g.Group, g.Error));
+            Messages.GroupConfigEntry c = Assert.Single(g.Configs, x => x.Key == limit);
+            return (c.Value, c.Source);
+        }
+        (string?, byte) byDefault = ("5", Messages.GroupConfigSource.Kafka);
+        var seven = new Dictionary<string, string> { [limit] = "7" };
+        await AtVersion05Async(async () =>
+        {
+            await client.AlterGroupConfigsAsync("gc-g", seven, validateOnly: true);
+            return 0;
+        });
+        Assert.Equal(byDefault, await InForceAsync()); // checked, not made
+        await client.AlterGroupConfigsAsync("gc-g", seven);
+        Assert.Equal(("7", Messages.GroupConfigSource.Group), await InForceAsync());
+        await client.AlterGroupConfigsAsync("gc-g", null, new[] { limit });
+        Assert.Equal(byDefault, await InForceAsync());
+        BrokerErrorException e = await Assert.ThrowsAsync<BrokerErrorException>(
+            () => client.AlterGroupConfigsAsync("gc-g", new Dictionary<string, string> { ["no.such.config"] = "1" }));
+        Assert.Equal(ErrorCode.InvalidRequest, e.Code);
+        Assert.NotNull(e.BrokerMessage);
+        // Tag 7 of the metrics is read; without a share group it says nothing.
+        foreach (NodeMetrics n in await client.NodeMetricsAsync())
+        {
+            Assert.NotNull(n.Metrics);
+            Assert.Empty(n.Metrics.Shares);
+            Assert.Equal(0UL, n.Metrics.SharesLeftOut);
+        }
     }
 }

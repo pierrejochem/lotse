@@ -28,6 +28,9 @@
 //! `validate_only` request is judged here in full from this node's state,
 //! writes nothing, and while this node may be behind, answers a name it
 //! lacks `LEADER_NOT_AVAILABLE`, not unknown.
+//!
+//! The config requests also take Kafka's resource type `GROUP`, a group's
+//! configs ([`group_configs`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,9 +60,12 @@ use crate::metadata::{Cleanup, DEFAULT_DELETE_RETENTION_MS, MAX_PARTITIONS, Meta
 use crate::replica::StateMachine;
 use crate::version::KAFKA_SINCE;
 
+mod group_configs;
+
 /// Kafka's config resource types.
 const TOPIC: i8 = 2;
 const BROKER: i8 = 4;
+const GROUP: i8 = 32;
 
 /// Kafka's config sources.
 const DYNAMIC_TOPIC_CONFIG: i8 = 1;
@@ -117,6 +123,9 @@ enum How {
     Partitions,
     /// A topic asked for by id: unknown is `UNKNOWN_TOPIC_ID`.
     ById,
+    /// A group's configs: a config the leader refused is `INVALID_CONFIG`,
+    /// a principal it refused `GROUP_AUTHORIZATION_FAILED`.
+    Group,
 }
 
 /// The Kafka error and message of a native answer to a write; `None` when
@@ -136,6 +145,8 @@ fn failed(response: &Response, how: How) -> Option<(i16, Option<String>)> {
         (How::Config, ErrorCode::INVALID_REQUEST) => code::INVALID_CONFIG,
         (How::Partitions, ErrorCode::INVALID_REQUEST) => code::INVALID_PARTITIONS,
         (How::ById, ErrorCode::UNKNOWN_RESOURCE) => code::UNKNOWN_TOPIC_ID,
+        (How::Group, ErrorCode::INVALID_REQUEST) => code::INVALID_CONFIG,
+        (How::Group, ErrorCode::UNAUTHORIZED) => code::GROUP_AUTHORIZATION_FAILED,
         _ => write_error(error),
     };
     Some((kafka, message.filter(|m| !m.is_empty()).map(wire::fit)))
@@ -365,7 +376,7 @@ enum Found {
 
 impl<R: lotse_rt::Runtime, S: StateMachine> Translating<'_, R, S> {
     /// The metadata state this node has applied.
-    fn state(&self) -> Option<&MetadataState> {
+    pub(super) fn state(&self) -> Option<&MetadataState> {
         self.view.admin.metadata.and_then(|g| self.groups.get(&g)).map(|r| r.metadata())
     }
 
@@ -828,7 +839,7 @@ pub(super) fn create_partitions<R: lotse_rt::Runtime, S: StateMachine>(
     writes(requests, denied, answer)
 }
 
-/// Why a resource that is not a topic is refused.
+/// Why a resource that is neither a topic nor a group is refused.
 fn not_a_topic(resource_type: i8) -> Decided {
     if resource_type == BROKER {
         Decided::fail(
@@ -839,17 +850,26 @@ fn not_a_topic(resource_type: i8) -> Decided {
     } else {
         Decided::fail(
             code::INVALID_REQUEST,
-            format!("Lotse answers topic configs only, not resource type {resource_type}"),
+            format!("Lotse answers topic and group configs only, not resource type {resource_type}"),
         )
     }
+}
+
+/// What one resource of a `DescribeConfigs` comes to before the read.
+enum Target {
+    /// The stream asked for, its configs from the read.
+    Topic(u64),
+    /// Answered without the read: the error and its message.
+    Answered(i16, Option<String>),
+    /// A group's configs, answered from this node's metadata state.
+    Group(Vec<DescribeConfigsResourceResult>),
 }
 
 /// One resource of a `DescribeConfigs`, as its answer needs it.
 struct Described {
     resource_type: i8,
     name: String,
-    /// The stream asked for, or the answer without one.
-    id: Result<u64, (i16, Option<String>)>,
+    target: Target,
     /// The configs asked for; all when `None`.
     keys: Option<BTreeSet<String>>,
 }
@@ -863,38 +883,52 @@ pub(crate) struct DescribeConfigsCtx {
 
 /// `DescribeConfigs`: the topics' configs from one native `DescribeConfigs`,
 /// served by this node's replica of the metadata group, every documented
-/// config with its value and where that comes from.
+/// config with its value and where that comes from; a group's from this
+/// node's metadata state ([`group_configs::describe`]).
 pub(super) fn describe_configs<R: lotse_rt::Runtime, S: StateMachine>(
     at: Translating<'_, R, S>,
     r: DescribeConfigsRequest,
 ) -> Plan {
     let mut ids = Vec::new();
+    let mut denied = Vec::new();
+    let answered = |d: Decided| match d {
+        Decided::Done(e, m) => Target::Answered(e, m),
+        Decided::Sent(..) => unreachable!("a refusal sends nothing"),
+    };
     let resources: Vec<Described> = r
         .resources
         .into_iter()
         .map(|res| {
-            let id = if res.resource_type != TOPIC {
-                match not_a_topic(res.resource_type) {
-                    Decided::Done(e, m) => Err((e, m)),
-                    Decided::Sent(..) => unreachable!("a refusal sends nothing"),
-                }
-            } else {
-                // A read refused is not audited, as `Metadata`'s are not.
-                match at.topic(&res.resource_name) {
-                    Found::Seen(id, _) => {
-                        ids.push(id);
-                        Ok(id)
+            let keys: Option<BTreeSet<String>> =
+                res.configuration_keys.filter(|k| !k.is_empty()).map(|k| k.into_iter().collect());
+            let target = match res.resource_type {
+                TOPIC => {
+                    // A read refused is not audited, as `Metadata`'s are not.
+                    match at.topic(&res.resource_name) {
+                        Found::Seen(id, _) => {
+                            ids.push(id);
+                            Target::Topic(id)
+                        }
+                        other => answered(not_found(&other, code::UNKNOWN_TOPIC_OR_PARTITION, &mut Vec::new(), |_| {
+                            Request::ApiVersions
+                        })),
                     }
-                    other => match not_found(&other, code::UNKNOWN_TOPIC_OR_PARTITION, &mut Vec::new(), |_| {
-                        Request::ApiVersions
-                    }) {
-                        Decided::Done(e, m) => Err((e, m)),
-                        Decided::Sent(..) => unreachable!("a refusal sends nothing"),
-                    },
                 }
+                GROUP => {
+                    match group_configs::describe(
+                        &at,
+                        &res.resource_name,
+                        keys.as_ref(),
+                        r.include_synonyms,
+                        &mut denied,
+                    ) {
+                        Ok(configs) => Target::Group(configs),
+                        Err((e, m)) => Target::Answered(e, m),
+                    }
+                }
+                other => answered(not_a_topic(other)),
             };
-            let keys = res.configuration_keys.filter(|k| !k.is_empty()).map(|k| k.into_iter().collect());
-            Described { resource_type: res.resource_type, name: res.resource_name, id, keys }
+            Described { resource_type: res.resource_type, name: res.resource_name, target, keys }
         })
         .collect();
     let ctx = DescribeConfigsCtx { header: at.header, resources, synonyms: r.include_synonyms };
@@ -904,7 +938,7 @@ pub(super) fn describe_configs<R: lotse_rt::Runtime, S: StateMachine>(
             lotse_proto::DescribeConfigsResponse { error: ErrorCode::NONE, leader_hint: None, resources: Vec::new() };
         let header = ctx.header.clone();
         let reply = frame(&header, KafkaResponse::DescribeConfigs(ctx.answer(&Response::DescribeConfigs(none))));
-        return Plan { side: Vec::new(), then: Then::Answer(reply), denied: Vec::new() };
+        return Plan { side: Vec::new(), then: Then::Answer(reply), denied };
     }
     ids.sort_unstable();
     ids.dedup();
@@ -912,11 +946,7 @@ pub(super) fn describe_configs<R: lotse_rt::Runtime, S: StateMachine>(
     // Served by any node whose replica of the metadata group keeps up,
     // as Kafka's brokers each answer it.
     let at_least = at.view.admin.metadata.map(|group| GroupIndex { group, index: 0 }).into_iter().collect();
-    Plan {
-        side: Vec::new(),
-        then: Then::Read(Box::new((native, KafkaCtx::DescribeConfigs(ctx))), at_least),
-        denied: Vec::new(),
-    }
+    Plan { side: Vec::new(), then: Then::Read(Box::new((native, KafkaCtx::DescribeConfigs(ctx))), at_least), denied }
 }
 
 impl DescribeConfigsCtx {
@@ -936,10 +966,15 @@ impl DescribeConfigsCtx {
                     resource_name: res.name,
                     ..Default::default()
                 };
-                let id = match res.id {
-                    Ok(id) => id,
-                    Err((e, m)) => {
+                let id = match res.target {
+                    Target::Topic(id) => id,
+                    Target::Answered(e, m) => {
                         (out.error_code, out.error_message) = (e, m);
+                        return out;
+                    }
+                    // Read from this node's state already, whatever became of the topics' read.
+                    Target::Group(configs) => {
+                        out.configs = configs;
                         return out;
                     }
                 };
@@ -1109,6 +1144,7 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
     let version = at.kafka_version();
     let retention = at.view.admin.retention;
     let twice = repeated(resources.iter().filter(|r| r.0 == TOPIC).map(|r| r.1.as_str()));
+    let groups_twice = repeated(resources.iter().filter(|r| r.0 == GROUP).map(|r| r.1.as_str()));
     let tenant = at.listener.tenant.clone();
     let mut requests = Vec::new();
     let mut denied = Vec::new();
@@ -1118,6 +1154,17 @@ fn alter<R: lotse_rt::Runtime, S: StateMachine>(
             Request::AlterConfigs(lotse_proto::AlterConfigsRequest { resource_id, set: Vec::new(), delete: Vec::new() })
         };
         let decision = (|| {
+            if resource_type == GROUP {
+                let once = !groups_twice.contains(&name);
+                return group_configs::alter(
+                    at,
+                    &name,
+                    &ops,
+                    (once, replace, validate_only),
+                    &mut requests,
+                    &mut denied,
+                );
+            }
             if resource_type != TOPIC {
                 return not_a_topic(resource_type);
             }

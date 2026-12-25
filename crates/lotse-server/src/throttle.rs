@@ -180,6 +180,15 @@ impl Limits {
         of(Subject::User(name.clone())).or_else(|| groups.iter().filter_map(|g| of(Subject::Group(g.clone()))).max())
     }
 
+    /// The most bytes `principal` may move in `tenant` in `dir` within one
+    /// window without going over a rate, if nothing was counted before:
+    /// Kafka's `maxValueInQuotaWindow`. `None` without a rate.
+    pub(crate) fn window_bytes(&self, tenant: &str, principal: &Principal, dir: Dir) -> Option<u64> {
+        let rates = [self.tenant_rate(tenant, dir), self.user_rate(tenant, principal, dir)];
+        let rate = rates.into_iter().flatten().filter(|r| *r > 0).min()?;
+        Some(rate.saturating_mul(SAMPLES as u64 - 1).saturating_mul(SAMPLE_MS) / 1_000)
+    }
+
     /// How many connections `principal` may hold open on a node: the
     /// user's own limit, else the most generous of their IdP groups', else
     /// the default. Anonymous sessions and nodes have none.

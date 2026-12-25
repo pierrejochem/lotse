@@ -56,8 +56,8 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
         spec(
             "delete_consumer_group",
             "Deletes a consumer group that has no members, with its committed offsets, in your tenant: native, \
-             classic Kafka or KIP-848 alike. A group with members is refused. Cannot be undone. confirm must be the \
-             group id.",
+             classic Kafka or KIP-848 alike, and a share group with its share state; its group configs stay. A \
+             group with members is refused. Cannot be undone. confirm must be the group id.",
             json!({
                 "group_id": {"type": "string", "description": "The consumer group's id."},
                 "confirm": {"type": "string", "description": "The same group id again, exactly: nothing is deleted otherwise."},

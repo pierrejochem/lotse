@@ -6,8 +6,9 @@
 //! broker's, as a tool result; `read_stream` stops at 100 records or 1 MiB
 //! of record data; keys and values that are not UTF-8 come back as base64;
 //! the destructive tools do nothing unless `confirm` names the resource;
-//! invalid arguments are tool errors, never panics; ACLs and deleted records
-//! go through the tools as the principal, who needs the role for them.
+//! invalid arguments are tool errors, never panics; ACLs, group configs and
+//! deleted records go through the tools as the principal, who needs the role
+//! for them; a share group is deleted like any other group.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,13 +17,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use lotse_auth::scram::{ScramCredential, ScramHash};
 use lotse_client::{Client, ClientConfig, Credentials};
+use lotse_kafka::testing::{self as kafka, ShareConsumer};
 use lotse_log::LogConfig;
 use lotse_mcp::{ToolResult, Tools};
 use lotse_proto::{RoleBindingData, role, subject_kind};
 use lotse_raft::NodeId;
 use lotse_record::Batch;
 use lotse_rt::{Clock, PeerIdentity};
-use lotse_server::{AuthConfig, Node, NodeConfig, StateMachine};
+use lotse_server::{AuthConfig, KafkaConfig, KafkaListener, Node, NodeConfig, StateMachine};
 use lotse_sim::{Sim, SimRuntime};
 use serde_json::{Value, json};
 
@@ -78,7 +80,21 @@ fn config(id: NodeId) -> NodeConfig {
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
         max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
-        kafka: None,
+        // Only a Kafka client makes a share group.
+        kafka: Some(KafkaConfig {
+            port: None,
+            listeners: vec![KafkaListener {
+                tenant: "shop".into(),
+                port: Some(9092),
+                server_names: Vec::new(),
+                advertise: lotse_server::DEFAULT_ADVERTISE.into(),
+                auto_create_topics: false,
+            }],
+            share_defaults: lotse_server::KafkaGroupDefaults {
+                record_lock_duration_ms: Some(20_000),
+                ..Default::default()
+            },
+        }),
         audit: lotse_server::AuditConfig { group: Some(3), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
         retention: lotse_server::RetentionConfig::keep(),
@@ -311,6 +327,7 @@ fn a_consumer_group_shows_its_members_and_lag() {
             let described = ok(&t, "describe_consumer_group", json!({"group_id": "g"})).await;
             let g = &described["groups"][0];
             assert_eq!(g["members"].as_array().unwrap().len(), 1, "{described}");
+            assert_eq!(g["kind"], "native", "{described}");
             assert_eq!(g["members"][0]["partitions"][0]["stream"], "events", "{described}");
             assert_eq!(g["partitions"][0]["committed_offset"], committed, "{described}");
             assert_eq!(g["partitions"][0]["lag"], latest - committed, "lag is the end less the committed offset");
@@ -1093,6 +1110,141 @@ fn delete_records_needs_confirm_naming_the_stream() {
             let after = ok(&ta, "list_offsets", json!({"stream": "events", "partition": 0})).await;
             assert_eq!(after["partitions"][0]["earliest"], latest, "the log starts there: {after}");
             let _ = root;
+            stop(nodes).await;
+        });
+    });
+}
+
+/// What `describe_group_configs` says of `key` in `group`: value and source.
+async fn group_config(t: &Tools<SimRuntime>, group: &str, key: &str) -> (Value, String) {
+    let d = ok(t, "describe_group_configs", json!({"group": group})).await;
+    assert_eq!(d["group"], group, "{d}");
+    let found: Vec<&Value> = d["configs"].as_array().unwrap().iter().filter(|c| c["key"] == key).collect();
+    assert_eq!(found.len(), 1, "{key} once: {d}");
+    (found[0]["value"].clone(), found[0]["source"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn set_group_config_then_describe_with_its_source() {
+    const LIMIT: &str = "share.delivery.count.limit";
+    const DEAD: &str = "errors.deadletterqueue.topic.name";
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let _root = acl_tenants(&rt).await;
+            let ta = tools(&rt, "ta", "shop");
+            let from = |v: &str, source: &str| (json!(v), source.to_string());
+            assert_eq!(group_config(&ta, "g", LIMIT).await, from("5", "kafka"), "Kafka's default");
+            let lock = group_config(&ta, "g", "share.record.lock.duration.ms").await;
+            assert_eq!(lock, from("20000", "cluster"), "the cluster file's default");
+
+            // Lowering the limit and naming a dead-letter topic need no confirm.
+            let set = ok(&ta, "set_group_config", json!({"group": "g", "key": LIMIT, "value": "3"})).await;
+            assert_eq!(set, json!({"group": "g", "key": LIMIT, "value": "3"}));
+            ok(&ta, "set_group_config", json!({"group": "g", "key": DEAD, "value": "dlq.jobs"})).await;
+            assert_eq!(group_config(&ta, "g", LIMIT).await, from("3", "group"), "one key leaves the other");
+            assert_eq!(group_config(&ta, "g", DEAD).await, from("dlq.jobs", "group"));
+            assert_eq!(group_config(&ta, "other", LIMIT).await, from("5", "kafka"), "only that group");
+
+            // Without a value the config returns to its default.
+            let reset = ok(&ta, "set_group_config", json!({"group": "g", "key": LIMIT})).await;
+            assert_eq!(reset["value"], Value::Null, "{reset}");
+            assert_eq!(group_config(&ta, "g", LIMIT).await, from("5", "kafka"));
+            assert_eq!(group_config(&ta, "g", DEAD).await, from("dlq.jobs", "group"), "the other stays");
+
+            // Whom only an ACL lets alter the group's configs names no other dead-letter topic, but takes it away.
+            let acl = json!({"tenant": "shop", "resource_type": "group", "resource_name": "g", "principal": "User:c",
+                             "operation": "alter_configs", "permission": "allow"});
+            ok(&ta, "create_acl", acl).await;
+            rt.sleep(Duration::from_secs(1)).await;
+            let c = tools(&rt, "c", "shop");
+            ok(&c, "set_group_config", json!({"group": "g", "key": LIMIT, "value": "5"})).await;
+            let other = json!({"group": "g", "key": DEAD, "value": "dlq.mine"});
+            let refused = fails(&c, "set_group_config", other, "UNAUTHORIZED").await;
+            assert!(refused.text.contains(DEAD), "says why: {}", refused.text);
+            ok(&c, "set_group_config", json!({"group": "g", "key": DEAD, "value": "dlq.jobs"})).await;
+            assert_eq!(group_config(&ta, "g", DEAD).await, from("dlq.jobs", "group"));
+            ok(&c, "set_group_config", json!({"group": "g", "key": DEAD})).await;
+            assert_eq!(group_config(&ta, "g", DEAD).await, from("", "kafka"));
+            ok(&c, "set_group_config", json!({"group": "g", "key": LIMIT})).await;
+
+            // What Kafka would refuse is refused with the broker's reason; a value is a string.
+            for (key, value) in [(LIMIT, "many"), (LIMIT, "0"), ("share.no.such.key", "1")] {
+                let r = fails(
+                    &ta,
+                    "set_group_config",
+                    json!({"group": "g", "key": key, "value": value}),
+                    "INVALID_REQUEST",
+                )
+                .await;
+                assert!(r.text.contains(key), "names the key: {}", r.text);
+            }
+            fails(&ta, "set_group_config", json!({"group": "g", "key": LIMIT, "value": 3}), "INVALID_ARGUMENT").await;
+            fails(&ta, "set_group_config", json!({"group": "g", "value": "3"}), "INVALID_ARGUMENT").await;
+            fails(&ta, "set_group_config", json!({"group": "", "key": LIMIT, "value": "3"}), "INVALID_REQUEST").await;
+            fails(&ta, "describe_group_configs", json!({"group": ""}), "INVALID_REQUEST").await;
+            fails(&ta, "describe_group_configs", json!({}), "INVALID_ARGUMENT").await;
+            assert_eq!(group_config(&ta, "g", LIMIT).await, from("5", "kafka"), "nothing changed");
+            stop(nodes).await;
+        });
+    });
+}
+
+#[test]
+fn set_group_config_is_refused_without_the_role() {
+    const LIMIT: &str = "share.delivery.count.limit";
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            // A viewer and a consumer of shop read the configs and set none.
+            for user in ["v", "c"] {
+                let t = tools(&rt, user, "shop");
+                let set = json!({"group": "g", "key": LIMIT, "value": "3"});
+                fails(&t, "set_group_config", set, "UNAUTHORIZED").await;
+                fails(&t, "set_group_config", json!({"group": "g", "key": LIMIT}), "UNAUTHORIZED").await;
+                assert_eq!(group_config(&t, "g", LIMIT).await, (json!("5"), "kafka".to_string()), "{user}");
+            }
+            // Someone with no role in the tenant reads none either.
+            let lab = tools(&rt, "v", "lab");
+            fails(&lab, "describe_group_configs", json!({"group": "g"}), "UNAUTHORIZED").await;
+            assert_eq!(group_config(&root, "g", LIMIT).await, (json!("5"), "kafka".to_string()), "nothing set");
+            stop(nodes).await;
+        });
+    });
+}
+
+/// A share group (KIP-932) is one of the groups `delete_consumer_group`
+/// deletes: refused while it has a member, then gone.
+#[test]
+fn delete_consumer_group_deletes_a_share_group() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt).await;
+            let root = acl_tenants(&rt).await;
+            ok(&root, "create_stream", json!({"name": "work", "partitions": 1, "replication": 3})).await;
+            settle(&rt).await;
+            let brokers = (1..=3).map(|i| format!("n{i}:9092")).collect();
+            let mut m =
+                ShareConsumer::new(rt.node("c-share"), kafka::Config::new(brokers, "root", "root-pw"), "sg", &["work"]);
+            for _ in 0..100 {
+                let _ = m.heartbeat().await;
+                if !m.assignment().is_empty() {
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(m.assignment(), [("work".to_string(), 0)], "a member of the share group");
+            let described = ok(&root, "describe_consumer_group", json!({"group_id": "sg"})).await;
+            let g = &described["groups"][0];
+            assert_eq!((g["kind"].as_str(), g["total_lag"].is_null()), (Some("share"), true), "{described}");
+            let delete = json!({"group_id": "sg", "confirm": "sg"});
+            fails(&root, "delete_consumer_group", json!({"group_id": "sg", "confirm": "s"}), "CONFIRMATION_MISMATCH")
+                .await;
+            fails(&root, "delete_consumer_group", delete.clone(), "GROUP_NOT_EMPTY").await;
+            assert_eq!(m.leave().await.expect("left").error_code, 0);
+            assert_eq!(ok(&root, "delete_consumer_group", delete.clone()).await["deleted"], true);
+            fails(&root, "delete_consumer_group", delete, "GROUP_NOT_FOUND").await;
             stop(nodes).await;
         });
     });

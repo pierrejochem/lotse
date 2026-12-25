@@ -788,7 +788,7 @@ impl Batch {
     }
 
     /// Decodes the records of `block`, this batch's record block.
-    fn records_in(&self, block: Bytes) -> Result<Vec<Record>, Error> {
+    pub fn records_in(&self, block: Bytes) -> Result<Vec<Record>, Error> {
         let base_offset = self.base_offset();
         let base_ts = self.base_timestamp();
         let mut rest = &block[..];
@@ -998,6 +998,11 @@ pub enum InternalControl {
     /// cluster version 0.5; every replica raises its start when it applies
     /// one.
     LogStart,
+    /// The settled state of one share group's partition (Kafka's KIP-932
+    /// share groups): start offset, state epoch and the batches that are
+    /// acknowledged, archived or available. Written into the coordinator
+    /// group, only from cluster version 0.5.
+    ShareState,
 }
 
 /// Builds an internal control batch carrying `payload`.
@@ -1023,6 +1028,7 @@ pub fn internal_control_batch(kind: InternalControl, payload: &[u8]) -> Result<B
         InternalControl::ExpireProducers => 10,
         InternalControl::ClassicGroup => 11,
         InternalControl::LogStart => 12,
+        InternalControl::ShareState => 13,
     };
     let mut key = [0u8; 4]; // version u16 | type u16
     key[2..].copy_from_slice(&ty.to_le_bytes());
@@ -1549,6 +1555,7 @@ pub fn control(batch: &Batch) -> Result<Option<Control>, Error> {
         10 => Control::Internal(InternalControl::ExpireProducers, value),
         11 => Control::Internal(InternalControl::ClassicGroup, value),
         12 => Control::Internal(InternalControl::LogStart, value),
+        13 => Control::Internal(InternalControl::ShareState, value),
         _ => return Err(Error::Malformed("unknown control type")),
     }))
 }

@@ -486,6 +486,16 @@ impl Access {
                 group(AclOperation::Delete, &r.tenant, &r.group_id)?;
                 topics(Read, &mut r.resources.iter().map(|x| x.resource_id))
             }
+            // A group's configs as a topic's (ADR 0156's table): Kafka's IncrementalAlterConfigs for a group needs
+            // ALTER_CONFIGS on it, which of the roles the tenant admin's on the group's name grants; its
+            // DescribeConfigs needs DESCRIBE_CONFIGS, which every role that sees the group grants (the consumer's
+            // and the viewer's among them). A describe names every group, all or nothing.
+            Request::AlterGroupConfigs(r) => {
+                self.id(p, host, (Admin, AclOperation::AlterConfigs), ResourceType::Group, &r.tenant, &r.group)
+            }
+            Request::DescribeGroupConfigs(r) => r.groups.iter().try_for_each(|g| {
+                self.id(p, host, (Describe, AclOperation::DescribeConfigs), ResourceType::Group, &r.tenant, g)
+            }),
             Request::CreateStream(r) => self.create(p, host, &r.tenant, &r.name),
             Request::CreateQueue(r) => self.create(p, host, &r.tenant, &r.name),
             Request::DeclareExchange(r) => self.create(p, host, &r.tenant, &r.name),
@@ -638,6 +648,8 @@ impl Access {
             | Request::ReportVersion(_)
             | Request::DeadLetter(_)
             | Request::VerifyTxn(_)
+            | Request::ReadShareState(_)
+            | Request::WriteShareState(_)
             | Request::CheckEmpty(_)
             | Request::SaslHandshake(_)
             | Request::SaslAuthenticate(_) => Ok(()),
@@ -663,6 +675,8 @@ impl Access {
                 | Request::ReportVersion(_)
                 | Request::DeadLetter(_)
                 | Request::VerifyTxn(_)
+                | Request::ReadShareState(_)
+                | Request::WriteShareState(_)
                 | Request::CheckEmpty(_)
                 | Request::AppendAudit(_)
                 | Request::Forward(_),
@@ -670,6 +684,8 @@ impl Access {
             // A lagging node asks for the node list (ADR 0050); the metadata
             // leader asks for the nodes' metrics to weigh moves (ADR 0052).
             (Principal::Node(_), Request::DescribeNodes(_) | Request::DescribeMetrics(_)) => Ok(()),
+            // The coordinator asks a partition's leader where it ends, for a share group's lag (KIP-932).
+            (Principal::Node(_), Request::ListOffsets(_)) => Ok(()),
             // `lotse upgrade status` on a node's machine, with its
             // certificate (ADR 0127).
             (Principal::Node(_), Request::DescribeUpgrade(_)) => Ok(()),
@@ -688,13 +704,16 @@ impl Access {
             (_, Request::ReportVersion(_)) => Err("only broker nodes report their version".into()),
             (_, Request::DeadLetter(_)) => Err("only broker nodes forward dead letters".into()),
             (_, Request::VerifyTxn(_)) => Err("only broker nodes verify transactions".into()),
+            (_, Request::ReadShareState(_) | Request::WriteShareState(_)) => {
+                Err("only broker nodes read and write share states".into())
+            }
             (_, Request::CheckEmpty(_)) => Err("only broker nodes ask whether a partition is empty".into()),
             (_, Request::AppendAudit(_)) => Err("only broker nodes write to the audit log".into()),
             // A node may act as any principal through it, so a client never
             // may (ADR 0152).
             (_, Request::Forward(_)) => Err("only broker nodes forward admin writes".into()),
             (Principal::Node(id), _) => Err(format!(
-                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, check partitions for a delete, write what it publishes and write audit events"
+                "node {id} may only look up metadata, nodes, metrics and upgrades, write markers, report voters, client certificates, its disk and its version, take restart turns, forward dead letters and admin writes, verify transactions, read and write share states, check partitions for a delete, ask where partitions end, write what it publishes and write audit events"
             )),
             _ => return None,
         };
@@ -771,9 +790,30 @@ impl Access {
     /// Whether `p` may manage `tenant`'s Kafka ACLs: a cluster admin, or an
     /// admin of the whole tenant, by a role and never by an ACL (ADR 0156).
     pub(crate) fn manages_acls(&self, p: &Principal, tenant: &str) -> Result<(), String> {
-        let admin = self.role_allows(p, Operation::ClusterAdmin, "", "")
-            || (self.tenants.contains_key(tenant) && self.role_allows(p, Operation::Admin, tenant, ""));
-        if admin { Ok(()) } else { Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs")) }
+        if self.administers(p, tenant) {
+            Ok(())
+        } else {
+            Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs"))
+        }
+    }
+
+    /// Whether `p` may set `key`, a share group's dead-letter topic or the
+    /// copy of key and value into it, in `tenant`: the cluster itself writes
+    /// there what the group gives up, so an ACL or a role on the group alone
+    /// is not enough (ADR 0166).
+    pub(crate) fn sets_dead_letters(&self, p: &Principal, tenant: &str, key: &str) -> Result<(), String> {
+        if self.administers(p, tenant) {
+            Ok(())
+        } else {
+            Err(format!("{p} is no admin of tenant {tenant} and may not set {key}; removing it is allowed"))
+        }
+    }
+
+    /// Whether `p` is a cluster admin or an admin of the whole of `tenant`,
+    /// by a role and never by an ACL.
+    fn administers(&self, p: &Principal, tenant: &str) -> bool {
+        self.role_allows(p, Operation::ClusterAdmin, "", "")
+            || (self.tenants.contains_key(tenant) && self.role_allows(p, Operation::Admin, tenant, ""))
     }
 
     /// Whether `p` from `host` may create `name` in `tenant`, as Kafka's

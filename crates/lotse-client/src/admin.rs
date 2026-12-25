@@ -631,6 +631,55 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
+    /// Sets and removes Kafka group configs of `group` in the client's
+    /// tenant, such as `share.delivery.count.limit`, all in one change: each
+    /// key of `delete` returns to its default. Needs the tenant admin role on
+    /// the group's name or a Kafka ACL `AlterConfigs` on the group, and
+    /// cluster version 0.5 (`UNSUPPORTED_VERSION` before). A key Kafka does
+    /// not define, a value Kafka would refuse or a key named twice is
+    /// `INVALID_REQUEST`, with Kafka's message. With `validate_only` the
+    /// change is checked and not made.
+    pub async fn alter_group_configs(
+        &self,
+        group: &str,
+        set: &[(&str, &str)],
+        delete: &[&str],
+        validate_only: bool,
+    ) -> Result<(), ClientError> {
+        let req = lotse_proto::AlterGroupConfigsRequest {
+            group: group.into(),
+            tenant: self.cfg.tenant.clone(),
+            set: set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            delete: delete.iter().map(|k| k.to_string()).collect(),
+            validate_only,
+        };
+        self.admin_change(Request::AlterGroupConfigs(req)).await
+    }
+
+    /// The Kafka group configs in force for `groups` of the client's tenant,
+    /// in their order: every config Kafka defines, with its value and where
+    /// it comes from (`lotse_proto::group_config_source`). Needs a role that
+    /// sees every group named, or a Kafka ACL `DescribeConfigs` on each.
+    pub async fn describe_group_configs(
+        &self,
+        groups: &[&str],
+    ) -> Result<Vec<lotse_proto::GroupConfigsResult>, ClientError> {
+        let req = Request::DescribeGroupConfigs(lotse_proto::DescribeGroupConfigsRequest {
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+            tenant: self.cfg.tenant.clone(),
+        });
+        self.retrying(|| async {
+            match self.call_admin_read(&req).await? {
+                Response::DescribeGroupConfigs(d) => {
+                    self.acl_answer(d.error, d.leader_hint, d.error_msg)?;
+                    Ok(d.groups)
+                }
+                other => Err(Attempt::Retry(format!("unexpected response {other:?}"))),
+            }
+        })
+        .await
+    }
+
     /// [`Client::admin_answer`], a refusal carrying the broker's reason.
     fn acl_answer(&self, error: ErrorCode, hint: Option<LeaderHint>, why: Option<String>) -> Result<(), Attempt> {
         match self.admin_answer(error, hint) {

@@ -97,6 +97,14 @@ export const ApiKey = {
   DELETE_ACLS: 81,
   /** Moves stream partitions' log starts forward, on each partition's leader (ADR 0161). */
   DELETE_RECORDS: 82,
+  /** Sets and removes a group's Kafka group configs, on the metadata leader. */
+  ALTER_GROUP_CONFIGS: 83,
+  /** The Kafka group configs in force for some groups. */
+  DESCRIBE_GROUP_CONFIGS: 84,
+  /** Node to node, not for clients: a share group's settled state on a partition, read; here for the vectors only. */
+  READ_SHARE_STATE: 85,
+  /** Node to node, not for clients: a share group's settled state on a partition, written; here for the vectors only. */
+  WRITE_SHARE_STATE: 86,
   WRITE_TXN_MARKERS: 1000,
 } as const;
 
@@ -175,6 +183,10 @@ export const IMPLEMENTED_KEYS: readonly number[] = [
   ApiKey.DESCRIBE_ACLS,
   ApiKey.DELETE_ACLS,
   ApiKey.DELETE_RECORDS,
+  ApiKey.ALTER_GROUP_CONFIGS,
+  ApiKey.DESCRIBE_GROUP_CONFIGS,
+  ApiKey.READ_SHARE_STATE,
+  ApiKey.WRITE_SHARE_STATE,
   ApiKey.PUBLISH,
 ];
 

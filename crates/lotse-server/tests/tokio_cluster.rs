@@ -293,6 +293,7 @@ async fn kafka_listeners_are_chosen_by_server_name() {
                 listener("payments", &["payments-*.kafka.example.com"]),
                 listener("billing", &["billing.kafka.example.com"]),
             ],
+            share_defaults: Default::default(),
         }),
         audit: lotse_server::AuditConfig::default(),
         versions: Default::default(),

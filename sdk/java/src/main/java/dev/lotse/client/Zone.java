@@ -94,6 +94,8 @@ final class Zone {
             error = d.error();
         } else if (resp instanceof Response.DescribeRoleBindings d) {
             error = d.error();
+        } else if (resp instanceof Response.DescribeGroupConfigs d) {
+            error = d.error();
         } else {
             return true;
         }
@@ -119,6 +121,8 @@ final class Zone {
         } else if (resp instanceof Response.DescribeTenants d) {
             return d.leaderHint();
         } else if (resp instanceof Response.DescribeRoleBindings d) {
+            return d.leaderHint();
+        } else if (resp instanceof Response.DescribeGroupConfigs d) {
             return d.leaderHint();
         }
         return null;

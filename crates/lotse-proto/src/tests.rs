@@ -353,6 +353,10 @@ fn the_smallest_described_configs_decode() {
     }
 }
 
+fn kind_name(kind: GroupKind) -> String {
+    kind.name().into()
+}
+
 fn metrics_round_trip(resp: DescribeMetricsResponse) {
     let resp = Response::DescribeMetrics(Box::new(resp));
     let frame = encode_response(3, &resp);
@@ -379,6 +383,36 @@ fn metrics_round_trip_in_full() {
         responsive,
         ..DescribeMetricsResponse::default()
     });
+    let share = ShareMetrics {
+        tenant: "shop".into(),
+        group_id: "workers".into(),
+        resource_id: 7,
+        partition: 3,
+        in_flight: 40,
+        archived: 1 << 33,
+        dead_letters: 5,
+        dead_letters_failed: 2,
+    };
+    metrics_round_trip(DescribeMetricsResponse {
+        shares: vec![share.clone(), ShareMetrics { partition: 4, ..share.clone() }],
+        shares_left_out: 3,
+        ..samples::metrics()
+    });
+    metrics_round_trip(DescribeMetricsResponse { shares_left_out: 1, ..DescribeMetricsResponse::default() });
+    let of = |kind| GroupMetrics { group_id: kind_name(kind), kind, ..GroupMetrics::default() };
+    metrics_round_trip(DescribeMetricsResponse {
+        groups: vec![of(GroupKind::Native), of(GroupKind::Share), of(GroupKind::Consumer)],
+        ..samples::metrics()
+    });
+    let len = |shares| {
+        encode_response(
+            3,
+            &Response::DescribeMetrics(Box::new(DescribeMetricsResponse { shares, ..samples::metrics() })),
+        )
+        .len()
+    };
+    let more = len(vec![share.clone(); 3]) - len(vec![share.clone(); 2]);
+    assert_eq!(more, ShareMetrics::encoded_len(&share.tenant, &share.group_id));
     // Tags of ADR 0122 only for what has something to say: a partition
     // without an oldest record or open transactions, a consumer holding no
     // bytes and a node that cannot tell its disk add nothing.
@@ -492,6 +526,7 @@ fn the_smallest_metrics_decode() {
             ..base.clone()
         },
         DescribeMetricsResponse { disk: Some(DiskMetrics::default()), ..base.clone() },
+        DescribeMetricsResponse { shares: vec![ShareMetrics::default(); 32], ..base.clone() },
         DescribeMetricsResponse { groups: vec![group.clone(); 32], ..base.clone() },
         DescribeMetricsResponse {
             groups: vec![GroupMetrics {
@@ -1311,4 +1346,121 @@ fn delete_records_round_trips_at_key_82() {
         }],
     });
     assert_eq!(decode_response(encode_response(4, &resp), ApiKey::DELETE_RECORDS).unwrap().1, resp);
+}
+
+#[test]
+fn group_configs_round_trip_at_keys_83_and_84() {
+    assert_eq!((ApiKey::ALTER_GROUP_CONFIGS.0, ApiKey::DESCRIBE_GROUP_CONFIGS.0), (83, 84));
+    for key in [ApiKey::ALTER_GROUP_CONFIGS, ApiKey::DESCRIBE_GROUP_CONFIGS] {
+        assert!(ApiKey::SUPPORTED.iter().any(|r| r.api_key == key), "{key:?} is advertised");
+    }
+    let alter = Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+        group: "pipe".into(),
+        tenant: "shop".into(),
+        set: vec![("share.delivery.count.limit".into(), "7".into())],
+        delete: vec!["share.record.lock.duration.ms".into()],
+        validate_only: true,
+    });
+    assert_eq!(alter.api_key(), ApiKey::ALTER_GROUP_CONFIGS);
+    let (header, back) = decode_request(encode_request(3, &alter)).unwrap();
+    assert_eq!((back, header.api_key), (alter, ApiKey::ALTER_GROUP_CONFIGS));
+    // The default tenant is no tag, as for every request naming a group.
+    let plain = Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+        group: "pipe".into(),
+        tenant: DEFAULT_TENANT.into(),
+        set: vec![],
+        delete: vec![],
+        validate_only: false,
+    });
+    assert_eq!(encode_request(1, &plain).last(), Some(&0));
+    assert_eq!(decode_request(encode_request(1, &plain)).unwrap().1, plain);
+    let answer = Response::Admin(AdminResponse { error: ErrorCode::NONE, error_msg: None, leader_hint: None });
+    assert_eq!(decode_response(encode_response(3, &answer), ApiKey::ALTER_GROUP_CONFIGS).unwrap().1, answer);
+
+    let describe = Request::DescribeGroupConfigs(DescribeGroupConfigsRequest {
+        groups: vec!["pipe".into(), "".into()],
+        tenant: "shop".into(),
+    });
+    assert_eq!(describe.api_key(), ApiKey::DESCRIBE_GROUP_CONFIGS);
+    assert_eq!(decode_request(encode_request(4, &describe)).unwrap().1, describe);
+    let answer = Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+        error: ErrorCode::NONE,
+        error_msg: None,
+        leader_hint: Some(LeaderHint { leader: 2, term: 9 }),
+        groups: vec![
+            GroupConfigsResult {
+                group: "pipe".into(),
+                error: ErrorCode::NONE,
+                configs: vec![
+                    GroupConfigEntry {
+                        key: "share.delivery.count.limit".into(),
+                        value: Some("7".into()),
+                        source: group_config_source::GROUP,
+                    },
+                    GroupConfigEntry {
+                        key: "share.record.lock.duration.ms".into(),
+                        value: Some("15000".into()),
+                        source: group_config_source::CLUSTER,
+                    },
+                    GroupConfigEntry {
+                        key: "streams.assignor.name".into(),
+                        value: None,
+                        source: group_config_source::KAFKA,
+                    },
+                ],
+            },
+            GroupConfigsResult { group: "".into(), error: ErrorCode::INVALID_REQUEST, configs: vec![] },
+        ],
+    });
+    assert_eq!(decode_response(encode_response(4, &answer), ApiKey::DESCRIBE_GROUP_CONFIGS).unwrap().1, answer);
+}
+
+#[test]
+fn share_state_requests_round_trip_at_keys_85_and_86() {
+    assert_eq!((ApiKey::READ_SHARE_STATE.0, ApiKey::WRITE_SHARE_STATE.0), (85, 86));
+    let batches = vec![
+        ShareStateBatch { first: 0, last: 9, delivery_count: 1, state: share_batch_state::ACKNOWLEDGED },
+        ShareStateBatch { first: 10, last: 10, delivery_count: 3, state: share_batch_state::AVAILABLE },
+    ];
+    for req in [
+        Request::ReadShareState(ReadShareStateRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            resource: 7,
+            partition: 2,
+            leader_epoch: 4,
+        }),
+        Request::WriteShareState(WriteShareStateRequest {
+            group: "pipe".into(),
+            tenant: DEFAULT_TENANT.into(),
+            resource: 7,
+            partition: 2,
+            leader_epoch: 3,
+            state_epoch: 1,
+            write: 7,
+            start_offset: -1,
+            batches: batches.clone(),
+        }),
+    ] {
+        let bytes = encode_request(9, &req);
+        assert_eq!(decode_request(bytes.clone()).unwrap().1, req);
+        for cut in 0..bytes.len() {
+            assert!(decode_request(bytes.slice(..cut)).is_err(), "cut at {cut}");
+        }
+    }
+    let answer = Response::ReadShareState(ReadShareStateResponse {
+        error: ErrorCode::NONE,
+        leader_hint: None,
+        found: true,
+        leader_epoch: 3,
+        state_epoch: 1,
+        write: 7,
+        start_offset: 0,
+        batches,
+    });
+    assert_eq!(decode_response(encode_response(4, &answer), ApiKey::READ_SHARE_STATE).unwrap().1, answer);
+    let fenced = Response::Outcome(OutcomeResponse { error: ErrorCode::FENCED_STATE_EPOCH, leader_hint: None });
+    assert_eq!(decode_response(encode_response(5, &fenced), ApiKey::WRITE_SHARE_STATE).unwrap().1, fenced);
+    assert_eq!(ErrorCode(43).name(), "FENCED_STATE_EPOCH");
+    assert!(!ErrorCode::FENCED_STATE_EPOCH.retriable(), "a fenced writer must reload, not retry");
 }

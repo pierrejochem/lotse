@@ -214,6 +214,68 @@ public sealed partial class LotseClient
             cancellationToken).ConfigureAwait(false);
     }
 
+    // ---- group configs ----
+
+    /// <summary>
+    /// Changes Kafka group configs of the consumer or share group <paramref name="group"/> in the client's tenant, such as
+    /// <c>share.delivery.count.limit</c>, all in one change: <paramref name="set"/> gives keys new values,
+    /// <paramref name="reset"/> returns keys to their default. A key Kafka does not define, a value it refuses or a key
+    /// named twice is <see cref="ErrorCode.InvalidRequest"/>, with Kafka's reason. Needs the tenant admin role on the
+    /// group's name (or a Kafka ACL <c>AlterConfigs</c> on the group) and cluster version 0.5
+    /// (<see cref="ErrorCode.UnsupportedVersion"/> before).
+    /// </summary>
+    /// <param name="group">The group.</param>
+    /// <param name="set">Keys and their new values; <c>null</c> for none.</param>
+    /// <param name="reset">Keys to return to their default; <c>null</c> for none.</param>
+    /// <param name="validateOnly">Check the change as if it were made, and write nothing.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public Task AlterGroupConfigsAsync(
+        string group,
+        IReadOnlyDictionary<string, string>? set,
+        IReadOnlyList<string>? reset = null,
+        bool validateOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        ArgumentNullException.ThrowIfNull(group);
+        List<Messages.Config> configs = (set ?? new Dictionary<string, string>())
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new Messages.Config(kv.Key, kv.Value))
+            .ToList();
+        var req = new Request.AlterGroupConfigs(
+            group, configs, reset?.ToArray() ?? Array.Empty<string>(), validateOnly, _cfg.Tenant);
+        return AdminChangeAsync(req, cancellationToken);
+    }
+
+    /// <summary>
+    /// The Kafka group configs in force for <paramref name="groups"/> of the client's tenant, in their order: every config
+    /// Kafka defines, with its value and where it comes from (<see cref="Messages.GroupConfigSource"/>); a group nothing
+    /// was set for has the defaults. Read where <see cref="DescribeConfigsAsync"/> reads. Needs a role that sees every
+    /// group named (or a Kafka ACL <c>DescribeConfigs</c> on each). A group id that names no group, the empty one, has its
+    /// own error and no configs.
+    /// </summary>
+    /// <param name="groups">The groups.</param>
+    /// <param name="cancellationToken">Stops the call.</param>
+    public async Task<IReadOnlyList<Messages.GroupConfigsResult>> DescribeGroupConfigsAsync(
+        IReadOnlyList<string> groups, CancellationToken cancellationToken = default)
+    {
+        CheckOpen();
+        ArgumentNullException.ThrowIfNull(groups);
+        var req = new Request.DescribeGroupConfigs(groups.ToArray(), _cfg.Tenant);
+        return await RetryingAsync<IReadOnlyList<Messages.GroupConfigsResult>>(
+            async () =>
+            {
+                Response r = await CallAdminReadAsync(req, cancellationToken).ConfigureAwait(false);
+                if (r is not Response.DescribeGroupConfigs d)
+                {
+                    throw Attempt.Retry("unexpected response " + r);
+                }
+                AdminAnswer(d.Error, d.LeaderHint, d.ErrorMsg);
+                return d.Groups;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
     // ---- users ----
 
     /// <summary>

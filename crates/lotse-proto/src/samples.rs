@@ -673,6 +673,48 @@ pub fn requests() -> Vec<Request> {
             }],
             timeout_ms: 30_000,
         }),
+        // Kafka group configs.
+        Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            set: vec![("share.delivery.count.limit".into(), "7".into())],
+            delete: vec!["share.record.lock.duration.ms".into()],
+            validate_only: false,
+        }),
+        Request::AlterGroupConfigs(AlterGroupConfigsRequest {
+            group: "pipe".into(),
+            tenant: DEFAULT_TENANT.into(),
+            set: vec![("share.auto.offset.reset".into(), "earliest".into())],
+            delete: vec![],
+            validate_only: true,
+        }),
+        Request::DescribeGroupConfigs(DescribeGroupConfigsRequest {
+            groups: vec!["pipe".into(), "batch".into()],
+            tenant: "shop".into(),
+        }),
+        // Share states, between nodes.
+        Request::ReadShareState(ReadShareStateRequest {
+            group: "pipe".into(),
+            tenant: "shop".into(),
+            resource: 1_099_511_627_776,
+            partition: 3,
+            leader_epoch: 4,
+        }),
+        Request::WriteShareState(WriteShareStateRequest {
+            group: "pipe".into(),
+            tenant: DEFAULT_TENANT.into(),
+            resource: 1_099_511_627_776,
+            partition: 3,
+            leader_epoch: 4,
+            state_epoch: 1,
+            write: 7,
+            start_offset: 120,
+            batches: vec![
+                ShareStateBatch { first: 120, last: 124, delivery_count: 1, state: share_batch_state::ACKNOWLEDGED },
+                ShareStateBatch { first: 125, last: 125, delivery_count: 5, state: share_batch_state::ARCHIVED },
+                ShareStateBatch { first: 126, last: 130, delivery_count: 2, state: share_batch_state::AVAILABLE },
+            ],
+        }),
     ]
 }
 
@@ -1802,6 +1844,85 @@ pub fn responses() -> Vec<(ApiKey, Response)> {
                 }],
             }),
         ),
+        (
+            ApiKey::ALTER_GROUP_CONFIGS,
+            Response::Admin(AdminResponse {
+                error: ErrorCode::UNSUPPORTED_VERSION,
+                error_msg: Some("group configs need cluster version 0.5".into()),
+                leader_hint: None,
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_GROUP_CONFIGS,
+            Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+                error: ErrorCode::NONE,
+                error_msg: None,
+                leader_hint: None,
+                groups: vec![
+                    GroupConfigsResult {
+                        group: "pipe".into(),
+                        error: ErrorCode::NONE,
+                        configs: vec![
+                            GroupConfigEntry {
+                                key: "share.delivery.count.limit".into(),
+                                value: Some("7".into()),
+                                source: group_config_source::GROUP,
+                            },
+                            GroupConfigEntry {
+                                key: "share.record.lock.duration.ms".into(),
+                                value: Some("15000".into()),
+                                source: group_config_source::CLUSTER,
+                            },
+                            GroupConfigEntry {
+                                key: "streams.assignor.name".into(),
+                                value: None,
+                                source: group_config_source::KAFKA,
+                            },
+                        ],
+                    },
+                    GroupConfigsResult { group: String::new(), error: ErrorCode::INVALID_REQUEST, configs: vec![] },
+                ],
+            }),
+        ),
+        (
+            ApiKey::DESCRIBE_GROUP_CONFIGS,
+            Response::DescribeGroupConfigs(DescribeGroupConfigsResponse {
+                error: ErrorCode::NOT_LEADER,
+                error_msg: None,
+                leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                groups: vec![],
+            }),
+        ),
+        (
+            ApiKey::READ_SHARE_STATE,
+            Response::ReadShareState(ReadShareStateResponse {
+                error: ErrorCode::NONE,
+                leader_hint: None,
+                found: true,
+                leader_epoch: 4,
+                state_epoch: 1,
+                write: 7,
+                start_offset: 120,
+                batches: vec![ShareStateBatch {
+                    first: 125,
+                    last: 125,
+                    delivery_count: 5,
+                    state: share_batch_state::ARCHIVING,
+                }],
+            }),
+        ),
+        (
+            ApiKey::READ_SHARE_STATE,
+            Response::ReadShareState(ReadShareStateResponse {
+                error: ErrorCode::NOT_LEADER,
+                leader_hint: Some(LeaderHint { leader: 3, term: 4 }),
+                ..ReadShareStateResponse::default()
+            }),
+        ),
+        (
+            ApiKey::WRITE_SHARE_STATE,
+            Response::Outcome(OutcomeResponse { error: ErrorCode::FENCED_STATE_EPOCH, leader_hint: None }),
+        ),
     ]
 }
 
@@ -1887,6 +2008,9 @@ pub fn metrics() -> DescribeMetricsResponse {
                 owned: vec![TxnResource { resource_id: 7, partitions: vec![0, 2] }],
             }],
             offsets: vec![CommittedOffset { resource_id: 7, partition: 0, offset: 42 }],
+            // Tag 8, which the SDKs skip as unknown, is written only for
+            // a kind of Kafka's.
+            kind: GroupKind::Native,
         }],
         // Between nodes only: the SDKs need not know the tags (ADR 0100,
         // ADR 0117).
@@ -1894,6 +2018,31 @@ pub fn metrics() -> DescribeMetricsResponse {
         responsive: Vec::new(),
         // Tag 6 (ADR 0122).
         disk: Some(DiskMetrics { free_limit_bytes: 1 << 30, low: true }),
+        // Tag 7: a partition the node leads, and one it led before, which
+        // holds nothing and still says what was counted there.
+        shares: vec![
+            ShareMetrics {
+                tenant: DEFAULT_TENANT.into(),
+                group_id: "pipe".into(),
+                resource_id: 7,
+                partition: 2,
+                in_flight: 12,
+                archived: 1 << 33,
+                dead_letters: 5,
+                dead_letters_failed: 1,
+            },
+            ShareMetrics {
+                tenant: "shop".into(),
+                group_id: "pipe".into(),
+                resource_id: 9,
+                partition: 0,
+                in_flight: 0,
+                archived: 3,
+                dead_letters: 0,
+                dead_letters_failed: 0,
+            },
+        ],
+        shares_left_out: 4,
     }
 }
 

@@ -17,13 +17,14 @@ use std::time::Duration;
 use lotse_proto::{
     CommittedOffset, ConsumerMetrics, ConsumerState, DescribeMetricsResponse, GroupMemberMetrics, GroupMetrics,
     GroupResponsive, HostMetrics, LATENCY_BUCKETS, PartitionMetrics, QueueMetrics, ReplicaProgress, Response,
-    TxnResource,
+    ShareMetrics, TxnResource,
 };
 use lotse_raft::NodeId;
 use lotse_rt::{HostStats, Instant, Runtime};
 
 use super::{Clients, ClusterView, Outbox, ids, queues};
 use crate::auth::Principal;
+use crate::groups::GroupKind;
 use crate::replica::{Replica, StateMachine};
 use crate::wire::GroupId;
 use lotse_auth::roles::Operation;
@@ -83,6 +84,10 @@ pub(crate) struct NodeView<'a> {
     /// Whether access tokens sign in (`[auth] tokens`, ADR 0133): Kafka's
     /// delegation token requests are refused while they do not (ADR 0159).
     pub(crate) tokens: bool,
+    /// The cluster's defaults for share groups (`[kafka]` in the cluster
+    /// file), which `DescribeGroupConfigs` names as the source of a value
+    /// no group sets. The same on every node: the cluster file is.
+    pub(crate) kafka_group_defaults: crate::KafkaGroupDefaults,
 }
 
 static NO_LIMITS: crate::throttle::Limits = crate::throttle::Limits::NONE;
@@ -123,6 +128,7 @@ impl Default for NodeView<'_> {
             quota_usage: None,
             limits: &NO_LIMITS,
             tokens: true,
+            kafka_group_defaults: crate::KafkaGroupDefaults::default(),
         }
     }
 }
@@ -157,6 +163,17 @@ impl Stats {
     pub(crate) fn group(&mut self, group: GroupId) -> &mut GroupCounters {
         self.groups.entry(group).or_default()
     }
+}
+
+/// The most share groups on partitions one answer lists, and the most bytes
+/// they take in it: group ids may be 32,767 bytes long.
+const MAX_SHARES: usize = 10_000;
+const MAX_SHARE_BYTES: usize = 1 << 20;
+
+/// The room for share groups in a `DescribeMetrics` answer whose frame has
+/// `rest` bytes without them.
+fn share_room(rest: usize) -> usize {
+    (lotse_rt::MAX_FRAME - crate::version::FRAME_HEADROOM).saturating_sub(rest).min(MAX_SHARE_BYTES)
 }
 
 /// The histogram bucket of `took`: the first `i` with `took < 2^i` ms.
@@ -206,12 +223,76 @@ impl Clients {
             }
             touched.all(visible)
         });
+        // Share groups last, in the room the rest leaves: their ids are the
+        // clients' to choose, and an answer too long for a frame would be
+        // none. A node reads sizes and who answers whom from another, and
+        // must get those whatever the groups are, so it is told of none.
+        if !matches!(who, Principal::Node(_)) {
+            let mut resp = Response::DescribeMetrics(Box::new(resp));
+            let room = share_room(lotse_proto::encode_response(id, &resp).len());
+            // Both the stream and the group's id.
+            let (shares, left_out) = self.share_metrics(view, room, |s, tenant, group| {
+                visible(s) && view.access.describe_group_id(who, host, tenant, group).is_ok()
+            });
+            if let Response::DescribeMetrics(r) = &mut resp {
+                (r.shares, r.shares_left_out) = (shares, left_out);
+            }
+            return outbox.push(id, &resp);
+        }
         outbox.push(id, &Response::DescribeMetrics(Box::new(resp)));
     }
 
-    /// Everything this node has and counts, unfiltered: `DescribeMetrics`
-    /// shows each principal part of it, the operator's endpoint all of it
-    /// (ADR 0117).
+    /// The share groups on partitions of this node that `visible` lets
+    /// through (by stream, tenant and group id), within [`MAX_SHARES`] and
+    /// `room` bytes, and how many did not fit. Those with the shortest ids
+    /// come first, so long ones crowd out none but their like. What the node
+    /// counted before it lost a partition stays, as every counter does, but
+    /// not for a stream that is gone.
+    fn share_metrics(
+        &self,
+        view: &ClusterView<'_>,
+        room: usize,
+        visible: impl Fn(u64, &str, &str) -> bool,
+    ) -> (Vec<ShareMetrics>, u64) {
+        let partitions: BTreeMap<u64, usize> =
+            view.streams.iter().map(|s| (s.resource_id, s.partitions.len())).collect();
+        let mut all: Vec<_> = self
+            .shares
+            .observe()
+            .filter(|((tenant, group, stream, partition), ..)| {
+                partitions.get(stream).is_some_and(|n| (*partition as usize) < *n) && visible(*stream, tenant, group)
+            })
+            .map(|entry| (ShareMetrics::encoded_len(&entry.0.0, &entry.0.1), entry))
+            .collect();
+        // Stable: those of one length stay in the order of their keys.
+        all.sort_by_key(|(len, _)| *len);
+        let mut used = 0;
+        let fit = all.iter().take(MAX_SHARES).take_while(|(len, _)| {
+            used += len;
+            used <= room
+        });
+        let fit = fit.count();
+        let left_out = (all.len() - fit) as u64;
+        all.truncate(fit);
+        all.sort_by_key(|(_, (key, ..))| *key);
+        let shares =
+            all.into_iter().map(|(_, ((tenant, group_id, resource_id, partition), in_flight, counts))| ShareMetrics {
+                tenant: tenant.clone(),
+                group_id: group_id.clone(),
+                resource_id: *resource_id,
+                partition: *partition,
+                in_flight,
+                archived: counts.archived,
+                dead_letters: counts.letters,
+                dead_letters_failed: counts.letters_failed,
+            });
+        (shares.collect(), left_out)
+    }
+
+    /// Everything this node has and counts but its share groups
+    /// ([`Clients::share_metrics`]), unfiltered: `DescribeMetrics` shows
+    /// each principal part of it, the operator's endpoint all of it (ADR
+    /// 0117).
     pub(crate) fn metrics<R: Runtime, S: StateMachine>(
         &self,
         view: &ClusterView<'_>,
@@ -369,6 +450,11 @@ impl Clients {
                     epoch: g.epoch,
                     members,
                     offsets,
+                    kind: match g.kind {
+                        GroupKind::Native => lotse_proto::GroupKind::Native,
+                        GroupKind::Kafka => lotse_proto::GroupKind::Consumer,
+                        GroupKind::Share => lotse_proto::GroupKind::Share,
+                    },
                 });
             }
         }
@@ -446,6 +532,8 @@ impl Clients {
             let on = view.admin.audit.is_some() && replica.metadata().writes(crate::version::AUDIT_SINCE);
             (leads && on).then(|| replica.metadata().audit_lag(replica.applied()))
         });
+        let mut metrics = self.metrics(view, groups);
+        (metrics.shares, metrics.shares_left_out) = self.share_metrics(view, MAX_SHARE_BYTES, |_, _, _| true);
         crate::ops::Observation {
             audit_events,
             audit_dropped,
@@ -457,7 +545,7 @@ impl Clients {
             connections_refused_principal,
             connections_refused_address,
             node_id: view.node.id,
-            metrics: self.metrics(view, groups),
+            metrics,
             resources,
             groups: health,
             certificate_requests_pending,
@@ -500,6 +588,14 @@ impl Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_groups_take_what_the_rest_of_the_frame_leaves() {
+        let most = lotse_rt::MAX_FRAME - crate::version::FRAME_HEADROOM;
+        assert_eq!(share_room(1_000), MAX_SHARE_BYTES);
+        assert_eq!(share_room(most - 100), 100);
+        assert_eq!(share_room(lotse_rt::MAX_FRAME), 0);
+    }
 
     #[test]
     fn latencies_fall_into_power_of_two_buckets() {

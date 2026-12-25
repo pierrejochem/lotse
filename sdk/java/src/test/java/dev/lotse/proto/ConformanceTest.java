@@ -370,6 +370,12 @@ class ConformanceTest {
                 assertEquals(2048L, q.consumers().get(0).inFlightBytes());
                 assertEquals(0L, q.consumers().get(1).inFlightBytes());
                 assertEquals(new Messages.DiskMetrics(1L << 30, true), m.disk());
+                // Tag 7: Kafka share groups.
+                assertEquals(
+                        List.of(new Messages.ShareMetrics("default", "pipe", 7, 2, 12, 1L << 33, 5, 1),
+                                new Messages.ShareMetrics("shop", "pipe", 9, 0, 0, 3, 0, 0)),
+                        m.shares());
+                assertEquals(4L, m.sharesLeftOut());
             }
         }
         assertTrue(found);
@@ -442,5 +448,67 @@ class ConformanceTest {
                 new Messages.DeleteRecordsPartitionResult(2, ErrorCode.NOT_LEADER, 0, new LeaderHint(3, 4))))))));
         assertTrue(responses.contains(new Response.DeleteAcls(
                 ErrorCode.UNSUPPORTED_VERSION, "ACLs need cluster version 0.5", null, List.of())));
+    }
+
+    private static List<Response> answers(ApiKey key) {
+        return Vectors.lines("responses.hex").stream()
+                .filter(v -> !tagged(v) && Integer.parseInt(v[1]) == key.id())
+                .map(v -> Frames.decodeResponse(Vectors.hex(v[2]), key).response())
+                .toList();
+    }
+
+    /** The group config and share state requests (keys 83 to 86) read as the broker's samples wrote them, field by field. */
+    @Test
+    void group_configs_and_share_states_read_as_the_broker_wrote_them() {
+        List<Request> requests = Vectors.lines("requests.hex").stream()
+                .map(v -> Frames.decodeRequest(Vectors.hex(v[1])).request())
+                .filter(r -> r.apiKey().id() >= 83 && r.apiKey().id() <= 86)
+                .toList();
+        assertEquals(
+                List.of(
+                        new Request.AlterGroupConfigs(
+                                "pipe", List.of(new Messages.Config("share.delivery.count.limit", "7")),
+                                List.of("share.record.lock.duration.ms"), false, "shop"),
+                        new Request.AlterGroupConfigs(
+                                "pipe", List.of(new Messages.Config("share.auto.offset.reset", "earliest")),
+                                List.of(), true, "default"),
+                        new Request.DescribeGroupConfigs(List.of("pipe", "batch"), "shop"),
+                        new Request.ReadShareState("pipe", 1L << 40, 3, 4, "shop"),
+                        new Request.WriteShareState(
+                                "pipe", 1L << 40, 3, 4, 1, 7, 120,
+                                List.of(
+                                        new Messages.ShareStateBatch(120, 124, 1, Messages.ShareBatchState.ACKNOWLEDGED),
+                                        new Messages.ShareStateBatch(125, 125, 5, Messages.ShareBatchState.ARCHIVED),
+                                        new Messages.ShareStateBatch(126, 130, 2, Messages.ShareBatchState.AVAILABLE)),
+                                "default")),
+                requests);
+
+        LeaderHint hint = new LeaderHint(3, 4);
+        assertEquals(
+                List.of(new Response.Admin(
+                        ErrorCode.UNSUPPORTED_VERSION, "group configs need cluster version 0.5", null)),
+                answers(ApiKey.ALTER_GROUP_CONFIGS));
+        assertEquals(
+                List.of(
+                        new Response.DescribeGroupConfigs(ErrorCode.NONE, null, null, List.of(
+                                new Messages.GroupConfigsResult("pipe", ErrorCode.NONE, List.of(
+                                        new Messages.GroupConfigEntry(
+                                                "share.delivery.count.limit", "7", Messages.GroupConfigSource.GROUP),
+                                        new Messages.GroupConfigEntry(
+                                                "share.record.lock.duration.ms", "15000",
+                                                Messages.GroupConfigSource.CLUSTER),
+                                        new Messages.GroupConfigEntry(
+                                                "streams.assignor.name", null, Messages.GroupConfigSource.KAFKA))),
+                                new Messages.GroupConfigsResult("", ErrorCode.INVALID_REQUEST, List.of()))),
+                        new Response.DescribeGroupConfigs(ErrorCode.NOT_LEADER, null, hint, List.of())),
+                answers(ApiKey.DESCRIBE_GROUP_CONFIGS));
+        assertEquals(
+                List.of(
+                        new Response.ReadShareState(ErrorCode.NONE, null, true, 4, 1, 7, 120, List.of(
+                                new Messages.ShareStateBatch(125, 125, 5, Messages.ShareBatchState.ARCHIVING))),
+                        new Response.ReadShareState(ErrorCode.NOT_LEADER, hint, false, 0, 0, 0, 0, List.of())),
+                answers(ApiKey.READ_SHARE_STATE));
+        assertEquals(
+                List.of(new Response.Outcome(ErrorCode.FENCED_STATE_EPOCH, null)), answers(ApiKey.WRITE_SHARE_STATE));
     }
 }

@@ -109,14 +109,17 @@ fn matching(
         .collect())
 }
 
-/// The streams of `tenant` among `names` that `who` may read and Kafka can spell: a KIP-848 member's subscription by
-/// name, resolved with every heartbeat as a pattern is (ADR 0073), so a topic created later joins it, as Kafka's
-/// coordinator resolves the names it keeps.
+/// The streams of `tenant` among `names` that `who` may `op` and Kafka can spell: a KIP-848 or share member's
+/// subscription by name, resolved with every heartbeat as a pattern is (ADR 0073), so a topic created later joins it,
+/// as Kafka's coordinator resolves the names it keeps. A KIP-848 member's needs `Read`, as the native heartbeat's
+/// access check asks; a share member's `Describe`, all `KafkaApis.handleShareGroupHeartbeat` asks of a topic, as reading
+/// one is checked when the member fetches.
 fn named(
     view: &ClusterView<'_>,
     (who, host): (&Principal, &str),
     tenant: &str,
     names: &BTreeSet<String>,
+    op: Operation,
 ) -> BTreeSet<u64> {
     view.streams
         .iter()
@@ -125,7 +128,7 @@ fn named(
                 t == tenant
                     && names.contains(name)
                     && super::kafka::kafka_name_ok(name)
-                    && view.access.may(who, host, Operation::Read, t, name)
+                    && view.access.may(who, host, op, t, name)
             })
         })
         .map(|s| s.resource_id)
@@ -166,6 +169,22 @@ fn as_resources(tps: &BTreeSet<Tp>) -> Vec<TxnResource> {
 
 fn as_tps(resources: &[TxnResource]) -> BTreeSet<Tp> {
     resources.iter().flat_map(|r| r.partitions.iter().map(|p| (r.resource_id, *p))).collect()
+}
+
+/// A share group's session timeout and heartbeat interval: its own `share.session.timeout.ms` and
+/// `share.heartbeat.interval.ms`, else the cluster file's, else Kafka's (KIP-932). `key` is the coordinator's key of
+/// the group. Other kinds take the node's, which `view` carries.
+pub(super) fn share_timing<R: Runtime, S: StateMachine>(
+    view: &ClusterView<'_>,
+    groups: &Groups<R, S>,
+    key: &str,
+) -> (Duration, Duration) {
+    let (tenant, id) = super::ids::split(key);
+    let empty = crate::kafka_configs::group::GroupConfigs::new();
+    let meta = view.admin.metadata.and_then(|g| groups.get(&g)).map(|r| r.metadata());
+    let configs = meta.map_or(&empty, |m| m.group_config(tenant, id));
+    let (session, heartbeat) = crate::kafka_configs::group::share_session(configs, &view.node.kafka_group_defaults);
+    (Duration::from_millis(u64::from(session)), Duration::from_millis(u64::from(heartbeat)))
 }
 
 /// Whether cluster version 0.5 is in force (ADR 0154), so group and
@@ -247,10 +266,20 @@ mod kafka_code {
     pub(super) const STALE_MEMBER_EPOCH: i16 = 113;
 }
 
+/// Whether the group under `key` is a share group, which Kafka's offset requests of consumer groups refuse with
+/// `GROUP_ID_NOT_FOUND` ("Group g is not a consumer group.", `ShareGroup.validateOffsetCommit` and
+/// `validateOffsetFetch`).
+fn is_share(state: &GroupsState, key: &str) -> bool {
+    state.groups.get(key).is_some_and(|g| g.kind == GroupKind::Share)
+}
+
 /// What a KIP-848 member's `ConsumerGroupHeartbeat` carries that the native `GroupHeartbeat` has no room for (ADR
 /// 0154); nothing on the native wire changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct KafkaMember {
+    /// The group kind it heartbeats for: [`GroupKind::Kafka`] from a `ConsumerGroupHeartbeat`, [`GroupKind::Share`] from
+    /// a `ShareGroupHeartbeat`.
+    pub(crate) kind: GroupKind,
     /// The member id it chose; empty at Kafka's version 0 when it leaves the choice to the coordinator.
     pub(crate) member_id: String,
     /// The client id of its requests' headers.
@@ -289,13 +318,17 @@ impl KafkaMember {
 /// Kafka's check of an `OffsetFetch` of version 9 or later that names a member (`ConsumerGroup.validateOffsetFetch`):
 /// for a group of the native state (native or KIP-848 members), a member id and epoch must be a member's and its
 /// current epoch, else `UNKNOWN_MEMBER_ID` or `STALE_MEMBER_EPOCH`; no member id with a negative epoch is an admin's
-/// fetch and passes. A classic group and an id with no group are not checked, as Kafka checks neither.
+/// fetch and passes. A classic group and an id with no group are not checked, as Kafka checks neither. A share group is
+/// `GROUP_ID_NOT_FOUND` whoever asks.
 pub(crate) fn kafka_fetch_check(
     state: &GroupsState,
     key: &str,
     member_id: Option<&str>,
     epoch: i32,
 ) -> Result<(), i16> {
+    if is_share(state, key) {
+        return Err(kafka_code::GROUP_ID_NOT_FOUND);
+    }
     let Some(g) = state.groups.get(key) else { return Ok(()) };
     if member_id.is_none() && epoch < 0 {
         return Ok(());
@@ -330,6 +363,7 @@ impl Clients {
     ///   member must use version 9 or later (`UNSUPPORTED_VERSION`), as Kafka's `ConsumerGroup` asks. A commit with
     ///   no member id finds no member, so it is refused while the group has members, as Kafka refuses it.
     /// - A classic group: [`crate::classic::group::ClassicGroup::commit_check`].
+    /// - A share group: `GROUP_ID_NOT_FOUND`, whatever the commit, as Kafka's `ShareGroup.validateOffsetCommit`.
     /// - No group: taken with generation −1 and creating none; otherwise `GROUP_ID_NOT_FOUND` from version 9 and
     ///   `ILLEGAL_GENERATION` before, as Kafka answers.
     ///
@@ -349,6 +383,10 @@ impl Clients {
         state: &GroupsState,
         now: u64,
     ) -> Result<(), i16> {
+        // Kafka asks the group first, so a transactional commit with no member fields is refused too.
+        if is_share(state, key) {
+            return Err(kafka_code::GROUP_ID_NOT_FOUND);
+        }
         if by.transactional && by.generation == -1 && by.member_id.is_empty() && by.instance_id.is_none() {
             return Ok(());
         }
@@ -379,8 +417,17 @@ impl Clients {
     }
 
     /// `GroupHeartbeat`, from a native member or, with `kafka`, from a KIP-848 member's `ConsumerGroupHeartbeat`
-    /// (ADR 0154). A group is native or Kafka at a time: a heartbeat of the other kind, or any while the id has
-    /// classic members, is refused with `INCONSISTENT_GROUP_PROTOCOL` and the members are left alone.
+    /// (ADR 0154) or a share member's `ShareGroupHeartbeat` (KIP-932). A group is of one kind at a time and changes
+    /// kind only while it has no members: a heartbeat of another kind, or any while the id has classic members, is
+    /// refused and the members are left alone, with `INCONSISTENT_GROUP_PROTOCOL`, or `GROUP_NOT_FOUND` for a Kafka
+    /// heartbeat where a share group is one of the two kinds, as Kafka answers. A share group without members keeps
+    /// its id the same way for as long as it holds share states, which would go with it: until it is deleted, or
+    /// its offsets are.
+    ///
+    /// A share member is a KIP-848 member with Kafka's share rules: the group's assignor is `simple`
+    /// ([`GroupMeta::assignor`]), its assignment is its target at once ([`GroupMeta::reconcile`]), its topic names need
+    /// only `DESCRIBE`, the epoch before its own is taken without owned partitions, and a heartbeat that does not join
+    /// a group that has no members is `GROUP_NOT_FOUND`.
     ///
     /// A KIP-848 member differs from a native one where Kafka's coordinator does: it chooses its member id (empty
     /// only at version 0, which leaves it to the coordinator); epoch 0 with an id the group knows is the same member
@@ -400,7 +447,10 @@ impl Clients {
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
-        let interval = view.group_heartbeat.as_millis() as u32;
+        let kind = kafka.as_ref().map_or(GroupKind::Native, |k| k.kind);
+        let share = kind == GroupKind::Share;
+        let interval = if share { share_timing(view, groups, &req.group_id).1 } else { view.group_heartbeat };
+        let interval = interval.as_millis() as u32;
         let refuse = |error| {
             Response::GroupHeartbeat(GroupHeartbeatResponse {
                 throttle_ms: 0,
@@ -417,14 +467,33 @@ impl Clients {
             Err((code, _)) => return outbox.push(id, &refuse(code)),
         };
         let key = Busy::Group(req.group_id.clone());
-        let kind = if kafka.is_some() { GroupKind::Kafka } else { GroupKind::Native };
         let applied = replica.coordinator().groups().groups.get(&req.group_id);
         // A group of another kind with members keeps them (ADR 0154): classic members in the state or, during
-        // their first rebalance, only in this coordinator's memory; native or KIP-848 members in the group itself.
+        // their first rebalance, only in this coordinator's memory; native, KIP-848 or share members in the group
+        // itself.
         let classic = replica.coordinator().groups().classic.get(&req.group_id).is_some_and(|g| !g.members.is_empty())
             || self.classic.has_members(&req.group_id);
-        if classic || applied.is_some_and(|g| g.kind != kind && !g.members.is_empty()) {
-            return outbox.push(id, &refuse(ErrorCode::INCONSISTENT_GROUP_PROTOCOL));
+        // Share states, too, belong to a share group whether or not it has members.
+        let states = replica.coordinator().shares().holds(&req.group_id);
+        let other = applied.filter(|g| g.kind != kind && (!g.members.is_empty() || states));
+        if classic || other.is_some() {
+            // Kafka 4.4.0 tells a heartbeat of either modern protocol that a group of another type is not found
+            // where a share group is one of the two (`getOrMaybeCreateShareGroup`: "Group g is not a share group.";
+            // `getOrMaybeCreateConsumerGroup`: "... not a consumer group."); between consumer and classic groups it
+            // converts an empty group and Lotse refuses one with members as ADR 0154 says. A native member gets the
+            // native protocol's code whatever the kinds.
+            let share_involved = share || other.is_some_and(|g| g.kind == GroupKind::Share);
+            let error = if kafka.is_some() && share_involved {
+                ErrorCode::GROUP_NOT_FOUND
+            } else {
+                ErrorCode::INCONSISTENT_GROUP_PROTOCOL
+            };
+            return outbox.push(id, &refuse(error));
+        }
+        // Kafka creates a share group only for a member joining (epoch 0); any other heartbeat for an id with no share
+        // group finds none (`getOrMaybeCreateShareGroup` with `createIfNotExists` false).
+        if share && req.member_epoch != 0 && applied.is_none_or(|g| g.members.is_empty()) {
+            return outbox.push(id, &refuse(ErrorCode::GROUP_NOT_FOUND));
         }
         if req.member_epoch > 0 && applied.is_some_and(|g| g.members.contains_key(&req.member_id)) {
             // Heard of, even if nothing can change right now.
@@ -471,7 +540,10 @@ impl Clients {
             // gives an unknown stream no partitions, and the next heartbeat
             // spreads them once the stream is known.
             None => match &names {
-                Some(n) => Some(named(view, (who, acl_host(&outbox.peer)), &tenant, n)),
+                Some(n) => {
+                    let op = if share { Operation::Describe } else { Operation::Read };
+                    Some(named(view, (who, acl_host(&outbox.peer)), &tenant, n, op))
+                }
                 None => req.subscribed.as_ref().map(|s| s.iter().copied().collect()),
             },
         };
@@ -618,7 +690,14 @@ impl Clients {
                     Ok(record) => record,
                     Err(code) => return outbox.push(id, &refuse(code)),
                 };
-                return self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
+                return self.propose_record(
+                    replica,
+                    view.now,
+                    record,
+                    key,
+                    Some((outbox, id)),
+                    Then::Heartbeat(resp, kind),
+                );
             }
             epoch => {
                 let Some(m) = g.members.get_mut(&req.member_id) else {
@@ -629,11 +708,11 @@ impl Clients {
                 }
                 // Kafka's rule for an epoch behind: only the one before, whose answer may have been lost, from a
                 // member that owns nothing it may no longer hold. Epochs rise by one per change of what a member
-                // is assigned, so the one before is one less.
-                if kafka.is_some()
-                    && epoch < m.epoch
-                    && (epoch != m.epoch - 1 || !owned.as_ref().is_some_and(|o| o.iter().all(|tp| m.holds(tp))))
-                {
+                // is assigned, so the one before is one less. A share member reports nothing it owns, and Kafka
+                // takes its epoch before as it stands (`throwIfShareGroupMemberEpochIsInvalid`): its partitions are
+                // shared, each record locked to the member it was delivered to.
+                let owns_what_it_may = share || owned.as_ref().is_some_and(|o| o.iter().all(|tp| m.holds(tp)));
+                if kafka.is_some() && epoch < m.epoch && (epoch != m.epoch - 1 || !owns_what_it_may) {
                     return outbox.push(id, &refuse(ErrorCode::FENCED_MEMBER_EPOCH));
                 }
                 if let Some(k) = &kafka {
@@ -670,7 +749,12 @@ impl Clients {
             member_id: member_id.clone(),
             member_epoch: m.epoch,
             heartbeat_interval_ms: interval,
-            assignment: (req.member_epoch != m.epoch || req.member_epoch == 0).then(|| as_resources(&m.assigned)),
+            // A share member's full request, the one naming its topics, gets the assignment too, as Kafka answers it
+            // (`isFullRequest`).
+            assignment: (req.member_epoch != m.epoch
+                || req.member_epoch == 0
+                || (share && kafka.as_ref().is_some_and(|k| k.topic_names.is_some())))
+            .then(|| as_resources(&m.assigned)),
         };
         if !changed {
             return outbox.push(id, &Response::GroupHeartbeat(resp));
@@ -679,7 +763,7 @@ impl Clients {
             Ok(record) => record,
             Err(code) => return outbox.push(id, &refuse(code)),
         };
-        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp));
+        self.propose_record(replica, view.now, record, key, Some((outbox, id)), Then::Heartbeat(resp, kind));
     }
 
     pub(super) fn commit_offsets<R: Runtime, S: StateMachine>(
@@ -698,6 +782,12 @@ impl Clients {
                 return outbox.push(id, &Response::CommitOffsets(resp));
             }
         };
+        // A share group's members hold partitions but have no consumer offsets: refused as a Kafka commit is, or they
+        // would stay under the group's key and read back as an empty classic group's once it empties.
+        if is_share(replica.coordinator().groups(), &req.group_id) {
+            set_all(&mut resp, ErrorCode::GROUP_NOT_FOUND);
+            return outbox.push(id, &Response::CommitOffsets(resp));
+        }
         let group = replica.coordinator().groups().groups.get(&req.group_id);
         if check_owner(group, &req.member_id, &req.resources, &mut resp) {
             // All or nothing: a commit that is refused in part is not written.
@@ -707,7 +797,8 @@ impl Clients {
             set_all(&mut resp, ErrorCode::MESSAGE_TOO_LARGE);
             return outbox.push(id, &Response::CommitOffsets(resp));
         };
-        self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), Then::Offsets(resp));
+        let then = Then::Committed(resp, req.group_id);
+        self.propose_record(replica, view.now, record, Busy::Free, Some((outbox, id)), then);
     }
 
     pub(super) fn offset_fetch<R: Runtime, S: StateMachine>(
@@ -824,6 +915,11 @@ impl Clients {
         }
         // A member that no longer holds a partition is fenced: its
         // transaction must abort, so a zombie cannot move the group's offsets.
+        // A share group has no consumer offsets, in a transaction or out of one (see `commit_offsets`); a Kafka request
+        // was refused before by `kafka_commit_check`.
+        if is_share(replica.coordinator().groups(), &req.group_id) {
+            return outbox.push(id, &fail(&mut resp, ErrorCode::GROUP_NOT_FOUND));
+        }
         let group = replica.coordinator().groups().groups.get(&req.group_id);
         if !kafka && check_owner(group, &req.member_id, &req.resources, &mut resp) {
             return outbox.push(id, &Response::CommitOffsets(resp));
@@ -856,6 +952,11 @@ impl Clients {
 
     /// Removes members past their session or rebalance timeout. Runs every
     /// round while this node coordinates.
+    ///
+    /// While this node cannot tell the cluster version (ADR 0164) it removes
+    /// no one, since it could not write the record, and starts every clock
+    /// anew: it refuses Kafka members' heartbeats meanwhile, so that it did
+    /// not hear of a member says nothing of the member.
     pub(super) fn expire_members<R: Runtime, S: StateMachine>(
         &mut self,
         view: &ClusterView<'_>,
@@ -867,8 +968,20 @@ impl Clients {
             self.group_timers.revoking.clear();
             return;
         };
+        if version == Version::Unknown {
+            self.group_timers.seen.clear();
+            self.group_timers.revoking.clear();
+            return;
+        }
         let state: Vec<(String, GroupMeta)> =
             replica.coordinator().groups().groups.iter().map(|(id, g)| (id.clone(), g.clone())).collect();
+        // A share group's members time out by its own session timeout (KIP-932), any other's by the node's.
+        let sessions: BTreeMap<&str, Duration> = state
+            .iter()
+            .filter(|(_, g)| g.kind == GroupKind::Share)
+            .map(|(gid, _)| (gid.as_str(), share_timing(view, groups, gid).0))
+            .collect();
+        let Ok((_, replica)) = Self::coordinator(view, groups) else { return };
         let t = &mut self.group_timers;
         let live: BTreeSet<(String, String)> =
             state.iter().flat_map(|(gid, g)| g.members.keys().map(move |m| (gid.clone(), m.clone()))).collect();
@@ -876,15 +989,16 @@ impl Clients {
         t.revoking.retain(|k, _| live.contains(k));
         let mut expired: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (gid, g) in &state {
+            let session = sessions.get(gid.as_str()).copied().unwrap_or(view.group_session);
             for (mid, m) in &g.members {
                 let k = (gid.clone(), mid.clone());
                 let seen = *t.seen.entry(k.clone()).or_insert(view.now);
-                let mut gone = view.now - seen >= view.group_session;
+                let mut gone = view.now - seen >= session;
                 if m.revoking.is_empty() {
                     t.revoking.remove(&k);
                 } else {
                     let since = oldest_revocation(t.revoking.entry(k).or_default(), &m.revoking, view.now);
-                    let limit = Duration::from_millis(u64::from(m.rebalance_timeout_ms)).max(view.group_session);
+                    let limit = Duration::from_millis(u64::from(m.rebalance_timeout_ms)).max(session);
                     gone |= view.now - since >= limit;
                 }
                 if gone {
@@ -907,8 +1021,6 @@ impl Clients {
             g.retarget_by_assignor(partitions_of(view));
             let record = match group_record(&gid, Some(before), &g, version) {
                 Ok(record) => record,
-                // This node cannot tell the record's form yet (ADR 0164): the members go in a later round.
-                Err(ErrorCode::COORDINATOR_NOT_AVAILABLE) => continue,
                 Err(code) => {
                     tracing::warn!(group = %gid, %code, "expired group members cannot be removed: their record is not made");
                     continue;
@@ -952,20 +1064,20 @@ impl Subscribed {
 }
 
 /// What the coordinator knows of the group under `key` for deleting it or its offsets (ADR 0154).
-enum Standing {
+pub(super) enum Standing {
     /// Neither members, nor a classic record, nor committed offsets.
     Unknown,
     /// Native, KIP-848 or classic members, in the state or, during a classic group's first rebalance, only in this
     /// leader's machine.
     Members,
-    /// No members, but a classic record or committed offsets.
+    /// No members, but a classic record or committed offsets, or an empty share group.
     Empty,
 }
 
 impl Clients {
     /// Whether the group under `key` exists and has members, from the coordinator's applied state and this leader's
     /// classic machines, which must be those of its term.
-    fn standing(&self, state: &GroupsState, key: &str) -> Standing {
+    pub(super) fn standing(&self, state: &GroupsState, key: &str) -> Standing {
         let native = state.groups.get(key).is_some_and(|g| !g.members.is_empty());
         let classic = state.classic.get(key).is_some_and(|g| !g.members.is_empty()) || self.classic.has_members(key);
         if native || classic {
@@ -981,12 +1093,12 @@ impl Clients {
 
     /// Whether a change to the group under `key` is on its way or waits: a native change, a classic record, a
     /// deletion.
-    fn group_busy(&self, key: &str) -> bool {
+    pub(super) fn group_busy(&self, key: &str) -> bool {
         self.busy.contains(&Busy::Group(key.to_string())) || self.classic.queued(key)
     }
 
     /// `DeleteGroups` (ADR 0154), on the coordinator's leader: each group without members is deleted with its
-    /// committed offsets by one record (`group_delete_record`, from cluster version 0.5), whatever its kind; a group
+    /// committed offsets and share states by one record (`group_delete_record`, from cluster version 0.5), whatever its kind; a group
     /// with members is `GROUP_NOT_EMPTY`, one with neither members nor a classic record nor offsets
     /// `GROUP_NOT_FOUND`, one with a change on its way `CONCURRENT_GROUP_CHANGE`. The records are proposed in the
     /// request's order and the answer goes out once the last is written, which commits after the others.
@@ -994,6 +1106,8 @@ impl Clients {
     /// A deletion makes the group busy until it is written, so no member joins, no classic record is written and no
     /// native change is computed from the group as it was before. The group's classic machine goes with the
     /// proposal: a classic member that joins later starts a new group, as in Kafka.
+    ///
+    /// Each group deleted is a change in the audit log, with the kind it was of.
     pub(super) fn delete_groups<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
@@ -1026,12 +1140,15 @@ impl Clients {
             return refuse_all(resp, code);
         }
         let (_, replica) = Self::coordinator(view, groups).expect("checked above");
+        let by = (self.acting.clone(), outbox.peer.clone());
         let mut doomed: Vec<(usize, String)> = Vec::new();
         for (i, key) in req.group_ids.iter().enumerate() {
             let error = if doomed.iter().any(|(_, k)| k == key) {
                 // Named twice: gone with its first mention, as Kafka answers.
                 ErrorCode::GROUP_NOT_FOUND
-            } else if self.group_busy(key) {
+            } else if self.group_busy(key) || self.share_busy(key) {
+                // A share write in flight is answered by the state it leaves, which the deletion must not take away
+                // before.
                 ErrorCode::CONCURRENT_GROUP_CHANGE
             } else {
                 match self.standing(replica.coordinator().groups(), key) {
@@ -1050,17 +1167,28 @@ impl Clients {
         let mut records = Vec::with_capacity(doomed.len());
         for (_, key) in doomed {
             match group_delete_record(&key, version.in_force()) {
-                Some(record) => records.push((key, record)),
+                Some(record) => {
+                    // As Kafka names a group's type; one with committed offsets alone is a classic one there.
+                    let kind = match replica.coordinator().groups().groups.get(&key).map(|g| g.kind) {
+                        Some(GroupKind::Share) => "share",
+                        Some(GroupKind::Native | GroupKind::Kafka) => "consumer",
+                        None => "classic",
+                    };
+                    let was = (serde_json::json!({ "kind": kind }).to_string(), String::new());
+                    let event = Self::group_event((&by.0, &by.1), view, "DeleteGroups", &key, was);
+                    records.push((key, record, event));
+                }
                 None => return refuse_all(resp, ErrorCode::UNSUPPORTED_VERSION),
             }
         }
-        let Some((last, last_record)) = records.pop() else {
+        let Some((last, last_record, event)) = records.pop() else {
             return outbox.push(id, &Response::DeleteGroups(resp));
         };
-        for (key, record) in records {
-            self.propose_delete(replica, view.now, &key, record, None, Then::Nothing);
+        for (key, record, event) in records {
+            self.propose_delete(replica, view.now, &key, record, None, Then::Changed(event));
         }
-        self.propose_delete(replica, view.now, &last, last_record, Some((outbox, id)), Then::DeleteGroups(resp));
+        let then = Then::DeleteGroups(resp, event);
+        self.propose_delete(replica, view.now, &last, last_record, Some((outbox, id)), then);
     }
 
     /// Proposes `record`, which deletes the group under `key`; once proposed the group is busy and its classic
@@ -1130,6 +1258,10 @@ impl Clients {
         }
         let (_, replica) = Self::coordinator(view, groups).expect("checked above");
         let state = replica.coordinator().groups();
+        // A share group has no consumer offsets to delete (`ShareGroup.validateOffsetDelete`).
+        if is_share(state, &key) {
+            return refuse(resp, ErrorCode::GROUP_NOT_FOUND);
+        }
         let subscribed = match self.standing(state, &key) {
             Standing::Unknown => return refuse(resp, ErrorCode::GROUP_NOT_FOUND),
             Standing::Empty => Subscribed::Streams(BTreeSet::new()),

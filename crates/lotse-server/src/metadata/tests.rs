@@ -1980,3 +1980,196 @@ fn a_salt_key_and_releasing_pins_survive_a_snapshot_together() {
     assert!(stripped.releasing_pins.is_empty());
     assert_eq!(bytes[bytes.len() - (4 + 8) - 33], 1, "the key's flag");
 }
+
+// Kafka group configs in the metadata group (part 5a): per tenant and group id, from cluster version 0.5.
+
+fn alter_group(tenant: &str, group: &str, changes: &[(&str, Option<&str>)]) -> Change {
+    Change::AlterGroupConfig {
+        tenant: tenant.into(),
+        group: group.into(),
+        configs: changes.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect(),
+    }
+}
+
+fn group_configs(pairs: &[(&str, &str)]) -> crate::kafka_configs::group::GroupConfigs {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+#[test]
+fn group_configs_survive_a_snapshot() {
+    let mut s = acl_state();
+    let records = [
+        alter_group(
+            "shop",
+            "billing",
+            &[("share.delivery.count.limit", Some("3")), ("share.isolation.level", Some("read_committed"))],
+        ),
+        alter_group("lab", "billing", &[("share.record.lock.duration.ms", Some("20000"))]),
+        alter_group(
+            "shop",
+            "billing",
+            &[("share.isolation.level", None), ("share.auto.offset.reset", Some("earliest"))],
+        ),
+        alter_group("shop", "gone", &[("share.delivery.count.limit", Some("4"))]),
+        alter_group("shop", "gone", &[("share.delivery.count.limit", None)]),
+    ];
+    for r in &records {
+        assert_eq!(decode_change(&payload(r)).unwrap(), *r, "the record reads back");
+    }
+    for (i, r) in records.iter().enumerate() {
+        s.apply(4 + i as u64, &payload(r)).unwrap();
+    }
+    assert_eq!(
+        *s.group_config("shop", "billing"),
+        group_configs(&[("share.auto.offset.reset", "earliest"), ("share.delivery.count.limit", "3")])
+    );
+    assert_eq!(*s.group_config("lab", "billing"), group_configs(&[("share.record.lock.duration.ms", "20000")]));
+    assert!(s.group_config("shop", "gone").is_empty());
+    assert!(s.group_config("nowhere", "billing").is_empty());
+    assert_eq!(s.group_configs.len(), 2, "a group without any leaves no entry");
+    let bytes = s.encode();
+    let decoded = MetadataState::decode(&bytes).unwrap();
+    assert_eq!(decoded, s, "in the snapshot and back");
+    // Section 30 is the last: cut off whole, the state reads without it; cut in part, it does not.
+    // The count, then lab/billing with one config and shop/billing with two, each string after its two-byte
+    // length.
+    let section =
+        4 + ((2 + 3) + (2 + 7) + 4 + (2 + 29 + 2 + 5)) + ((2 + 4) + (2 + 7) + 4 + (2 + 23 + 2 + 8) + (2 + 26 + 2 + 1));
+    let stripped = MetadataState::decode(&bytes[..bytes.len() - section]).unwrap();
+    assert!(stripped.group_configs.is_empty());
+    for cut in 1..section.min(64) {
+        assert!(MetadataState::decode(&bytes[..bytes.len() - cut]).is_err(), "cut {cut} reads");
+    }
+    // A replica that replays the records from the start ends where the leader did.
+    let mut replayed = acl_state();
+    for (i, r) in records.iter().enumerate() {
+        replayed.apply(4 + i as u64, &payload(r)).unwrap();
+    }
+    assert_eq!(replayed, s);
+}
+
+#[test]
+fn a_group_config_is_not_written_below_cluster_version_0_5() {
+    use crate::kafka_configs::group::{GroupConfigError, alter_change};
+    let set = BTreeMap::from([("share.delivery.count.limit".to_string(), Some("3".to_string()))]);
+    // 0.4 in force, or no version known yet: the record is refused before it is proposed, nothing written.
+    let mut s = acl_state();
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    assert_eq!(alter_change(&s, "shop", "billing", &set), Err(GroupConfigError::TooEarly));
+    s.cluster_version = None;
+    assert_eq!(alter_change(&s, "shop", "billing", &set), Err(GroupConfigError::TooEarly));
+    // 0.5: the record, validated against the configs it leaves.
+    s.cluster_version = Some(crate::version::KAFKA_SINCE);
+    let change = alter_change(&s, "shop", "billing", &set).unwrap();
+    assert_eq!(change, alter_group("shop", "billing", &[("share.delivery.count.limit", Some("3"))]));
+    let wrong = BTreeMap::from([("share.delivery.count.limit".to_string(), Some("1".to_string()))]);
+    assert!(matches!(alter_change(&s, "shop", "billing", &wrong), Err(GroupConfigError::Invalid(_))));
+    assert_eq!(alter_change(&s, "shop", "", &set), Err(GroupConfigError::DefaultGroup));
+    let unknown = BTreeMap::from([("share.lock.ms".to_string(), Some("1".to_string()))]);
+    assert_eq!(alter_change(&s, "shop", "billing", &unknown), Err(GroupConfigError::Unknown("share.lock.ms".into())));
+    // A key removed need not be one Kafka defines.
+    let forget = BTreeMap::from([("share.lock.ms".to_string(), None)]);
+    assert!(alter_change(&s, "shop", "billing", &forget).is_ok());
+    // A config held is left out of a snapshot taken while 0.4 is in force: a node of the previous release could
+    // not read section 30.
+    s.apply(4, &payload(&change)).unwrap();
+    assert_eq!(s.group_config("shop", "billing").len(), 1);
+    assert_eq!(MetadataState::decode(&s.encode()).unwrap(), s, "written at 0.5");
+    s.cluster_version = Some(crate::version::AUDIT_SINCE);
+    let decoded = MetadataState::decode(&s.encode()).unwrap();
+    assert!(decoded.group_configs.is_empty(), "section 30 is not written before 0.5");
+}
+
+#[test]
+fn a_deleted_group_loses_its_configs_with_the_tenant_incarnation() {
+    let mut s = acl_state();
+    s.apply(4, &payload(&alter_group("lab", "billing", &[("share.delivery.count.limit", Some("3"))]))).unwrap();
+    s.apply(5, &payload(&alter_group("shop", "billing", &[("share.delivery.count.limit", Some("4"))]))).unwrap();
+    // They go with their tenant; the other tenant's group of the same id keeps its own.
+    s.apply(6, &payload(&Change::DeleteTenant { name: "lab".into() })).unwrap();
+    assert!(s.group_config("lab", "billing").is_empty());
+    assert_eq!(*s.group_config("shop", "billing"), group_configs(&[("share.delivery.count.limit", "4")]));
+    // Nothing is set in a deleted tenant, and a tenant created again starts without them.
+    s.apply(7, &payload(&alter_group("lab", "billing", &[("share.delivery.count.limit", Some("5"))]))).unwrap();
+    assert!(s.group_config("lab", "billing").is_empty(), "nothing is set in a deleted tenant");
+    s.apply(8, &payload(&Change::CreateTenant { name: "lab".into(), incarnated: true })).unwrap();
+    assert!(s.group_config("lab", "billing").is_empty());
+    assert_eq!(s.group_configs.len(), 1);
+}
+
+#[test]
+fn configured_groups_beyond_the_cap_are_not_kept() {
+    let mut s = acl_state();
+    for i in 0..crate::metadata::MAX_CONFIGURED_GROUPS_PER_TENANT {
+        let key = ("shop".to_string(), format!("g{i}"));
+        s.group_configs.insert(key, group_configs(&[("share.delivery.count.limit", "3")]));
+    }
+    let before = s.clone();
+    s.apply(4, &payload(&alter_group("shop", "one-more", &[("share.delivery.count.limit", Some("3"))]))).unwrap();
+    assert_eq!(s, before, "a new group over the cap is not kept");
+    s.apply(5, &payload(&alter_group("shop", "g0", &[("share.delivery.count.limit", Some("4"))]))).unwrap();
+    assert_eq!(s.group_config("shop", "g0")["share.delivery.count.limit"], "4", "one held still changes");
+    let set = BTreeMap::from([("share.delivery.count.limit".to_string(), Some("3".to_string()))]);
+    assert_eq!(
+        crate::kafka_configs::group::alter_change(&s, "shop", "one-more", &set),
+        Err(crate::kafka_configs::group::GroupConfigError::TooMany)
+    );
+    s.apply(6, &payload(&alter_group("lab", "one-more", &[("share.delivery.count.limit", Some("3"))]))).unwrap();
+    assert_eq!(s.group_config("lab", "one-more").len(), 1, "the cap is per tenant");
+}
+
+#[test]
+fn a_change_with_an_overlong_key_or_too_many_entries_is_refused() {
+    use crate::kafka_configs::group::{GroupConfigError, MAX_CHANGE_ENTRIES, MAX_KEY_BYTES, alter_change};
+    let mut s = acl_state();
+    s.apply(4, &payload(&alter_group("shop", "billing", &[("share.delivery.count.limit", Some("3"))]))).unwrap();
+    let before = s.clone();
+    // A removal names any key, but not one longer than a record can hold: put_str writes a u16 length.
+    let long = BTreeMap::from([("k".repeat(65_536), None)]);
+    assert!(matches!(alter_change(&s, "shop", "billing", &long), Err(GroupConfigError::Invalid(_))));
+    let over = BTreeMap::from([("k".repeat(MAX_KEY_BYTES + 1), None)]);
+    assert!(matches!(alter_change(&s, "shop", "billing", &over), Err(GroupConfigError::Invalid(_))));
+    let at = BTreeMap::from([("k".repeat(MAX_KEY_BYTES), None)]);
+    assert!(alter_change(&s, "shop", "billing", &at).is_ok(), "a removal at the bound is taken");
+    // Too many entries in one change.
+    let many: BTreeMap<String, Option<String>> =
+        (0..=MAX_CHANGE_ENTRIES).map(|i| (format!("gone.{i}"), None)).collect();
+    assert!(matches!(alter_change(&s, "shop", "billing", &many), Err(GroupConfigError::Invalid(_))));
+    assert_eq!(s, before, "a refusal writes nothing");
+}
+
+#[test]
+fn the_largest_change_alter_change_takes_round_trips() {
+    use crate::kafka_configs::group::{GROUP_CONFIGS, MAX_CHANGE_ENTRIES, MAX_KEY_BYTES, alter_change};
+    let s = acl_state();
+    let mut changes: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for c in &GROUP_CONFIGS {
+        if let Some(d) = c.default {
+            changes.insert(c.name.to_string(), Some(d.to_string()));
+        }
+    }
+    changes.insert("streams.assignor.name".into(), Some("sticky".into()));
+    // The longest values the checks take: a string of Kafka's longest, a list of distinct tags as long.
+    changes.insert("errors.deadletterqueue.topic.name".into(), Some("d".repeat(32_767)));
+    let mut tags = String::new();
+    let mut i = 0;
+    while tags.len() + 8 <= 32_767 {
+        tags.push_str(&format!("{i:07},"));
+        i += 1;
+    }
+    tags.pop();
+    changes.insert("streams.rack.aware.assignment.tags".into(), Some(tags));
+    // The rest removals of the longest keys.
+    let mut n = 0;
+    while changes.len() < MAX_CHANGE_ENTRIES {
+        let key = format!("{n:0width$}", width = MAX_KEY_BYTES);
+        changes.insert(key, None);
+        n += 1;
+    }
+    let group = "g".repeat(32_767);
+    let change = alter_change(&s, "shop", &group, &changes).expect("the largest change is taken");
+    assert_eq!(decode_change(&payload(&change)).unwrap(), change, "and reads back");
+    let mut applied = s.clone();
+    applied.apply(4, &payload(&change)).unwrap();
+    assert_eq!(MetadataState::decode(&applied.encode()).unwrap(), applied, "in the snapshot and back");
+}

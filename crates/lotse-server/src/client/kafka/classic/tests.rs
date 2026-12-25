@@ -643,3 +643,64 @@ fn a_record_asked_for_while_the_version_is_unknown_waits() {
         assert_eq!(state.generation, 1, "{state:?}");
     });
 }
+
+/// A generation's record that applies after the id came to hold share states changes nothing: its members are told that
+/// the group is of another kind, and nothing of the group stays here.
+#[test]
+fn a_record_overtaken_by_altered_share_offsets_ends_the_classic_group() {
+    use crate::share::record::{ShareRecord, share_batch};
+    Sim::new(9).run(|rt| async move {
+        let mut groups = coordinator(&rt).await;
+        let mut clients = Clients::default();
+        let outbox = Arc::new(Outbox::kafka(Arc::new(KafkaListener {
+            tenant: crate::DEFAULT_TENANT.into(),
+            port: Some(9092),
+            server_names: Vec::new(),
+            advertise: DEFAULT_ADVERTISE.into(),
+            auto_create_topics: true,
+        })));
+        let start = rt.now();
+        let at = |ms| view(start + Duration::from_millis(ms));
+        let call =
+            |clients: &mut Clients, groups: &mut Groups<SimRuntime, Nothing>, ms: u64, h: RequestHeader, call| {
+                assert!(outbox.kafka_reserve(h.correlation_id as u32));
+                clients.classic(outbox.clone(), ClassicRequest { header: h, key: "g".into(), call }, &at(ms), groups);
+            };
+        let join = JoinGroupRequest {
+            group_id: "g".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 10_000,
+            protocol_type: "consumer".into(),
+            protocols: vec![JoinGroupRequestProtocol { name: "range".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        call(&mut clients, &mut groups, 0, header(11, 3, 1), ClassicCall::Join(join.clone()));
+        clients.classic_round(&at(3_001), &mut groups);
+        let [j] = &frames(&outbox)[..] else { panic!("one join answer") };
+        let member_id = JoinGroupResponse::decode(&mut j.clone(), 3).unwrap().member_id;
+        let alter = share_batch(&ShareRecord::Alter { group: "g".into(), starts: vec![(7, 0, 5)] }).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(alter).unwrap();
+        let sync = SyncGroupRequest {
+            group_id: "g".into(),
+            generation_id: 1,
+            member_id: member_id.clone(),
+            assignments: vec![SyncGroupRequestAssignment { member_id, ..Default::default() }],
+            ..Default::default()
+        };
+        call(&mut clients, &mut groups, 3_010, header(14, 3, 2), ClassicCall::Sync(sync));
+        for _ in 0..4 {
+            groups.get_mut(&G).unwrap().process().await.unwrap();
+            clients.classic_round(&at(3_020), &mut groups);
+        }
+        let [s] = &frames(&outbox)[..] else { panic!("the sync is answered once") };
+        assert_eq!(SyncGroupResponse::decode(&mut s.clone(), 3).unwrap().error_code, 23);
+        let state = groups[&G].coordinator();
+        assert!(state.groups().classic.is_empty() && state.groups().groups["g"].is_empty_share());
+        assert!(state.shares().get("g", 7, 0).is_some());
+        assert!(!clients.classic.has_members("g") && !clients.busy.contains(&Busy::Group("g".into())));
+        // And from now on at once.
+        call(&mut clients, &mut groups, 3_030, header(11, 3, 3), ClassicCall::Join(join));
+        let [j] = &frames(&outbox)[..] else { panic!("refused at once") };
+        assert_eq!(JoinGroupResponse::decode(&mut j.clone(), 3).unwrap().error_code, 23);
+    });
+}

@@ -91,6 +91,8 @@ pub(crate) fn scope(req: &mut Request, access: &Access) -> Result<(), String> {
         Request::AddPartitionsToTxn(r) => one(&r.tenant, &mut r.txn_id),
         Request::EndTxn(r) => one(&r.tenant, &mut r.txn_id),
         Request::VerifyTxn(r) => one(&r.tenant, &mut r.txn_id),
+        Request::ReadShareState(r) => one(&r.tenant, &mut r.group),
+        Request::WriteShareState(r) => one(&r.tenant, &mut r.group),
         Request::GroupHeartbeat(r) => one(&r.tenant, &mut r.group_id),
         Request::CommitOffsets(r) => one(&r.tenant, &mut r.group_id),
         Request::OffsetFetch(r) => one(&r.tenant, &mut r.group_id),
