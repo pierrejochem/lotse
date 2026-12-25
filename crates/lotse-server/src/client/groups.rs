@@ -940,6 +940,11 @@ impl Clients {
 
     /// Removes members past their session or rebalance timeout. Runs every
     /// round while this node coordinates.
+    ///
+    /// While this node cannot tell the cluster version (ADR 0164) it removes
+    /// no one, since it could not write the record, and starts every clock
+    /// anew: it refuses Kafka members' heartbeats meanwhile, so that it did
+    /// not hear of a member says nothing of the member.
     pub(super) fn expire_members<R: Runtime, S: StateMachine>(
         &mut self,
         view: &ClusterView<'_>,
@@ -951,6 +956,11 @@ impl Clients {
             self.group_timers.revoking.clear();
             return;
         };
+        if version == Version::Unknown {
+            self.group_timers.seen.clear();
+            self.group_timers.revoking.clear();
+            return;
+        }
         let state: Vec<(String, GroupMeta)> =
             replica.coordinator().groups().groups.iter().map(|(id, g)| (id.clone(), g.clone())).collect();
         // A share group's members time out by its own session timeout (KIP-932), any other's by the node's.
@@ -999,8 +1009,6 @@ impl Clients {
             g.retarget_by_assignor(partitions_of(view));
             let record = match group_record(&gid, Some(before), &g, version) {
                 Ok(record) => record,
-                // This node cannot tell the record's form yet (ADR 0164): the members go in a later round.
-                Err(ErrorCode::COORDINATOR_NOT_AVAILABLE) => continue,
                 Err(code) => {
                     tracing::warn!(group = %gid, %code, "expired group members cannot be removed: their record is not made");
                     continue;

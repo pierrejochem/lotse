@@ -1150,7 +1150,9 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
     /// group's settled state on a partition from the coordinator group,
     /// claimed for the leader epoch the request names (`-1` reads only).
     /// Retried while the coordinator answers a retriable code, as a write
-    /// of the same partition in flight is answered.
+    /// of the same partition in flight is answered, or
+    /// `UNSUPPORTED_VERSION`, which it answers until it has applied the
+    /// version the caller has in force.
     pub async fn read_share_state(
         &self,
         req: lotse_proto::ReadShareStateRequest,
@@ -1168,18 +1170,15 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         };
         match r.error {
             ErrorCode::NONE => Ok(r),
-            code if code.retriable() => {
-                self.forget_coordinator();
-                Err(Attempt::Retry(code.to_string()))
-            }
-            code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+            code => Err(self.share_state_refused(code)),
         }
     }
 
     /// Internal, used by a share partition's leader (KIP-932): writes a
     /// share group's whole settled state on a partition into the
     /// coordinator group, answered once applied. Sending it again is safe:
-    /// the coordinator replaces what it holds.
+    /// the coordinator replaces what it holds. Retried as
+    /// [`Client::read_share_state`] is.
     pub async fn write_share_state(&self, req: lotse_proto::WriteShareStateRequest) -> Result<(), ClientError> {
         self.retrying(|| self.write_share_state_once(&req)).await
     }
@@ -1191,11 +1190,20 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         };
         match r.error {
             ErrorCode::NONE => Ok(()),
-            code if code.retriable() => {
-                self.forget_coordinator();
-                Err(Attempt::Retry(code.to_string()))
-            }
-            code => Err(Attempt::Fail(ClientError::Broker { code, message: None })),
+            code => Err(self.share_state_refused(code)),
+        }
+    }
+
+    /// A coordinator's refusal of a share-state request. A node sends one
+    /// only once cluster version 0.5 is in force, which never goes back, so
+    /// a coordinator that answers `UNSUPPORTED_VERSION` has not applied that
+    /// yet (ADR 0164): it wrote nothing and is asked again.
+    fn share_state_refused(&self, code: ErrorCode) -> Attempt {
+        if code.retriable() || code == ErrorCode::UNSUPPORTED_VERSION {
+            self.forget_coordinator();
+            Attempt::Retry(code.to_string())
+        } else {
+            Attempt::Fail(ClientError::Broker { code, message: None })
         }
     }
 

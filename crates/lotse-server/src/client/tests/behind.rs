@@ -262,6 +262,165 @@ fn share_acknowledgements_on_a_node_behind_are_retried() {
     }
 }
 
+/// The share group requests the coordinator's leader answers, with 0.4 in force: those that would write are refused for
+/// good, or with `COORDINATOR_LOAD_IN_PROGRESS` while the node cannot tell, and write nothing, though the groups are
+/// there to change; a description, which needs nothing of 0.5, is answered either way. (The offsets requests:
+/// `share_group_offsets_requests_on_a_node_behind_are_retried`.)
+#[test]
+fn share_group_requests_on_a_node_behind_are_retried_and_write_nothing() {
+    use lotse_kafka::messages::*;
+    const GROUP_ID_NOT_FOUND: i16 = 69;
+    for behind in [false, true] {
+        Sim::new(18).run(move |rt| async move {
+            let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+            // What a node that could tell would delete, and one with a member.
+            put_share(&mut groups, "g", &[]).await;
+            put_share(&mut groups, "members", &["m"]).await;
+            let last = groups[&G].raft_ref().last_index();
+            let expected = if behind { COORDINATOR_LOAD_IN_PROGRESS } else { UNSUPPORTED_VERSION };
+
+            for (group, epoch) in [("new", 0), ("members", 0), ("members", 1), ("members", -1)] {
+                let r = ShareGroupHeartbeatRequest {
+                    group_id: group.into(),
+                    member_id: "m".into(),
+                    member_epoch: epoch,
+                    subscribed_topic_names: Some(vec!["orders".into()]),
+                    ..Default::default()
+                };
+                let mut b = kafka(&rt, &mut groups, behind, (76, 1, true), KafkaRequest::ShareGroupHeartbeat(r)).await;
+                let got = ShareGroupHeartbeatResponse::decode(&mut b, 1).unwrap();
+                assert_eq!((got.error_code, got.assignment), (expected, None), "{group} {epoch}, behind {behind}");
+            }
+
+            let r = DeleteGroupsRequest { groups_names: vec!["g".into()], ..Default::default() };
+            let mut b = kafka(&rt, &mut groups, behind, (42, 1, false), KafkaRequest::DeleteGroups(r)).await;
+            let got = DeleteGroupsResponse::decode(&mut b, 1).unwrap().results[0].error_code;
+            assert_eq!(got, expected, "DeleteGroups, behind {behind}");
+
+            // Of nothing: there is no such group, whatever the version.
+            let r = ShareGroupDescribeRequest { group_ids: vec!["none".into()], ..Default::default() };
+            let mut b = kafka(&rt, &mut groups, behind, (77, 1, true), KafkaRequest::ShareGroupDescribe(r)).await;
+            let got = ShareGroupDescribeResponse::decode(&mut b, 1).unwrap();
+            assert_eq!(got.groups[0].error_code, GROUP_ID_NOT_FOUND, "ShareGroupDescribe, behind {behind}");
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written, behind {behind}");
+        });
+    }
+    // A version in force stays so, however far behind the state may be: the node serves.
+    Sim::new(19).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE).await;
+        let last = groups[&G].raft_ref().last_index();
+        let mut d = CoordDriver::new(&rt);
+        d.behind = true;
+        let r = share_write_code(&mut d, &mut groups, share_write(3, 1, 10)).await;
+        assert_eq!(r, ErrorCode::NONE);
+        assert!(groups[&G].raft_ref().last_index() > last);
+    });
+}
+
+/// A share group `id` with `members` and offset 5 on partition 0 of stream 7, straight into the coordinator.
+async fn put_share(groups: &mut Groups, id: &str, members: &[&str]) {
+    use crate::groups::{GroupKind, GroupMeta, MemberMeta};
+    let mut g = GroupMeta { epoch: 1, kind: GroupKind::Share, ..Default::default() };
+    for m in members {
+        let member = MemberMeta { epoch: 1, subscribed: BTreeSet::from([7]), ..Default::default() };
+        g.members.insert((*m).to_string(), member);
+    }
+    let settled = crate::share::Settled { start_offset: 5, state_epoch: 0, write: 1, batches: Vec::new() };
+    let state = crate::share::record::ShareRecord::Write {
+        group: id.into(),
+        resource: 7,
+        partition: 0,
+        leader_epoch: 1,
+        settled,
+    };
+    let r = groups.get_mut(&G).unwrap();
+    r.propose_internal(crate::groups::group_change_record(id, None, &g, true).unwrap()).unwrap();
+    r.propose_internal(crate::share::record::share_batch(&state).unwrap()).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+    assert!(r.coordinator().groups().groups.contains_key(id));
+    assert!(r.coordinator().shares().get(id, 7, 0).is_some());
+}
+
+async fn set_version_0_5(groups: &mut Groups) {
+    let version = crate::version::KAFKA_SINCE;
+    let r = groups.get_mut(&G).unwrap();
+    r.propose_internal(crate::metadata::record(&crate::metadata::Change::SetClusterVersion { version })).unwrap();
+    for _ in 0..3 {
+        r.process().await.unwrap();
+    }
+}
+
+/// The record that removes the share states of deleted streams is one of 0.5: a coordinator that cannot tell leaves it,
+/// and writes it once it can.
+#[test]
+fn a_coordinator_behind_leaves_the_states_of_deleted_streams() {
+    for behind in [false, true] {
+        Sim::new(20).run(move |rt| async move {
+            let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+            put_share(&mut groups, "g", &[]).await;
+            let mut d = CoordDriver::new(&rt);
+            d.behind = behind;
+            d.deleted = Box::leak(Box::new(crate::metadata::Deleted {
+                tombstones: BTreeSet::from([7]),
+                ..crate::metadata::Deleted::NONE
+            }));
+            let last = groups[&G].raft_ref().last_index();
+            for _ in 0..3 {
+                d.now = d.now + Duration::from_secs(2);
+                d.rounds(&mut groups).await;
+            }
+            assert_eq!(groups[&G].raft_ref().last_index(), last, "nothing written, behind {behind}");
+            set_version_0_5(&mut groups).await;
+            d.now = d.now + Duration::from_secs(2);
+            d.rounds(&mut groups).await;
+            assert!(groups[&G].coordinator().shares().resources().is_empty(), "removed, behind {behind}");
+        });
+    }
+}
+
+/// A coordinator that cannot tell the version refuses the heartbeats of Kafka's members, so their absence says nothing
+/// of them, nor does a partition one could not say it released: it removes no one, and counts both from when it can
+/// tell, also where it had begun to count before.
+#[test]
+fn a_member_refused_by_a_coordinator_behind_is_not_removed_once_it_can_tell() {
+    use crate::groups::{GroupKind, GroupMeta, MemberMeta};
+    Sim::new(21).run(|rt| async move {
+        let mut groups = coordinator_at(&rt, crate::version::KAFKA_SINCE - 1).await;
+        put_share(&mut groups, "g", &["m"]).await;
+        let releasing = MemberMeta {
+            epoch: 1,
+            revoking: BTreeSet::from([(7, 0)]),
+            rebalance_timeout_ms: 1_000,
+            ..Default::default()
+        };
+        let consumers =
+            GroupMeta { epoch: 1, kind: GroupKind::Kafka, members: BTreeMap::from([("c".to_string(), releasing)]) };
+        let record = crate::groups::group_change_record("k", None, &consumers, true).unwrap();
+        groups.get_mut(&G).unwrap().propose_internal(record).unwrap();
+        let mut d = CoordDriver::new(&rt);
+        let start = d.now;
+        // Current at first, then behind. The session is 45 s: it runs out once meanwhile, and nearly again.
+        for (s, behind) in [(0, false), (44, true), (46, true), (89, true)] {
+            (d.now, d.behind) = (start + Duration::from_secs(s), behind);
+            d.rounds(&mut groups).await;
+        }
+        let members = |groups: &Groups| {
+            let state = &groups[&G].coordinator().groups().groups;
+            ["g", "k"].map(|id| state.get(id).map_or(0, |g| g.members.len()))
+        };
+        assert_eq!(members(&groups), [1, 1], "no one is removed");
+        set_version_0_5(&mut groups).await;
+        d.behind = false;
+        for (s, left) in [(92, 1), (136, 1), (138, 0)] {
+            d.now = start + Duration::from_secs(s);
+            d.rounds(&mut groups).await;
+            assert_eq!(members(&groups), [left; 2], "after {s} s");
+        }
+    });
+}
+
 /// Kafka's admin requests that write what 0.5 brought: `LEADER_NOT_AVAILABLE`
 /// while the node cannot tell, as every admin translation answers a write
 /// refused before anything was written; nothing is sent.
@@ -322,6 +481,43 @@ fn kafka_admin_requests_on_a_node_behind_are_retried() {
             let mut b = kafka(&rt, &mut groups, behind, (44, 0, false), KafkaRequest::IncrementalAlterConfigs(r)).await;
             let got = IncrementalAlterConfigsResponse::decode(&mut b, 0).unwrap().responses[0].error_code;
             assert_eq!(got, expected, "IncrementalAlterConfigs, behind {behind}");
+
+            // A share group's configs, set and by the legacy request, are a record of 0.5; validated the same.
+            for validate_only in [false, true] {
+                let config = AlterableConfig {
+                    name: "share.record.lock.duration.ms".into(),
+                    config_operation: 0,
+                    value: Some("20000".into()),
+                    ..Default::default()
+                };
+                let resource = AlterConfigsResource {
+                    resource_type: 32,
+                    resource_name: "g".into(),
+                    configs: vec![config],
+                    ..Default::default()
+                };
+                let r =
+                    IncrementalAlterConfigsRequest { resources: vec![resource], validate_only, ..Default::default() };
+                let request = KafkaRequest::IncrementalAlterConfigs(r);
+                let mut b = kafka(&rt, &mut groups, behind, (44, 0, false), request).await;
+                let got = IncrementalAlterConfigsResponse::decode(&mut b, 0).unwrap().responses[0].error_code;
+                assert_eq!(got, expected, "a group's IncrementalAlterConfigs, behind {behind}");
+
+                let resource = alter_configs_request::AlterConfigsResource {
+                    resource_type: 32,
+                    resource_name: "g".into(),
+                    configs: vec![alter_configs_request::AlterableConfig {
+                        name: "share.record.lock.duration.ms".into(),
+                        value: Some("20000".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let r = AlterConfigsRequest { resources: vec![resource], validate_only, ..Default::default() };
+                let mut b = kafka(&rt, &mut groups, behind, (33, 1, false), KafkaRequest::AlterConfigs(r)).await;
+                let got = AlterConfigsResponse::decode(&mut b, 1).unwrap().responses[0].error_code;
+                assert_eq!(got, expected, "a group's AlterConfigs, behind {behind}");
+            }
 
             // A quota entry: before 0.5 its rates are judged against cluster version 0.3, and the node picks the
             // entry's form by 0.5, so a node behind asks again; one that is current refuses for the version.

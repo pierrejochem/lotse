@@ -762,6 +762,53 @@ fn no_claim_is_written_below_cluster_version_0_5() {
     });
 }
 
+/// A coordinator's leader that cannot tell the cluster version (ADR 0164) writes neither a claim nor a state. The load is
+/// answered `COORDINATOR_NOT_AVAILABLE` (15) and tried again; a write already made waits, with what it answers and what
+/// members hold, for a coordinator that can tell.
+#[test]
+fn a_claim_and_a_write_wait_for_a_coordinator_that_can_tell_the_version() {
+    Sim::new(95).run(|rt| async move {
+        let mut groups = with_group(&rt).await;
+        // The coordinator's leader is another node, whose state lacks the version and may be behind.
+        let mut elsewhere = coordinator_at(&rt.node("elsewhere"), crate::version::KAFKA_SINCE - 1).await;
+        put_share_group(&mut elsewhere, &["m1", "m2"]).await;
+        let last = elsewhere[&G].raft_ref().last_index();
+        let mut other = CoordDriver::new(&rt);
+        other.behind = true;
+        let mut d = CoordDriver::new(&rt);
+
+        let conn = kafka_outbox();
+        share_fetch(&mut d, &mut groups, &conn, 1, ("m1", 0, 1_000)).await;
+        let [claim] = &d.clients.take_share_jobs()[..] else { panic!("one claim") };
+        let answer = answer_of(&mut other, &mut elsewhere, claim).await;
+        let view = d.view();
+        d.clients.share_answered(&claim.key, claim.generation, answer, &view, &groups).await.unwrap();
+        d.rounds(&mut groups).await;
+        let r = share_answer(&conn).expect("answered");
+        assert_eq!((r.error_code, r.responses[0].partitions[0].error_code), (0, 15), "{r:?}");
+        d.now = d.now + Duration::from_millis(100);
+        loaded(&mut d, &mut groups).await;
+
+        let s = put(&mut groups, data(2)).await;
+        share_fetch(&mut d, &mut groups, &conn, 2, ("m1", 1, 0)).await;
+        assert_eq!(acquired(&share_answer(&conn).expect("answered")), [(s, s + 1, 1)]);
+        share_ack(&mut d, &mut groups, &conn, 3, ("m1", 2, 0), &[(s, s, &[1])]).await;
+        let [write] = &d.clients.take_share_jobs()[..] else { panic!("one write") };
+        let answer = answer_of(&mut other, &mut elsewhere, write).await;
+        let view = d.view();
+        d.clients.share_answered(&write.key, write.generation, answer, &view, &groups).await.unwrap();
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), None, "it waits");
+        assert_eq!(elsewhere[&G].raft_ref().last_index(), last, "nothing written there");
+        // The write made again finds a coordinator that can tell.
+        assert_eq!(serve(&mut d, &mut groups).await, 1);
+        d.rounds(&mut groups).await;
+        assert_eq!(ack_answer(&conn), Some((0, vec![0])));
+        assert_eq!(held(&mut d, &mut groups).await.start_offset, s + 1);
+        assert_eq!(loaded(&mut d, &mut groups).await.holders(), BTreeSet::from(["m1".to_string()]), "still held");
+    });
+}
+
 /// An acknowledgement sent again while the write holding the first is in flight is answered by that write: had it
 /// been answered at once, a failed write would leave a member told "accepted" while the records go out again.
 #[test]
