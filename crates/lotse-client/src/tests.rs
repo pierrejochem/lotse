@@ -819,6 +819,20 @@ mod zone_reads {
                     bindings: vec![],
                 })
             }
+            Request::DescribeGroupConfigs(_) => {
+                Response::DescribeGroupConfigs(lotse_proto::DescribeGroupConfigsResponse {
+                    error,
+                    error_msg: None,
+                    leader_hint: hint,
+                    groups: vec![],
+                })
+            }
+            Request::DescribeAcls(_) => Response::DescribeAcls(lotse_proto::DescribeAclsResponse {
+                error,
+                error_msg: None,
+                leader_hint: hint,
+                acls: vec![],
+            }),
             Request::OffsetFetch(o) => Response::OffsetFetch(OffsetFetchResponse {
                 resources: o
                     .resources
@@ -975,7 +989,7 @@ mod zone_reads {
         });
     }
 
-    /// Each of the nine admin reads goes to the lowest-id node in the
+    /// Each of the eleven admin reads goes to the lowest-id node in the
     /// client's zone with both groups' indexes, 0 for one not heard of.
     #[test]
     fn an_admin_read_goes_to_the_zone_with_read_at_least() {
@@ -999,9 +1013,11 @@ mod zone_reads {
             client.describe_upgrade().await.expect("upgrade");
             client.describe_tenants().await.expect("tenants");
             client.describe_role_bindings().await.expect("bindings");
+            client.describe_group_configs(&["g"]).await.expect("group configs");
+            client.describe_acls("default", lotse_auth::acl::AclFilter::default()).await.expect("acls");
             let heard = heard.lock().unwrap();
             let reads: Vec<_> = heard.iter().filter(|(_, _, r)| !matches!(r, Request::Metadata(_))).collect();
-            assert_eq!(reads.len(), 9, "{reads:?}");
+            assert_eq!(reads.len(), 11, "{reads:?}");
             for (host, tags, r) in reads {
                 assert_eq!((host.as_str(), tags), ("b", &at(&[(1, 4), (2, 0)])), "{r:?}");
             }

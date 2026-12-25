@@ -80,6 +80,7 @@ pub(crate) fn refused(resp: &Response) -> bool {
         Response::DescribeTenants(d) => d.error,
         Response::DescribeRoleBindings(d) => d.error,
         Response::DescribeGroupConfigs(d) => d.error,
+        Response::DescribeAcls(d) => d.error,
         _ => return true,
     };
     error != ErrorCode::NONE
@@ -98,6 +99,7 @@ pub(crate) fn leader_hint(resp: &Response) -> Option<LeaderHint> {
         Response::DescribeTenants(d) => d.leader_hint,
         Response::DescribeRoleBindings(d) => d.leader_hint,
         Response::DescribeGroupConfigs(d) => d.leader_hint,
+        Response::DescribeAcls(d) => d.leader_hint,
         _ => None,
     }
 }

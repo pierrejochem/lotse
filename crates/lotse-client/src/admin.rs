@@ -631,7 +631,6 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
-    /// [`Client::admin_answer`], a refusal carrying the broker's reason.
     /// Sets and removes Kafka group configs of `group` in the client's
     /// tenant, such as `share.delivery.count.limit`, all in one change: each
     /// key of `delete` returns to its default. Needs the tenant admin role on
@@ -681,6 +680,7 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         .await
     }
 
+    /// [`Client::admin_answer`], a refusal carrying the broker's reason.
     fn acl_answer(&self, error: ErrorCode, hint: Option<LeaderHint>, why: Option<String>) -> Result<(), Attempt> {
         match self.admin_answer(error, hint) {
             Err(Attempt::Fail(ClientError::Broker { code, .. })) => {
