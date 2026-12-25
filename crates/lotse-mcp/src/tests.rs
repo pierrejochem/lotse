@@ -134,6 +134,8 @@ fn group_config_tools_say_which_keys_have_an_effect() {
             assert!(inert.contains(key) && !acts.contains(key), "{name}: {key} does nothing");
         }
         assert!(inert.contains("no effect"), "{name}: {d}");
+        // Who may alter the configs may not name the topic (ADR 0166).
+        assert_eq!(name == "set_group_config", d.contains("admin of the whole tenant"), "{name}: {d}");
     }
 }
 

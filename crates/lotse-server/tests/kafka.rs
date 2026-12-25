@@ -18761,6 +18761,78 @@ fn legacy_alter_configs_replaces_a_group_s_configs() {
     });
 }
 
+/// Lotse is stricter than Kafka here (ADR 0166): naming a group's dead-letter topic takes an admin of the whole
+/// tenant, by role. The metadata leader judges it, so it holds on whichever node the client asks.
+#[test]
+fn only_a_tenant_admin_names_a_group_s_dead_letter_topic() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let nodes = cluster(&rt, |_| Default::default()).await;
+            let root = cluster_admin(&rt);
+            cluster_version_is(&rt, &root, lotse_proto::cluster_version::of(0, 5)).await;
+            let leader = metadata_leader(&rt, &nodes).await;
+            let other = (1..=NODES).find(|n| *n != leader).unwrap();
+            let addr = |n: NodeId| format!("n{n}:9092");
+            // bob is an admin of the names under `work`; dave has an ACL alone.
+            let mut bob = user_binding("bob", role::TENANT_ADMIN, lotse_server::DEFAULT_TENANT);
+            bob.prefix = "work".into();
+            root.alter_role_bindings(vec![bob], Vec::new()).await.unwrap();
+            let mut admin = acl_admin(&rt, "k", &addr(leader), "alice", "alice-pw");
+            let acl = creation(k::GROUP, "workers", k::LITERAL, "User:dave", ALTER_CONFIGS_OP, k::ALLOW);
+            let created = admin.create_acls(3, vec![acl]).await.unwrap();
+            assert!(created.results.iter().all(|r| r.error_code == 0), "{created:?}");
+            rt.sleep(TICK * 50).await;
+            let alice = kafka_as(&rt, "a", &addr(other), "alice", "alice-pw").await;
+            let topic = |t: &'static str| [("share.delivery.count.limit", SET, Some("3")), (DLQ_TOPIC, SET, Some(t))];
+            let legacy = |t: &'static str| [("share.delivery.count.limit", Some("4")), (DLQ_TOPIC, Some(t))];
+            let mut id = 10;
+            for (n, node) in [leader, other].into_iter().enumerate() {
+                for user in ["bob", "dave"] {
+                    let conn = kafka_as(&rt, &format!("{user}{n}"), &addr(node), user, &format!("{user}-pw")).await;
+                    id += 20;
+                    assert_eq!(
+                        alter_group_incrementally(&alice, id, "workers", &topic("dlq.a"), false).await,
+                        (0, None)
+                    );
+                    rt.sleep(TICK * 20).await;
+                    for validate_only in [true, false] {
+                        id += 1;
+                        let (code, why) =
+                            alter_group_incrementally(&conn, id, "workers", &topic("dlq.mine"), validate_only).await;
+                        assert_eq!(code, GROUP_AUTHORIZATION_FAILED, "{user} at {node}: {why:?}");
+                        assert!(why.is_some_and(|w| w.contains(DLQ_TOPIC)), "the message says what");
+                    }
+                    let (code, _) = alter_group_legacy(&conn, id + 1, "workers", &legacy("dlq.mine")).await;
+                    assert_eq!(code, GROUP_AUTHORIZATION_FAILED, "{user} at {node}");
+                    let who = format!("user:{user}");
+                    assert!(denied_in_audit(&rt, &root, &who, "AlterGroupConfigs", "workers").await, "audited");
+                    // Repeated, it stays; left out by the legacy request, it goes, and is then no longer theirs to name.
+                    for validate_only in [true, false] {
+                        id += 2;
+                        let same = topic("dlq.a");
+                        assert_eq!(alter_group_incrementally(&conn, id, "workers", &same, validate_only).await.0, 0);
+                    }
+                    assert_eq!(alter_group_legacy(&conn, id + 1, "workers", &legacy("dlq.a")).await.0, 0);
+                    rt.sleep(TICK * 20).await;
+                    let d = describe_configs(&alice, id + 2, GROUP, "workers").await;
+                    assert_eq!(shown(&d, DLQ_TOPIC), (Some("dlq.a".into()), GROUP_CONFIG));
+                    assert_eq!(shown(&d, "share.delivery.count.limit"), (Some("4".into()), GROUP_CONFIG));
+                    let without = [("share.delivery.count.limit", Some("4"))];
+                    assert_eq!(alter_group_legacy(&conn, id + 3, "workers", &without).await.0, 0);
+                    rt.sleep(TICK * 20).await;
+                    let d = describe_configs(&alice, id + 4, GROUP, "workers").await;
+                    assert_eq!(shown(&d, DLQ_TOPIC), (Some(String::new()), DEFAULT_CONFIG));
+                    let (code, _) = alter_group_incrementally(&conn, id + 5, "workers", &topic("dlq.a"), false).await;
+                    assert_eq!(code, GROUP_AUTHORIZATION_FAILED, "{user} at {node}: gone, not held");
+                    let gone = [(DLQ_TOPIC, DELETE, None)];
+                    assert_eq!(alter_group_incrementally(&conn, id + 6, "workers", &gone, false).await.0, 0);
+                }
+            }
+            stop_all(nodes).await;
+        })
+    });
+}
+
 #[test]
 fn group_configs_need_0_5() {
     lotse_sim::check_few_seeds(2, |seed| {

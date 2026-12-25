@@ -188,7 +188,8 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
              compatibility with Kafka's tools and has no effect: setting consumer.session.timeout.ms does not change \
              a consumer group's session timeout. The group need not exist yet, and its other configs stay as they \
              are. Needs the tenant admin role on the group's name or a Kafka ACL alter_configs on the group, and \
-             cluster version 0.5.",
+             cluster version 0.5. Setting errors.deadletterqueue.topic.name to another topic needs an admin of the \
+             whole tenant or of the cluster, by role; no ACL is enough. Returning it to its default does not.",
             json!({
                 "group": {"type": "string", "description": "The group's id."},
                 "key": {"type": "string", "description": "The config's key."},

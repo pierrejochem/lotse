@@ -790,9 +790,32 @@ impl Access {
     /// Whether `p` may manage `tenant`'s Kafka ACLs: a cluster admin, or an
     /// admin of the whole tenant, by a role and never by an ACL (ADR 0156).
     pub(crate) fn manages_acls(&self, p: &Principal, tenant: &str) -> Result<(), String> {
-        let admin = self.role_allows(p, Operation::ClusterAdmin, "", "")
-            || (self.tenants.contains_key(tenant) && self.role_allows(p, Operation::Admin, tenant, ""));
-        if admin { Ok(()) } else { Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs")) }
+        if self.administers(p, tenant) {
+            Ok(())
+        } else {
+            Err(format!("{p} is no admin of tenant {tenant} and may not manage its ACLs"))
+        }
+    }
+
+    /// Whether `p` may name a share group's dead-letter topic in `tenant`:
+    /// the cluster itself copies what the group gives up there, so an ACL
+    /// or a role on the group alone is not enough (ADR 0166).
+    pub(crate) fn names_dead_letter_topics(&self, p: &Principal, tenant: &str) -> Result<(), String> {
+        if self.administers(p, tenant) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{p} is no admin of tenant {tenant} and may not set {}; removing it is allowed",
+                crate::kafka_configs::group::DLQ_TOPIC_NAME
+            ))
+        }
+    }
+
+    /// Whether `p` is a cluster admin or an admin of the whole of `tenant`,
+    /// by a role and never by an ACL.
+    fn administers(&self, p: &Principal, tenant: &str) -> bool {
+        self.role_allows(p, Operation::ClusterAdmin, "", "")
+            || (self.tenants.contains_key(tenant) && self.role_allows(p, Operation::Admin, tenant, ""))
     }
 
     /// Whether `p` from `host` may create `name` in `tenant`, as Kafka's

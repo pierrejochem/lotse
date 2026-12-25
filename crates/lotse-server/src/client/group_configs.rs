@@ -10,6 +10,14 @@
 //! configs are kept by tenant and group, and go with the tenant
 //! (`DeleteTenant`), so a tenant created again starts without them.
 //!
+//! One key asks for more (ADR 0166, stricter than Kafka): only an admin of
+//! the whole tenant or of the cluster, by role, names a share group's
+//! dead-letter topic, [`DLQ_TOPIC_NAME`]. That depends on what the group
+//! holds, since whoever may alter its configs may still remove the topic
+//! or repeat it, so `alter_change` judges it here, on the metadata leader's
+//! applied state, for every way the change comes in. Another node only
+//! refuses early what its own state does not allow.
+//!
 //! An alter is one record, proposed on the metadata leader and answered
 //! once applied; with `validate_only` it is checked the same way and
 //! nothing is proposed. The configs are a format of cluster version 0.5:
@@ -21,14 +29,15 @@ use std::sync::Arc;
 
 use lotse_proto::{
     AlterGroupConfigsRequest, DescribeGroupConfigsRequest, DescribeGroupConfigsResponse, ErrorCode, GroupConfigEntry,
-    GroupConfigsResult, Response, group_config_source,
+    GroupConfigsResult, Request, Response, group_config_source,
 };
 use lotse_rt::Runtime;
 
 use super::admin::{AdminThen, admin_response};
 use super::{Clients, ClusterView, Outbox};
 use crate::access::Access;
-use crate::kafka_configs::group::{self, GROUP_CONFIGS, GroupConfigError, Source};
+use crate::auth::Principal;
+use crate::kafka_configs::group::{self, DLQ_TOPIC_NAME, GROUP_CONFIGS, GroupConfigError, Source};
 use crate::metadata::{self, Change, MetadataState};
 use crate::replica::{Replica, StateMachine};
 use crate::version::KAFKA_SINCE;
@@ -63,8 +72,15 @@ fn too_early() -> Refusal {
 /// refused. A tenant that does not exist is refused here, since
 /// `group::alter_change` does not look: the access check lets an anonymous
 /// principal through to this. Each key is named once, set or removed.
+///
+/// `UNAUTHORIZED` if `principal` names a dead-letter topic it may not
+/// (`Access::names_dead_letter_topics`). The topic the group holds is no
+/// change and is let through, but left out of the record: a change of an
+/// admin's that is ahead of this one in the log and has not applied yet may
+/// remove or replace the topic, and this one must not bring it back.
 pub(crate) fn alter_change(
     access: &Access,
+    principal: &Principal,
     state: &MetadataState,
     req: &AlterGroupConfigsRequest,
 ) -> Result<Option<Change>, Refusal> {
@@ -80,6 +96,17 @@ pub(crate) fn alter_change(
         if changes.insert(key.clone(), value).is_some() {
             return Err((ErrorCode::INVALID_REQUEST, format!("the group config {key:?} is named twice")));
         }
+    }
+    // Blank is Kafka's default, no topic; a value is read trimmed (`group::share_config`).
+    if let Some(Some(topic)) = changes.get(DLQ_TOPIC_NAME)
+        && !topic.trim().is_empty()
+        && let Err(why) = access.names_dead_letter_topics(principal, &req.tenant)
+    {
+        let held = state.group_config(&req.tenant, &req.group).get(DLQ_TOPIC_NAME);
+        if held.is_none_or(|h| h.trim() != topic.trim()) {
+            return Err((ErrorCode::UNAUTHORIZED, why));
+        }
+        changes.remove(DLQ_TOPIC_NAME);
     }
     let change = group::alter_change(state, &req.tenant, &req.group, &changes).map_err(refusal)?;
     Ok((!changes.is_empty()).then_some(change))
@@ -143,19 +170,32 @@ impl Clients {
     /// applied an entry of its term, so its state says whether cluster
     /// version 0.5 is in force; proposed there and answered once applied,
     /// or with `validate_only` answered once checked. A Kafka client's
-    /// reaches the leader through a `Forward` (ADR 0152).
+    /// reaches the leader through a `Forward` (ADR 0152). A principal
+    /// refused is answered and audited as one the access check refuses.
     pub(super) fn alter_group_configs<R: Runtime, S: StateMachine>(
         &mut self,
         outbox: Arc<Outbox>,
         id: u32,
         req: AlterGroupConfigsRequest,
+        (principal, mechanism): (&Principal, u8),
         view: &ClusterView<'_>,
         groups: &mut Groups<R, S>,
     ) {
         let version = view.version(groups, KAFKA_SINCE);
         let replica = match Self::metadata_leader(view, groups) {
             Ok(r) => r,
-            Err((code, h)) => return outbox.push(id, &admin_response(code, None, h)),
+            Err((code, h)) => {
+                // Not the leader: the client asks it. A principal refused by what this node applied is told here,
+                // as by the access check: clients read NOT_LEADER as a change that may have been made, and could
+                // only call the leader's refusal after it an unknown outcome. The leader still judges what it gets.
+                let here = view.admin.metadata.and_then(|g| groups.get(&g)).filter(|_| !view.metadata_behind);
+                return match here.map(|r| alter_change(view.access, principal, r.metadata(), &req)) {
+                    Some(Err((ErrorCode::UNAUTHORIZED, why))) => {
+                        self.refuse_alter(&outbox, id, req, (principal, mechanism), why, view)
+                    }
+                    _ => outbox.push(id, &admin_response(code, None, h)),
+                };
+            }
         };
         // On the leader the view is current and the version known; should a
         // leader whose view may be behind come here, it writes nothing that
@@ -164,7 +204,7 @@ impl Clients {
         {
             return outbox.push(id, &admin_response(code, Some(&why), None));
         }
-        let planned = alter_change(view.access, replica.metadata(), &req).and_then(|change| match change {
+        let planned = alter_change(view.access, principal, replica.metadata(), &req).and_then(|change| match change {
             Some(c) => self.fits_one_record(replica, &c).map(|()| Some(c)),
             None => Ok(None),
         });
@@ -174,8 +214,26 @@ impl Clients {
             }
             // Checked as the change would be, nothing written.
             Ok(_) => outbox.push(id, &admin_response(ErrorCode::NONE, None, None)),
+            Err((ErrorCode::UNAUTHORIZED, why)) => {
+                self.refuse_alter(&outbox, id, req, (principal, mechanism), why, view)
+            }
             Err((code, why)) => outbox.push(id, &admin_response(code, Some(&why), None)),
         }
+    }
+
+    /// Refuses an alter as the access check refuses a request: the same
+    /// answer, and recorded as denied (ADR 0149).
+    fn refuse_alter(
+        &mut self,
+        outbox: &Outbox,
+        id: u32,
+        req: AlterGroupConfigsRequest,
+        (principal, mechanism): (&Principal, u8),
+        why: String,
+        view: &ClusterView<'_>,
+    ) {
+        outbox.push(id, &Response::Refused { code: ErrorCode::UNAUTHORIZED, message: why });
+        self.record_denied(principal, mechanism, view, &outbox.peer, &Request::AlterGroupConfigs(req), None);
     }
 
     /// Refuses a record the metadata group would not take: longer than its

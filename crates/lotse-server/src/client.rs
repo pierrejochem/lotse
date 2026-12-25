@@ -1221,7 +1221,9 @@ impl Clients {
             Request::CreateAcls(req) => self.create_acls(outbox, id, req, view, groups),
             Request::DescribeAcls(req) => self.describe_acls(&outbox, id, req, at_least, view, groups),
             Request::DeleteAcls(req) => self.delete_acls(outbox, id, req, view, groups),
-            Request::AlterGroupConfigs(req) => self.alter_group_configs(outbox, id, req, view, groups),
+            Request::AlterGroupConfigs(req) => {
+                self.alter_group_configs(outbox, id, req, (&principal, mechanism), view, groups)
+            }
             Request::DescribeGroupConfigs(req) => self.describe_group_configs(&outbox, id, req, at_least, view, groups),
             Request::AppendAudit(req) => self.append_audit(outbox, id, req, &principal, view, groups),
             Request::DescribeAudit(req) => describe_audit(&outbox, id, &req, &principal, view, groups).await?,

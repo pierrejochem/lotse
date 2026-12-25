@@ -1152,6 +1152,22 @@ fn set_group_config_then_describe_with_its_source() {
             assert_eq!(group_config(&ta, "g", LIMIT).await, from("5", "kafka"));
             assert_eq!(group_config(&ta, "g", DEAD).await, from("dlq.jobs", "group"), "the other stays");
 
+            // Whom only an ACL lets alter the group's configs names no other dead-letter topic, but takes it away.
+            let acl = json!({"tenant": "shop", "resource_type": "group", "resource_name": "g", "principal": "User:c",
+                             "operation": "alter_configs", "permission": "allow"});
+            ok(&ta, "create_acl", acl).await;
+            rt.sleep(Duration::from_secs(1)).await;
+            let c = tools(&rt, "c", "shop");
+            ok(&c, "set_group_config", json!({"group": "g", "key": LIMIT, "value": "5"})).await;
+            let other = json!({"group": "g", "key": DEAD, "value": "dlq.mine"});
+            let refused = fails(&c, "set_group_config", other, "UNAUTHORIZED").await;
+            assert!(refused.text.contains(DEAD), "says why: {}", refused.text);
+            ok(&c, "set_group_config", json!({"group": "g", "key": DEAD, "value": "dlq.jobs"})).await;
+            assert_eq!(group_config(&ta, "g", DEAD).await, from("dlq.jobs", "group"));
+            ok(&c, "set_group_config", json!({"group": "g", "key": DEAD})).await;
+            assert_eq!(group_config(&ta, "g", DEAD).await, from("", "kafka"));
+            ok(&c, "set_group_config", json!({"group": "g", "key": LIMIT})).await;
+
             // What Kafka would refuse is refused with the broker's reason; a value is a string.
             for (key, value) in [(LIMIT, "many"), (LIMIT, "0"), ("share.no.such.key", "1")] {
                 let r = fails(

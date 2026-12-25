@@ -34,6 +34,12 @@
 //! of it is judged on this node before anything is sent, so `validate_only`
 //! writes nothing; the rest is one native `AlterGroupConfigs` forwarded to
 //! the metadata leader, which judges it again against its own state.
+//!
+//! Stricter than Kafka, only an admin of the whole tenant names a group's
+//! dead-letter topic (ADR 0166). Whether a request does depends on the
+//! topic the group holds, which this node may know too late, so the leader
+//! alone judges it: a request that names one is forwarded with
+//! `validate_only` too, and a refusal comes back as 30.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -195,16 +201,16 @@ pub(super) fn alter<R: lotse_rt::Runtime, S: StateMachine>(
         return Decided::fail(code::INVALID_REQUEST, format!("Null value not supported for : {}", nulls.join(", ")));
     }
     // Then what Kafka's controller checks, authorization first.
-    let request = |set, delete| {
+    let request = |set, delete, validate_only| {
         Request::AlterGroupConfigs(AlterGroupConfigsRequest {
             group: name.to_string(),
             tenant: tenant.clone(),
             set,
             delete,
-            validate_only: false,
+            validate_only,
         })
     };
-    let asked = request(Vec::new(), Vec::new());
+    let asked = request(Vec::new(), Vec::new(), validate_only);
     if at.view.access.check(at.principal, at.host, &asked).is_err() {
         denied.push(asked);
         return Decided::Done(code::GROUP_AUTHORIZATION_FAILED, None);
@@ -241,7 +247,9 @@ pub(super) fn alter<R: lotse_rt::Runtime, S: StateMachine>(
     if let Err(e) = group::alter_change(state, &tenant, name, &changes) {
         return Decided::fail(e.code(), e.to_string());
     }
-    if validate_only || changes.is_empty() {
+    let names_dlq =
+        changes.get(group::DLQ_TOPIC_NAME).is_some_and(|v| v.as_ref().is_some_and(|v| !v.trim().is_empty()));
+    if (validate_only && !names_dlq) || changes.is_empty() {
         return Decided::ok();
     }
     let (mut set, mut delete) = (Vec::new(), Vec::new());
@@ -252,5 +260,5 @@ pub(super) fn alter<R: lotse_rt::Runtime, S: StateMachine>(
         }
     }
     // The metadata leader judges it again against its own state, and answers once it is applied.
-    Decided::send(requests, request(set, delete), None, How::Group)
+    Decided::send(requests, request(set, delete, validate_only), None, How::Group)
 }

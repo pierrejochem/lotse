@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lotse_auth::acl::{Acl, AclOperation, PatternType, Permission, ResourceType};
 use lotse_auth::roles::{Role, RoleBinding, Subject};
 use lotse_proto::{
     AlterGroupConfigsRequest, ApiKey, DescribeGroupConfigsRequest, ErrorCode, GroupConfigEntry, Request, RequestHeader,
@@ -42,7 +43,9 @@ fn bind(user: &str, role: Role) -> RoleBinding {
 
 /// A one-node metadata group this node leads, at cluster `version`, with
 /// the tenant `shop`: `adm` its admin, `con` a consumer and `view` a
-/// viewer in it; `root` a bootstrap cluster admin.
+/// viewer in it, `pre` an admin of what starts with `pi` alone and `acl`
+/// one whom only a Kafka ACL allows `AlterConfigs` on the group `pipe`;
+/// `root` a bootstrap cluster admin.
 async fn world(rt: &SimRuntime, version: u32) -> Groups {
     let cfg = lotse_raft::Config::new(1, vec![1]);
     let r = Replica::open(rt.clone(), "m", cfg, Nothing, lotse_log::LogConfig::default()).await.unwrap();
@@ -57,11 +60,31 @@ async fn world(rt: &SimRuntime, version: u32) -> Groups {
         Change::SetClusterVersion { version },
         Change::CreateTenant { name: "shop".into(), incarnated: true },
         Change::SetBindings {
-            add: vec![bind("adm", Role::TenantAdmin), bind("con", Role::Consumer), bind("view", Role::Viewer)],
+            add: vec![
+                bind("adm", Role::TenantAdmin),
+                bind("con", Role::Consumer),
+                bind("view", Role::Viewer),
+                RoleBinding { prefix: "pi".into(), ..bind("pre", Role::TenantAdmin) },
+            ],
             remove: vec![],
         },
+        Change::AddAcls {
+            tenant: "shop".into(),
+            acls: vec![Acl {
+                resource_type: ResourceType::Group,
+                resource_name: "pipe".into(),
+                pattern: PatternType::Literal,
+                principal: "User:acl".into(),
+                host: "*".into(),
+                operation: AclOperation::AlterConfigs,
+                permission: Permission::Allow,
+            }],
+        },
     ];
-    for c in &changes {
+    // Records of a later version than the one in force are not made.
+    let changes =
+        changes.iter().filter(|c| version >= crate::version::KAFKA_SINCE || !matches!(c, Change::AddAcls { .. }));
+    for c in changes {
         replica.propose_internal(metadata::record(c)).unwrap();
     }
     for _ in 0..3 {
@@ -347,4 +370,181 @@ fn a_group_config_change_rides_a_forward() {
     let describe = Request::DescribeGroupConfigs(DescribeGroupConfigsRequest { groups: vec![], tenant: "shop".into() });
     assert!(!super::super::forward::forwardable(&describe), "a read is no write");
     assert_eq!(request.api_key(), ApiKey::ALTER_GROUP_CONFIGS);
+}
+
+const DLQ: &str = "errors.deadletterqueue.topic.name";
+const DLQ_COPY: &str = "errors.deadletterqueue.copy.record.enable";
+
+/// What group `pipe` of `shop` holds for `key`.
+fn held(groups: &Groups, key: &str) -> Option<String> {
+    groups[&G].metadata().group_config("shop", "pipe").get(key).cloned()
+}
+
+/// Proposes a change of group `pipe`'s dead-letter topic without waiting for it to apply.
+fn set_dlq(groups: &mut Groups, value: Option<&str>) {
+    let change = Change::AlterGroupConfig {
+        tenant: "shop".into(),
+        group: "pipe".into(),
+        configs: BTreeMap::from([(DLQ.to_string(), value.map(String::from))]),
+    };
+    groups.get_mut(&G).unwrap().propose_internal(metadata::record(&change)).unwrap();
+}
+
+/// Runs rounds until what was proposed has applied.
+async fn settle(groups: &mut Groups) {
+    for _ in 0..3 {
+        groups.get_mut(&G).unwrap().process().await.unwrap();
+    }
+}
+
+#[test]
+fn only_an_admin_of_the_whole_tenant_sets_the_dead_letter_topic() {
+    Sim::new(6).run(|rt| async move {
+        let mut groups = world(&rt, crate::version::KAFKA_SINCE).await;
+        let parts = Parts::new(access_of(&groups, true));
+        let view = parts.view(rt.now());
+        let mut clients = Clients::default();
+        clients.audit_sink.set_active(true);
+        for topic in [None, Some("dlq.a")] {
+            if let Some(t) = topic {
+                let r =
+                    ask(&mut clients, &mut groups, &view, user("adm"), alter("shop", &[(DLQ, t)], &[], false)).await;
+                assert_eq!((error_of(&r.0), r.1), (ErrorCode::NONE, 1));
+            }
+            for who in ["pre", "acl"] {
+                for validate_only in [false, true] {
+                    // The whole change is refused, whatever else it sets.
+                    let request = alter("shop", &[(LIMIT, "7"), (DLQ, "dlq.mine")], &[], validate_only);
+                    let (r, proposed) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+                    match &r {
+                        Response::Refused { code: ErrorCode::UNAUTHORIZED, message } => {
+                            assert!(message.contains(DLQ), "says what: {message}")
+                        }
+                        other => panic!("{who}: refused as every denial is: {other:?}"),
+                    }
+                    assert_eq!(proposed, 0, "{who}: nothing written");
+                    let denied = clients.audit_sink.take(0);
+                    assert_eq!(denied.len(), 1, "{who}: {denied:?}");
+                    let e = &denied[0];
+                    assert_eq!(e.kind, crate::audit::Kind::Denied);
+                    assert_eq!((e.action.as_str(), e.resource.as_str()), ("AlterGroupConfigs", "pipe"));
+                    assert_eq!((e.tenant.as_str(), e.actor.principal.as_str()), ("shop", &*format!("user:{who}")));
+                }
+            }
+            assert_eq!((held(&groups, DLQ).as_deref(), held(&groups, LIMIT)), (topic, None));
+        }
+        // A cluster admin may; both of them validate it too.
+        for (who, validate_only) in [("root", false), ("root", true), ("adm", true)] {
+            let request = alter("shop", &[(DLQ, "dlq.b")], &[], validate_only);
+            let (r, _) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+            assert_eq!(error_of(&r), ErrorCode::NONE, "{who}: {r:?}");
+        }
+        assert_eq!(held(&groups, DLQ).as_deref(), Some("dlq.b"));
+        assert!(clients.audit_sink.take(0).is_empty(), "nothing else was denied");
+    });
+}
+
+#[test]
+fn who_may_alter_a_group_s_configs_still_removes_and_repeats_its_dead_letter_topic() {
+    Sim::new(7).run(|rt| async move {
+        let mut groups = world(&rt, crate::version::KAFKA_SINCE).await;
+        let parts = Parts::new(access_of(&groups, true));
+        let view = parts.view(rt.now());
+        let mut clients = Clients::default();
+        for who in ["pre", "acl"] {
+            set_dlq(&mut groups, Some("dlq.a"));
+            settle(&mut groups).await;
+            // Every other config, the copy among them, is as before.
+            let request = alter("shop", &[(LIMIT, "7"), (DLQ_COPY, "true")], &[], false);
+            assert_eq!(error_of(&ask(&mut clients, &mut groups, &view, user(who), request).await.0), ErrorCode::NONE);
+            // Repeated, as Kafka reads it: trimmed.
+            for (same, limit) in [("dlq.a", "8"), (" dlq.a ", "9")] {
+                let request = alter("shop", &[(DLQ, same), (LIMIT, limit)], &[], false);
+                let (r, _) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+                assert_eq!(error_of(&r), ErrorCode::NONE, "{who}: {r:?}");
+                assert_eq!(held(&groups, LIMIT).as_deref(), Some(limit), "the rest is set");
+                assert_eq!(held(&groups, DLQ).as_deref(), Some("dlq.a"));
+            }
+            let (r, proposed) =
+                ask(&mut clients, &mut groups, &view, user(who), alter("shop", &[(DLQ, "dlq.a")], &[], false)).await;
+            assert_eq!((error_of(&r), proposed), (ErrorCode::NONE, 0), "{who}: nothing to write");
+            // Blank is Kafka's default: no topic.
+            for (set, delete) in [(vec![], vec![DLQ]), (vec![(DLQ, "")], vec![]), (vec![(DLQ, " ")], vec![])] {
+                set_dlq(&mut groups, Some("dlq.a"));
+                settle(&mut groups).await;
+                let (r, _) =
+                    ask(&mut clients, &mut groups, &view, user(who), alter("shop", &set, &delete, false)).await;
+                assert_eq!(error_of(&r), ErrorCode::NONE, "{who}: {r:?}");
+                assert!(held(&groups, DLQ).is_none_or(|v| v.trim().is_empty()), "{who}: removed");
+                // What was removed is no longer held.
+                let (r, _) =
+                    ask(&mut clients, &mut groups, &view, user(who), alter("shop", &[(DLQ, "dlq.a")], &[], false))
+                        .await;
+                assert_eq!(error_of(&r), ErrorCode::UNAUTHORIZED, "{who}: {r:?}");
+            }
+        }
+    });
+}
+
+/// A repeat is judged against the applied state while an admin's change may already be ahead of it in the log. It
+/// must not bring back the topic that change took away.
+#[test]
+fn a_repeated_dead_letter_topic_does_not_undo_an_admin_s_change_in_flight() {
+    Sim::new(8).run(|rt| async move {
+        for by_admin in [None, Some("dlq.b")] {
+            let mut groups = world(&rt, crate::version::KAFKA_SINCE).await;
+            let parts = Parts::new(access_of(&groups, true));
+            let view = parts.view(rt.now());
+            let mut clients = Clients::default();
+            set_dlq(&mut groups, Some("dlq.a"));
+            settle(&mut groups).await;
+            set_dlq(&mut groups, by_admin);
+            assert_eq!(held(&groups, DLQ).as_deref(), Some("dlq.a"), "the admin's change has not applied");
+            let request = alter("shop", &[(DLQ, "dlq.a"), (LIMIT, "7")], &[], false);
+            let (r, _) = ask(&mut clients, &mut groups, &view, user("acl"), request).await;
+            assert_eq!(error_of(&r), ErrorCode::NONE, "{r:?}");
+            assert_eq!(held(&groups, LIMIT).as_deref(), Some("7"));
+            assert_eq!(held(&groups, DLQ).as_deref(), by_admin, "the admin's change stands");
+        }
+    });
+}
+
+/// A node that does not lead refuses what its state does not allow, and leaves the rest to the leader: what may be
+/// allowed, and everything while its state may be behind.
+#[test]
+fn another_node_refuses_a_dead_letter_topic_only_when_its_state_is_current() {
+    Sim::new(9).run(|rt| async move {
+        let mut groups = world(&rt, crate::version::KAFKA_SINCE).await;
+        set_dlq(&mut groups, Some("dlq.a"));
+        settle(&mut groups).await;
+        let parts = Parts::new(access_of(&groups, true));
+        // The same applied state on a replica that follows node 2 now.
+        let raft = groups.get_mut(&G).unwrap().raft();
+        let (term, last) = (raft.term(), raft.last_index());
+        let heartbeat = lotse_raft::Message::Append {
+            term: term + 1,
+            prev_index: last,
+            prev_term: term,
+            entries: Vec::new(),
+            commit: last,
+            seq: 1,
+        };
+        raft.step(2, heartbeat);
+        assert_eq!(raft.role(), RaftRole::Follower);
+        let mut clients = Clients::default();
+        clients.audit_sink.set_active(true);
+        for (who, topic, behind, expected) in [
+            ("acl", "dlq.mine", false, ErrorCode::UNAUTHORIZED),
+            ("acl", "dlq.mine", true, ErrorCode::NOT_LEADER),
+            ("acl", "dlq.a", false, ErrorCode::NOT_LEADER),
+            ("adm", "dlq.mine", false, ErrorCode::NOT_LEADER),
+        ] {
+            let view = ClusterView { metadata_behind: behind, ..parts.view(rt.now()) };
+            let request = alter("shop", &[(DLQ, topic)], &[], false);
+            let (r, proposed) = ask(&mut clients, &mut groups, &view, user(who), request).await;
+            assert_eq!((error_of(&r), proposed), (expected, 0), "{who} {topic}, behind {behind}: {r:?}");
+            let denied = clients.audit_sink.take(0).len();
+            assert_eq!(denied, usize::from(expected == ErrorCode::UNAUTHORIZED), "audited where it is refused");
+        }
+    });
 }
