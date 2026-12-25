@@ -415,6 +415,15 @@ public class ConformanceTests
                 Assert.Equal(2048UL, q.Consumers[0].InFlightBytes);
                 Assert.Equal(0UL, q.Consumers[1].InFlightBytes);
                 Assert.Equal(new Messages.DiskMetrics(1UL << 30, true), m.Disk);
+                // Tag 7: Kafka share groups.
+                Assert.Equal(
+                    new[]
+                    {
+                        new Messages.ShareMetrics("default", "pipe", 7, 2, 12, 1UL << 33, 5, 1),
+                        new Messages.ShareMetrics("shop", "pipe", 9, 0, 0, 3, 0, 0),
+                    },
+                    m.Shares);
+                Assert.Equal(4UL, m.SharesLeftOut);
             }
         }
         Assert.True(found);
@@ -506,5 +515,74 @@ public class ConformanceTests
         List<Response.DeleteAcls> deleted = responses.OfType<Response.DeleteAcls>().ToList();
         Assert.Equal(new[] { 2, 0 }, deleted.Select(d => d.Results.Count));
         Assert.Equal("ACLs need cluster version 0.5", deleted[1].ErrorMsg);
+    }
+
+    /// <summary>The group config and share state requests (keys 83 to 86) read as the broker's samples wrote them, field by field.</summary>
+    [Fact]
+    public void group_configs_and_share_states_read_as_the_broker_wrote_them()
+    {
+        List<Request> requests = Vectors.Lines("requests.hex").Select(v => Frames.DecodeRequest(Vectors.Hex(v[1])).Request).ToList();
+        List<Request.AlterGroupConfigs> alter = requests.OfType<Request.AlterGroupConfigs>().ToList();
+        Assert.Equal(2, alter.Count);
+        Assert.Equal(("pipe", "shop", false), (alter[0].Group, alter[0].Tenant, alter[0].ValidateOnly));
+        Assert.Equal(new[] { new Messages.Config("share.delivery.count.limit", "7") }, alter[0].Set);
+        Assert.Equal(new[] { "share.record.lock.duration.ms" }, alter[0].Delete);
+        Assert.Equal(("pipe", "default", true), (alter[1].Group, alter[1].Tenant, alter[1].ValidateOnly));
+        Assert.Equal(new[] { new Messages.Config("share.auto.offset.reset", "earliest") }, alter[1].Set);
+        Assert.Empty(alter[1].Delete);
+        Request.DescribeGroupConfigs describe = requests.OfType<Request.DescribeGroupConfigs>().Single();
+        Assert.Equal(new[] { "pipe", "batch" }, describe.Groups);
+        Assert.Equal("shop", describe.Tenant);
+        Assert.Equal(
+            new Request.ReadShareState("pipe", 1UL << 40, 3, 4, "shop"),
+            requests.OfType<Request.ReadShareState>().Single());
+        Request.WriteShareState write = requests.OfType<Request.WriteShareState>().Single();
+        Assert.Equal(("pipe", 1UL << 40, 3u, "default"), (write.Group, write.ResourceId, write.Partition, write.Tenant));
+        Assert.Equal((4, 1, 7UL, 120L), (write.LeaderEpoch, write.StateEpoch, write.WriteNumber, write.StartOffset));
+        Assert.Equal(
+            new[]
+            {
+                new Messages.ShareStateBatch(120, 124, 1, Messages.ShareBatchState.Acknowledged),
+                new Messages.ShareStateBatch(125, 125, 5, Messages.ShareBatchState.Archived),
+                new Messages.ShareStateBatch(126, 130, 2, Messages.ShareBatchState.Available),
+            },
+            write.Batches);
+
+        List<Response> Answers(ApiKey key) => Vectors.Lines("responses.hex")
+            .Where(v => !Tagged(v) && ushort.Parse(v[1]) == key.Id)
+            .Select(v => Frames.DecodeResponse(Vectors.Hex(v[2]), key).Response)
+            .ToList();
+        Assert.Equal(
+            new Response.Admin(ErrorCode.UnsupportedVersion, "group configs need cluster version 0.5", null),
+            Assert.Single(Answers(ApiKey.AlterGroupConfigs)));
+        var hint = new LeaderHint(3, 4);
+        List<Response.DescribeGroupConfigs> described =
+            Answers(ApiKey.DescribeGroupConfigs).Cast<Response.DescribeGroupConfigs>().ToList();
+        Assert.Equal(2, described.Count);
+        Assert.Equal((ErrorCode.None, null, null), (described[0].Error, described[0].ErrorMsg, described[0].LeaderHint));
+        Assert.Equal(2, described[0].Groups.Count);
+        Assert.Equal(("pipe", ErrorCode.None), (described[0].Groups[0].Group, described[0].Groups[0].Error));
+        Assert.Equal(
+            new[]
+            {
+                new Messages.GroupConfigEntry("share.delivery.count.limit", "7", Messages.GroupConfigSource.Group),
+                new Messages.GroupConfigEntry("share.record.lock.duration.ms", "15000", Messages.GroupConfigSource.Cluster),
+                new Messages.GroupConfigEntry("streams.assignor.name", null, Messages.GroupConfigSource.Kafka),
+            },
+            described[0].Groups[0].Configs);
+        Assert.Equal(("", ErrorCode.InvalidRequest), (described[0].Groups[1].Group, described[0].Groups[1].Error));
+        Assert.Empty(described[0].Groups[1].Configs);
+        Assert.Equal((ErrorCode.NotLeader, hint), (described[1].Error, described[1].LeaderHint));
+        Assert.Empty(described[1].Groups);
+        List<Response.ReadShareState> read = Answers(ApiKey.ReadShareState).Cast<Response.ReadShareState>().ToList();
+        Assert.Equal(2, read.Count);
+        Assert.Equal((ErrorCode.None, null, true), (read[0].Error, read[0].LeaderHint, read[0].Found));
+        Assert.Equal((4, 1, 7UL, 120L), (read[0].LeaderEpoch, read[0].StateEpoch, read[0].WriteNumber, read[0].StartOffset));
+        Assert.Equal(new[] { new Messages.ShareStateBatch(125, 125, 5, Messages.ShareBatchState.Archiving) }, read[0].Batches);
+        Assert.Equal((ErrorCode.NotLeader, hint, false), (read[1].Error, read[1].LeaderHint, read[1].Found));
+        Assert.Equal((0, 0, 0UL, 0L), (read[1].LeaderEpoch, read[1].StateEpoch, read[1].WriteNumber, read[1].StartOffset));
+        Assert.Empty(read[1].Batches);
+        Assert.Equal(
+            new Response.Outcome(ErrorCode.FencedStateEpoch, null), Assert.Single(Answers(ApiKey.WriteShareState)));
     }
 }

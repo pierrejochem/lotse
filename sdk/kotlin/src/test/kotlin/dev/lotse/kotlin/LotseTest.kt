@@ -357,4 +357,41 @@ class LotseTest {
             }
         }
     }
+
+    @Test
+    fun groupConfigsAreChangedAndReadFromACoroutine() = runBlocking {
+        val pipe = Messages.GroupConfigsResult(
+            "pipe",
+            ErrorCode.NONE,
+            listOf(Messages.GroupConfigEntry("share.delivery.count.limit", "7", Messages.GroupConfigSource.GROUP)),
+        )
+        lateinit var b: FakeBroker
+        b = FakeBroker { r ->
+            when (r) {
+                is Request.Metadata -> FakeBroker.metadata(b.port)
+                is Request.AlterGroupConfigs -> Response.Admin(ErrorCode.NONE, null, null)
+                is Request.DescribeGroupConfigs ->
+                    Response.DescribeGroupConfigs(ErrorCode.NONE, null, null, listOf(pipe))
+                else -> throw AssertionError("unexpected $r")
+            }
+        }
+        b.use {
+            client(b).use { lotse ->
+                lotse.alterGroupConfigs("pipe", mapOf("share.delivery.count.limit" to "7"))
+                lotse.alterGroupConfigs("pipe", emptyMap(), listOf("share.delivery.count.limit"), validateOnly = true)
+                assertEquals(
+                    listOf(
+                        Request.AlterGroupConfigs(
+                            "pipe", listOf(Messages.Config("share.delivery.count.limit", "7")), emptyList(), false, "default",
+                        ),
+                        Request.AlterGroupConfigs(
+                            "pipe", emptyList(), listOf("share.delivery.count.limit"), true, "default",
+                        ),
+                    ),
+                    b.requests<Request.AlterGroupConfigs>(),
+                )
+                assertEquals(listOf(pipe), lotse.describeGroupConfigs(listOf("pipe")))
+            }
+        }
+    }
 }

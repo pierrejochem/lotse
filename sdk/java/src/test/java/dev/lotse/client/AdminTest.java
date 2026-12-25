@@ -100,6 +100,9 @@ class AdminTest {
         if (r instanceof Request.DescribeLimits) {
             return new Response.DescribeLimits(ErrorCode.NOT_LEADER, hint, List.of(), List.of());
         }
+        if (r instanceof Request.DescribeGroupConfigs) {
+            return new Response.DescribeGroupConfigs(ErrorCode.NOT_LEADER, null, hint, List.of());
+        }
         if (r instanceof Request.DescribeAudit) {
             return new Response.DescribeAudit(ErrorCode.NOT_LEADER, hint, List.of(), 0);
         }
@@ -559,10 +562,62 @@ class AdminTest {
     }
 
     @Test
+    void groupConfigsAreChangedAndReadInTheClientsTenantAndARefusalKeepsItsReason() {
+        Messages.GroupConfigsResult pipe = new Messages.GroupConfigsResult("pipe", ErrorCode.NONE, List.of(
+                new Messages.GroupConfigEntry("share.delivery.count.limit", "7", Messages.GroupConfigSource.GROUP)));
+        Messages.GroupConfigsResult nowhere =
+                new Messages.GroupConfigsResult("", ErrorCode.INVALID_REQUEST, List.of());
+        serve((n, r) -> {
+            if (r instanceof Request.AlterGroupConfigs g) {
+                return g.group().equals("bad")
+                        ? new Response.Admin(ErrorCode.INVALID_REQUEST, "Unknown group config name: x", null)
+                        : ok();
+            }
+            return ((Request.DescribeGroupConfigs) r).groups().contains("secret")
+                    ? new Response.DescribeGroupConfigs(ErrorCode.UNAUTHORIZED, "not yours", null, List.of())
+                    : new Response.DescribeGroupConfigs(ErrorCode.NONE, null, null, List.of(pipe, nowhere));
+        });
+        client.close();
+        client = new LotseClient(Fx.config(a).tenant("shop").build());
+        client.alterGroupConfigs(
+                "pipe",
+                Map.of("share.session.timeout.ms", "45000", "share.delivery.count.limit", "7"),
+                List.of("share.record.lock.duration.ms"),
+                false);
+        client.alterGroupConfigs("pipe", Map.of("share.auto.offset.reset", "earliest"), List.of(), true);
+        assertEquals(
+                List.of(
+                        new Request.AlterGroupConfigs(
+                                "pipe",
+                                List.of(new Messages.Config("share.delivery.count.limit", "7"),
+                                        new Messages.Config("share.session.timeout.ms", "45000")),
+                                List.of("share.record.lock.duration.ms"), false, "shop"),
+                        new Request.AlterGroupConfigs(
+                                "pipe", List.of(new Messages.Config("share.auto.offset.reset", "earliest")),
+                                List.of(), true, "shop")),
+                b.requests(Request.AlterGroupConfigs.class));
+        // A group's own refusal is its entry's, not the call's.
+        assertEquals(List.of(pipe, nowhere), client.describeGroupConfigs(List.of("pipe", "")));
+        assertEquals(
+                List.of(new Request.DescribeGroupConfigs(List.of("pipe", ""), "shop")),
+                b.requests(Request.DescribeGroupConfigs.class));
+
+        ClientException.Broker e = assertThrows(
+                ClientException.Broker.class,
+                () -> client.alterGroupConfigs("bad", Map.of("x", "1"), List.of(), false));
+        assertEquals(ErrorCode.INVALID_REQUEST, e.code());
+        assertTrue(e.getMessage().contains("Unknown group config name: x"), e.getMessage());
+        e = assertThrows(ClientException.Broker.class, () -> client.describeGroupConfigs(List.of("secret")));
+        assertEquals(ErrorCode.UNAUTHORIZED, e.code());
+        assertTrue(e.getMessage().contains("not yours"), e.getMessage());
+    }
+
+    @Test
     void everyNodeIsAskedForItsMetricsAndOneThatIsDownIsReported() {
         Response.DescribeMetrics m = new Response.DescribeMetrics(
                 ErrorCode.NONE, 1, "0.0.1", 10, 1, 2, 0, 0, 0, 0, 0, List.of(),
-                new Messages.HostMetrics(null, null, null, null, null), List.of(), List.of(), List.of(), null);
+                new Messages.HostMetrics(null, null, null, null, null), List.of(), List.of(), List.of(), null,
+                List.of(), 0);
         a.on((n, r) -> r instanceof Request.Metadata ? metadata() : m);
         client = new LotseClient(Fx.config(a).build());
         client.metadata();

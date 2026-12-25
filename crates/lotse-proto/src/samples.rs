@@ -2015,9 +2015,31 @@ pub fn metrics() -> DescribeMetricsResponse {
         responsive: Vec::new(),
         // Tag 6 (ADR 0122).
         disk: Some(DiskMetrics { free_limit_bytes: 1 << 30, low: true }),
-        // Tag 7, which the SDKs skip as one they do not know.
-        shares: Vec::new(),
-        shares_left_out: 0,
+        // Tag 7: a partition the node leads, and one it led before, which
+        // holds nothing and still says what was counted there.
+        shares: vec![
+            ShareMetrics {
+                tenant: DEFAULT_TENANT.into(),
+                group_id: "pipe".into(),
+                resource_id: 7,
+                partition: 2,
+                in_flight: 12,
+                archived: 1 << 33,
+                dead_letters: 5,
+                dead_letters_failed: 1,
+            },
+            ShareMetrics {
+                tenant: "shop".into(),
+                group_id: "pipe".into(),
+                resource_id: 9,
+                partition: 0,
+                in_flight: 0,
+                archived: 3,
+                dead_letters: 0,
+                dead_letters_failed: 0,
+            },
+        ],
+        shares_left_out: 4,
     }
 }
 

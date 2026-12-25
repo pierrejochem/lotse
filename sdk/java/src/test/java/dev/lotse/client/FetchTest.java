@@ -479,6 +479,8 @@ class FetchTest {
             return new Response.DescribeTenants(error, hint, List.of());
         } else if (req instanceof Request.DescribeRoleBindings) {
             return new Response.DescribeRoleBindings(error, hint, List.of());
+        } else if (req instanceof Request.DescribeGroupConfigs) {
+            return new Response.DescribeGroupConfigs(error, null, hint, List.of());
         } else if (req instanceof Request.OffsetFetch o) {
             List<Messages.OffsetFetchResource> out = new ArrayList<>();
             for (Messages.TxnResource r : o.resources()) {
@@ -589,7 +591,7 @@ class FetchTest {
                 "2 is below 5 and leaves it; 9 raises it");
     }
 
-    /** Each of the nine admin reads goes to the lowest-id node in the client's zone with both groups' indexes. */
+    /** Each of the ten admin reads goes to the lowest-id node in the client's zone with both groups' indexes. */
     @Test
     void anAdminReadGoesToTheZoneWithReadAtLeast() {
         zoneNodes();
@@ -604,9 +606,10 @@ class FetchTest {
         client.describeUpgrade();
         client.describeTenants();
         client.describeRoleBindings();
+        client.describeGroupConfigs(List.of("g"));
         List<FakeNode.Heard> reads =
                 heard.stream().filter(h -> !(h.request() instanceof Request.Metadata)).toList();
-        assertEquals(9, reads.size(), reads.toString());
+        assertEquals(10, reads.size(), reads.toString());
         for (FakeNode.Heard h : reads) {
             assertEquals(Map.entry(2L, at(1, 4, 2, 0)), Map.entry(h.node(), h.readAtLeast()), h.request().toString());
         }
@@ -632,6 +635,18 @@ class FetchTest {
         assertEquals(
                 List.of(Map.entry(2L, tagged), Map.entry(1L, tagged), Map.entry(2L, tagged)),
                 heardOf(Request.DescribeTenants.class));
+    }
+
+    /** The leader a zone node names when it refuses is asked next, not whichever broker comes first. */
+    @Test
+    void aRefusedGroupConfigReadGoesToTheLeaderItNames() {
+        zoneNodes();
+        b.on((node, r) -> r instanceof Request.DescribeGroupConfigs
+                ? new Response.DescribeGroupConfigs(ErrorCode.NOT_LEADER, null, new LeaderHint(3, 2), List.of())
+                : common(r));
+        zoneClient("y").metadata();
+        client.describeGroupConfigs(List.of("g"));
+        assertEquals(List.of(2L, 3L), nodesOf(Request.DescribeGroupConfigs.class));
     }
 
     /**

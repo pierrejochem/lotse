@@ -163,6 +163,14 @@ public record ApiKey(int id) {
     public static final ApiKey DELETE_ACLS = new ApiKey(81);
     /** Moves stream partitions' log starts forward, on each partition's leader (ADR 0161). */
     public static final ApiKey DELETE_RECORDS = new ApiKey(82);
+    /** Sets and removes a group's Kafka group configs, on the metadata leader. */
+    public static final ApiKey ALTER_GROUP_CONFIGS = new ApiKey(83);
+    /** The Kafka group configs in force for some groups. */
+    public static final ApiKey DESCRIBE_GROUP_CONFIGS = new ApiKey(84);
+    /** Node to node, not for clients: a share group's settled state on a partition, read. */
+    public static final ApiKey READ_SHARE_STATE = new ApiKey(85);
+    /** Node to node, not for clients: a share group's settled state on a partition, written. */
+    public static final ApiKey WRITE_SHARE_STATE = new ApiKey(86);
     /** Publishes messages through exchanges; the node routes (ADR 0079). */
     public static final ApiKey PUBLISH = new ApiKey(9);
     /** Node to node, not for clients: the coordinator asks a partition leader to write a transaction marker. */
@@ -177,7 +185,8 @@ public record ApiKey(int id) {
 
     /**
      * The client-facing keys this library has request and response types for, all at version 0. The node-internal
-     * keys 43, 44, 45 and 1000 are constants only; 54 is decodable for the golden vectors but has no client call.
+     * keys 43, 44, 45 and 1000 are constants only; 54, 85 and 86 are decodable for the golden vectors but
+     * have no client call.
      */
     public static final List<ApiVersionRange> IMPLEMENTED = List.of(
             range(API_VERSIONS), range(METADATA), range(FIND_COORDINATOR), range(PRODUCE), range(FETCH),
@@ -198,6 +207,7 @@ public record ApiKey(int id) {
             range(REVOKE_TOKEN), range(ALTER_QUOTA), range(DESCRIBE_QUOTAS), range(ALTER_RATE),
             range(ALTER_CONNECTION_LIMIT), range(DESCRIBE_LIMITS), range(DESCRIBE_AUDIT), range(DELETE_GROUPS),
             range(DELETE_OFFSETS), range(CREATE_ACLS), range(DESCRIBE_ACLS), range(DELETE_ACLS), range(DELETE_RECORDS),
+            range(ALTER_GROUP_CONFIGS), range(DESCRIBE_GROUP_CONFIGS), range(READ_SHARE_STATE), range(WRITE_SHARE_STATE),
             range(PUBLISH));
 
     private static ApiVersionRange range(ApiKey key) {

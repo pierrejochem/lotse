@@ -74,6 +74,9 @@ public static class Messages
     /// <summary>Tag of the node's free disk limit, in a <c>DescribeMetrics</c> answer (ADR 0122).</summary>
     internal const long TagDisk = 6;
 
+    /// <summary>Tag of the Kafka share groups on the partitions the node leads or led, in a <c>DescribeMetrics</c> answer.</summary>
+    internal const long TagShares = 7;
+
     /// <summary>The smallest <see cref="RoleBinding"/>: two flags and three empty strings.</summary>
     internal const int BindingMin = 1 + 2 + 1 + 2 + 2;
 
@@ -519,6 +522,64 @@ public static class Messages
     /// <param name="Partitions">Its partitions, in the order asked.</param>
     public sealed record DeleteRecordsResult(ulong ResourceId, IReadOnlyList<DeleteRecordsPartitionResult> Partitions);
 
+    // ---- group configs and share states ----
+
+    /// <summary>Where a group config's value in force comes from (<see cref="GroupConfigEntry.Source"/>).</summary>
+    public static class GroupConfigSource
+    {
+        /// <summary>Set for the group.</summary>
+        public const byte Group = 1;
+
+        /// <summary>The cluster's default for share groups (<c>[kafka]</c> in the cluster file).</summary>
+        public const byte Cluster = 2;
+
+        /// <summary>Kafka's default.</summary>
+        public const byte Kafka = 3;
+    }
+
+    /// <summary>One Kafka group config in force.</summary>
+    /// <param name="Key">Its key.</param>
+    /// <param name="Value">Its value; <c>null</c> where Kafka's default is <c>null</c> and nothing sets one.</param>
+    /// <param name="Source">See <see cref="GroupConfigSource"/>.</param>
+    public sealed record GroupConfigEntry(string Key, string? Value, byte Source);
+
+    /// <summary>One group's configs in a <c>DescribeGroupConfigs</c> answer.</summary>
+    /// <param name="Group">The group, as the request named it.</param>
+    /// <param name="Error"><see cref="ErrorCode.None"/>, or <see cref="ErrorCode.InvalidRequest"/> for the empty group id,
+    /// which names no group.</param>
+    /// <param name="Configs">Every config Kafka defines, in Kafka's order; none with an error.</param>
+    public sealed record GroupConfigsResult(string Group, ErrorCode Error, IReadOnlyList<GroupConfigEntry> Configs);
+
+    /// <summary>What a run of offsets in a share state is (<see cref="ShareStateBatch.State"/>), as Kafka numbers it.</summary>
+    public static class ShareBatchState
+    {
+        /// <summary>May be delivered again.</summary>
+        public const byte Available = 0;
+
+        /// <summary>Accepted by a member: done.</summary>
+        public const byte Acknowledged = 2;
+
+        /// <summary>Rejected or delivered too often: done.</summary>
+        public const byte Archived = 3;
+
+        /// <summary>On its way to the group's dead-letter topic, then archived.</summary>
+        public const byte Archiving = 4;
+    }
+
+    /// <summary>A run of offsets of a share partition in one settled state (between nodes only).</summary>
+    /// <param name="First">Its first offset.</param>
+    /// <param name="Last">Its last offset, inclusive.</param>
+    /// <param name="DeliveryCount">How often its offsets were delivered.</param>
+    /// <param name="State">See <see cref="ShareBatchState"/>.</param>
+    public sealed record ShareStateBatch(long First, long Last, ushort DeliveryCount, byte State);
+
+    internal static void PutShareBatches(Writer w, IReadOnlyList<ShareStateBatch> batches) =>
+        w.Array(batches, (w1, b) => w1.I64(b.First).I64(b.Last).U16(b.DeliveryCount).U8(b.State));
+
+    // first, last, delivery count, state
+    internal static List<ShareStateBatch> GetShareBatches(Reader r) =>
+        r.Array(8 + 8 + 2 + 1, r1 => new ShareStateBatch(r1.I64(), r1.I64(), r1.U16(), r1.U8()));
+
     // ---- metadata ----
 
     /// <summary>A broker node.</summary>
@@ -782,6 +843,44 @@ public static class Messages
     /// <param name="FreeLimitBytes">The leaders of the groups it votes in take no new data while its data volume has fewer free bytes than this; 0 for no limit.</param>
     /// <param name="Low">Whether it is below the limit now: it goes below when free space falls under the limit and back once it is a tenth above it.</param>
     public sealed record DiskMetrics(ulong FreeLimitBytes, bool Low);
+
+    /// <summary>
+    /// A Kafka share group on one stream partition, from its leader and from every node that led it since it started: a
+    /// former leader has nothing in flight and still reports what it counted, so summing over the nodes counts every
+    /// record once. The counters run since the node started, for a bounded number of partitions, so one may start again
+    /// at 0.
+    /// </summary>
+    /// <param name="Tenant">The group's tenant.</param>
+    /// <param name="GroupId">The group.</param>
+    /// <param name="ResourceId">The stream.</param>
+    /// <param name="Partition">The partition.</param>
+    /// <param name="InFlight">Offsets from the group's start offset to its end offset: what
+    /// <c>share.partition.max.record.locks</c> limits.</param>
+    /// <param name="Archived">Records the group gave up: rejected, or delivered as often as it allows.</param>
+    /// <param name="DeadLetters">Of those, records written to the group's dead-letter topic.</param>
+    /// <param name="DeadLettersFailed">Of those, records archived without a copy in it, because the topic did not take them.</param>
+    public sealed record ShareMetrics(
+        string Tenant,
+        string GroupId,
+        ulong ResourceId,
+        uint Partition,
+        ulong InFlight,
+        ulong Archived,
+        ulong DeadLetters,
+        ulong DeadLettersFailed)
+    {
+        /// <summary>An empty tenant and id, the stream, the partition, four counts.</summary>
+        internal const int MinSize = 2 + 2 + 8 + 4 + (4 * 8);
+
+        internal static void Write(Writer w, ShareMetrics s)
+        {
+            w.String(s.Tenant).String(s.GroupId).U64(s.ResourceId).U32(s.Partition);
+            w.U64(s.InFlight).U64(s.Archived).U64(s.DeadLetters).U64(s.DeadLettersFailed);
+        }
+
+        internal static ShareMetrics Read(Reader r) =>
+            new(r.String(), r.String(), r.U64(), r.U32(), r.U64(), r.U64(), r.U64(), r.U64());
+    }
 
     /// <summary>How far a replica is.</summary>
     /// <param name="NodeId">The replica's node.</param>

@@ -630,6 +630,9 @@ public sealed interface Response {
      * @param groups consumer groups, if this node leads the coordinator group
      * @param disk the node's free space limit and whether it is below it, or {@code null} while it cannot tell
      *     (ADR 0122)
+     * @param shares Kafka share groups on the partitions the node leads or led since it started, as many as the answer
+     *     has room for; empty from a node of an earlier release
+     * @param sharesLeftOut how many more of them the asker may see, left out for want of room, a {@code u64}
      */
     record DescribeMetrics(
             ErrorCode error,
@@ -648,7 +651,9 @@ public sealed interface Response {
             List<PartitionMetrics> partitions,
             List<QueueMetrics> queues,
             List<GroupMetrics> groups,
-            DiskMetrics disk)
+            DiskMetrics disk,
+            List<ShareMetrics> shares,
+            long sharesLeftOut)
             implements Response {
         /** Creates the response. */
         public DescribeMetrics {
@@ -656,6 +661,7 @@ public sealed interface Response {
             partitions = List.copyOf(partitions);
             queues = List.copyOf(queues);
             groups = List.copyOf(groups);
+            shares = List.copyOf(shares);
         }
 
         @Override
@@ -735,6 +741,12 @@ public sealed interface Response {
                 Writer v = new Writer();
                 v.u64(disk.freeLimitBytes()).bool(disk.low());
                 tags.add(new Tag(Messages.TAG_DISK, ByteString.copyOf(v.toByteArray())));
+            }
+            if (!shares.isEmpty() || sharesLeftOut != 0) {
+                Writer v = new Writer();
+                v.array(shares, ShareMetrics::write);
+                v.u64(sharesLeftOut);
+                tags.add(new Tag(Messages.TAG_SHARES, ByteString.copyOf(v.toByteArray())));
             }
             if (tags.isEmpty()) {
                 w.noTags();
@@ -869,6 +881,8 @@ public sealed interface Response {
                 return new GroupMetrics(groupId, tenant, epoch, members, offsets);
             });
             DiskMetrics disk = null;
+            List<ShareMetrics> shares = List.of();
+            long sharesLeftOut = 0;
             for (Tag t : r.tags()) {
                 Reader vr = new Reader(t.value().toByteArray());
                 if (t.tag() == Messages.TAG_QUEUE_DETAILS) {
@@ -898,6 +912,9 @@ public sealed interface Response {
                     queues = queues.stream().map(q -> withBytes(q, held)).toList();
                 } else if (t.tag() == Messages.TAG_DISK) {
                     disk = new DiskMetrics(vr.u64(), vr.bool());
+                } else if (t.tag() == Messages.TAG_SHARES) {
+                    shares = vr.array(ShareMetrics.MIN, ShareMetrics::read);
+                    sharesLeftOut = vr.u64();
                 } else {
                     continue; // between nodes, or from a newer version: skipped
                 }
@@ -905,7 +922,8 @@ public sealed interface Response {
             }
             return new DescribeMetrics(
                     error, nodeId, version, uptime, metadataGroup, coordinatorGroup, connections, clientIn,
-                    clientOut, peerIn, peerOut, latency, host, partitions, queues, groups, disk);
+                    clientOut, peerIn, peerOut, latency, host, partitions, queues, groups, disk, shares,
+                    sharesLeftOut);
         }
     }
 
@@ -1928,6 +1946,102 @@ public sealed interface Response {
             });
             r.tags();
             return new DeleteRecords(resources);
+        }
+    }
+
+    /**
+     * {@code DescribeGroupConfigs} (84): the Kafka group configs in force, from the metadata group. The leader hint is
+     * the structure's block of tagged fields, after the groups.
+     *
+     * @param error the outcome
+     * @param errorMsg why, for a refusal, or {@code null}
+     * @param leaderHint the metadata group's leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     * @param groups per group, in the request's order; none with an error
+     */
+    record DescribeGroupConfigs(ErrorCode error, String errorMsg, LeaderHint leaderHint, List<GroupConfigsResult> groups)
+            implements Response {
+        /** Creates the response. */
+        public DescribeGroupConfigs {
+            Objects.requireNonNull(error);
+            groups = List.copyOf(groups);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code()).optString(errorMsg);
+            w.array(groups, (w1, g) -> {
+                w1.string(g.group()).u16(g.error().code());
+                w1.array(g.configs(), (w2, c) -> w2.string(c.key()).optString(c.value()).u8(c.source()).noTags());
+                w1.noTags();
+            });
+            Messages.putHint(w, leaderHint);
+        }
+
+        static DescribeGroupConfigs read(Reader r) {
+            ErrorCode error = new ErrorCode(r.u16());
+            String errorMsg = r.optString();
+            // group, error, an empty array of configs, no tags
+            List<GroupConfigsResult> groups = r.array(2 + 2 + 1 + 1, r1 -> {
+                String group = r1.string();
+                ErrorCode groupError = new ErrorCode(r1.u16());
+                // key, a null value, source, no tags
+                List<GroupConfigEntry> configs = r1.array(2 + 2 + 1 + 1, r2 -> {
+                    GroupConfigEntry c = new GroupConfigEntry(r2.string(), r2.optString(), r2.u8());
+                    r2.tags();
+                    return c;
+                });
+                r1.tags();
+                return new GroupConfigsResult(group, groupError, configs);
+            });
+            return new DescribeGroupConfigs(error, errorMsg, Messages.getHint(r), groups);
+        }
+    }
+
+    /**
+     * {@code ReadShareState} (85): between nodes only, here for the golden vectors.
+     *
+     * @param error the outcome
+     * @param leaderHint the coordinator group's leader, with {@link ErrorCode#NOT_LEADER}, or {@code null}
+     * @param found whether the group has a state for the partition; the rest is zero without one
+     * @param leaderEpoch the leader epoch the state was last written with
+     * @param stateEpoch the state epoch
+     * @param writeNumber the number of the write that set it, 0 for none at these epochs, a {@code u64}
+     * @param startOffset the share-partition start offset; -1 for one not initialised
+     * @param batches the settled runs at or above the start, in order
+     */
+    record ReadShareState(
+            ErrorCode error,
+            LeaderHint leaderHint,
+            boolean found,
+            int leaderEpoch,
+            int stateEpoch,
+            long writeNumber,
+            long startOffset,
+            List<ShareStateBatch> batches)
+            implements Response {
+        /** Creates the response. */
+        public ReadShareState {
+            Objects.requireNonNull(error);
+            batches = List.copyOf(batches);
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.u16(error.code()).bool(found).i32(leaderEpoch).i32(stateEpoch).u64(writeNumber).i64(startOffset);
+            w.array(batches, ShareStateBatch::write);
+            Messages.putHint(w, leaderHint);
+        }
+
+        static ReadShareState read(Reader r) {
+            ErrorCode error = new ErrorCode(r.u16());
+            boolean found = r.bool();
+            int leaderEpoch = r.i32();
+            int stateEpoch = r.i32();
+            long write = r.u64();
+            long startOffset = r.i64();
+            List<ShareStateBatch> batches = r.array(ShareStateBatch.MIN, ShareStateBatch::read);
+            return new ReadShareState(
+                    error, Messages.getHint(r), found, leaderEpoch, stateEpoch, write, startOffset, batches);
         }
     }
 

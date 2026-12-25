@@ -213,6 +213,9 @@ public final class Messages {
     /** The node's free disk limit, in a {@code DescribeMetrics} answer (ADR 0122). */
     static final long TAG_DISK = 6;
 
+    /** Kafka share groups on the partitions the node leads or led, in a {@code DescribeMetrics} answer. */
+    static final long TAG_SHARES = 7;
+
     /** A tag holding one string. */
     static Tag stringTag(long tag, String value) {
         Writer v = new Writer();
@@ -595,6 +598,86 @@ public final class Messages {
         /** Creates the structure. */
         public DeleteRecordsResult {
             partitions = List.copyOf(partitions);
+        }
+    }
+
+    // ---- group configs and share states ----
+
+    /** Where a group config's value in force comes from ({@link GroupConfigEntry#source}). */
+    public static final class GroupConfigSource {
+        /** Set for the group. */
+        public static final int GROUP = 1;
+        /** The cluster's default for share groups ({@code [kafka]} in the cluster file). */
+        public static final int CLUSTER = 2;
+        /** Kafka's default. */
+        public static final int KAFKA = 3;
+
+        private GroupConfigSource() {}
+    }
+
+    /**
+     * One Kafka group config in force.
+     *
+     * @param key its key
+     * @param value its value; {@code null} where Kafka's default is {@code null} and nothing sets one
+     * @param source where the value comes from, see {@link GroupConfigSource}
+     */
+    public record GroupConfigEntry(String key, String value, int source) {
+        /** Creates the structure. */
+        public GroupConfigEntry {
+            Objects.requireNonNull(key);
+        }
+    }
+
+    /**
+     * One group's configs in a {@code DescribeGroupConfigs} answer.
+     *
+     * @param group the group, as the request named it
+     * @param error {@link ErrorCode#NONE}, or {@link ErrorCode#INVALID_REQUEST} for the empty group id, which names no
+     *     group
+     * @param configs every config Kafka defines, in Kafka's order; none with an error
+     */
+    public record GroupConfigsResult(String group, ErrorCode error, List<GroupConfigEntry> configs) {
+        /** Creates the structure. */
+        public GroupConfigsResult {
+            Objects.requireNonNull(group);
+            Objects.requireNonNull(error);
+            configs = List.copyOf(configs);
+        }
+    }
+
+    /** What a run of offsets in a share state is ({@link ShareStateBatch#state}), as Kafka numbers it. */
+    public static final class ShareBatchState {
+        /** May be delivered again. */
+        public static final int AVAILABLE = 0;
+        /** Accepted by a member: done. */
+        public static final int ACKNOWLEDGED = 2;
+        /** Rejected or delivered too often: done. */
+        public static final int ARCHIVED = 3;
+        /** On its way to the group's dead-letter topic, then archived. */
+        public static final int ARCHIVING = 4;
+
+        private ShareBatchState() {}
+    }
+
+    /**
+     * A run of offsets of a share partition in one settled state (between nodes only).
+     *
+     * @param first its first offset
+     * @param last its last offset, inclusive
+     * @param deliveryCount how often its offsets were delivered, a {@code u16}
+     * @param state see {@link ShareBatchState}
+     */
+    public record ShareStateBatch(long first, long last, int deliveryCount, int state) {
+        /** first, last, delivery count, state. */
+        static final int MIN = 8 + 8 + 2 + 1;
+
+        static void write(Writer w, ShareStateBatch b) {
+            w.i64(b.first).i64(b.last).u16(b.deliveryCount).u8(b.state);
+        }
+
+        static ShareStateBatch read(Reader r) {
+            return new ShareStateBatch(r.i64(), r.i64(), r.u16(), r.u8());
         }
     }
 
@@ -1064,6 +1147,45 @@ public final class Messages {
      *     it is a tenth above it
      */
     public record DiskMetrics(long freeLimitBytes, boolean low) {}
+
+    /**
+     * A Kafka share group on one stream partition, from its leader and from every node that led it since it started: a
+     * former leader has nothing in flight and still reports what it counted, so summing over the nodes counts every
+     * record once. The counters run since the node started, for a bounded number of partitions, so one may start again
+     * at 0.
+     *
+     * @param tenant the group's tenant
+     * @param groupId the group
+     * @param resourceId the stream, a {@code u64}
+     * @param partition the partition, a {@code u32}
+     * @param inFlight offsets from the group's start offset to its end offset, what
+     *     {@code share.partition.max.record.locks} limits, a {@code u64}
+     * @param archived records the group gave up: rejected, or delivered as often as it allows, a {@code u64}
+     * @param deadLetters of those, records written to the group's dead-letter topic, a {@code u64}
+     * @param deadLettersFailed of those, records archived without a copy in it, because the topic did not take them, a
+     *     {@code u64}
+     */
+    public record ShareMetrics(
+            String tenant,
+            String groupId,
+            long resourceId,
+            long partition,
+            long inFlight,
+            long archived,
+            long deadLetters,
+            long deadLettersFailed) {
+        /** An empty tenant and id, the stream, the partition, four counts. */
+        static final int MIN = 2 + 2 + 8 + 4 + 4 * 8;
+
+        static void write(Writer w, ShareMetrics s) {
+            w.string(s.tenant).string(s.groupId).u64(s.resourceId).u32(s.partition);
+            w.u64(s.inFlight).u64(s.archived).u64(s.deadLetters).u64(s.deadLettersFailed);
+        }
+
+        static ShareMetrics read(Reader r) {
+            return new ShareMetrics(r.string(), r.string(), r.u64(), r.u32(), r.u64(), r.u64(), r.u64(), r.u64());
+        }
+    }
 
     /**
      * How far a replica is.

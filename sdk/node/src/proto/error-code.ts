@@ -72,6 +72,11 @@ export const ErrorCode = {
   GROUP_NOT_FOUND: 41,
   /** A member of the group subscribes to the partition's stream, so its committed offset stays (ADR 0154). */
   GROUP_SUBSCRIBED_TO_TOPIC: 42,
+  /**
+   * A share group's state was written, or claimed, with an older epoch than the one held; nothing changed. Between nodes
+   * only: a client never gets it.
+   */
+  FENCED_STATE_EPOCH: 43,
 } as const;
 
 /** An error code as it travels: a `u16`. Known codes are the values of `ErrorCode`. */

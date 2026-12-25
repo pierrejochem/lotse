@@ -73,6 +73,7 @@ export function refused(resp: Response): boolean {
     case "DescribeUpgrade":
     case "DescribeTenants":
     case "DescribeRoleBindings":
+    case "DescribeGroupConfigs":
       return resp.error !== ErrorCode.NONE;
     default:
       return true;
@@ -91,6 +92,7 @@ export function leaderHintOf(resp: Response): LeaderHint | null {
     case "DescribeUpgrade":
     case "DescribeTenants":
     case "DescribeRoleBindings":
+    case "DescribeGroupConfigs":
       return resp.leaderHint;
     default:
       return null;

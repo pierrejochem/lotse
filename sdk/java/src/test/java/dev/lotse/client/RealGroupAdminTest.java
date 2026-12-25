@@ -6,10 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.lotse.net.LotseBinary;
 import dev.lotse.proto.ErrorCode;
+import dev.lotse.proto.Messages;
 import dev.lotse.proto.Messages.DeleteGroupResult;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -17,8 +19,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * The group admin calls against three real {@code lotse} processes (ADR 0154): {@link LotseClient#deleteGroups} and
- * {@link LotseClient#deleteOffsets}, as the Rust client's {@code delete_groups} and {@code delete_offsets}. Both need
- * cluster version 0.5, which a new cluster reaches once every node has reported its release, so the first call is
+ * {@link LotseClient#deleteOffsets}, as the Rust client's {@code delete_groups} and {@code delete_offsets}, and the
+ * group configs. The changes need cluster version 0.5, which a new cluster reaches once every node has reported its release, so the first call is
  * retried while it is refused for the version. Skipped when no executable is found; see {@link LotseBinary}.
  */
 class RealGroupAdminTest {
@@ -123,5 +125,39 @@ class RealGroupAdminTest {
                 ClientException.Broker.class,
                 () -> client.deleteOffsets("no-such-group", List.of(new StreamPartition("go-old", 0))));
         assertEquals(ErrorCode.GROUP_NOT_FOUND, e.code());
+    }
+
+    /** What is in force for {@code key} of group {@code gc-g}. */
+    private static Messages.GroupConfigEntry inForce(String key) {
+        List<Messages.GroupConfigsResult> groups = client.describeGroupConfigs(List.of("gc-g"));
+        assertEquals(1, groups.size());
+        assertEquals("gc-g", groups.get(0).group());
+        assertEquals(ErrorCode.NONE, groups.get(0).error());
+        return groups.get(0).configs().stream().filter(c -> c.key().equals(key)).findFirst().orElseThrow();
+    }
+
+    @Test
+    void group_configs_are_checked_set_read_and_returned_to_their_default() throws Exception {
+        String limit = "share.delivery.count.limit";
+        Messages.GroupConfigEntry byDefault =
+                new Messages.GroupConfigEntry(limit, "5", Messages.GroupConfigSource.KAFKA);
+        atVersion05(() -> {
+            client.alterGroupConfigs("gc-g", Map.of(limit, "7"), List.of(), true);
+            return null;
+        });
+        assertEquals(byDefault, inForce(limit), "checked, not made");
+        client.alterGroupConfigs("gc-g", Map.of(limit, "7"), List.of(), false);
+        assertEquals(new Messages.GroupConfigEntry(limit, "7", Messages.GroupConfigSource.GROUP), inForce(limit));
+        client.alterGroupConfigs("gc-g", Map.of(), List.of(limit), false);
+        assertEquals(byDefault, inForce(limit));
+        ClientException.Broker e = assertThrows(
+                ClientException.Broker.class,
+                () -> client.alterGroupConfigs("gc-g", Map.of("no.such.config", "1"), List.of(), false));
+        assertEquals(ErrorCode.INVALID_REQUEST, e.code());
+        // Tag 7 of the metrics is read; without a share group it says nothing.
+        for (NodeMetrics n : client.nodeMetrics()) {
+            assertEquals(List.of(), n.metrics().shares());
+            assertEquals(0, n.metrics().sharesLeftOut());
+        }
     }
 }

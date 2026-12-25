@@ -86,6 +86,7 @@ internal static class Zone
         Response.DescribeUpgrade d => !d.Error.IsOk,
         Response.DescribeTenants d => !d.Error.IsOk,
         Response.DescribeRoleBindings d => !d.Error.IsOk,
+        Response.DescribeGroupConfigs d => !d.Error.IsOk,
         _ => true,
     };
 
@@ -101,6 +102,7 @@ internal static class Zone
         Response.DescribeUpgrade d => d.LeaderHint,
         Response.DescribeTenants d => d.LeaderHint,
         Response.DescribeRoleBindings d => d.LeaderHint,
+        Response.DescribeGroupConfigs d => d.LeaderHint,
         _ => null,
     };
 }

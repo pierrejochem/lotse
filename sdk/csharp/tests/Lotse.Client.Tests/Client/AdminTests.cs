@@ -76,6 +76,8 @@ public sealed class AdminTests : IDisposable
             Request.DescribeQuotas => new Response.DescribeQuotas(ErrorCode.NotLeader, hint, null, Array.Empty<Messages.QuotaEntry>()),
             Request.DescribeLimits => new Response.DescribeLimits(
                 ErrorCode.NotLeader, hint, Array.Empty<Messages.RateEntry>(), Array.Empty<Messages.ConnectionLimitEntry>()),
+            Request.DescribeGroupConfigs => new Response.DescribeGroupConfigs(
+                ErrorCode.NotLeader, null, hint, Array.Empty<Messages.GroupConfigsResult>()),
             Request.DescribeAudit => new Response.DescribeAudit(ErrorCode.NotLeader, hint, Array.Empty<Messages.AuditRecord>(), 0),
             Request.WhoAmI => new Response.WhoAmI(Messages.PrincipalKind.User, "node 1", Array.Empty<string>(), Array.Empty<Messages.RoleBinding>()),
             _ => new Response.Admin(ErrorCode.NotLeader, null, hint),
@@ -666,6 +668,58 @@ public sealed class AdminTests : IDisposable
         var e = await Assert.ThrowsAsync<BrokerErrorException>(() => _client!.DescribeTenantsAsync());
         Assert.Equal(ErrorCode.Unauthorized, e.Code);
         Assert.Equal(1, _b.Count<Request.DescribeTenants>());
+    }
+
+    // ---- group configs ----
+
+    [Fact]
+    public async Task GroupConfigsAreChangedAndReadInTheClientsTenantAndARefusalKeepsItsReason()
+    {
+        var pipe = new Messages.GroupConfigsResult(
+            "pipe",
+            ErrorCode.None,
+            new[] { new Messages.GroupConfigEntry("share.delivery.count.limit", "7", Messages.GroupConfigSource.Group) });
+        var nowhere = new Messages.GroupConfigsResult("", ErrorCode.InvalidRequest, Array.Empty<Messages.GroupConfigEntry>());
+        Serve((n, r) => r switch
+        {
+            Request.AlterGroupConfigs { Group: "bad" } =>
+                new Response.Admin(ErrorCode.InvalidRequest, "Unknown group config name: x", null),
+            Request.AlterGroupConfigs => Ok(),
+            Request.DescribeGroupConfigs d when d.Groups.Contains("secret") => new Response.DescribeGroupConfigs(
+                ErrorCode.Unauthorized, "not yours", null, Array.Empty<Messages.GroupConfigsResult>()),
+            _ => new Response.DescribeGroupConfigs(ErrorCode.None, null, null, new[] { pipe, nowhere }),
+        });
+        _client!.Dispose();
+        _client = new LotseClient(Fx.Config(_a).WithTenant("shop").Build());
+        await _client.AlterGroupConfigsAsync(
+            "pipe",
+            new Dictionary<string, string> { ["share.session.timeout.ms"] = "45000", ["share.delivery.count.limit"] = "7" },
+            new[] { "share.record.lock.duration.ms" });
+        await _client.AlterGroupConfigsAsync(
+            "pipe", new Dictionary<string, string> { ["share.auto.offset.reset"] = "earliest" }, validateOnly: true);
+        List<Request.AlterGroupConfigs> sent = _b.Requests<Request.AlterGroupConfigs>();
+        Assert.Equal(2, sent.Count);
+        Assert.Equal(("pipe", "shop", false), (sent[0].Group, sent[0].Tenant, sent[0].ValidateOnly));
+        Assert.Equal(
+            new[] { new Messages.Config("share.delivery.count.limit", "7"), new Messages.Config("share.session.timeout.ms", "45000") },
+            sent[0].Set);
+        Assert.Equal(new[] { "share.record.lock.duration.ms" }, sent[0].Delete);
+        Assert.Equal(("pipe", "shop", true), (sent[1].Group, sent[1].Tenant, sent[1].ValidateOnly));
+        Assert.Empty(sent[1].Delete);
+
+        // A group's own refusal is its entry's, not the call's.
+        IReadOnlyList<Messages.GroupConfigsResult> got = await _client.DescribeGroupConfigsAsync(new[] { "pipe", "" });
+        Assert.Equal(new[] { ("pipe", ErrorCode.None), ("", ErrorCode.InvalidRequest) }, got.Select(g => (g.Group, g.Error)));
+        Assert.Equal(pipe.Configs, got[0].Configs);
+        Request.DescribeGroupConfigs asked = Assert.Single(_b.Requests<Request.DescribeGroupConfigs>());
+        Assert.Equal(new[] { "pipe", "" }, asked.Groups);
+        Assert.Equal("shop", asked.Tenant);
+
+        var e = await Assert.ThrowsAsync<BrokerErrorException>(
+            () => _client.AlterGroupConfigsAsync("bad", new Dictionary<string, string> { ["x"] = "1" }));
+        Assert.Equal((ErrorCode.InvalidRequest, "Unknown group config name: x"), (e.Code, e.BrokerMessage));
+        e = await Assert.ThrowsAsync<BrokerErrorException>(() => _client.DescribeGroupConfigsAsync(new[] { "secret" }));
+        Assert.Equal((ErrorCode.Unauthorized, "not yours"), (e.Code, e.BrokerMessage));
     }
 
     // ---- tenants and roles ----

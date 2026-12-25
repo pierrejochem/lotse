@@ -415,6 +415,51 @@ export interface DeleteRecordsRequest {
   readonly resources: readonly { readonly resourceId: bigint; readonly partitions: readonly DeleteRecordsPartition[] }[];
   readonly timeoutMs: number;
 }
+/**
+ * `AlterGroupConfigs` (key 83): sets and removes a group's Kafka group configs, all in one change. Answered with `Admin`
+ * once applied or, with `validateOnly`, once checked.
+ */
+export interface AlterGroupConfigsRequest {
+  readonly type: "AlterGroupConfigs";
+  readonly group: string;
+  readonly set: readonly m.Config[];
+  /** Configs to return to their default. */
+  readonly delete: readonly string[];
+  /** Check the change as if it were made, and make nothing. */
+  readonly validateOnly: boolean;
+  readonly tenant?: string;
+}
+/** `DescribeGroupConfigs` (key 84): the Kafka group configs in force for some groups. */
+export interface DescribeGroupConfigsRequest {
+  readonly type: "DescribeGroupConfigs";
+  readonly groups: readonly string[];
+  readonly tenant?: string;
+}
+/** `ReadShareState` (key 85): between nodes only, here for the vectors: a share group's settled state on a partition. */
+export interface ReadShareStateRequest {
+  readonly type: "ReadShareState";
+  readonly group: string;
+  readonly resourceId: bigint;
+  readonly partition: number;
+  /** The leader epoch the state is claimed for, or -1 to read only. */
+  readonly leaderEpoch: number;
+  readonly tenant?: string;
+}
+/** `WriteShareState` (key 86): between nodes only, here for the vectors. Answered with `Outcome`. */
+export interface WriteShareStateRequest {
+  readonly type: "WriteShareState";
+  readonly group: string;
+  readonly resourceId: bigint;
+  readonly partition: number;
+  readonly leaderEpoch: number;
+  readonly stateEpoch: number;
+  /** The write's number, higher than any the writer sent before at the same epochs. */
+  readonly write: bigint;
+  /** The share-partition start offset; -1 for one not initialised. */
+  readonly startOffset: bigint;
+  readonly batches: readonly m.ShareStateBatch[];
+  readonly tenant?: string;
+}
 /** `DescribeQuotas` (key 70): the storage limits and usage the asker may see (ADR 0147). */
 export interface DescribeQuotasRequest {
   readonly type: "DescribeQuotas";
@@ -581,6 +626,10 @@ export type Request =
   | DescribeAclsRequest
   | DeleteAclsRequest
   | DeleteRecordsRequest
+  | AlterGroupConfigsRequest
+  | DescribeGroupConfigsRequest
+  | ReadShareStateRequest
+  | WriteShareStateRequest
   | RenewCertificateRequest
   | RecordCertificatesRequest
   | RequestCertificateRequest
@@ -654,6 +703,10 @@ const KEYS: { readonly [T in Request["type"]]: number } = {
   DescribeAcls: ApiKey.DESCRIBE_ACLS,
   DeleteAcls: ApiKey.DELETE_ACLS,
   DeleteRecords: ApiKey.DELETE_RECORDS,
+  AlterGroupConfigs: ApiKey.ALTER_GROUP_CONFIGS,
+  DescribeGroupConfigs: ApiKey.DESCRIBE_GROUP_CONFIGS,
+  ReadShareState: ApiKey.READ_SHARE_STATE,
+  WriteShareState: ApiKey.WRITE_SHARE_STATE,
   RenewCertificate: ApiKey.RENEW_CERTIFICATE,
   RecordCertificates: ApiKey.RECORD_CERTIFICATES,
   RequestCertificate: ApiKey.REQUEST_CERTIFICATE,
@@ -1034,6 +1087,26 @@ export function writeRequest(w: Writer, req: Request): void {
         w1.noTags();
       });
       w.u32(req.timeoutMs).noTags();
+      return;
+    case "AlterGroupConfigs":
+      w.string(req.group);
+      m.putConfigs(w, req.set);
+      w.array(req.delete, (w1, s) => w1.string(s)).bool(req.validateOnly);
+      m.putTenant(w, m.tenantOrDefault(req.tenant));
+      return;
+    case "DescribeGroupConfigs":
+      w.array(req.groups, (w1, g) => w1.string(g));
+      m.putTenant(w, m.tenantOrDefault(req.tenant));
+      return;
+    case "ReadShareState":
+      w.string(req.group).u64(req.resourceId).u32(req.partition).i32(req.leaderEpoch);
+      m.putTenant(w, m.tenantOrDefault(req.tenant));
+      return;
+    case "WriteShareState":
+      w.string(req.group).u64(req.resourceId).u32(req.partition).i32(req.leaderEpoch).i32(req.stateEpoch);
+      w.u64(req.write).i64(req.startOffset);
+      m.putShareBatches(w, req.batches);
+      m.putTenant(w, m.tenantOrDefault(req.tenant));
       return;
     case "RevokeCertificate":
       w.bytes(req.issuer).bytes(req.serial).u64(req.notAfterMs).string(req.reason).noTags();
@@ -1558,6 +1631,48 @@ export function readRequest(apiKey: number, r: Reader): Request {
       });
       const x: DeleteRecordsRequest = { type: "DeleteRecords", resources, timeoutMs: r.u32() };
       r.tags();
+      return x;
+    }
+    case ApiKey.ALTER_GROUP_CONFIGS: {
+      const x: AlterGroupConfigsRequest = {
+        type: "AlterGroupConfigs",
+        group: r.string(),
+        set: m.getConfigs(r),
+        delete: r.array(2, (r1) => r1.string()),
+        validateOnly: r.bool(),
+        tenant: m.getTenant(r),
+      };
+      return x;
+    }
+    case ApiKey.DESCRIBE_GROUP_CONFIGS: {
+      const groups = r.array(2, (r1) => r1.string());
+      const x: DescribeGroupConfigsRequest = { type: "DescribeGroupConfigs", groups, tenant: m.getTenant(r) };
+      return x;
+    }
+    case ApiKey.READ_SHARE_STATE: {
+      const x: ReadShareStateRequest = {
+        type: "ReadShareState",
+        group: r.string(),
+        resourceId: r.u64(),
+        partition: r.u32(),
+        leaderEpoch: r.i32(),
+        tenant: m.getTenant(r),
+      };
+      return x;
+    }
+    case ApiKey.WRITE_SHARE_STATE: {
+      const x: WriteShareStateRequest = {
+        type: "WriteShareState",
+        group: r.string(),
+        resourceId: r.u64(),
+        partition: r.u32(),
+        leaderEpoch: r.i32(),
+        stateEpoch: r.i32(),
+        write: r.u64(),
+        startOffset: r.i64(),
+        batches: m.getShareBatches(r),
+        tenant: m.getTenant(r),
+      };
       return x;
     }
     case ApiKey.REVOKE_CERTIFICATE: {

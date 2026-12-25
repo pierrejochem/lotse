@@ -155,6 +155,12 @@ public readonly record struct ErrorCode(ushort Code)
     /// <summary>A member of the group subscribes to the partition's stream, so its committed offset stays (ADR 0154).</summary>
     public static readonly ErrorCode GroupSubscribedToTopic = new(42);
 
+    /// <summary>
+    /// A share group's state was written, or claimed, with an older epoch than the one held; nothing changed. Between
+    /// nodes only: a client never gets it.
+    /// </summary>
+    public static readonly ErrorCode FencedStateEpoch = new(43);
+
     private static readonly string[] Names =
     {
         "NONE", "NOT_LEADER", "FENCED_LEADER_TERM", "UNKNOWN_RESOURCE", "OFFSET_OUT_OF_RANGE",
@@ -167,6 +173,7 @@ public readonly record struct ErrorCode(ushort Code)
         "RESOURCE_NOT_EMPTY", "FENCED_INSTANCE_ID", "MESSAGE_NOT_HELD", "UNROUTABLE", "PRODUCER_LIMIT",
         "QUEUE_FULL", "TURN_UNAVAILABLE", "CONNECTION_LIMIT", "MESSAGE_TOO_LARGE", "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
         "INCONSISTENT_GROUP_PROTOCOL", "GROUP_NOT_EMPTY", "GROUP_NOT_FOUND", "GROUP_SUBSCRIBED_TO_TOPIC",
+        "FENCED_STATE_EPOCH",
     };
 
     /// <summary>Whether this is <see cref="None"/>.</summary>

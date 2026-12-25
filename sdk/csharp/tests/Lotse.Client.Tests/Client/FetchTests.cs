@@ -431,6 +431,7 @@ public sealed class FetchTests : IDisposable
             Request.DescribeUpgrade => new Response.DescribeUpgrade(error, hint, null, false, null, Array.Empty<Response.UpgradeNode>()),
             Request.DescribeTenants => new Response.DescribeTenants(error, hint, Array.Empty<Messages.TenantEntry>()),
             Request.DescribeRoleBindings => new Response.DescribeRoleBindings(error, hint, Array.Empty<Messages.SourcedBinding>()),
+            Request.DescribeGroupConfigs => new Response.DescribeGroupConfigs(error, null, hint, Array.Empty<Messages.GroupConfigsResult>()),
             Request.OffsetFetch o => new Response.OffsetFetch(o.Resources
                 .Select(r => new Messages.OffsetFetchResource(
                     r.ResourceId, r.Partitions.Select(p => new Messages.OffsetFetchPartition(p, error, 0, 1, null)).ToList()))
@@ -529,7 +530,7 @@ public sealed class FetchTests : IDisposable
         Assert.Equal(new[] { "2 [1:5 2:3]", "2 [1:5 2:3]", "2 [1:9 2:3]" }, HeardOf<Request.DescribeUsers>());
     }
 
-    /// <summary>Each of the nine admin reads goes to the lowest-id node in the client's zone with both groups' indexes.</summary>
+    /// <summary>Each of the ten admin reads goes to the lowest-id node in the client's zone with both groups' indexes.</summary>
     [Fact]
     public async Task AnAdminReadGoesToTheZoneWithReadAtLeast()
     {
@@ -546,8 +547,9 @@ public sealed class FetchTests : IDisposable
         await client.DescribeUpgradeAsync();
         await client.DescribeTenantsAsync();
         await client.DescribeRoleBindingsAsync();
+        await client.DescribeGroupConfigsAsync(new[] { "g" });
         List<FakeNode.Heard> reads = _heard.Where(h => h.Request is not Request.Metadata).ToList();
-        Assert.Equal(9, reads.Count);
+        Assert.Equal(10, reads.Count);
         Assert.All(reads, h => Assert.Equal("2 [1:4 2:0]", Tagged(h.Node, h.ReadAtLeast)));
     }
 
@@ -569,6 +571,20 @@ public sealed class FetchTests : IDisposable
         await _client!.DescribeTenantsAsync();
         await _client.DescribeTenantsAsync();
         Assert.Equal(new[] { "2 [1:6 2:0]", "1 [1:6 2:0]", "2 [1:6 2:0]" }, HeardOf<Request.DescribeTenants>());
+    }
+
+    /// <summary>The leader a zone node names when it refuses is asked next, not whichever broker comes first.</summary>
+    [Fact]
+    public async Task ARefusedGroupConfigReadGoesToTheLeaderItNames()
+    {
+        ZoneNodes();
+        _b.On((_, r) => r is Request.DescribeGroupConfigs
+            ? new Response.DescribeGroupConfigs(
+                ErrorCode.NotLeader, null, new LeaderHint(3, 2), Array.Empty<Messages.GroupConfigsResult>())
+            : Common(r));
+        await ZoneClient("y").MetadataAsync();
+        await _client!.DescribeGroupConfigsAsync(new[] { "g" });
+        Assert.Equal(new uint[] { 2, 3 }, NodesOf<Request.DescribeGroupConfigs>());
     }
 
     /// <summary>

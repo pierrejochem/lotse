@@ -249,6 +249,10 @@ public final class Frames {
             case 80 -> request = Request.DescribeAcls.read(r);
             case 81 -> request = Request.DeleteAcls.read(r);
             case 82 -> request = Request.DeleteRecords.read(r);
+            case 83 -> request = Request.AlterGroupConfigs.read(r);
+            case 84 -> request = Request.DescribeGroupConfigs.read(r);
+            case 85 -> request = Request.ReadShareState.read(r);
+            case 86 -> request = Request.WriteShareState.read(r);
             case 9 -> request = Request.Publish.read(r);
             default -> throw new IllegalStateException("checked against the implemented keys");
         }
@@ -317,9 +321,9 @@ public final class Frames {
             case 17 -> response = Response.AddPartitionsToTxn.read(r);
             case 20 -> response = Response.EndTxn.read(r);
             case 10 -> response = Response.Subscribe.read(r);
-            case 13, 14, 15, 24, 28, 44 -> response = Response.Outcome.read(r);
+            case 13, 14, 15, 24, 28, 44, 86 -> response = Response.Outcome.read(r);
             case 21, 22, 23 -> response = Response.Create.read(r);
-            case 25, 27, 32, 34, 35, 37, 40, 41, 43, 49, 50, 51, 52, 54, 55, 57, 58, 64, 68, 69, 71, 72, 79 -> response =
+            case 25, 27, 32, 34, 35, 37, 40, 41, 43, 49, 50, 51, 52, 54, 55, 57, 58, 64, 68, 69, 71, 72, 79, 83 -> response =
                     Response.Admin.read(r);
             case 42 -> response = Response.DescribeNodes.read(r);
             case 26 -> response = Response.DescribeConfigs.read(r);
@@ -341,6 +345,8 @@ public final class Frames {
             case 80 -> response = Response.DescribeAcls.read(r);
             case 81 -> response = Response.DeleteAcls.read(r);
             case 82 -> response = Response.DeleteRecords.read(r);
+            case 84 -> response = Response.DescribeGroupConfigs.read(r);
+            case 85 -> response = Response.ReadShareState.read(r);
             case 56 -> response = Response.DescribeCertificateRequests.read(r);
             case 36 -> response = Response.DescribeTenants.read(r);
             case 38 -> response = Response.DescribeRoleBindings.read(r);

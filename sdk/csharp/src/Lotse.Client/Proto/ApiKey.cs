@@ -237,12 +237,24 @@ public readonly record struct ApiKey(ushort Id)
     /// <summary>Moves stream partitions' log starts forward, on each partition's leader (ADR 0161).</summary>
     public static readonly ApiKey DeleteRecords = new(82);
 
+    /// <summary>Sets and removes a group's Kafka group configs, on the metadata leader.</summary>
+    public static readonly ApiKey AlterGroupConfigs = new(83);
+
+    /// <summary>The Kafka group configs in force for some groups.</summary>
+    public static readonly ApiKey DescribeGroupConfigs = new(84);
+
+    /// <summary>Node to node, not for clients: a share group's settled state on a partition, read.</summary>
+    public static readonly ApiKey ReadShareState = new(85);
+
+    /// <summary>Node to node, not for clients: a share group's settled state on a partition, written.</summary>
+    public static readonly ApiKey WriteShareState = new(86);
+
     /// <summary>Node to node, not for clients: the coordinator asks a partition leader to write a transaction marker.</summary>
     public static readonly ApiKey WriteTxnMarkers = new(1000);
 
     /// <summary>
-    /// The keys this library has request and response types for, all at version 0. Key 54 is for broker nodes only;
-    /// it is here so the codec reads and writes it, and the client has no method for it. The node-internal
+    /// The keys this library has request and response types for, all at version 0. Keys 54, 85 and 86 are for broker
+    /// nodes only; they are here so the codec reads and writes them, and the client has no method for them. The node-internal
     /// keys 43, 44, 45, 46 and 1000 are constants only.
     /// </summary>
     public static readonly IReadOnlyList<ApiVersionRange> Implemented = new[]
@@ -263,7 +275,8 @@ public readonly record struct ApiKey(ushort Id)
         Range(AlterUpgrade), Range(DescribeUpgrade), Range(CreateToken), Range(DescribeTokens), Range(RevokeToken),
         Range(AlterQuota), Range(DescribeQuotas), Range(AlterRate), Range(AlterConnectionLimit),
         Range(DescribeLimits), Range(DescribeAudit), Range(DeleteGroups), Range(DeleteOffsets), Range(CreateAcls),
-        Range(DescribeAcls), Range(DeleteAcls), Range(DeleteRecords), Range(Publish),
+        Range(DescribeAcls), Range(DeleteAcls), Range(DeleteRecords), Range(AlterGroupConfigs),
+        Range(DescribeGroupConfigs), Range(ReadShareState), Range(WriteShareState), Range(Publish),
     };
 
     private static ApiVersionRange Range(ApiKey key) => new(key, 0, 0);

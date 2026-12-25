@@ -11,6 +11,7 @@ import { ConnectionPool } from "../net/pool.js";
 import { describeError, ErrorCode, type ErrorCodeValue, isRetriable } from "../proto/error-code.js";
 import {
   type ConfigEntry,
+  type GroupConfigsResult,
   CoordinatorType,
   ExchangeType,
   Isolation,
@@ -2187,6 +2188,60 @@ export class LotseClient {
       },
       options.signal,
     );
+  }
+
+  /**
+   * Changes Kafka group configs of consumer or share group `group` in the client's tenant, such as
+   * `share.delivery.count.limit`, all in one change: `set` gives keys new values, `reset` returns keys to their default.
+   * With `validateOnly` the change is checked as if it were made, and nothing is written. Needs the tenant admin role on
+   * the group's name (or a Kafka ACL `AlterConfigs` on the group) and cluster version 0.5.
+   *
+   * @throws BrokerResponseError `INVALID_REQUEST` with Kafka's reason for a key Kafka does not define or a value it
+   *   refuses, `UNSUPPORTED_VERSION` before cluster version 0.5
+   */
+  async alterGroupConfigs(
+    group: string,
+    set: Readonly<Record<string, string>> = {},
+    reset: readonly string[] = [],
+    options: CallOptions & { readonly validateOnly?: boolean } = {},
+  ): Promise<void> {
+    this.checkOpen();
+    const configs = Object.keys(set)
+      .sort()
+      .map((key) => ({ key, value: set[key] as string }));
+    return this.adminChange(
+      {
+        type: "AlterGroupConfigs",
+        group,
+        set: configs,
+        delete: reset,
+        validateOnly: options.validateOnly === true,
+        tenant: this.cfg.tenant,
+      },
+      options.signal,
+    );
+  }
+
+  /**
+   * The Kafka group configs in force for `groups` of the client's tenant, in their order: every config Kafka defines,
+   * with its value and where it comes from (`GroupConfigSource`); a group nothing was set for has the defaults. Read
+   * where {@link describeConfigs} reads. Needs a role that sees every group named (or a Kafka ACL `DescribeConfigs` on
+   * each). A group id that names no group, the empty one, has its own `error` and no configs.
+   */
+  async describeGroupConfigs(
+    groups: readonly string[],
+    options: CallOptions = {},
+  ): Promise<readonly GroupConfigsResult[]> {
+    this.checkOpen();
+    const req: Request = { type: "DescribeGroupConfigs", groups, tenant: this.cfg.tenant };
+    return this.retrying(async () => {
+      const r = await this.callAdminRead(req);
+      if (r.type !== "DescribeGroupConfigs") {
+        throw Attempt.retry(`unexpected response ${r.type}`);
+      }
+      this.adminAnswer(r.error, r.leaderHint, r.errorMsg, false);
+      return r.groups;
+    }, options.signal);
   }
 
   /**

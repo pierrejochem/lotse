@@ -1951,6 +1951,152 @@ public sealed interface Request {
     }
 
     /**
+     * {@code AlterGroupConfigs} (83): sets and removes a group's Kafka group configs, all in one change. Needs the
+     * tenant admin role on the group's name (or a Kafka ACL {@code AlterConfigs} on the group) and cluster version 0.5.
+     * Answered with {@link Response.Admin} once applied or, with {@code validateOnly}, once checked.
+     *
+     * @param group the group
+     * @param set configs to set
+     * @param delete configs to return to their default
+     * @param validateOnly check the change as if it were made, and make nothing
+     * @param tenant the tenant the group id lives in (sent as a tag, absent for {@code default})
+     */
+    record AlterGroupConfigs(String group, List<Config> set, List<String> delete, boolean validateOnly, String tenant)
+            implements Request {
+        /** Creates the request. */
+        public AlterGroupConfigs {
+            set = List.copyOf(set);
+            delete = List.copyOf(delete);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.ALTER_GROUP_CONFIGS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(group);
+            Messages.putConfigs(w, set);
+            w.array(delete, Writer::string).bool(validateOnly);
+            Messages.putTenant(w, tenant);
+        }
+
+        static AlterGroupConfigs read(Reader r) {
+            return new AlterGroupConfigs(
+                    r.string(), Messages.getConfigs(r), r.array(2, Reader::string), r.bool(), Messages.getTenant(r));
+        }
+    }
+
+    /**
+     * {@code DescribeGroupConfigs} (84): the Kafka group configs in force for some groups. Needs a role that sees every
+     * group named (or a Kafka ACL {@code DescribeConfigs} on it), all or nothing. Answered with
+     * {@link Response.DescribeGroupConfigs}.
+     *
+     * @param groups the groups
+     * @param tenant the tenant the group ids live in (sent as a tag, absent for {@code default})
+     */
+    record DescribeGroupConfigs(List<String> groups, String tenant) implements Request {
+        /** Creates the request. */
+        public DescribeGroupConfigs {
+            groups = List.copyOf(groups);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.DESCRIBE_GROUP_CONFIGS;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.array(groups, Writer::string);
+            Messages.putTenant(w, tenant);
+        }
+
+        static DescribeGroupConfigs read(Reader r) {
+            return new DescribeGroupConfigs(r.array(2, Reader::string), Messages.getTenant(r));
+        }
+    }
+
+    /**
+     * {@code ReadShareState} (85): between nodes only, here for the golden vectors: a share group's settled state on a
+     * partition. Answered with {@link Response.ReadShareState}.
+     *
+     * @param group the share group
+     * @param resourceId the stream, a {@code u64}
+     * @param partition the partition, a {@code u32}
+     * @param leaderEpoch the leader epoch the state is claimed for, or -1 to read only
+     * @param tenant the tenant the group id lives in (sent as a tag, absent for {@code default})
+     */
+    record ReadShareState(String group, long resourceId, long partition, int leaderEpoch, String tenant)
+            implements Request {
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.READ_SHARE_STATE;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(group).u64(resourceId).u32(partition).i32(leaderEpoch);
+            Messages.putTenant(w, tenant);
+        }
+
+        static ReadShareState read(Reader r) {
+            return new ReadShareState(r.string(), r.u64(), r.u32(), r.i32(), Messages.getTenant(r));
+        }
+    }
+
+    /**
+     * {@code WriteShareState} (86): between nodes only, here for the golden vectors: sets a share group's settled state
+     * on a partition. Answered with {@link Response.Outcome}.
+     *
+     * @param group the share group
+     * @param resourceId the stream, a {@code u64}
+     * @param partition the partition, a {@code u32}
+     * @param leaderEpoch the writer's leader epoch
+     * @param stateEpoch the state epoch
+     * @param writeNumber the write's number, higher than any the writer sent before at the same epochs, a {@code u64}
+     * @param startOffset the share-partition start offset; -1 for one not initialised
+     * @param batches the settled runs at or above the start, in order
+     * @param tenant the tenant the group id lives in (sent as a tag, absent for {@code default})
+     */
+    record WriteShareState(
+            String group,
+            long resourceId,
+            long partition,
+            int leaderEpoch,
+            int stateEpoch,
+            long writeNumber,
+            long startOffset,
+            List<ShareStateBatch> batches,
+            String tenant)
+            implements Request {
+        /** Creates the request. */
+        public WriteShareState {
+            batches = List.copyOf(batches);
+        }
+
+        @Override
+        public ApiKey apiKey() {
+            return ApiKey.WRITE_SHARE_STATE;
+        }
+
+        @Override
+        public void write(Writer w) {
+            w.string(group).u64(resourceId).u32(partition).i32(leaderEpoch).i32(stateEpoch);
+            w.u64(writeNumber).i64(startOffset);
+            w.array(batches, ShareStateBatch::write);
+            Messages.putTenant(w, tenant);
+        }
+
+        static WriteShareState read(Reader r) {
+            return new WriteShareState(
+                    r.string(), r.u64(), r.u32(), r.i32(), r.i32(), r.u64(), r.i64(),
+                    r.array(ShareStateBatch.MIN, ShareStateBatch::read), Messages.getTenant(r));
+        }
+    }
+
+    /**
      * {@code DescribeQuotas} (70): the storage limits and usage the asker may see (ADR 0147). Answered with
      * {@link Response.DescribeQuotas}.
      *
