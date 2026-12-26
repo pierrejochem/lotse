@@ -62,3 +62,32 @@ jobs:
         with:
           name: franz-node-logs
           path: ${{ runner.temp }}/kafka/*/node-*.log
+
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          save-if: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/kafka-dist/*.tgz
+          key: kafka-dist-${{ hashFiles('tests/kafka-suites/fetch-kafka.sh') }}
+      - run: mkdir -p "$RUNNER_TEMP/kafka" && make kafka-scripts-test
+        env:
+          TMPDIR: ${{ runner.temp }}/kafka
+          KAFKA_DIST: ${{ runner.temp }}/kafka-dist
+          KEEP: 1
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: scripts-node-logs
+          path: ${{ runner.temp }}/kafka/*/node-*.log
