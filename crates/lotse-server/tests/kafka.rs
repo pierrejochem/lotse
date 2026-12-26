@@ -10671,6 +10671,38 @@ fn end_txn_v2_follows_kafkas_table() {
     });
 }
 
+/// A version-2 producer that gives up its next transaction while the commit before it is still being carried out: a
+/// rebalance does that. Its abort carries the current epoch, which Kafka answers `PRODUCER_FENCED`, fatal to the
+/// producer; Kafka's markers are quick enough that few clients meet it, Lotse's are a replicated write, so Lotse asks
+/// the client to wait instead (found by franz-go's `TestTxnEtl`).
+#[test]
+fn an_abort_at_the_new_epoch_while_the_commit_before_it_is_carried_out_is_asked_to_wait() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (id, e) = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let ids = |r: &lotse_kafka::messages::EndTxnResponse| (r.error_code, r.producer_id, r.producer_epoch);
+            let mut written = None;
+            for i in 0..100 {
+                let p = txn_produce(&conn, 100 + i, 12, "orders", (id, e), 0, b"v").await;
+                if p.error_code != CONCURRENT_TRANSACTIONS {
+                    written = Some(p.error_code);
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(written, Some(0));
+            let r = end_txn(&conn, 300, 5, "tx", (id, e), true).await;
+            assert_eq!(ids(&r), (0, id, e + 1), "committing");
+            // Asked at once, while the markers are on their way (on the seeds where they still are): never fenced.
+            let r = end_txn_v5_settled(&rt, &conn, 310, (id, e + 1), false).await;
+            assert_eq!(ids(&r), (0, id, e + 2), "the abort");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn produce_codes_follow_the_produce_version() {
     lotse_sim::check_few_seeds(2, |seed| {
