@@ -2,7 +2,7 @@
 ADDR ?= 127.0.0.1:8080
 
 .DEFAULT_GOAL := help
-.PHONY: help dev stop build web test lint fmt check clean release release-tools release-verify sdk-test sdk-csharp-test sdk-node-test sdk-vectors sdk-vectors-check kafka-messages kafka-clients-test
+.PHONY: help dev stop build web test lint fmt check clean release release-tools release-verify sdk-test sdk-csharp-test sdk-node-test sdk-vectors sdk-vectors-check kafka-messages kafka-clients-test kafka-franz-test
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-18s %s\n", $$1, $$2}'
@@ -76,6 +76,9 @@ kafka-messages: ## Regenerate crates/lotse-kafka/src/messages from Kafka's messa
 
 kafka-clients-test: ## Test a Kafka listener with real clients (Python 3 with confluent-kafka 2.16 and kafka-python 3.0.13, Linux)
 	tests/kafka-clients/run.sh
+
+kafka-franz-test: ## franz-go's integration tests against a Kafka listener (Go 1.26, Linux)
+	tests/kafka-suites/franz.sh
 
 clean: ## Remove build output of the web app and cargo
 	rm -rf console/web/dist
