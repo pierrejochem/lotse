@@ -2,7 +2,7 @@
 ADDR ?= 127.0.0.1:8080
 
 .DEFAULT_GOAL := help
-.PHONY: help dev stop build web test lint fmt check clean release release-tools release-verify sdk-test sdk-csharp-test sdk-node-test sdk-vectors sdk-vectors-check kafka-messages kafka-clients-test kafka-franz-test kafka-scripts-test
+.PHONY: help dev stop build web test lint fmt check clean release release-tools release-verify sdk-test sdk-csharp-test sdk-node-test sdk-vectors sdk-vectors-check kafka-messages kafka-clients-test kafka-franz-test kafka-scripts-test kafka-java-test
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-18s %s\n", $$1, $$2}'
@@ -82,6 +82,9 @@ kafka-franz-test: ## franz-go's integration tests against a Kafka listener (Go 1
 
 kafka-scripts-test: ## Apache Kafka's kafka-*.sh tools against a Kafka listener (Java 17, Linux)
 	tests/kafka-suites/scripts.sh
+
+kafka-java-test: ## Apache Kafka's Java clients against a Kafka listener (Java 17, Linux)
+	tests/kafka-suites/java.sh
 
 clean: ## Remove build output of the web app and cargo
 	rm -rf console/web/dist
