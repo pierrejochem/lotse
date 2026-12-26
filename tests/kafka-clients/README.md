@@ -51,7 +51,7 @@ Real Kafka clients against real Lotse nodes, to prove that a Kafka listener (ADR
 
 The delegation token requests have no call in either Python client, so only Lotse's own test client (`crates/lotse-server/tests/kafka.rs`) speaks them.
 
-Share groups (KIP-932, ADR 0166) have no test here yet: Lotse's own test client speaks them in `crates/lotse-server/tests/kafka.rs`, and part 5b brings Kafka's Java client. librdkafka 2.16 has a share consumer it calls a preview (`ShareConsumer` in confluent-kafka); tried once by hand against these three nodes, two members shared 300 messages with none read twice, and in explicit mode released messages came back once and rejected ones did not.
+Share groups (KIP-932, ADR 0166) have no test here: Kafka's Java share consumer and `kafka-share-groups.sh` run in `tests/kafka-suites`, and Lotse's own test client speaks them in `crates/lotse-server/tests/kafka.rs`.
 
 After a produce refused with `TOPIC_AUTHORIZATION_FAILED` librdkafka logs `PARTCNT ... partition count changed from 1 to 0` at notice level. That is the client, not the broker: its `rd_kafka_handle_Produce_error` marks the topic as failed for good (`rd_kafka_topic_set_error`), which sets its partition count to 0 whatever `Metadata` said, and it does the same against Kafka 4.4.0, whose `KafkaApis.handleProduceRequest` answers a missing `Write` with 29 as well. With `LOTSE_KAFKA_DEBUG=topic,metadata,protocol,msg` the line follows the `ProduceResponse` (`TOPICERROR`), and every `Metadata` answer before it named the topic with its partition.
 
