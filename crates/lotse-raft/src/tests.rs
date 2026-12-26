@@ -32,6 +32,17 @@ impl Cluster {
         Self::with(n, None)
     }
 
+    /// Nodes of a group that writes no no-op into an empty log.
+    fn of_a_stream(n: u64) -> Self {
+        let mut c = Self::new(n);
+        let ids: Vec<NodeId> = (1..=n).collect();
+        for &id in &ids {
+            let cfg = Config { seed: id * 7919, skip_noop_on_empty_log: true, ..Config::new(id, ids.clone()) };
+            c.nodes.insert(id, MemNode::new(cfg));
+        }
+        c
+    }
+
     fn with(n: u64, lease_ticks: Option<u32>) -> Self {
         let ids: Vec<NodeId> = (1..=n).collect();
         let nodes = ids
@@ -140,6 +151,44 @@ impl Cluster {
         }
         panic!("no leader after 100 ticks");
     }
+}
+
+/// Stream partitions start at offset 0: their groups write no no-op into an empty log, where no earlier term
+/// left anything a no-op would have to commit.
+#[test]
+fn a_leader_of_an_empty_log_may_skip_the_no_op() {
+    let mut c = Cluster::of_a_stream(3);
+    let l = c.elect();
+    let raft = &c.nodes[&l].raft;
+    assert_eq!((raft.last_index(), raft.commit()), (0, 0), "nothing written");
+    assert!(raft.term_started(0), "nothing of an earlier term to apply");
+    // A read needs no entry of the term first.
+    c.nodes.get_mut(&l).unwrap().raft.read_index(7).unwrap();
+    c.pump();
+    let reads: Vec<(u64, u64)> = c.nodes[&l].reads.iter().map(|(r, _)| (r.ctx, r.index)).collect();
+    assert_eq!(reads, vec![(7, 0)]);
+    let (first, last) = c.nodes.get_mut(&l).unwrap().propose(3, "a").unwrap();
+    assert_eq!((first, last), (1, 3), "the first record takes index 1");
+    assert!(c.nodes[&l].raft.term_started(0), "it stays established while the entry commits");
+    c.pump();
+    assert_eq!(c.nodes[&l].raft.commit(), 3);
+}
+
+/// With anything in the log the no-op is written as before, and the term counts as started only once it is applied.
+#[test]
+fn a_leader_of_a_log_with_entries_writes_the_no_op() {
+    let mut c = Cluster::of_a_stream(3);
+    let l = c.elect();
+    c.nodes.get_mut(&l).unwrap().propose(2, "a").unwrap();
+    c.pump();
+    c.cut.insert(l);
+    c.ticks(40);
+    let next = c.leader().expect("another leader");
+    let raft = &c.nodes[&next].raft;
+    assert_eq!(raft.last_index(), 3, "records at 1..=2, the no-op at 3");
+    assert!(!raft.term_started(2), "the no-op not applied yet");
+    assert!(raft.term_started(3));
+    assert!(!c.nodes[&l].raft.term_started(3), "a node that does not lead has started no term");
 }
 
 #[test]

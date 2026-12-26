@@ -674,6 +674,13 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.sm
     }
 
+    /// Whether this replica leads and has applied all that was there when it
+    /// took over: an entry of its term, unless its log was empty and it
+    /// wrote none ([`RaftGroup::term_started`]).
+    pub(crate) fn term_started(&self) -> bool {
+        self.raft.term_started(self.applied)
+    }
+
     /// Highest index applied to the state machine.
     pub fn applied(&self) -> u64 {
         self.applied

@@ -32,7 +32,6 @@ use lotse_kafka::messages::{
     PushTelemetryRequest, PushTelemetryResponse,
 };
 use lotse_proto::{ErrorCode, MetadataRequest, Request, kind};
-use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::{
@@ -222,8 +221,7 @@ pub(super) fn producers_of<R: Runtime, S: StateMachine>(
     replica: Option<&Replica<R, S>>,
 ) -> Result<Vec<ProducerState>, i16> {
     let replica = replica.ok_or(code::NOT_LEADER_OR_FOLLOWER)?;
-    let raft = replica.raft_ref();
-    if raft.role() != Role::Leader || raft.log().term_at(replica.applied()) != Some(raft.term()) {
+    if !replica.term_started() {
         return Err(code::NOT_LEADER_OR_FOLLOWER);
     }
     let txns = replica.txns();

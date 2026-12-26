@@ -163,15 +163,24 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     /// The Raft settings of one of this node's groups: its election timeout
-    /// and heartbeat in ticks (ADR 0144).
-    fn raft(&self, seed: u64, voters: Vec<NodeId>) -> Config {
+    /// and heartbeat in ticks (ADR 0144). The new leader of a `stream`
+    /// partition with an empty log writes no no-op, so the partition's first
+    /// record is at offset 0 (ADR 0167).
+    fn raft(&self, seed: u64, voters: Vec<NodeId>, stream: bool) -> Config {
         Config {
             seed,
+            skip_noop_on_empty_log: stream,
             pre_vote: self.pre_vote,
             election_ticks: ticks(self.election_timeout, self.tick),
             heartbeat_ticks: ticks(self.heartbeat_interval, self.tick),
             ..Config::new(self.id, voters)
         }
+    }
+
+    /// Whether `g` replicates a stream partition, whose indices clients see
+    /// as offsets: not a `queue` and none of the broker's own groups.
+    fn is_stream(&self, g: GroupId, queue: bool) -> bool {
+        !queue && self.metadata != Some(g) && self.coordinator != Some(g) && self.audit.group != Some(g)
     }
 
     /// The election timeout in whole ticks, as the groups count it.
@@ -1234,8 +1243,8 @@ impl<R: Runtime> Node<R> {
         let voters = first_voters(&rt, &cfg).await?;
         let mut groups = BTreeMap::new();
         for &g in &cfg.groups {
-            let raft = cfg.raft(rt.next_u64(), voters.clone());
             let queue = cfg.queues.iter().any(|q| q.group == g);
+            let raft = cfg.raft(rt.next_u64(), voters.clone(), cfg.is_stream(g, queue));
             let options = ReplicaOptions {
                 max_producers: cfg.max_producers,
                 queue,
@@ -3096,7 +3105,7 @@ impl Known {
                 && !groups.contains_key(&g)
             {
                 let first = state.initial_voters(g).unwrap_or(voters).to_vec();
-                let raft = cfg.raft(rt.next_u64(), first);
+                let raft = cfg.raft(rt.next_u64(), first, cfg.is_stream(g, queue));
                 let options = ReplicaOptions {
                     max_producers: cfg.max_producers,
                     queue,
@@ -3161,7 +3170,7 @@ async fn tag_on_disk<R: Runtime, S: StateMachine>(
         return Ok(0);
     }
     let first = state.initial_voters(g).or_else(|| state.voters_of(g)).unwrap_or(&[]).to_vec();
-    let raft = cfg.raft(rt.next_u64(), first);
+    let raft = cfg.raft(rt.next_u64(), first, false);
     let replica = Replica::open_with(rt.clone(), dir, raft, factory(g), cfg.log, ReplicaOptions::default()).await?;
     Ok(replica.raft_ref().membership().tag)
 }

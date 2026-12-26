@@ -2841,7 +2841,8 @@ fn a_range_of_entries_that_are_not_data_moves_the_consumer_on() {
             root.create_stream("orders", 1, 1).await.unwrap();
             rt.sleep(TICK * 20).await;
             root.produce("orders", 0, native_batch(&[(1000, None, b"before")])).await.unwrap();
-            // A restart is a leader change: the new term starts with a no-op between the data.
+            // A restart is a leader change: the new term starts with a no-op between the data. The first term
+            // wrote none into the empty log (ADR 0167).
             stop(node).await;
             let node = node_at(&rt, &host, Default::default()).await;
             root.produce("orders", 0, native_batch(&[(1001, None, b"after")])).await.unwrap();
@@ -2856,7 +2857,7 @@ fn a_range_of_entries_that_are_not_data_moves_the_consumer_on() {
                 let batches = kafka_batches(fetched(&r).records.as_deref().unwrap());
                 empty += batches.iter().filter(|b| b.count == 0).count();
             }
-            assert!(empty >= 2, "both terms' no-ops came as batches without records: {positions:?}");
+            assert_eq!(empty, 1, "the second term's no-op came as a batch without records: {positions:?}");
             stop(node).await;
         })
     });
@@ -10671,6 +10672,38 @@ fn end_txn_v2_follows_kafkas_table() {
     });
 }
 
+/// A version-2 producer that gives up its next transaction while the commit before it is still being carried out: a
+/// rebalance does that. Its abort carries the current epoch, which Kafka answers `PRODUCER_FENCED`, fatal to the
+/// producer; Kafka's markers are quick enough that few clients meet it, Lotse's are a replicated write, so Lotse asks
+/// the client to wait instead (found by franz-go's `TestTxnEtl`).
+#[test]
+fn an_abort_at_the_new_epoch_while_the_commit_before_it_is_carried_out_is_asked_to_wait() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let (id, e) = init_txn_settled(&rt, &conn, 1, "tx").await;
+            let ids = |r: &lotse_kafka::messages::EndTxnResponse| (r.error_code, r.producer_id, r.producer_epoch);
+            let mut written = None;
+            for i in 0..100 {
+                let p = txn_produce(&conn, 100 + i, 12, "orders", (id, e), 0, b"v").await;
+                if p.error_code != CONCURRENT_TRANSACTIONS {
+                    written = Some(p.error_code);
+                    break;
+                }
+                rt.sleep(TICK * 5).await;
+            }
+            assert_eq!(written, Some(0));
+            let r = end_txn(&conn, 300, 5, "tx", (id, e), true).await;
+            assert_eq!(ids(&r), (0, id, e + 1), "committing");
+            // Asked at once, while the markers are on their way (on the seeds where they still are): never fenced.
+            let r = end_txn_v5_settled(&rt, &conn, 310, (id, e + 1), false).await;
+            assert_eq!(ids(&r), (0, id, e + 2), "the abort");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn produce_codes_follow_the_produce_version() {
     lotse_sim::check_few_seeds(2, |seed| {
@@ -17021,6 +17054,49 @@ async fn earliest(conn: &SimConn, correlation_id: i32, topic: &str) -> i64 {
     got[0].1
 }
 
+/// A new partition's first leader writes no entry of its own into the empty log, so Kafka clients see offsets
+/// from 0 and no lag on an empty partition, and the leader serves the partition all the same.
+#[test]
+fn a_new_partition_starts_at_offset_0_and_is_served_while_empty() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = with_orders_at_0_5(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            assert_eq!(earliest(&conn, 1, "orders").await, 0);
+            let latest = offsets(&list_offsets(&conn, 2, 7, &list_offsets_of("orders", -1, &[-1])).await);
+            assert_eq!((latest[0].0, latest[0].1), (0, 0), "the end is the start");
+            let d = delete_records(&conn, 3, 2, "orders", 0, -1).await;
+            assert_eq!((d.error_code, d.low_watermark), (0, 0), "{d:?}");
+            let p = describe_producers(&conn, 4, "orders", 0).await;
+            assert_eq!(p.error_code, 0, "{p:?}");
+            let first = root.produce("orders", 0, native_batch(&[(1_000, None, b"a")])).await.unwrap();
+            assert_eq!(first, 0, "the first record");
+            stop(node).await;
+        })
+    });
+}
+
+#[test]
+fn a_share_group_fetches_from_an_empty_new_partition() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, root) = kip848_node(&rt).await;
+            let (m, topic) = share_member(&rt, "c1", "workers").await;
+            let conn = kafka_as(&rt, "f1", KAFKA_ADDR, "alice", "alice-pw").await;
+            share_configs(&conn, 1, "workers", &[("share.auto.offset.reset", "earliest")]).await;
+            let tps = [(topic, 0)];
+            let r = share_fetch_raw(&conn, 2, 1, &share_fetch_of("workers", &m.member_id, 0, &tps, 500)).await;
+            assert_eq!(r.error_code, 0, "{r:?}");
+            assert!(share_parts(&r).iter().all(|p| p.2 == 0), "the empty partition is served: {r:?}");
+            root.produce("orders", 0, native_batch(&[(1_000, None, b"a")])).await.unwrap();
+            let mut id = 10;
+            let (r, _) = share_fetch_until_acquired(&rt, &conn, ("workers", &m.member_id), 1, &tps, &mut id).await;
+            assert_eq!(acquired_of(&r), vec![(0, 0, 1)], "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn delete_records_is_in_the_api_versions_table() {
     let table = lotse_kafka::frame::api_versions_table();
@@ -19525,9 +19601,9 @@ fn a_share_fetch_acquires_records_and_reports_delivery_counts() {
             let parts = share_parts(&r);
             assert_eq!(parts.len(), 1, "{r:?}");
             assert_eq!(parts[0].4, ["a", "b", "c", "d", "e"]);
-            // Everything from the start but the leader's first entry, which holds no record: delivered once.
+            // Everything from the start, offset 0: delivered once.
             let last = *parts[0].5.last().unwrap();
-            assert_eq!((parts[0].2, parts[0].3.clone()), (0, vec![(1, last, 1)]), "both batches, delivered once");
+            assert_eq!((parts[0].2, parts[0].3.clone()), (0, vec![(0, last, 1)]), "both batches, delivered once");
             // Version 2 with a record limit: nothing more is there until the locks run out.
             rt.sleep(Duration::from_millis(15_200)).await;
             let mut req = share_fetch_of("workers", &m.member_id, epoch, &tps, 2_000);
@@ -19536,7 +19612,7 @@ fn a_share_fetch_acquires_records_and_reports_delivery_counts() {
             let r = share_fetch_raw(&conn, id, 2, &req).await;
             assert_eq!(r.error_code, 0, "{r:?}");
             // The locks ran out: delivered a second time, and only two of them in record-limit mode.
-            assert_eq!(acquired_of(&r), vec![(1, 2, 2)], "{r:?}");
+            assert_eq!(acquired_of(&r), vec![(0, 1, 2)], "{r:?}");
             stop(node).await;
         })
     });
@@ -19790,7 +19866,7 @@ fn a_second_fetch_does_not_return_acquired_records() {
             let (r, epoch_a) =
                 share_fetch_until_acquired(&rt, &conn_a, ("workers", &a.member_id), 0, &tps, &mut id).await;
             let last = *share_parts(&r)[0].5.last().unwrap();
-            assert_eq!(acquired_of(&r), vec![(1, last, 1)], "all but the leader's first entry, which holds no record");
+            assert_eq!(acquired_of(&r), vec![(0, last, 1)], "everything from the start");
             // Another member, and the same member again, get nothing of what is acquired.
             id += 1;
             let r = share_fetch_raw(&conn_b, id, 1, &share_fetch_of("workers", &b.member_id, 0, &tps, 0)).await;
@@ -20044,7 +20120,7 @@ fn a_closed_session_releases_what_it_holds() {
             let (r, epoch) =
                 share_fetch_until_acquired(&rt, &conn_a, ("workers", &a.member_id), 0, &tps, &mut id).await;
             let last = *share_parts(&r)[0].5.last().unwrap();
-            assert_eq!(acquired_of(&r), vec![(1, last, 1)], "all but the leader's first entry, which holds no record");
+            assert_eq!(acquired_of(&r), vec![(0, last, 1)], "everything from the start");
             id += 1;
             // Well before the locks run out (30 s).
             let closed = rt.now();
@@ -20052,7 +20128,7 @@ fn a_closed_session_releases_what_it_holds() {
             assert_eq!((r.error_code, r.responses.len()), (0, 0), "{r:?}");
             let (r, epoch_b) =
                 share_fetch_until_acquired(&rt, &conn_b, ("workers", &b.member_id), 0, &tps, &mut id).await;
-            assert_eq!(acquired_of(&r), vec![(1, last, 2)]);
+            assert_eq!(acquired_of(&r), vec![(0, last, 2)]);
             assert!(rt.now() - closed < Duration::from_secs(10), "released, not timed out");
             let _ = epoch;
 
@@ -21055,10 +21131,7 @@ fn describe_offsets_asks_other_leaders_for_the_end() {
                     let g = describe_share_offsets(&conn, 1_000 + id, "workers", None).await;
                     let offsets = share_offsets(&g);
                     assert_eq!(offsets.len(), 6, "{g:?}");
-                    assert!(
-                        offsets.iter().all(|&(_, _, start, lag, code)| (start, code) == (1, 0) && lag >= 2),
-                        "{g:?}"
-                    );
+                    assert!(offsets.iter().all(|&(_, _, start, lag, code)| (start, lag, code) == (1, 1, 0)), "{g:?}");
                     let mut leaders = BTreeSet::new();
                     for (i, name) in names.iter().enumerate() {
                         leaders.insert(kafka_leader(&conn, 2_000 + i as i32, name).await.1);
