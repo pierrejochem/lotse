@@ -112,8 +112,9 @@ admin kafka-delegation-tokens --create --max-life-time-period -1
 expect 'Created delegation token'
 hmac=$(awk '$1 == "TOKENID" { header = 1; next } header && NF { print $2; exit }' "$out")
 [ -n "$hmac" ] || { echo "no HMAC in the output above" >&2; exit 1; }
-admin kafka-delegation-tokens --describe
-expect "$LOTSE_KAFKA_USER"
+# Without an owner the tool asks for an empty list of owners, which a Kafka broker answers with no token.
+admin kafka-delegation-tokens --describe --owner-principal "User:$LOTSE_KAFKA_USER"
+expect 'Total number of tokens : 1'
 admin kafka-delegation-tokens --renew --hmac "$hmac" --renew-time-period -1
 expect 'Completed renew operation'
 admin kafka-delegation-tokens --expire --hmac "$hmac" --expiry-time-period -1
