@@ -138,6 +138,11 @@ public class Clients {
         }
     }
 
+    /** Whether the consumer has read every partition it holds to its end. */
+    static boolean atEnd(KafkaConsumer<String, String> c) {
+        return c.endOffsets(c.assignment()).entrySet().stream().allMatch(e -> c.position(e.getKey()) >= e.getValue());
+    }
+
     static void consumerGroups(String protocol) throws Exception {
         String topic = "java-groups-" + protocol;
         createTopic(topic, 6);
@@ -146,19 +151,19 @@ public class Clients {
                 var b = consumer(topic, "group.protocol", protocol)) {
             a.subscribe(List.of(topic));
             b.subscribe(List.of(topic));
-            int read = 0;
+            // Records read before a partition moved are read again by its next owner, so count values, not records.
+            Set<String> seen = new HashSet<>();
+            boolean settled = false;
             long end = System.currentTimeMillis() + 90_000;
-            while (System.currentTimeMillis() < end) {
-                read += a.poll(POLL).count() + b.poll(POLL).count();
+            while (!settled && System.currentTimeMillis() < end) {
+                a.poll(POLL).forEach(r -> seen.add(r.value()));
+                b.poll(POLL).forEach(r -> seen.add(r.value()));
                 Set<TopicPartition> both = new HashSet<>(a.assignment());
                 both.addAll(b.assignment());
-                if (read >= 600 && a.assignment().size() == 3 && b.assignment().size() == 3 && both.size() == 6) {
-                    break;
-                }
+                settled = seen.size() == 600 && a.assignment().size() == 3 && b.assignment().size() == 3
+                        && both.size() == 6 && atEnd(a) && atEnd(b);
             }
-            check(a.assignment().size() == 3 && b.assignment().size() == 3,
-                    "members hold " + a.assignment() + " and " + b.assignment());
-            check(read >= 600, "the group read " + read + " of 600");
+            check(settled, "members hold " + a.assignment() + " and " + b.assignment() + " and read " + seen.size());
             a.commitSync();
             b.commitSync();
         }
