@@ -4,6 +4,9 @@
 //! cutting off a revoked certificate, keeping its material when the files
 //! are broken.
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;

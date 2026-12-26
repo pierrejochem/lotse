@@ -20,6 +20,8 @@ const MAX_HANDSHAKES: usize = 64;
 /// A TLS 1.3 server configuration with the chain in `cert` and the private
 /// key in `key`, both PEM, offering HTTP/1.1. The files are read once; the
 /// error names the file that could not be used.
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#[allow(deprecated)]
 pub fn https_config(cert: &Path, key: &Path) -> Result<Arc<rustls::ServerConfig>, String> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .and_then(|i| i.collect())

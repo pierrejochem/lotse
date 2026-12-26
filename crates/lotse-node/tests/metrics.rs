@@ -2,6 +2,9 @@
 //! real sockets over TLS: Prometheus metrics for principals that see the
 //! whole cluster, refused to others, and health answers for anyone.
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;

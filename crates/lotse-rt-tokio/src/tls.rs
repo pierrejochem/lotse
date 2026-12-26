@@ -104,6 +104,8 @@ impl TlsConfig {
 
     /// [`TlsConfig::from_pem`] with a certificate revocation list (PEM, one
     /// or more `X509 CRL` blocks) that every handshake checks.
+    // rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+    #[allow(deprecated)]
     pub fn from_pem_with_crl(
         ca: &[u8],
         identity: Option<(&[u8], &[u8])>,

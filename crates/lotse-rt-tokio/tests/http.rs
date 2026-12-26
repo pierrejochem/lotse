@@ -1,6 +1,9 @@
 //! Fetching documents over HTTP(S) on real sockets: an identity provider's
 //! keys are read this way.
 
+// rustls deprecated `ring` for lacking post-quantum key exchange; keeping it is deliberate for now.
+#![allow(deprecated)]
+
 use std::sync::Arc;
 
 use lotse_rt::Http;
