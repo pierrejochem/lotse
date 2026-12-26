@@ -5,7 +5,8 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-kafka=$("$here/fetch-kafka.sh" "${KAFKA_DIST:-${TMPDIR:-/tmp}/kafka-dist}")
+# Not `kafka`: cluster.sh keeps the listeners' port under that name.
+dist=$("$here/fetch-kafka.sh" "${KAFKA_DIST:-${TMPDIR:-/tmp}/kafka-dist}")
 
 # shellcheck source=../kafka-common/cluster.sh
 source "$here/../kafka-common/cluster.sh"
@@ -24,7 +25,7 @@ run() {
     local tool=$1
     shift
     local code=0
-    timeout 120 "$kafka/bin/$tool.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" "$@" >"$out" 2>&1 || code=$?
+    timeout 120 "$dist/bin/$tool.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" "$@" >"$out" 2>&1 || code=$?
     cat "$out"
     # Some tools report a failure and still exit 0.
     if [ "$code" -ne 0 ] || grep -q -E 'Error while executing|Exception:|Error occurred' "$out"; then
@@ -55,7 +56,7 @@ expect '^cli$'
 step "console producer and consumer"
 seq 1 100 >"$work/input"
 run kafka-console-producer --command-config "$props" --topic cli <"$work/input"
-timeout 120 "$kafka/bin/kafka-console-consumer.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" \
+timeout 120 "$dist/bin/kafka-console-consumer.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" \
     --command-config "$props" --topic cli --group cli-group --from-beginning --max-messages 100 >"$work/consumed"
 diff <(sort -n "$work/consumed") "$work/input"
 
@@ -121,7 +122,7 @@ expect 'Completed expire operation'
 step "share groups"
 admin kafka-configs --alter --entity-type groups --entity-name cli-share --add-config share.auto.offset.reset=earliest
 run kafka-console-producer --command-config "$props" --topic cli <"$work/input"
-timeout 120 "$kafka/bin/kafka-console-share-consumer.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" \
+timeout 120 "$dist/bin/kafka-console-share-consumer.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" \
     --command-config "$props" --topic cli --group cli-share --max-messages 100 >"$work/shared"
 diff <(sort -n "$work/shared") "$work/input"
 admin kafka-share-groups --describe --group cli-share
