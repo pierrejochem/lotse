@@ -18,6 +18,13 @@
 #   LOTSE_KAFKA_USER_APP, _PASSWORD_APP    no admin: a producer and consumer of the names starting with `app-`, a
 #                                          consumer of those starting with `readonly-` and of the groups starting
 #                                          with `reader-`, nothing else
+#
+# Set before `start_cluster`, both optional:
+#
+#   LOTSE_TEST_PROXY=1            for tests that only speak plaintext: in front of each node a proxy (socat) takes
+#                                 plaintext on loopback and speaks TLS to the listener with admin's certificate. The
+#                                 nodes advertise the proxies and LOTSE_KAFKA_BOOTSTRAP names them.
+#   LOTSE_TEST_MAX_BATCH_BYTES    the cluster's `max_batch_bytes`, for tests that write longer batches
 
 cluster_ok() { status=0; }
 
@@ -60,14 +67,18 @@ def free(port):
             s.close()
     return True
 picked = []
-while len(picked) < 3:
+while len(picked) < 4:
     p = random.randrange(20000, 32000)
     if p not in picked and free(p):
         picked.append(p)
 print(*picked)
 PY
 )
-read -r peer client kafka <<<"$ports"
+read -r peer client kafka proxy <<<"$ports"
+advertise=
+max_batch=
+[ -z "${LOTSE_TEST_PROXY:-}" ] || advertise="advertise = \"{host}:$proxy\""
+[ -z "${LOTSE_TEST_MAX_BATCH_BYTES:-}" ] || max_batch="max_batch_bytes = $LOTSE_TEST_MAX_BATCH_BYTES"
 
 user=kafka
 user_256=kafka-256
@@ -84,6 +95,7 @@ config=$work/cluster.toml
 cat >"$config" <<TOML
 [cluster]
 data_dir = "$work/data/node-{id}"
+$max_batch
 
 [tls]
 ca = "$work/tls/ca.pem"
@@ -103,6 +115,7 @@ port = $kafka
 
 [[kafka.listener]]
 tenant = "default"
+$advertise
 
 [[node]]
 id = 1
@@ -139,7 +152,17 @@ set_password_of "$user_quota" "$password_quota"
 set_password_of "$user_app" "$password_app" \
     --bind producer:app- --bind consumer:app- --bind consumer:readonly- --bind consumer:reader-
 
-export LOTSE_KAFKA_BOOTSTRAP="127.0.0.1:$kafka,127.0.0.2:$kafka,127.0.0.3:$kafka"
+local port=$kafka
+if [ -n "${LOTSE_TEST_PROXY:-}" ]; then
+    port=$proxy
+    for host in 127.0.0.1 127.0.0.2 127.0.0.3; do
+        socat "TCP-LISTEN:$proxy,bind=$host,fork,reuseaddr,nodelay" \
+            "OPENSSL:$host:$kafka,cafile=$work/tls/ca.pem,cert=$work/admin/admin.pem,key=$work/admin/admin.key,nodelay" \
+            2>>"$work/proxy.log" &
+        pids+=($!)
+    done
+fi
+export LOTSE_KAFKA_BOOTSTRAP="127.0.0.1:$port,127.0.0.2:$port,127.0.0.3:$port"
 export LOTSE_KAFKA_CA="$work/tls/ca.pem"
 export LOTSE_KAFKA_ADMIN_CERT="$work/admin/admin.pem"
 export LOTSE_KAFKA_ADMIN_KEY="$work/admin/admin.key"

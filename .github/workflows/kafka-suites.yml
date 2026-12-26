@@ -52,6 +52,7 @@ jobs:
         with:
           go-version: '1.26'
           cache: false
+      - run: command -v socat || { sudo apt-get update && sudo apt-get install -y socat; }
       - run: mkdir -p "$RUNNER_TEMP/kafka" && make kafka-franz-test
         env:
           TMPDIR: ${{ runner.temp }}/kafka

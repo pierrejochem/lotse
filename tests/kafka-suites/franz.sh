@@ -2,8 +2,9 @@
 # Runs franz-go's own integration tests (its package pkg/kgo) against three Lotse nodes on this machine
 # (tests/kafka-common/cluster.sh).
 #
-# Needs Go 1.26, git, Python 3 and Linux, and reaches github.com and the Go module proxy. The clients sign in with
-# the admin's client certificate over TLS; franz-go's SCRAM tests sign in with SCRAM-SHA-256 on the same listener.
+# Needs Go 1.26, git, socat, Python 3 and Linux, and reaches github.com and the Go module proxy. The clients speak
+# plaintext to a proxy in front of each node, which signs in with the admin's client certificate (cluster.sh);
+# franz-go's SCRAM test signs in with SCRAM-SHA-256 over such a connection.
 # KGO_TEST_RECORDS is the number of records franz-go's heavier tests produce (default here 50,000, franz-go's own is
 # 500,000, which releases use). Arguments go to `go test`, e.g. `franz.sh -run TestTxnETL`.
 set -euo pipefail
@@ -20,6 +21,10 @@ got=$(git -C "$src/franz-go" rev-parse HEAD)
 
 # shellcheck source=../kafka-common/cluster.sh
 source "$here/../kafka-common/cluster.sh"
+# franz-go's tests assume a broker without TLS: several give their client a dialer of their own, which franz-go does
+# not allow beside a TLS configuration, and the SCRAM tests configure none. Its tests of large batches write 8 MiB.
+LOTSE_TEST_PROXY=1
+LOTSE_TEST_MAX_BATCH_BYTES=16711680
 start_cluster
 
 cd "$src/franz-go/pkg/kgo"
@@ -27,7 +32,6 @@ cd "$src/franz-go/pkg/kgo"
 KGO_SEEDS=$LOTSE_KAFKA_BOOTSTRAP \
     KGO_TEST_RF=3 \
     KGO_TEST_RECORDS=${KGO_TEST_RECORDS:-50000} \
-    KGO_TEST_TLS="ca:$LOTSE_KAFKA_CA,cert:$LOTSE_KAFKA_ADMIN_CERT,key:$LOTSE_KAFKA_ADMIN_KEY" \
     KGO_TEST_SCRAM="$LOTSE_KAFKA_USER_256:$LOTSE_KAFKA_PASSWORD_256:256" \
     KGO_TEST_SCRAM_SEEDS=$LOTSE_KAFKA_BOOTSTRAP \
     go test -count=1 -timeout 40m "$@" ./...
