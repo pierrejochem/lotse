@@ -108,7 +108,7 @@
 
 ### Task 6: Release gate and documents
 
-**Files:** Modify `.github/workflows/release.yml`, `tests/kafka-suites/README.md` (create), `tests/kafka-clients/README.md`, `AGENTS.md`, `docs/status.md`, `docs/design.md` (German); create `docs/adr/0167-upstream-kafka-client-suites-run-on-kafka-changes-and-releases.md` and add it to the index.
+**Files:** Modify `.github/workflows/release.yml`, `tests/kafka-suites/README.md` (create), `tests/kafka-clients/README.md`, `AGENTS.md`, `docs/status.md`, `docs/design.md` (German); create `docs/adr/0168-upstream-kafka-client-suites-run-on-kafka-changes-and-releases.md` and add it to the index.
 
 - [ ] **Step 1:** In `release.yml` add job `kafka-suites` (`uses: ./.github/workflows/kafka-suites.yml`, `records: 500000`) and add it to `build.needs`.
 - [ ] **Step 2:** Documents; remove "part 5b brings Kafka's Java client" and the delegation-token gap if Task 3 passes.

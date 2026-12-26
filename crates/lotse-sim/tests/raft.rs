@@ -55,6 +55,7 @@ struct World {
     f: Faults,
     pre_vote: bool,
     lease_ticks: Option<u32>,
+    skip_noop: bool,
     /// Ids that may ever be members: the initial voters and two spares.
     pool: Vec<NodeId>,
     now: u64,
@@ -115,11 +116,16 @@ impl World {
         // A third of the runs read from leases. The lease leaves room for
         // the clock drift below: a follower may tick twice as fast.
         let lease_ticks = rng.chance(1, 3).then_some(3);
-        let nodes = ids.iter().map(|&id| (id, fresh(&rng, id, ids.clone(), pre_vote, lease_ticks))).collect();
+        // Half of the runs are a stream partition's group, whose leader of an
+        // empty log writes no no-op.
+        let skip_noop = (seed / 2).is_multiple_of(2);
+        let nodes =
+            ids.iter().map(|&id| (id, fresh(&rng, id, ids.clone(), pre_vote, lease_ticks, skip_noop))).collect();
         World {
             pool: (1..=n + 2).collect(),
             pre_vote,
             lease_ticks,
+            skip_noop,
             reads: BTreeMap::new(),
             read_seen: BTreeMap::new(),
             next_read: 1,
@@ -374,7 +380,7 @@ impl World {
                 let id = pick(&outside);
                 // Re-added nodes keep whatever state they had.
                 if !self.nodes.contains_key(&id) {
-                    let node = fresh(&r, id, Vec::new(), self.pre_vote, self.lease_ticks);
+                    let node = fresh(&r, id, Vec::new(), self.pre_vote, self.lease_ticks, self.skip_noop);
                     self.nodes.insert(id, node);
                 }
                 new_learners.insert(id);
@@ -431,8 +437,16 @@ impl World {
     }
 }
 
-fn fresh(rng: &SimRng, id: NodeId, voters: Vec<NodeId>, pre_vote: bool, lease_ticks: Option<u32>) -> MemNode {
+fn fresh(
+    rng: &SimRng,
+    id: NodeId,
+    voters: Vec<NodeId>,
+    pre_vote: bool,
+    lease_ticks: Option<u32>,
+    skip_noop_on_empty_log: bool,
+) -> MemNode {
     let cfg = Config {
+        skip_noop_on_empty_log,
         seed: rng.next_u64(),
         pre_vote,
         lease_ticks,
