@@ -348,9 +348,9 @@ fn without_the_feature_kafka_is_refused() {
 #[test]
 fn max_batch_bytes_has_kafka_s_default_and_bounds() {
     let c = ClusterFile::parse(THREE, "t").unwrap().node_config(1).unwrap();
-    assert_eq!(c.max_batch_bytes, 1_048_592, "Kafka's default max.message.bytes plus 4");
+    assert_eq!(c.max_batch_bytes, None, "unset: the server's defaults");
     let set = THREE.replace("[cluster]\n", "[cluster]\nmax_batch_bytes = 4194304\n");
-    assert_eq!(ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap().max_batch_bytes, 4 << 20);
+    assert_eq!(ClusterFile::parse(&set, "t").unwrap().node_config(1).unwrap().max_batch_bytes, Some(4 << 20));
     // The top leaves 64 KiB of a frame for framing (ADR 0150).
     for ok in [1_048_576, 16_711_680] {
         let set = THREE.replace("[cluster]\n", &format!("[cluster]\nmax_batch_bytes = {ok}\n"));
