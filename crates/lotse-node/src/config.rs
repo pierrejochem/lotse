@@ -778,7 +778,7 @@ impl ClusterFile {
                 .limits
                 .connections_per_ip_per_s
                 .unwrap_or(lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S),
-            max_batch_bytes: self.cluster.max_batch_bytes.unwrap_or(lotse_server::DEFAULT_MAX_BATCH_BYTES),
+            max_batch_bytes: self.cluster.max_batch_bytes,
             kafka: self.kafka.as_ref().filter(|_| cfg!(feature = "kafka")).map(KafkaSection::config),
             audit: lotse_server::AuditConfig {
                 group: Some(AUDIT_GROUP),
