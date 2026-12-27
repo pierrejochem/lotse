@@ -15,6 +15,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.LongDeserializer;
 import org.apache.kafka.common.serialization.Serdes;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -46,10 +47,12 @@ public class Streams {
         }
         File state = Files.createTempDirectory("streams-state").toFile();
         produceWords();
-        count(state, 100);
+        count(state, 100, Map.of());
         Utils.delete(state);
+        // What the first run wrote ends here: a restart that rebuilds from the changelog counts on from 100.
+        Map<TopicPartition, Long> written = ends();
         produceWords();
-        count(state, 200);
+        count(state, 200, written);
         Utils.delete(state);
     }
 
@@ -72,8 +75,20 @@ public class Streams {
         }
     }
 
-    /** Runs the application until the output's latest count of every word is {@code want}. */
-    static void count(File state, long want) throws Exception {
+    static Map<TopicPartition, Long> ends() {
+        Properties p = copy();
+        p.put("isolation.level", "read_committed");
+        try (var c = new KafkaConsumer<>(p, new StringDeserializer(), new LongDeserializer())) {
+            return c.endOffsets(c.partitionsFor("counts").stream()
+                    .map(i -> new TopicPartition(i.topic(), i.partition())).toList());
+        }
+    }
+
+    /**
+     * Runs the application until the output's latest count of every word is {@code want}. No count written from the
+     * offsets {@code before} on may be 100 or less where they are given: that would be counting from the start again.
+     */
+    static void count(File state, long want, Map<TopicPartition, Long> before) throws Exception {
         Properties p = copy();
         p.put(StreamsConfig.APPLICATION_ID_CONFIG, "word-count");
         p.put(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, StreamsConfig.EXACTLY_ONCE_V2);
@@ -97,7 +112,15 @@ public class Streams {
             long end = System.currentTimeMillis() + 120_000;
             long reached = 0;
             while (System.currentTimeMillis() < end) {
-                c.poll(Duration.ofMillis(200)).forEach(r -> latest.put(r.key(), r.value()));
+                c.poll(Duration.ofMillis(200)).forEach(r -> {
+                    Long from = before.get(new TopicPartition(r.topic(), r.partition()));
+                    if (from != null && r.offset() >= from && r.value() <= want - 100) {
+                        System.err.println("counted again from the start: " + r.key() + " " + r.value()
+                                + " at offset " + r.offset() + " of partition " + r.partition());
+                        System.exit(1);
+                    }
+                    latest.put(r.key(), r.value());
+                });
                 boolean all = latest.size() == 10 && latest.values().stream().allMatch(v -> v == want);
                 if (all && reached == 0) {
                     reached = System.currentTimeMillis();
