@@ -79,7 +79,7 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        max_batch_bytes: None,
         // Only a Kafka client makes a share group.
         kafka: Some(KafkaConfig {
             port: None,

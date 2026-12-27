@@ -83,6 +83,18 @@ pub const FRAME_HEADROOM: usize = 64 * 1024;
 pub const MAX_BATCH_BYTES_RANGE: std::ops::RangeInclusive<usize> =
     lotse_record::LEGACY_MAX_BATCH_LEN..=lotse_rt::MAX_FRAME - FRAME_HEADROOM;
 
+/// The batch limits of a cluster whose file sets `configured`, at
+/// `cluster_version` (ADR 0150): the most a resource may ask for with
+/// `max.message.bytes`, and what one that asks for nothing takes. A file
+/// that sets a limit sets both. Without one a topic may ask for up to the
+/// range's end, as on a Kafka broker, and the rest stay at
+/// [`lotse_record::DEFAULT_MAX_BATCH_LEN`].
+pub fn batch_limits(configured: Option<usize>, cluster_version: Option<u32>) -> (usize, usize) {
+    let most = batch_limit(configured.unwrap_or(*MAX_BATCH_BYTES_RANGE.end()), cluster_version);
+    let default = batch_limit(configured.unwrap_or(lotse_record::DEFAULT_MAX_BATCH_LEN), cluster_version);
+    (most, default)
+}
+
 /// The longest batch, header included, a group takes in a cluster whose
 /// file sets `configured` and whose cluster version in force is
 /// `cluster_version` (ADR 0150): `configured` from 0.5, and 1 MiB before,

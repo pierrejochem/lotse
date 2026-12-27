@@ -15,6 +15,6 @@ They run on pull requests that touch what a Kafka client can see and on every re
 
 ## Known failures
 
-Three of franz-go's regex tests (`TestConsumeRegex`, `TestConsumeRegexShareSkipsInternal`, `Test848RegexBrokerResolves`) need an internal topic, which Lotse does not have yet. They are not skipped.
+Three of franz-go's regex tests (`TestConsumeRegex`, `TestConsumeRegexShareSkipsInternal`, `Test848RegexBrokerResolves`) need an internal topic, which Lotse does not have yet. They are not skipped. A failing run ends with the line `franz-go failures beyond the known ones:`, which should say `none`.
 
 Kafka Streams keeps its consumers on the classic group protocol, so KIP-848 is not tested under Streams.

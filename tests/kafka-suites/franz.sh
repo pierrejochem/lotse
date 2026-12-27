@@ -22,9 +22,8 @@ got=$(git -C "$src/franz-go" rev-parse HEAD)
 # shellcheck source=../kafka-common/cluster.sh
 source "$here/../kafka-common/cluster.sh"
 # franz-go's tests assume a broker without TLS: several give their client a dialer of their own, which franz-go does
-# not allow beside a TLS configuration, and the SCRAM tests configure none. Its tests of large batches write 8 MiB.
+# not allow beside a TLS configuration, and the SCRAM tests configure none.
 LOTSE_TEST_PROXY=1
-LOTSE_TEST_MAX_BATCH_BYTES=16711680
 start_cluster
 
 cd "$src/franz-go/pkg/kgo"
@@ -34,6 +33,14 @@ KGO_SEEDS=$LOTSE_KAFKA_BOOTSTRAP \
     KGO_TEST_RECORDS=${KGO_TEST_RECORDS:-50000} \
     KGO_TEST_SCRAM="$LOTSE_KAFKA_USER_256:$LOTSE_KAFKA_PASSWORD_256:256" \
     KGO_TEST_SCRAM_SEEDS=$LOTSE_KAFKA_BOOTSTRAP \
-    go test -count=1 -timeout 40m "$@" ./...
+    go test -count=1 -timeout 40m "$@" ./... 2>&1 | tee "$src/test.log" || status=$?
+if [ "${status:-0}" != 0 ]; then
+    # The job fails either way; this tells a new failure from the known ones (README.md).
+    new=$(grep -oE '^--- FAIL: [^ ]+' "$src/test.log" | awk '{print $3}' |
+        grep -vxE 'TestConsumeRegex|TestConsumeRegexShareSkipsInternal|Test848RegexBrokerResolves' || true)
+    if grep -qE '^panic:' "$src/test.log"; then new="$new (the run panicked or timed out)"; fi
+    echo "franz-go failures beyond the known ones: ${new:-none}"
+    exit "$status"
+fi
 cluster_ok
 rm -rf "$src"

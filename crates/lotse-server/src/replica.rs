@@ -722,7 +722,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// its last entry (for the last term, the log's end). Below every term
     /// the log holds, `term` itself and the log's start, as Kafka's leader
     /// answers an epoch older than its cache, so a consumer whose position
-    /// is the log start goes on from it. `None` for term 0 or an empty log.
+    /// is the log start goes on from it. An empty log, whose leader wrote no
+    /// no-op (ADR 0167), ends every term up to the current one at its start,
+    /// as Kafka's leader records its epoch before it has a record. `None`
+    /// for term 0, or an empty log and a later term.
     ///
     /// The core keeps terms only from its snapshot on; below it, which a
     /// consumer may still be reading, the log's batch headers say, read by
@@ -740,6 +743,9 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             return Ok(Some(found));
         }
         let start = self.log_start();
+        if runs.last_index() == 0 {
+            return Ok((term <= self.raft.term()).then_some((term, start)));
+        }
         // The runs know every index after the snapshot; below it, the log.
         let limit = runs.snapshot_index().min(self.log.next_offset());
         if runs.last_index() <= start && limit <= start {

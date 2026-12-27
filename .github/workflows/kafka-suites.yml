@@ -25,13 +25,23 @@ on:
       - 'tests/kafka-common/**'
       - 'tests/kafka-suites/**'
       - '.github/workflows/kafka-suites.yml'
+      - 'Makefile'
+      - 'rust-toolchain.toml'
   workflow_dispatch:
+    inputs:
+      records:
+        description: Records franz-go's heavier tests produce
+        type: number
+        default: 50000
   workflow_call:
     inputs:
       records:
         description: Records franz-go's heavier tests produce
         type: number
         default: 50000
+
+permissions:
+  contents: read
 
 env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
