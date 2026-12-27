@@ -135,13 +135,14 @@ pub struct NodeConfig {
     /// before it makes the next one wait (ADR 0148); 0 is no limit.
     /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
     pub connections_per_ip_per_s: u32,
-    /// The longest batch, header included, the cluster takes once it runs
-    /// at cluster version 0.5, and the most a stream's `max.message.bytes`
-    /// may allow (plus 4 bytes, Kafka's header being shorter; ADR 0150).
-    /// [`crate::version::MAX_BATCH_BYTES_RANGE`];
-    /// [`DEFAULT_MAX_BATCH_BYTES`] by default. Before 0.5 the limit is
-    /// 1 MiB whatever this says.
-    pub max_batch_bytes: usize,
+    /// The cluster file's `max_batch_bytes`: the longest batch, header
+    /// included, both by default and at most for a stream's
+    /// `max.message.bytes` (plus 4 bytes, Kafka's header being shorter).
+    /// `None`: [`DEFAULT_MAX_BATCH_BYTES`] by default, and a stream may ask
+    /// for up to the end of [`crate::version::MAX_BATCH_BYTES_RANGE`]
+    /// ([`crate::version::batch_limits`], ADR 0150). Before cluster version
+    /// 0.5 the limit is 1 MiB whatever this says.
+    pub max_batch_bytes: Option<usize>,
     /// Kafka listeners (ADR 0150), on the host of `client_listen`; `None`
     /// serves no Kafka clients.
     pub kafka: Option<crate::kafka::KafkaConfig>,
@@ -2049,9 +2050,13 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         // The batch limit in force (ADR 0150): the file's from cluster
         // version 0.5, 1 MiB before, which a node of the release before
         // can follow. The version is never lowered, so neither is it.
-        let batch_limit = crate::version::batch_limit(cfg.max_batch_bytes, known.state.cluster_version);
-        for group in groups.values_mut() {
-            group.set_batch_limit(batch_limit);
+        // A data group takes up to what one of its resources may ask for,
+        // checked per resource on produce; the cluster's own groups keep the
+        // default.
+        let (most, default) = crate::version::batch_limits(cfg.max_batch_bytes, known.state.cluster_version);
+        for (id, group) in groups.iter_mut() {
+            let internal = [cfg.metadata, cfg.coordinator, cfg.audit.group].contains(&Some(*id));
+            group.set_batch_limit(if internal { default } else { most });
         }
         if known.state.turn.is_some_and(|t| t.node == cfg.id && t.instance != instance) {
             let ready = groups.iter().all(|(g, r)| {
