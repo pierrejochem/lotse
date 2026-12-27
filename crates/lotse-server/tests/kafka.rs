@@ -121,7 +121,7 @@ fn config_with(listeners: Vec<KafkaListener>) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        max_batch_bytes: None,
         kafka: Some(KafkaConfig { port: None, listeners, share_defaults: Default::default() }),
         audit: lotse_server::AuditConfig { group: Some(AUDIT), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
@@ -3280,6 +3280,51 @@ fn offset_for_leader_epoch_follows_raft_terms() {
     });
 }
 
+/// ADR 0167: the leader of an empty partition wrote nothing, and still answers its epoch with its start.
+#[test]
+fn offset_for_leader_epoch_of_an_empty_partition_ends_at_its_start() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders(&rt).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let now = epoch_of(&conn, 4, "orders").await;
+            let req = epoch_request("orders", -1, &[now, now + 3]);
+            assert_eq!(epoch_ends(&conn, 10, 4, &req).await, vec![(0, now, 0), (0, -1, -1)]);
+            stop(node).await;
+        })
+    });
+}
+
+/// As Kafka on `SASL_SSL`: on a connection with a client certificate, the SASL principal acts.
+#[test]
+fn sasl_replaces_the_principal_of_a_client_certificate() {
+    lotse_sim::check_few_seeds(3, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let (node, _root) = with_orders(&rt).await;
+            let ask = MetadataRequest {
+                topics: Some(vec![MetadataRequestTopic { name: Some("orders".into()), ..Default::default() }]),
+                ..metadata_request()
+            };
+            // The certificate alone is alice, who sees the topic.
+            let conn = certified(&rt, "c1").await;
+            send(&conn, 3, 12, 1, 9, &ask).await;
+            let got: MetadataResponse = answer(&conn, 1, 12, true).await;
+            assert_eq!(got.topics[0].error_code, 0);
+            // Signed in as bob, who has no role, it does not.
+            let conn = certified(&rt, "c2").await;
+            assert_eq!(scram(&conn, "bob", "bob-pw").await.error_code, 0);
+            send(&conn, 3, 12, 2, 9, &ask).await;
+            let got: MetadataResponse = answer(&conn, 2, 12, true).await;
+            assert_ne!(got.topics[0].error_code, 0, "the certificate's rights are gone");
+            // A wrong password does not fall back on the certificate.
+            let conn = certified(&rt, "c3").await;
+            assert_eq!(scram(&conn, "bob", "wrong").await.error_code, SASL_AUTHENTICATION_FAILED);
+            assert!(closed(&rt, &conn).await);
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn a_stale_leader_epoch_is_fenced() {
     lotse_sim::check_few_seeds(3, |seed| {
@@ -4415,6 +4460,27 @@ fn a_batch_of_kafka_s_default_limit_is_taken() {
     });
 }
 
+/// As on a Kafka broker, a topic may ask for large batches on a cluster left at its defaults, and only that topic
+/// takes them.
+#[test]
+fn a_topic_may_ask_for_10_mib_on_a_default_cluster() {
+    lotse_sim::check_few_seeds(2, |seed| {
+        Sim::new(seed).run(|rt| async move {
+            let node = node(&rt, lotse_server::DEFAULT_TENANT).await;
+            let root = native(&rt, "admin", "alice", "alice-pw", lotse_server::DEFAULT_TENANT);
+            root.create_stream_with("large", 1, 1, &[("max.message.bytes", "10485760")]).await.unwrap();
+            root.create_stream("orders", 1, 1).await.unwrap();
+            rt.sleep(TICK * 20).await;
+            let conn = kafka_as(&rt, "c1", KAFKA_ADDR, "alice", "alice-pw").await;
+            let r = produce(&conn, 4, 9, &produce_to("large", 0, Some(kafka_of_len(2 << 20)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, 0, "{r:?}");
+            let r = produce(&conn, 5, 9, &produce_to("orders", 0, Some(kafka_of_len(2 << 20)), -1, 5000)).await;
+            assert_eq!(only(&r).error_code, MESSAGE_TOO_LARGE, "{r:?}");
+            stop(node).await;
+        })
+    });
+}
+
 #[test]
 fn a_batch_over_the_topic_s_limit_is_refused_with_10() {
     lotse_sim::check_few_seeds(2, |seed| {
@@ -4451,7 +4517,7 @@ fn a_batch_over_the_topic_s_limit_is_refused_with_10() {
             assert_eq!(own.len(), 1, "one value: {native:?}");
             assert_eq!((own[0].value.as_str(), own[0].source), ("3000", lotse_proto::config_source::DYNAMIC));
             // Never more than the cluster's limit allows.
-            let too_much = root.alter_configs("small", &[("max.message.bytes", "1048589")], &[]).await;
+            let too_much = root.alter_configs("small", &[("max.message.bytes", "16711677")], &[]).await;
             assert!(too_much.is_err(), "{too_much:?}");
             // Removed, the stream goes back to the cluster's limit.
             root.alter_configs("small", &[], &["max.message.bytes"]).await.unwrap();
@@ -4474,7 +4540,7 @@ fn above_1_mib_needs_0_5() {
                     rt.net().verify_peers(true);
                     let config = NodeConfig {
                         versions,
-                        max_batch_bytes: 4 << 20,
+                        max_batch_bytes: Some(4 << 20),
                         ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
                     };
                     let node = Node::start(host, config, |_| Nothing).await.unwrap();
@@ -4626,8 +4692,10 @@ fn a_batch_at_the_cluster_limit_is_fetched_whole() {
         Sim::new(seed).run(|rt| async move {
             let limit = lotse_rt::MAX_FRAME - lotse_server::version::FRAME_HEADROOM;
             rt.net().verify_peers(true);
-            let config =
-                NodeConfig { max_batch_bytes: limit, ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)]) };
+            let config = NodeConfig {
+                max_batch_bytes: Some(limit),
+                ..config_with(vec![listener(lotse_server::DEFAULT_TENANT)])
+            };
             let host = rt.node("n1").with_identity(Some(PeerIdentity::Node(1)));
             let node = Node::start(host, config, |_| Nothing).await.unwrap();
             rt.sleep(TICK * 50).await;
