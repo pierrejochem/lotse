@@ -487,7 +487,7 @@ fn insync_fits(
 /// native one as its setting does. `Err` is Kafka's code and message.
 fn checked(
     configs: &BTreeMap<String, Option<String>>,
-    max_batch_bytes: usize,
+    max_batch_bytes: Option<usize>,
 ) -> Result<BTreeMap<String, Option<String>>, (i16, String)> {
     let invalid = |why: String| (code::INVALID_CONFIG, why);
     let mut native = StreamChange::default();
@@ -1124,7 +1124,11 @@ fn changes(
 /// What can be checked of an alter's operations without the topic: their
 /// form, the names, and the values a SET gives. What an APPEND or SUBTRACT
 /// comes to depends on the topic's configs, which the leader holds.
-fn precheck(ops: &[Op], retention: crate::RetentionConfig, max_batch_bytes: usize) -> Result<(), (i16, String)> {
+fn precheck(
+    ops: &[Op],
+    retention: crate::RetentionConfig,
+    max_batch_bytes: Option<usize>,
+) -> Result<(), (i16, String)> {
     changes(ops, &BTreeMap::new(), retention, false)?;
     let set: BTreeMap<String, Option<String>> =
         ops.iter().filter(|(_, op, _)| *op == SET).map(|(n, _, v)| (n.clone(), v.clone())).collect();
