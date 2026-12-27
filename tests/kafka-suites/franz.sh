@@ -33,14 +33,14 @@ KGO_SEEDS=$LOTSE_KAFKA_BOOTSTRAP \
     KGO_TEST_RECORDS=${KGO_TEST_RECORDS:-50000} \
     KGO_TEST_SCRAM="$LOTSE_KAFKA_USER_256:$LOTSE_KAFKA_PASSWORD_256:256" \
     KGO_TEST_SCRAM_SEEDS=$LOTSE_KAFKA_BOOTSTRAP \
-    go test -count=1 -timeout 40m "$@" ./... 2>&1 | tee "$src/test.log" || status=$?
-if [ "${status:-0}" != 0 ]; then
+    go test -count=1 -timeout 40m "$@" ./... 2>&1 | tee "$src/test.log" || go_status=$?
+if [ "${go_status:-0}" != 0 ]; then
     # The job fails either way; this tells a new failure from the known ones (README.md).
     new=$(grep -oE '^--- FAIL: [^ ]+' "$src/test.log" | awk '{print $3}' |
         grep -vxE 'TestConsumeRegex|TestConsumeRegexShareSkipsInternal|Test848RegexBrokerResolves' || true)
     if grep -qE '^panic:' "$src/test.log"; then new="$new (the run panicked or timed out)"; fi
     echo "franz-go failures beyond the known ones: ${new:-none}"
-    exit "$status"
+    exit "$go_status"
 fi
 cluster_ok
 rm -rf "$src"
