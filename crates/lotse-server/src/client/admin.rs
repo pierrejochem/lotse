@@ -87,7 +87,7 @@ pub(crate) struct AdminView<'a> {
     pub(crate) renewal: &'a crate::auth::RenewalSlot,
     /// The batch limit of the node's cluster file (ADR 0150), which applies
     /// from cluster version 0.5 ([`crate::version::batch_limit`]).
-    pub(crate) max_batch_bytes: usize,
+    pub(crate) max_batch_bytes: Option<usize>,
 }
 
 static NO_VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
@@ -110,7 +110,7 @@ impl Default for AdminView<'_> {
             configured_voters: &[],
             client_cas: &NO_CAS,
             renewal: &NO_RENEWAL,
-            max_batch_bytes: crate::DEFAULT_MAX_BATCH_BYTES,
+            max_batch_bytes: None,
         }
     }
 }
