@@ -24,7 +24,6 @@
 #   LOTSE_TEST_PROXY=1            for tests that only speak plaintext: in front of each node a proxy (socat) takes
 #                                 plaintext on loopback and speaks TLS to the listener with admin's certificate. The
 #                                 nodes advertise the proxies and LOTSE_KAFKA_BOOTSTRAP names them.
-#   LOTSE_TEST_MAX_BATCH_BYTES    the cluster's `max_batch_bytes`, for tests that write longer batches
 
 cluster_ok() { status=0; }
 
@@ -76,9 +75,7 @@ PY
 )
 read -r peer client kafka proxy <<<"$ports"
 advertise=
-max_batch=
 [ -z "${LOTSE_TEST_PROXY:-}" ] || advertise="advertise = \"{host}:$proxy\""
-[ -z "${LOTSE_TEST_MAX_BATCH_BYTES:-}" ] || max_batch="max_batch_bytes = $LOTSE_TEST_MAX_BATCH_BYTES"
 
 user=kafka
 user_256=kafka-256
@@ -95,7 +92,6 @@ config=$work/cluster.toml
 cat >"$config" <<TOML
 [cluster]
 data_dir = "$work/data/node-{id}"
-$max_batch
 
 [tls]
 ca = "$work/tls/ca.pem"
