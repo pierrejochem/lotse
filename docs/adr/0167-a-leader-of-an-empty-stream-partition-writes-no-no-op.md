@@ -24,6 +24,7 @@ entry and no snapshot) has nothing of that kind: a committed entry is in the log
   is safe either way.
 
 ## Consequences
+- With no entry there is no term in the log: `OffsetForLeaderEpoch` answers a term up to the leader's own with the log's start, as Kafka does.
 - A new stream partition starts at offset 0 and an empty one shows no lag.
 - Gaps in offsets after later elections remain, as ADR 0150 says.
 - A partition that existed before this release keeps its offsets.
