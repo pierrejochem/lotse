@@ -10,16 +10,20 @@ url=https://archive.apache.org/dist/kafka/$version/$name.tgz
 # While empty (a new version), it is checked against that file and printed, to be written here.
 pinned=f5ceba8a265ab6bb2d68362b1f6859a95e15d60ef92ba83b43fdf065b557dc18e98d6383c15b9977320e25b3a2c8b6f11decb17b0fa6c0f163423793a0eb95cb
 
+# A download that stalls or breaks is tried again, so that it cannot hold a CI job until its time limit: given up after
+# a minute below 100 kB/s.
+fetch=(curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 --speed-limit 100000 --speed-time 60)
+
 dir=${1:?usage: fetch-kafka.sh <dir>}
 mkdir -p "$dir"
 if [ ! -f "$dir/$name.tgz" ]; then
-    curl -fsSL --retry 3 -o "$dir/$name.tgz.part" "$url"
+    "${fetch[@]}" -o "$dir/$name.tgz.part" "$url"
     mv "$dir/$name.tgz.part" "$dir/$name.tgz"
 fi
 got=$(sha512sum "$dir/$name.tgz" | cut -d' ' -f1)
 want=$pinned
 if [ -z "$want" ]; then
-    want=$(curl -fsSL --retry 3 "$url.sha512" | sed 's/^[^:]*://' | tr -d ' \n\r\t' | tr 'A-F' 'a-f')
+    want=$("${fetch[@]}" "$url.sha512" | sed 's/^[^:]*://' | tr -d ' \n\r\t' | tr 'A-F' 'a-f')
     echo "$name.tgz sha512, not yet pinned: $got" >&2
 fi
 [ "$got" = "$want" ] || { echo "$name.tgz has SHA-512 $got, expected $want" >&2; exit 1; }
