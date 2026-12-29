@@ -32,7 +32,6 @@ use lotse_kafka::messages::{
     PushTelemetryRequest, PushTelemetryResponse,
 };
 use lotse_proto::{ErrorCode, MetadataRequest, Request, kind};
-use lotse_raft::Role;
 use lotse_rt::Runtime;
 
 use super::{
@@ -222,8 +221,7 @@ pub(super) fn producers_of<R: Runtime, S: StateMachine>(
     replica: Option<&Replica<R, S>>,
 ) -> Result<Vec<ProducerState>, i16> {
     let replica = replica.ok_or(code::NOT_LEADER_OR_FOLLOWER)?;
-    let raft = replica.raft_ref();
-    if raft.role() != Role::Leader || raft.log().term_at(replica.applied()) != Some(raft.term()) {
+    if !replica.term_started() {
         return Err(code::NOT_LEADER_OR_FOLLOWER);
     }
     let txns = replica.txns();
@@ -297,6 +295,12 @@ fn state_name(phase: Phase) -> &'static str {
     }
 }
 
+/// Whether `id` is the name of a broker's own producer, which fills an offsets topic (ADR 0169): no client's
+/// transaction, so neither listed nor described, as Kafka has none there.
+fn the_brokers(id: &str) -> bool {
+    id.starts_with(crate::offsets_topic::PREFIX)
+}
+
 /// The states Kafka's `ListTransactions` filters by, as Kafka names them: Lotse's and the two it never is in.
 const KAFKA_STATES: [&str; 8] = [
     "Empty",
@@ -360,7 +364,7 @@ impl Clients {
                         if let Some(error_code) = decided.or(ready) {
                             return refused(error_code);
                         }
-                        let found = (super::groups::id_ok(&transactional_id))
+                        let found = (super::groups::id_ok(&transactional_id) && !the_brokers(&transactional_id))
                             .then(|| ids::key(&tenant, incarnation, &transactional_id))
                             .and_then(|k| Some((state?.get(&k)?, k)));
                         let Some((m, key)) = found else { return refused(TRANSACTIONAL_ID_NOT_FOUND) };
@@ -447,7 +451,7 @@ impl Clients {
             .iter()
             .filter_map(|(key, m)| {
                 let (t, i, id) = ids::parse(key);
-                if t != tenant || i != incarnation {
+                if t != tenant || i != incarnation || the_brokers(id) {
                     return None;
                 }
                 let (producer_id, _, _) = crate::client::coord::kafka_view(m);
@@ -706,7 +710,7 @@ pub(super) fn describe_topic_partitions<R: Runtime, S: StateMachine>(
             error_code: code::NONE,
             name: Some(name.clone()),
             topic_id: topic_id(res.resource_id),
-            is_internal: false,
+            is_internal: name == crate::offsets_topic::PREFIX,
             partitions,
             ..Default::default()
         });

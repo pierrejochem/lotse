@@ -87,7 +87,7 @@ pub(crate) struct AdminView<'a> {
     pub(crate) renewal: &'a crate::auth::RenewalSlot,
     /// The batch limit of the node's cluster file (ADR 0150), which applies
     /// from cluster version 0.5 ([`crate::version::batch_limit`]).
-    pub(crate) max_batch_bytes: usize,
+    pub(crate) max_batch_bytes: Option<usize>,
 }
 
 static NO_VOTERS: BTreeMap<GroupId, Vec<NodeId>> = BTreeMap::new();
@@ -110,7 +110,7 @@ impl Default for AdminView<'_> {
             configured_voters: &[],
             client_cas: &NO_CAS,
             renewal: &NO_RENEWAL,
-            max_batch_bytes: crate::DEFAULT_MAX_BATCH_BYTES,
+            max_batch_bytes: None,
         }
     }
 }
@@ -649,6 +649,11 @@ impl Clients {
         }
         if name == crate::audit::NAME {
             let why = format!("{} is the audit log's name (ADR 0149)", crate::audit::NAME);
+            outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
+            return None;
+        }
+        if name.starts_with(crate::offsets_topic::PREFIX) {
+            let why = format!("names starting with {} are the broker's (ADR 0169)", crate::offsets_topic::PREFIX);
             outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
             return None;
         }

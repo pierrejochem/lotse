@@ -2,7 +2,7 @@ use super::*;
 
 /// [`super::check`] in a cluster with the default batch limit.
 fn check(name: &str, value: &str) -> Result<String, String> {
-    super::check(name, value, crate::DEFAULT_MAX_BATCH_BYTES)
+    super::check(name, value, None)
 }
 
 /// Kafka 4.4.0's documented topic configs, written out from `LogConfig.java` (the `define` calls of its `CONFIG`
@@ -106,29 +106,33 @@ fn stored_values_are_checked_as_kafka_checks_them() {
 #[test]
 fn max_message_bytes_is_at_most_what_the_cluster_s_limit_allows() {
     assert_eq!(LONGER_HEADER, 4);
-    assert_eq!(check(MAX_MESSAGE_BYTES, "1048588").as_deref(), Ok("1048588"), "Kafka's default fits the default");
-    let over = check(MAX_MESSAGE_BYTES, "1048589").unwrap_err();
-    assert!(over.contains("at most 1048588"), "{over}");
-    assert_eq!(super::check(MAX_MESSAGE_BYTES, "4194300", 4 << 20).as_deref(), Ok("4194300"));
-    assert!(super::check(MAX_MESSAGE_BYTES, "4194301", 4 << 20).is_err());
+    // Without a limit in the file a topic may ask for the range's end, as on a Kafka broker.
+    assert_eq!(check(MAX_MESSAGE_BYTES, "10485760").as_deref(), Ok("10485760"));
+    let over = check(MAX_MESSAGE_BYTES, "16711677").unwrap_err();
+    assert!(over.contains("at most 16711676"), "{over}");
+    assert_eq!(super::check(MAX_MESSAGE_BYTES, "4194300", Some(4 << 20)).as_deref(), Ok("4194300"));
+    assert!(super::check(MAX_MESSAGE_BYTES, "4194301", Some(4 << 20)).is_err());
     assert_eq!(check(MAX_MESSAGE_BYTES, "0").as_deref(), Ok("0"), "Kafka's lower bound");
     // A file past the range is clamped: never more than a frame less its headroom, less 4.
-    assert_eq!(super::check(MAX_MESSAGE_BYTES, "16711676", 64 << 20).as_deref(), Ok("16711676"));
-    assert!(super::check(MAX_MESSAGE_BYTES, "16711677", 64 << 20).is_err());
+    assert_eq!(super::check(MAX_MESSAGE_BYTES, "16711676", Some(64 << 20)).as_deref(), Ok("16711676"));
+    assert!(super::check(MAX_MESSAGE_BYTES, "16711677", Some(64 << 20)).is_err());
 }
 
 #[test]
 fn a_stream_s_batch_limit_is_its_max_message_bytes_plus_4_within_the_cluster_s() {
     use lotse_proto::cluster_version::of;
     let mut state = MetadataState { cluster_version: Some(of(0, 5)), ..MetadataState::default() };
-    let four = 4 << 20;
-    assert_eq!(batch_limit(Some(&state), four, 7), four, "the cluster's limit for a stream that sets none");
-    assert_eq!(default_max_message_bytes(Some(&state), crate::DEFAULT_MAX_BATCH_BYTES), 1_048_588);
+    let four = Some(4 << 20);
+    assert_eq!(batch_limit(Some(&state), four, 7), 4 << 20, "the cluster's limit for a stream that sets none");
+    assert_eq!(default_max_message_bytes(Some(&state), None), 1_048_588);
     state.kafka_configs.insert(7, [(MAX_MESSAGE_BYTES.to_string(), "2000".to_string())].into());
     assert_eq!(batch_limit(Some(&state), four, 7), 2004);
-    assert_eq!(batch_limit(Some(&state), four, 8), four, "another stream keeps the cluster's");
+    assert_eq!(batch_limit(Some(&state), four, 8), 4 << 20, "another stream keeps the cluster's");
     state.kafka_configs.insert(7, [(MAX_MESSAGE_BYTES.to_string(), "9000000".to_string())].into());
-    assert_eq!(batch_limit(Some(&state), four, 7), four, "never past the cluster's limit");
+    assert_eq!(batch_limit(Some(&state), four, 7), 4 << 20, "never past the cluster's limit");
+    // No limit in the file: the default for the rest, up to the range's end for the stream that asks.
+    assert_eq!(batch_limit(Some(&state), None, 8), crate::DEFAULT_MAX_BATCH_BYTES);
+    assert_eq!(batch_limit(Some(&state), None, 7), 9_000_004);
     state.cluster_version = Some(of(0, 4));
     assert_eq!(batch_limit(Some(&state), four, 8), 1 << 20, "1 MiB before 0.5");
     assert_eq!(batch_limit(None, four, 8), 1 << 20, "and before the node knows a version");

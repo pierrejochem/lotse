@@ -479,6 +479,11 @@ pub struct Config {
     /// How many chunks of a snapshot may be on their way to one follower
     /// at once (ADR 0103).
     pub snapshot_window: u32,
+    /// A new leader whose log is empty writes no no-op. Nothing of an earlier
+    /// term is there to commit (a committed entry would be in its log), and
+    /// the group's first record then takes index 1. For groups whose indices
+    /// clients see as offsets; off by default.
+    pub skip_noop_on_empty_log: bool,
 }
 
 impl Config {
@@ -496,6 +501,7 @@ impl Config {
             seed: id,
             snapshot_chunk_bytes: 1 << 20,
             snapshot_window: 4,
+            skip_noop_on_empty_log: false,
         }
     }
 }
@@ -675,6 +681,9 @@ pub struct RaftGroup {
     /// may still make the target campaign past stickiness, so the lease is
     /// off for the rest of the term (reads go through ReadIndex).
     transfer_tried: bool,
+    /// While leading: the index the driver must have applied to hold
+    /// everything earlier terms committed; the no-op's, or 0 without one.
+    term_start: u64,
 }
 
 impl RaftGroup {
@@ -737,6 +746,7 @@ impl RaftGroup {
             reads_aborted: Vec::new(),
             transfer: None,
             transfer_tried: false,
+            term_start: 0,
             cfg,
         };
         g.reset_timeout();
@@ -1109,7 +1119,11 @@ impl RaftGroup {
         self.rounds.clear();
         self.transfer_tried = false;
         // Entries of earlier terms only commit through an entry of this term.
-        self.append_own(1, EntryKind::Noop, Bytes::new());
+        // An empty log has none, and nothing was committed that it lacks.
+        self.term_start = 0;
+        if !self.cfg.skip_noop_on_empty_log || self.log.last_index() > 0 {
+            self.term_start = self.append_own(1, EntryKind::Noop, Bytes::new()).0;
+        }
         self.start_round();
         self.maybe_commit();
     }
@@ -1142,6 +1156,12 @@ impl RaftGroup {
     }
 
     // ----- proposals ----------------------------------------------------
+
+    /// Whether this node leads and, with `applied` applied by the driver,
+    /// holds everything earlier terms committed.
+    pub fn term_started(&self, applied: u64) -> bool {
+        self.role() == Role::Leader && applied >= self.term_start
+    }
 
     /// Appends a batch of `records` records as the leader. Returns the
     /// indices it occupies; the driver stamps the batch with
@@ -1261,7 +1281,7 @@ impl RaftGroup {
     /// shows up in [`Ready::reads`] (or [`Ready::reads_aborted`]).
     pub fn read_index(&mut self, ctx: u64) -> Result<(), NotLeader> {
         self.check_leading()?;
-        if self.log.term_at(self.commit) != Some(self.term) {
+        if self.commit < self.term_start {
             // A new leader's commit index may lag: wait for its own entry.
             self.reads_waiting.push(ctx);
             return Ok(());

@@ -14,6 +14,7 @@ pub mod batch;
 pub mod consumer;
 pub mod frame;
 pub mod messages;
+pub mod offsets_topic;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod wire;

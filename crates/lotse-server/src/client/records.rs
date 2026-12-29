@@ -30,7 +30,6 @@ use lotse_proto::{
     DeleteRecordsPartitionResponse, DeleteRecordsRequest, DeleteRecordsResourceResponse, DeleteRecordsResponse,
     ErrorCode, Response, delete_records,
 };
-use lotse_raft::Role;
 use lotse_rt::{Instant, Runtime};
 
 use super::{Clients, ClusterView, Outbox, hint, outcome};
@@ -103,7 +102,7 @@ impl Clients {
                     None => out.error = view.absent(res.resource_id, group),
                     Some((g, replica)) => {
                         let raft = replica.raft_ref();
-                        if raft.role() != Role::Leader || raft.log().term_at(replica.applied()) != Some(raft.term()) {
+                        if !replica.term_started() {
                             out.error = ErrorCode::NOT_LEADER;
                             out.leader_hint = hint(raft);
                         } else if let Some(code) = too_early {

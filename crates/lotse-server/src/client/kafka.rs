@@ -278,6 +278,11 @@ impl Outbox {
         Outbox { kafka: Some(Mutex::new(out)), ..Outbox::default() }
     }
 
+    /// The tenant of the Kafka listener this outbox's connection came in on.
+    pub(crate) fn kafka_tenant(&self) -> Option<String> {
+        Some(self.kafka.as_ref()?.lock().expect("kafka outbox lock").listener.tenant.clone())
+    }
+
     /// Takes a place in line for the answer to `correlation_id`; false when
     /// a request with that id is still waiting for its answer.
     pub(crate) fn kafka_reserve(&self, correlation_id: u32) -> bool {
@@ -1252,7 +1257,7 @@ fn describe(
         error_code: code::NONE,
         name: Some(res.name.clone()),
         topic_id: topic_id(res.resource_id),
-        is_internal: false,
+        is_internal: res.name == crate::offsets_topic::PREFIX,
         partitions,
         ..Default::default()
     }
@@ -1328,6 +1333,7 @@ mod describe;
 mod fetch;
 mod group_admin;
 mod groups;
+pub(crate) mod names;
 mod offsets;
 mod partitions;
 mod produce;

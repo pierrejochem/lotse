@@ -1003,6 +1003,9 @@ pub enum InternalControl {
     /// acknowledged, archived or available. Written into the coordinator
     /// group, only from cluster version 0.5.
     ShareState,
+    /// Which changes Kafka's offsets topic still has to be told (ADR 0169), in
+    /// the coordinator group, only from cluster version 0.5.
+    OffsetsTopic,
 }
 
 /// Builds an internal control batch carrying `payload`.
@@ -1029,6 +1032,7 @@ pub fn internal_control_batch(kind: InternalControl, payload: &[u8]) -> Result<B
         InternalControl::ClassicGroup => 11,
         InternalControl::LogStart => 12,
         InternalControl::ShareState => 13,
+        InternalControl::OffsetsTopic => 14,
     };
     let mut key = [0u8; 4]; // version u16 | type u16
     key[2..].copy_from_slice(&ty.to_le_bytes());
@@ -1556,6 +1560,7 @@ pub fn control(batch: &Batch) -> Result<Option<Control>, Error> {
         11 => Control::Internal(InternalControl::ClassicGroup, value),
         12 => Control::Internal(InternalControl::LogStart, value),
         13 => Control::Internal(InternalControl::ShareState, value),
+        14 => Control::Internal(InternalControl::OffsetsTopic, value),
         _ => return Err(Error::Malformed("unknown control type")),
     }))
 }

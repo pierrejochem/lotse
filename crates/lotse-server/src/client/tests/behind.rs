@@ -838,7 +838,7 @@ fn a_leader_behind_refuses_a_long_produce_retriably() {
                 }],
             };
             let mut v = view(rt.now(), behind);
-            v.admin.max_batch_bytes = 2 << 20;
+            v.admin.max_batch_bytes = Some(2 << 20);
             let last = groups[&G].raft_ref().last_index();
             let mut clients = Clients::default();
             clients.produce(outbox.clone(), 3, req, (&Principal::Anonymous, true, None), &v, &mut groups);

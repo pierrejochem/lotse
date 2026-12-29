@@ -135,13 +135,14 @@ pub struct NodeConfig {
     /// before it makes the next one wait (ADR 0148); 0 is no limit.
     /// [`crate::DEFAULT_CONNECTIONS_PER_IP_PER_S`] by default.
     pub connections_per_ip_per_s: u32,
-    /// The longest batch, header included, the cluster takes once it runs
-    /// at cluster version 0.5, and the most a stream's `max.message.bytes`
-    /// may allow (plus 4 bytes, Kafka's header being shorter; ADR 0150).
-    /// [`crate::version::MAX_BATCH_BYTES_RANGE`];
-    /// [`DEFAULT_MAX_BATCH_BYTES`] by default. Before 0.5 the limit is
-    /// 1 MiB whatever this says.
-    pub max_batch_bytes: usize,
+    /// The cluster file's `max_batch_bytes`: the longest batch, header
+    /// included, both by default and at most for a stream's
+    /// `max.message.bytes` (plus 4 bytes, Kafka's header being shorter).
+    /// `None`: [`DEFAULT_MAX_BATCH_BYTES`] by default, and a stream may ask
+    /// for up to the end of [`crate::version::MAX_BATCH_BYTES_RANGE`]
+    /// ([`crate::version::batch_limits`], ADR 0150). Before cluster version
+    /// 0.5 the limit is 1 MiB whatever this says.
+    pub max_batch_bytes: Option<usize>,
     /// Kafka listeners (ADR 0150), on the host of `client_listen`; `None`
     /// serves no Kafka clients.
     pub kafka: Option<crate::kafka::KafkaConfig>,
@@ -163,15 +164,24 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     /// The Raft settings of one of this node's groups: its election timeout
-    /// and heartbeat in ticks (ADR 0144).
-    fn raft(&self, seed: u64, voters: Vec<NodeId>) -> Config {
+    /// and heartbeat in ticks (ADR 0144). The new leader of a `stream`
+    /// partition with an empty log writes no no-op, so the partition's first
+    /// record is at offset 0 (ADR 0167).
+    fn raft(&self, seed: u64, voters: Vec<NodeId>, stream: bool) -> Config {
         Config {
             seed,
+            skip_noop_on_empty_log: stream,
             pre_vote: self.pre_vote,
             election_ticks: ticks(self.election_timeout, self.tick),
             heartbeat_ticks: ticks(self.heartbeat_interval, self.tick),
             ..Config::new(self.id, voters)
         }
+    }
+
+    /// Whether `g` replicates a stream partition, whose indices clients see
+    /// as offsets: not a `queue` and none of the broker's own groups.
+    fn is_stream(&self, g: GroupId, queue: bool) -> bool {
+        !queue && self.metadata != Some(g) && self.coordinator != Some(g) && self.audit.group != Some(g)
     }
 
     /// The election timeout in whole ticks, as the groups count it.
@@ -319,6 +329,8 @@ fn core_groups(cfg: &NodeConfig) -> Vec<GroupId> {
 struct Moves {
     /// Voters reported in place, per group, and when.
     reported: BTreeMap<GroupId, (Vec<NodeId>, lotse_rt::Instant)>,
+    /// Tenants whose offsets stream name is taken, warned about once.
+    offsets_taken: BTreeSet<String>,
     /// When this node last handed a group's leadership over.
     last_handover: Option<lotse_rt::Instant>,
     /// When it last tried for each group, so that a preferred leader that
@@ -566,6 +578,33 @@ fn membership_pass<R: Runtime, S: StateMachine>(
         let _ = meta.propose_internal(own(crate::metadata::Change::ScramSaltKey {
             key: lotse_auth::scram::SaltKey::from_bytes(key),
         }));
+    }
+    // Each tenant with a Kafka listener gets its offsets stream (ADR 0169), once the version allows its record.
+    if state.writes(crate::version::KAFKA_SINCE)
+        && let Some(kafka) = &cfg.kafka
+    {
+        let mut load = crate::metadata::load(&known.active, cfg.groups.len(), state);
+        for tenant in kafka.listeners.iter().map(|l| &l.tenant).collect::<BTreeSet<_>>() {
+            if !known.access.tenants.contains_key(tenant) {
+                continue;
+            }
+            let name = crate::offsets_topic::stream_name(tenant);
+            if let Some(held) = state.id_of(&name) {
+                if !state.offsets_streams.contains(&held) && moves.offsets_taken.insert(tenant.clone()) {
+                    tracing::warn!(
+                        %tenant,
+                        %name,
+                        "a stream of this name exists already, so the tenant's offsets topic is not filled"
+                    );
+                }
+                continue;
+            }
+            let replication = known.active.len().min(3);
+            let partitions =
+                crate::metadata::place(&known.active, &mut load, replication, kafka.offsets_partitions as usize);
+            let tenant = tenant.clone();
+            let _ = meta.propose_internal(own(crate::metadata::Change::CreateOffsetsStream { tenant, partitions }));
+        }
     }
     for change in
         releases.into_iter().chain(crate::membership::plan(state, &core, configured_voters, &known.active, &sizes))
@@ -1234,8 +1273,8 @@ impl<R: Runtime> Node<R> {
         let voters = first_voters(&rt, &cfg).await?;
         let mut groups = BTreeMap::new();
         for &g in &cfg.groups {
-            let raft = cfg.raft(rt.next_u64(), voters.clone());
             let queue = cfg.queues.iter().any(|q| q.group == g);
+            let raft = cfg.raft(rt.next_u64(), voters.clone(), cfg.is_stream(g, queue));
             let options = ReplicaOptions {
                 max_producers: cfg.max_producers,
                 queue,
@@ -1497,6 +1536,155 @@ async fn audit_pump<R: Runtime, S: StateMachine>(
         }
     });
     Ok(())
+}
+
+/// Fills the tenants' offsets topics (ADR 0169), from the coordinator group's leader.
+struct OffsetsCopy<R: Runtime> {
+    /// How each tenant's writer is made: a named producer, so that the writer of a later term fences this one.
+    config: lotse_client::ClientConfig,
+    writers: BTreeMap<String, OffsetsWriter<R>>,
+    /// The term and last index of the records proposed, until they apply.
+    proposed: Option<(u64, u64)>,
+}
+
+/// One tenant's writer in one term.
+struct OffsetsWriter<R: Runtime> {
+    term: u64,
+    client: Arc<lotse_client::Client<R>>,
+    job: Arc<Mutex<crate::offsets_topic::WriterState>>,
+}
+
+impl<R: Runtime> OffsetsCopy<R> {
+    /// Tells the coordinator group which tenants have a topic to fill, writes what changed, one write per tenant at
+    /// a time, and records each round written.
+    fn pass<S: StateMachine>(
+        &mut self,
+        rt: &R,
+        cfg: &NodeConfig,
+        groups: &mut BTreeMap<GroupId, Replica<R, S>>,
+        known: &Known,
+        shared: &Arc<Shared>,
+        jobs: &Live,
+    ) -> Result<(), crate::replica::Error> {
+        use crate::offsets_topic::{OffsetsRecord, Step, offsets_topic_record};
+        let (Some(meta), Some(coordinator)) = (cfg.metadata, cfg.coordinator) else { return Ok(()) };
+        let Some(meta) = groups.get(&meta) else { return Ok(()) };
+        let applied = meta.applied();
+        let metadata = meta.metadata();
+        let Some(group) = groups.get(&coordinator) else { return Ok(()) };
+        let raft = group.raft_ref();
+        let term = raft.term();
+        if raft.role() != Role::Leader || raft.log().term_at(group.applied()) != Some(term) {
+            return Ok(());
+        }
+        if self.proposed.is_some_and(|(t, i)| t == term && group.applied() < i) {
+            return Ok(());
+        }
+        self.proposed = None;
+        let dirty = group.coordinator().dirty();
+        let mut records = crate::offsets_topic::switches(dirty, metadata, applied);
+        let incarnation = |tenant: &str| metadata.incarnations.get(tenant).copied().unwrap_or(0);
+        let with_stream = crate::offsets_topic::tenants_with_stream(metadata);
+        let now = rt.now();
+        for tenant in &with_stream {
+            if dirty.tenants.get(*tenant) != Some(&incarnation(tenant)) {
+                continue;
+            }
+            let stale = |w: &OffsetsWriter<R>| w.term != term || w.job.lock().expect("offsets job lock").fenced;
+            if self.writers.get(*tenant).is_none_or(stale) {
+                let mut config = self.config.clone();
+                config.producer_name = Some(crate::offsets_topic::stream_name(tenant));
+                let client = Arc::new(lotse_client::Client::new(rt.clone(), config));
+                self.writers.insert(tenant.to_string(), OffsetsWriter { term, client, job: Arc::default() });
+            }
+            let writer = &self.writers[*tenant];
+            let retry = rt.now() + cfg.tick * 50;
+            let step = writer.job.lock().expect("offsets job lock").next(now);
+            match step {
+                None => continue,
+                Some(Step::Start) => {
+                    let (client, job, stop) = (writer.client.clone(), writer.job.clone(), shared.stop.clone());
+                    jobs.spawn(rt, async move {
+                        let started = matches!(race(client.start_producer(), &[&stop]).await, Some(Ok(())));
+                        let mut job = job.lock().expect("offsets job lock");
+                        job.in_flight = false;
+                        job.started = started;
+                        job.not_before = (!started).then_some(retry);
+                    });
+                    continue;
+                }
+                Some(Step::Confirm) => {
+                    records.push(OffsetsRecord::Copied { tenant: tenant.to_string(), through: 0 });
+                    continue;
+                }
+                Some(Step::Record(through)) => {
+                    records.push(OffsetsRecord::Copied { tenant: tenant.to_string(), through });
+                    continue;
+                }
+                Some(Step::Write) => {}
+            }
+            let state = group.coordinator();
+            let Some(stream) = metadata
+                .offsets_streams
+                .iter()
+                .copied()
+                .find(|id| metadata.streams.get(id).is_some_and(|s| s.tenant == *tenant))
+            else {
+                writer.job.lock().expect("offsets job lock").in_flight = false;
+                continue;
+            };
+            // What the stream takes, not what the cluster's largest may.
+            let limit = crate::kafka_configs::batch_limit(Some(metadata), cfg.max_batch_bytes, stream);
+            let round = crate::offsets_topic::copy::round(
+                dirty,
+                state.groups(),
+                metadata,
+                &known.access,
+                &known.deleted,
+                tenant,
+                limit,
+            );
+            let Some(round) = round else {
+                writer.job.lock().expect("offsets job lock").in_flight = false;
+                continue;
+            };
+            let (client, job, stop) = (writer.client.clone(), writer.job.clone(), shared.stop.clone());
+            jobs.spawn(rt, async move {
+                let (mut written, mut fenced) = (true, false);
+                for (partition, batch) in round.batches {
+                    let write = client.produce_to(&round.stream, round.resource_id, partition, batch);
+                    let answer = race(write, &[&stop]).await;
+                    if !matches!(answer, Some(Ok(_))) {
+                        written = false;
+                        fenced = matches!(
+                            answer,
+                            Some(Err(lotse_client::ClientError::Broker {
+                                code: lotse_proto::ErrorCode::PRODUCER_FENCED,
+                                ..
+                            }))
+                        );
+                        break;
+                    }
+                }
+                let mut job = job.lock().expect("offsets job lock");
+                job.in_flight = false;
+                job.fenced = fenced;
+                job.written = written.then_some(round.through);
+                job.not_before = (!written).then_some(retry);
+            });
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let Some(group) = groups.get_mut(&coordinator) else { return Ok(()) };
+        for record in records {
+            // Refused only by a leader that is one no longer: the next one goes on.
+            if let Ok(p) = group.propose_internal(offsets_topic_record(&record)) {
+                self.proposed = Some((term, p.last));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Tasks that come and go (marker jobs), counted so that the node can wait
@@ -1905,6 +2093,16 @@ async fn main_loop<R: Runtime, S: StateMachine>(
     let (mut next_sizes, sizing) = (started, Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut next_membership = started;
     let mut moves = Moves::default();
+    let mut offsets_copy: OffsetsCopy<R> = OffsetsCopy {
+        config: lotse_client::ClientConfig {
+            request_timeout: cfg.tick * 100,
+            retry_for,
+            backoff: cfg.tick * 5,
+            ..lotse_client::ClientConfig::new(cfg.client_addrs.values().cloned().collect())
+        },
+        writers: BTreeMap::new(),
+        proposed: None,
+    };
     // While leaving (ADR 0114): when the node stops at the latest, and when
     // it last asked each group's voters to take over.
     let mut leave_until: Option<lotse_rt::Instant> = None;
@@ -2040,9 +2238,16 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         // The batch limit in force (ADR 0150): the file's from cluster
         // version 0.5, 1 MiB before, which a node of the release before
         // can follow. The version is never lowered, so neither is it.
-        let batch_limit = crate::version::batch_limit(cfg.max_batch_bytes, known.state.cluster_version);
-        for group in groups.values_mut() {
-            group.set_batch_limit(batch_limit);
+        // The offsets topic's commit times come from these stamps (ADR 0169).
+        let record_time = known.state.writes(crate::version::KAFKA_SINCE).then(|| rt.unix_time().as_millis() as i64);
+        // A data group takes up to what one of its resources may ask for,
+        // checked per resource on produce; the cluster's own groups keep the
+        // default.
+        let (most, default) = crate::version::batch_limits(cfg.max_batch_bytes, known.state.cluster_version);
+        for (id, group) in groups.iter_mut() {
+            let internal = [cfg.metadata, cfg.coordinator, cfg.audit.group].contains(&Some(*id));
+            group.set_batch_limit(if internal { default } else { most });
+            group.set_record_time(record_time);
         }
         if known.state.turn.is_some_and(|t| t.node == cfg.id && t.instance != instance) {
             let ready = groups.iter().all(|(g, r)| {
@@ -2377,6 +2582,7 @@ async fn main_loop<R: Runtime, S: StateMachine>(
         }
         audit_pump(rt, cfg, groups, &marker_client, &auth.audit, shared, jobs).await?;
         audit_events(rt, cfg, &known.state, &auth.audit, &marker_client, shared, jobs);
+        offsets_copy.pass(rt, cfg, groups, &known, shared, jobs)?;
         if rt.now() >= next_membership {
             next_membership = rt.now() + cfg.tick * MEMBERSHIP_EVERY_TICKS;
             let leaders = &clients.leaders;
@@ -2976,6 +3182,7 @@ impl Known {
         auth.set_salt_key(state.scram_salt_key);
         let mut known = Known::configured(cfg);
         known.access = Access::build(&cfg.auth, &configured_ids(cfg), &state);
+        known.access.verifies_peers = rt.verifies_peers();
         auth.set_tenants(known.access.tenants.keys().cloned());
         known.limits = crate::throttle::Limits::of(&state);
         auth.set_limits(&known.limits);
@@ -3096,7 +3303,7 @@ impl Known {
                 && !groups.contains_key(&g)
             {
                 let first = state.initial_voters(g).unwrap_or(voters).to_vec();
-                let raft = cfg.raft(rt.next_u64(), first);
+                let raft = cfg.raft(rt.next_u64(), first, cfg.is_stream(g, queue));
                 let options = ReplicaOptions {
                     max_producers: cfg.max_producers,
                     queue,
@@ -3128,6 +3335,7 @@ impl Known {
                 groups.insert(g, replica);
             }
         }
+        known.access.kafka_names = crate::client::KafkaNames::build(&known.access, &known.streams);
         known.state = state;
         *self = known;
         Ok(closed)
@@ -3161,7 +3369,7 @@ async fn tag_on_disk<R: Runtime, S: StateMachine>(
         return Ok(0);
     }
     let first = state.initial_voters(g).or_else(|| state.voters_of(g)).unwrap_or(&[]).to_vec();
-    let raft = cfg.raft(rt.next_u64(), first);
+    let raft = cfg.raft(rt.next_u64(), first, false);
     let replica = Replica::open_with(rt.clone(), dir, raft, factory(g), cfg.log, ReplicaOptions::default()).await?;
     Ok(replica.raft_ref().membership().tag)
 }

@@ -79,7 +79,7 @@ fn config(id: NodeId) -> NodeConfig {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        max_batch_bytes: None,
         // Only a Kafka client makes a share group.
         kafka: Some(KafkaConfig {
             port: None,
@@ -94,6 +94,7 @@ fn config(id: NodeId) -> NodeConfig {
                 record_lock_duration_ms: Some(20_000),
                 ..Default::default()
             },
+            offsets_partitions: 1,
         }),
         audit: lotse_server::AuditConfig { group: Some(3), ..lotse_server::AuditConfig::default() },
         versions: Default::default(),
@@ -210,7 +211,9 @@ fn a_viewer_can_look_but_not_produce() {
             assert_eq!(overview["cluster_version_error"], Value::Null, "a refusal is not an error: {overview}");
             let mut seen = names(&ok(&v, "list_resources", json!({})).await);
             seen.sort();
-            assert_eq!(seen, vec!["jobs".to_string(), "orders".to_string()], "what the viewer may see");
+            // The tenant has a Kafka listener, so it has an offsets topic, under its native name (ADR 0169).
+            let expected = ["__consumer_offsets.shop", "jobs", "orders"].map(str::to_string);
+            assert_eq!(seen, expected, "what the viewer may see");
             let stream = ok(&v, "describe_stream", json!({"name": "orders"})).await;
             assert_eq!(stream["partitions"].as_array().unwrap().len(), 2, "{stream}");
             ok(&v, "describe_queue", json!({"name": "jobs"})).await;

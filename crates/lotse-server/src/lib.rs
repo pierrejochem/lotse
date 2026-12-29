@@ -24,6 +24,7 @@ mod leaders;
 mod membership;
 mod metadata;
 mod node;
+mod offsets_topic;
 pub mod ops;
 mod producers;
 mod quota;

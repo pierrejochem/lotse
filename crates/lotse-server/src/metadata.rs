@@ -320,6 +320,9 @@ pub(crate) enum Change {
     /// tenant's configs while it holds [`MAX_CONFIGURED_GROUPS_PER_TENANT`].
     /// Written only from cluster version 0.5, as tag 53.
     AlterGroupConfig { tenant: String, group: String, configs: BTreeMap<String, Option<String>> },
+    /// The metadata leader creates `tenant`'s offsets stream (ADR 0169), from cluster version 0.5: a compacted
+    /// stream under [`crate::offsets_topic::stream_name`] that no client writes, changes or deletes.
+    CreateOffsetsStream { tenant: String, partitions: Vec<Vec<NodeId>> },
 }
 
 /// Which runtime resources a node knows to be deleted: those with a
@@ -786,6 +789,8 @@ pub(crate) struct MetadataState {
     /// Kafka group configs, by tenant and group id: the keys set, name to
     /// value; a group without any has no entry. They go with their tenant.
     pub(crate) group_configs: BTreeMap<(String, String), crate::kafka_configs::group::GroupConfigs>,
+    /// The streams the broker made as tenants' offsets topics (ADR 0169); they go with their tenant.
+    pub(crate) offsets_streams: BTreeSet<u64>,
     /// The index of the `AuditCopied` record that said so: itself nothing
     /// the audit log waits for.
     pub(crate) audit_copied_at: u64,
@@ -887,6 +892,40 @@ impl MetadataState {
     pub(crate) fn audit_lag(&self, applied: u64) -> u64 {
         let own = u64::from(self.audit_copied_at > self.audit_copied && self.audit_copied_at <= applied);
         applied.saturating_sub(self.audit_copied).saturating_sub(own)
+    }
+
+    /// Removes the runtime resource `resource_id` at `index`, leaving a tombstone.
+    fn delete_resource(&mut self, index: u64, resource_id: u64) {
+        // A queue that another names as its dead-letter queue stays:
+        // what it receives would have nowhere to go.
+        if self.is_dead_letter_of_any(resource_id).is_some() {
+            return;
+        }
+        self.replication.remove(&resource_id);
+        self.segment_ms.remove(&resource_id);
+        self.kafka_configs.remove(&resource_id);
+        self.offsets_streams.remove(&resource_id);
+        let groups = if let Some(s) = self.streams.remove(&resource_id) {
+            for (g, _) in &s.partitions {
+                self.pins.remove(g);
+                self.placed.remove(g);
+            }
+            s.partitions.len() as u32
+        } else if let Some(q) = self.queues.remove(&resource_id) {
+            for list in self.bindings.values_mut() {
+                list.retain(|b| b.queue_id != resource_id);
+            }
+            self.pins.remove(&q.group);
+            self.placed.remove(&q.group);
+            1
+        } else if self.exchanges.remove(&resource_id).is_some() {
+            0
+        } else {
+            // Unknown or deleted already: nothing to do.
+            return;
+        };
+        self.bindings.remove(&resource_id);
+        self.deleted.insert(resource_id, Tombstone { groups, at: index });
     }
 
     /// Creates a stream from a create record at `index`, unless its name is
@@ -1069,7 +1108,8 @@ impl MetadataState {
 
     /// How many runtime resources `tenant` holds.
     pub(crate) fn resources_in(&self, tenant: &str) -> usize {
-        self.streams.values().filter(|s| s.tenant == tenant).count()
+        let own = |s: &&DynStream| s.tenant == tenant && !self.offsets_streams.contains(&s.resource_id);
+        self.streams.values().filter(own).count()
             + self.queues.values().filter(|q| q.tenant == tenant).count()
             + self.exchanges.values().filter(|x| x.tenant == tenant).count()
     }
@@ -1204,37 +1244,7 @@ impl MetadataState {
                     list.retain(|b| *b != binding);
                 }
             }
-            Change::Delete { resource_id } => {
-                // A queue that another names as its dead-letter queue stays:
-                // what it receives would have nowhere to go.
-                if self.is_dead_letter_of_any(resource_id).is_some() {
-                    return Ok(());
-                }
-                self.replication.remove(&resource_id);
-                self.segment_ms.remove(&resource_id);
-                self.kafka_configs.remove(&resource_id);
-                let groups = if let Some(s) = self.streams.remove(&resource_id) {
-                    for (g, _) in &s.partitions {
-                        self.pins.remove(g);
-                        self.placed.remove(g);
-                    }
-                    s.partitions.len() as u32
-                } else if let Some(q) = self.queues.remove(&resource_id) {
-                    for list in self.bindings.values_mut() {
-                        list.retain(|b| b.queue_id != resource_id);
-                    }
-                    self.pins.remove(&q.group);
-                    self.placed.remove(&q.group);
-                    1
-                } else if self.exchanges.remove(&resource_id).is_some() {
-                    0
-                } else {
-                    // Unknown or deleted already: nothing to do.
-                    return Ok(());
-                };
-                self.bindings.remove(&resource_id);
-                self.deleted.insert(resource_id, Tombstone { groups, at: index });
-            }
+            Change::Delete { resource_id } => self.delete_resource(index, resource_id),
             Change::ForgetDeleted { resource_ids } => {
                 for id in resource_ids {
                     self.deleted.remove(&id);
@@ -1288,6 +1298,15 @@ impl MetadataState {
             Change::DeleteTenant { name } => {
                 // Checked when proposed; a create may have come in between.
                 if self.resources_in(&name) == 0 {
+                    let offsets: Vec<u64> = self
+                        .offsets_streams
+                        .iter()
+                        .copied()
+                        .filter(|id| self.streams.get(id).is_some_and(|s| s.tenant == name))
+                        .collect();
+                    for id in offsets {
+                        self.delete_resource(index, id);
+                    }
                     self.tenants.remove(&name);
                     self.deleted_tenants.insert(name.clone());
                     self.bindings_of_roles.retain(|b| b.role.cluster_wide() || b.tenant != name);
@@ -1296,6 +1315,14 @@ impl MetadataState {
                     self.acls.remove(&name);
                     // A tenant created again starts without them.
                     self.group_configs.retain(|(t, _), _| *t != name);
+                }
+            }
+            Change::CreateOffsetsStream { tenant, partitions } => {
+                // A name taken, by a client of an earlier release say, stays theirs.
+                let name = crate::offsets_topic::stream_name(&tenant);
+                let settings = StreamSettings { cleanup: Some(Cleanup::Compact), ..StreamSettings::default() };
+                if self.create_stream(index, name, tenant, partitions, settings) {
+                    self.offsets_streams.insert(resource_id(index));
                 }
             }
             Change::AddAcls { tenant, acls } => {
@@ -1841,7 +1868,7 @@ impl MetadataState {
         // credentials (ADR 0159, the same), the made-up salt key (ADR
         // 0163, the same), the pins a Kafka preferred election set, which
         // go once their node leads (ADR 0160, the same), Kafka group configs
-        // (part 5a, the same). A later section needs
+        // (part 5a, the same), the offsets streams (ADR 0169, the same). A later section needs
         // the ones before it, empty or not.
         let compacting: Vec<&DynStream> = self.streams.values().filter(|s| s.settings.has_compaction()).collect();
         let single: Vec<u64> = self.queues.values().filter(|q| q.limits.single_active).map(|q| q.resource_id).collect();
@@ -1868,7 +1895,9 @@ impl MetadataState {
             self.users.iter().filter_map(|(n, c)| Some((n, c.sha256.as_ref()?))).collect();
         let token_scram: Vec<(&u64, &TokenScram)> =
             self.tokens.iter().filter_map(|(id, t)| Some((id, t.scram.as_deref()?))).collect();
-        let sections = if !self.group_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+        let sections = if !self.offsets_streams.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
+            31
+        } else if !self.group_configs.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             30
         } else if !self.releasing_pins.is_empty() && self.writes(crate::version::KAFKA_SINCE) {
             29
@@ -2180,6 +2209,12 @@ impl MetadataState {
                 put_str(&mut b, tenant);
                 put_str(&mut b, group);
                 put_str_map(&mut b, configs);
+            }
+        }
+        if sections >= 31 {
+            b.put_u32_le(self.offsets_streams.len() as u32);
+            for id in &self.offsets_streams {
+                b.put_u64_le(*id);
             }
         }
         b.freeze()
@@ -2553,6 +2588,16 @@ impl MetadataState {
             }
         }
         if b.has_remaining() {
+            for _ in 0..count(b)? {
+                need(b, 8)?;
+                let id = b.get_u64_le();
+                if !s.streams.contains_key(&id) {
+                    return Err("an offsets stream that is no stream".into());
+                }
+                s.offsets_streams.insert(id);
+            }
+        }
+        if b.has_remaining() {
             return Err("metadata state has trailing bytes".into());
         }
         Ok(s)
@@ -2887,6 +2932,14 @@ fn change_bytes(change: &Change) -> Bytes {
             b.put_u8(47);
             put_str(&mut b, tenant);
             put_acls(&mut b, acls.iter());
+        }
+        Change::CreateOffsetsStream { tenant, partitions } => {
+            b.put_u8(54);
+            put_str(&mut b, tenant);
+            b.put_u32_le(partitions.len() as u32);
+            for voters in partitions {
+                put_nodes(&mut b, voters);
+            }
         }
         Change::AlterGroupConfig { tenant, group, configs } => {
             b.put_u8(53);
@@ -3459,6 +3512,11 @@ fn decode_change(mut b: &[u8]) -> Result<Change, String> {
                 configs.insert(name, value);
             }
             Change::AlterGroupConfig { tenant, group, configs }
+        }
+        54 => {
+            let tenant = get_str(b)?;
+            let partitions = (0..count(b)?).map(|_| get_nodes(b)).collect::<Result<_, _>>()?;
+            Change::CreateOffsetsStream { tenant, partitions }
         }
         _ => return Err("unknown metadata change".into()),
     };

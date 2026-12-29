@@ -202,7 +202,7 @@ pub(crate) const LONGER_HEADER: usize = lotse_record::HEADER_LEN - lotse_kafka::
 /// ([`crate::version::batch_limit`] of the file's `configured`), and less
 /// when the stream sets `max.message.bytes`, its value plus
 /// [`LONGER_HEADER`]. One value, the stored one, is enforced and reported.
-pub(crate) fn batch_limit(state: Option<&MetadataState>, configured: usize, resource_id: u64) -> usize {
+pub(crate) fn batch_limit(state: Option<&MetadataState>, configured: Option<usize>, resource_id: u64) -> usize {
     batch_limit_at(state, configured, resource_id, state.and_then(|s| s.cluster_version))
 }
 
@@ -211,19 +211,20 @@ pub(crate) fn batch_limit(state: Option<&MetadataState>, configured: usize, reso
 /// for good (ADR 0164).
 pub(crate) fn batch_limit_at(
     state: Option<&MetadataState>,
-    configured: usize,
+    configured: Option<usize>,
     resource_id: u64,
     cluster_version: Option<u32>,
 ) -> usize {
-    let cluster = crate::version::batch_limit(configured, cluster_version);
+    let (most, default) = crate::version::batch_limits(configured, cluster_version);
     let own = state.and_then(|s| s.kafka_configs.get(&resource_id)?.get(MAX_MESSAGE_BYTES)?.parse::<usize>().ok());
-    own.map_or(cluster, |m| cluster.min(m.saturating_add(LONGER_HEADER)))
+    own.map_or(default, |m| most.min(m.saturating_add(LONGER_HEADER)))
 }
 
-/// `max.message.bytes` of a stream that sets none: the cluster's limit in
-/// force less [`LONGER_HEADER`]; Kafka's default, 1,048,588, by default.
-pub(crate) fn default_max_message_bytes(state: Option<&MetadataState>, configured: usize) -> usize {
-    crate::version::batch_limit(configured, state.and_then(|s| s.cluster_version)) - LONGER_HEADER
+/// `max.message.bytes` of a stream that sets none: the cluster's default in
+/// force less [`LONGER_HEADER`]; Kafka's default, 1,048,588, unless the file
+/// sets a limit.
+pub(crate) fn default_max_message_bytes(state: Option<&MetadataState>, configured: Option<usize>) -> usize {
+    crate::version::batch_limits(configured, state.and_then(|s| s.cluster_version)).1 - LONGER_HEADER
 }
 
 /// The documented topic config `name`, if it is one.
@@ -259,7 +260,7 @@ pub(crate) fn unknown(name: &str) -> String {
 /// `max.message.bytes` at most what the cluster file's batch limit
 /// `max_batch_bytes` allows (ADR 0150). A native setting is checked where
 /// it is set.
-pub(crate) fn check(name: &str, value: &str, max_batch_bytes: usize) -> Result<String, String> {
+pub(crate) fn check(name: &str, value: &str, max_batch_bytes: Option<usize>) -> Result<String, String> {
     let Some(c) = config(name) else { return Err(unknown(name)) };
     // Kafka's longest string: a value kept in every snapshot of the
     // metadata group stays within it.
@@ -293,7 +294,7 @@ pub(crate) fn check(name: &str, value: &str, max_batch_bytes: usize) -> Result<S
     }
     // Kafka configs are written from cluster version 0.5, when the file's
     // limit is in force.
-    let most = crate::version::batch_limit(max_batch_bytes, Some(crate::version::KAFKA_SINCE)) - LONGER_HEADER;
+    let most = crate::version::batch_limits(max_batch_bytes, Some(crate::version::KAFKA_SINCE)).0 - LONGER_HEADER;
     match c.valid {
         _ if name == MAX_MESSAGE_BYTES && whole(v).is_some_and(|n| n > most as i64) => {
             invalid(&format!("Value must be at most {most}, what the cluster's batch limit (max_batch_bytes) allows"))

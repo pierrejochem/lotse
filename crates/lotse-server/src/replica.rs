@@ -410,6 +410,8 @@ pub struct Replica<D: Disk, S> {
     /// (ADR 0150): 1 MiB until its node, once the cluster runs at 0.5, sets
     /// the cluster's limit ([`Replica::set_batch_limit`]).
     batch_limit: usize,
+    /// What [`Replica::set_record_time`] set.
+    record_time: Option<i64>,
     /// The tag of the move that removed this replica's log, if one did.
     moved_at: Option<u64>,
     /// As leader: how long each producer has been idle (ADR 0110).
@@ -561,6 +563,7 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             state,
             max_fill_bytes: 1 << 20,
             batch_limit: lotse_record::LEGACY_MAX_BATCH_LEN,
+            record_time: None,
             moved_at,
             idle: IdleClock::default(),
             oldest: None,
@@ -674,6 +677,13 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         &self.sm
     }
 
+    /// Whether this replica leads and has applied all that was there when it
+    /// took over: an entry of its term, unless its log was empty and it
+    /// wrote none ([`RaftGroup::term_started`]).
+    pub(crate) fn term_started(&self) -> bool {
+        self.raft.term_started(self.applied)
+    }
+
     /// Highest index applied to the state machine.
     pub fn applied(&self) -> u64 {
         self.applied
@@ -715,7 +725,10 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
     /// its last entry (for the last term, the log's end). Below every term
     /// the log holds, `term` itself and the log's start, as Kafka's leader
     /// answers an epoch older than its cache, so a consumer whose position
-    /// is the log start goes on from it. `None` for term 0 or an empty log.
+    /// is the log start goes on from it. An empty log, whose leader wrote no
+    /// no-op (ADR 0167), ends every term up to the current one at its start,
+    /// as Kafka's leader records its epoch before it has a record. `None`
+    /// for term 0, or an empty log and a later term.
     ///
     /// The core keeps terms only from its snapshot on; below it, which a
     /// consumer may still be reading, the log's batch headers say, read by
@@ -733,6 +746,9 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
             return Ok(Some(found));
         }
         let start = self.log_start();
+        if runs.last_index() == 0 {
+            return Ok((term <= self.raft.term()).then_some((term, start)));
+        }
         // The runs know every index after the snapshot; below it, the log.
         let limit = runs.snapshot_index().min(self.log.next_offset());
         if runs.last_index() <= start && limit <= start {
@@ -977,10 +993,25 @@ impl<D: Disk, S: StateMachine> Replica<D, S> {
         self.propose_internal(batch)
     }
 
+    /// The time the broker's own records of groups and offsets are stamped
+    /// with when proposed, in milliseconds since the Unix epoch; `None`
+    /// leaves them unstamped, as before cluster version 0.5.
+    pub(crate) fn set_record_time(&mut self, unix_ms: Option<i64>) {
+        self.record_time = unix_ms;
+    }
+
     /// Proposes one of the broker's own records (a coordinator record or a
     /// producer id allocation) as the leader.
     pub(crate) fn propose_internal(&mut self, batch: Bytes) -> Result<Proposed, ProposeError> {
         self.fits(&batch)?;
+        let batch = match self.record_time {
+            Some(now) if offsets_topic_reads(&batch) => {
+                let mut stamped = BytesMut::from(&batch[..]);
+                lotse_record::set_base_timestamp(&mut stamped, now)?;
+                stamped.freeze()
+            }
+            _ => batch,
+        };
         let parsed = Batch::parse(&batch)?.0;
         // One entry covers a batch's records: the broker's own records hold
         // one, a batch of dead letters many.
@@ -1522,6 +1553,18 @@ pub(crate) fn to_entry(batch: &Batch) -> Result<Entry, Error> {
         None => (EntryKind::Normal, batch.as_bytes().clone()),
     };
     Ok(Entry { first: batch.base_offset() + 1, last: batch.last_offset() + 1, term: batch.term(), kind, data })
+}
+
+/// Whether the offsets topic takes its records' timestamps from `batch` (ADR 0169).
+fn offsets_topic_reads(batch: &Bytes) -> bool {
+    use lotse_record::InternalControl::{ClassicGroup, Forget, GroupOffsets, GroupState, OffsetsTopic, TxnState};
+    matches!(
+        Batch::parse(batch).ok().and_then(|(b, _)| lotse_record::control(&b).ok().flatten()),
+        Some(lotse_record::Control::Internal(
+            TxnState | GroupState | GroupOffsets | ClassicGroup | Forget | OffsetsTopic,
+            _
+        ))
+    )
 }
 
 /// The batch a Raft entry is stored as, stamped. A data batch that already

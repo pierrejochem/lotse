@@ -142,7 +142,7 @@ async fn three_nodes_replicate_over_tcp_and_survive_a_restart() {
                     disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
                     quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
                     connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-                    max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+                    max_batch_bytes: None,
                     kafka: None,
                     audit: lotse_server::AuditConfig::default(),
                     versions: Default::default(),
@@ -286,7 +286,7 @@ async fn kafka_listeners_are_chosen_by_server_name() {
         disk_check_interval: lotse_server::DEFAULT_DISK_CHECK_INTERVAL,
         quota_check_interval: lotse_server::DEFAULT_QUOTA_CHECK_INTERVAL,
         connections_per_ip_per_s: lotse_server::DEFAULT_CONNECTIONS_PER_IP_PER_S,
-        max_batch_bytes: lotse_server::DEFAULT_MAX_BATCH_BYTES,
+        max_batch_bytes: None,
         kafka: Some(lotse_server::KafkaConfig {
             port: Some(kafka),
             listeners: vec![
@@ -294,6 +294,7 @@ async fn kafka_listeners_are_chosen_by_server_name() {
                 listener("billing", &["billing.kafka.example.com"]),
             ],
             share_defaults: Default::default(),
+            offsets_partitions: 1,
         }),
         audit: lotse_server::AuditConfig::default(),
         versions: Default::default(),

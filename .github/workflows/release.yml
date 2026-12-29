@@ -293,6 +293,12 @@ jobs:
         env:
           LOTSE_SIM_SEEDS: "5000"
 
+  # Upstream Kafka client suites (ADR 0168), franz-go's heavier tests at its own depth.
+  kafka-suites:
+    uses: ./.github/workflows/kafka-suites.yml
+    with:
+      records: 500000
+
   # The release, built twice: here, and in `reproduce` on another runner in
   # another directory with another CARGO_HOME. `compare` lets nothing
   # through unless every file matches.
@@ -313,6 +319,7 @@ jobs:
       - retention-simulation
       - compaction-simulation
       - membership-simulation
+      - kafka-suites
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

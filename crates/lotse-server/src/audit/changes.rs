@@ -138,6 +138,13 @@ pub(crate) fn describe(state: &MetadataState, change: &Change) -> Described {
         after: text(after),
     };
     match change {
+        Change::CreateOffsetsStream { tenant, partitions } => d(
+            tenant,
+            "create_offsets_stream",
+            crate::offsets_topic::stream_name(tenant),
+            Value::Null,
+            json!({ "partitions": partitions }),
+        ),
         Change::CreateStream { name, tenant, partitions, settings } => d(
             tenant,
             "create_stream",

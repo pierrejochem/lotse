@@ -199,7 +199,8 @@ pub(crate) fn kafka_view(m: &TxnMeta) -> (u64, u16, u64) {
 /// ([`KAFKA_EPOCH_LIMIT`]) it rotates the producer id instead ([`kafka_view`]). An ongoing transaction is decided;
 /// `Empty` and a completed transaction take an abort, which only raises the epoch (no partitions, so no markers), and
 /// refuse a commit with `INVALID_TXN_STATE`; a retry of the decision just completed is `NONE`, of the one being
-/// carried out `CONCURRENT_TRANSACTIONS`.
+/// carried out `CONCURRENT_TRANSACTIONS`, as is, unlike in Kafka, an abort at the current epoch while a decision is
+/// carried out (ADR 0155).
 pub(crate) fn end_step_v2(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, epoch: u16, commit: bool) -> EndStep {
     let Some(m) = meta else { return EndStep::Refuse(TxnRefusal::UnknownId) };
     if busy {
@@ -216,6 +217,12 @@ pub(crate) fn end_step_v2(meta: Option<&TxnMeta>, busy: bool, producer_id: u64, 
         Phase::PrepareCommit | Phase::PrepareAbort => retry_on_bump,
         Phase::CompleteCommit | Phase::CompleteAbort => retry_on_bump || retry_on_overflow || epoch == current,
     };
+    // The one place this leaves Kafka's table: an abort at the current epoch while the decision before it is carried
+    // out ends the next transaction, which holds nothing yet. Kafka answers `PRODUCER_FENCED`, fatal to the
+    // producer; its markers are quick enough that few clients meet it, Lotse's are a replicated write.
+    if !commit && epoch == current && matches!(m.phase, Phase::PrepareCommit | Phase::PrepareAbort) {
+        return EndStep::Refuse(TxnRefusal::Concurrent);
+    }
     if !valid {
         return EndStep::Refuse(TxnRefusal::Fenced);
     }
@@ -1254,3 +1261,6 @@ pub(super) fn unwritten(why: Unwritten) -> ErrorCode {
         Unwritten::TooLarge => ErrorCode::MESSAGE_TOO_LARGE,
     }
 }
+
+#[cfg(test)]
+mod tests;

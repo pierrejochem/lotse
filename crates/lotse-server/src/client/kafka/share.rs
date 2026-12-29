@@ -73,7 +73,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lotse_proto::{ErrorCode, ReadShareStateRequest, ReadShareStateResponse, WriteShareStateRequest};
-use lotse_raft::Role;
 use lotse_rt::{Instant, Runtime};
 
 use super::super::ClusterView;
@@ -387,7 +386,7 @@ fn data_group(view: &ClusterView<'_>, resource: u64, partition: u32) -> Option<G
 pub(crate) fn leading_term<R: Runtime, S: StateMachine>(groups: &Groups<R, S>, g: GroupId) -> Option<u64> {
     let replica = groups.get(&g)?;
     let raft = replica.raft_ref();
-    (raft.role() == Role::Leader && raft.log().term_at(replica.applied()) == Some(raft.term())).then(|| raft.term())
+    replica.term_started().then(|| raft.term())
 }
 
 /// The leader epoch a term stands for (Kafka's is an `int32`).

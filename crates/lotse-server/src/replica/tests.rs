@@ -1811,3 +1811,21 @@ fn segments_wholly_below_the_log_start_go_at_the_next_boundary() {
         assert_eq!(r.retain(0).await.unwrap(), None, "nothing more to go");
     });
 }
+
+#[test]
+fn a_leader_stamps_its_records_of_offsets_with_the_time_given() {
+    use crate::offsets_topic::{OffsetsRecord, offsets_topic_record};
+    Sim::new(7).run(|rt| async move {
+        let mut r = open(&rt).await;
+        elect(&mut r).await;
+        let enable = OffsetsRecord::Enable { tenant: "default".into(), incarnation: 0 };
+        r.propose_internal(offsets_topic_record(&enable)).unwrap();
+        let committed = crate::groups::Committed { offset: 1, leader_term: 1, metadata: None };
+        r.set_record_time(Some(5_000));
+        r.propose_internal(crate::groups::offsets_record("g", &[((7, 0), committed)]).unwrap()).unwrap();
+        r.process().await.unwrap();
+        r.process().await.unwrap();
+        let times: Vec<i64> = r.coordinator().dirty().keys.values().map(|d| d.time_ms).collect();
+        assert_eq!(times, [5_000]);
+    });
+}
