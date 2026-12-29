@@ -47,7 +47,14 @@ pub struct KafkaConfig {
     pub listeners: Vec<KafkaListener>,
     /// The cluster's defaults of share groups' configs, as Kafka's broker sets them with `group.share.*`.
     pub share_defaults: crate::KafkaGroupDefaults,
+    /// How many partitions the offsets stream of a listener's tenant is
+    /// created with (ADR 0169), 1 to [`MAX_OFFSETS_PARTITIONS`]. One that
+    /// exists keeps its count.
+    pub offsets_partitions: u32,
 }
+
+/// The most partitions an offsets stream is created with.
+pub const MAX_OFFSETS_PARTITIONS: u32 = 100;
 
 /// A Kafka listener: the tenant its clients act in, and how they reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +96,9 @@ impl KafkaListener {
 impl KafkaConfig {
     /// Checks the listeners; `tls` says whether connections speak TLS, without which no server name comes.
     pub fn check(&self, tls: bool) -> Result<(), String> {
+        if !(1..=MAX_OFFSETS_PARTITIONS).contains(&self.offsets_partitions) {
+            return Err(format!("[kafka] offsets_partitions is 1 to {MAX_OFFSETS_PARTITIONS}"));
+        }
         self.share_defaults.check()?;
         let mut ports: BTreeMap<u16, Vec<&KafkaListener>> = BTreeMap::new();
         for l in &self.listeners {

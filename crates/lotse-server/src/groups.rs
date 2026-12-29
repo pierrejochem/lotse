@@ -355,6 +355,20 @@ const VERSION_KAFKA: u8 = 5;
 /// records number their versions on their own: version 1 commits.
 const VERSION_OFFSETS_DELETE: u8 = 2;
 
+/// An offset's key on its own, for what names offsets without holding them.
+pub(crate) fn put_offset_key(b: &mut BytesMut, (g, r, p): &OffsetKey) {
+    put_str(b, g);
+    b.put_u64_le(*r);
+    b.put_u32_le(*p);
+}
+
+/// Reads what [`put_offset_key`] wrote.
+pub(crate) fn get_offset_key(b: &mut &[u8]) -> Result<OffsetKey, String> {
+    let g = get_str(b)?;
+    need(b, 12)?;
+    Ok((g, b.get_u64_le(), b.get_u32_le()))
+}
+
 pub(crate) fn put_str(b: &mut BytesMut, s: &str) {
     b.put_u16_le(s.len() as u16);
     b.put_slice(s.as_bytes());
@@ -854,7 +868,9 @@ impl GroupsState {
     /// Applies a `GroupOffsets` record. A share group has no committed
     /// offsets: a commit made before the group became one leaves none, as
     /// one in a transaction does not.
-    pub(crate) fn apply_offsets(&mut self, mut b: &[u8]) -> Result<(), String> {
+    ///
+    /// The offsets it set or removed, by key.
+    pub(crate) fn apply_offsets(&mut self, mut b: &[u8]) -> Result<Vec<OffsetKey>, String> {
         let version = if b.has_remaining() { b.get_u8() } else { 0 };
         if version == VERSION_OFFSETS_DELETE {
             return self.apply_offsets_delete(b);
@@ -865,18 +881,20 @@ impl GroupsState {
         let id = get_str(&mut b)?;
         need(&b, 4)?;
         let share = self.groups.get(&id).is_some_and(|g| g.kind == GroupKind::Share);
+        let mut set = Vec::new();
         for _ in 0..b.get_u32_le() {
             let ((r, p), c) = get_offset(&mut b)?;
             if !share {
                 self.offsets.insert((id.clone(), r, p), c);
+                set.push((id.clone(), r, p));
             }
         }
-        Ok(())
+        Ok(set)
     }
 
     /// Applies an offsets record of version 2: the group's offsets of the partitions it names go. Read whole before
     /// anything changes, so a record cut short changes nothing.
-    fn apply_offsets_delete(&mut self, mut b: &[u8]) -> Result<(), String> {
+    fn apply_offsets_delete(&mut self, mut b: &[u8]) -> Result<Vec<OffsetKey>, String> {
         let id = get_str(&mut b)?;
         need(&b, 4)?;
         let n = b.get_u32_le() as usize;
@@ -885,10 +903,8 @@ impl GroupsState {
         if b.has_remaining() {
             return Err("offsets record has trailing bytes".into());
         }
-        for (r, p) in tps {
-            self.offsets.remove(&(id.clone(), r, p));
-        }
-        Ok(())
+        let keys = tps.into_iter().map(|(r, p)| (id.clone(), r, p));
+        Ok(keys.filter(|k| self.offsets.remove(k).is_some()).collect())
     }
 
     /// The members' instance ids (ADR 0072), for the end of a snapshot:

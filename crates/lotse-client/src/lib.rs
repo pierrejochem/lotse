@@ -1208,6 +1208,12 @@ impl<R: Net + Clock + Spawn + Rng> Client<R> {
         }
     }
 
+    /// Internal, used by a node filling an offsets topic (ADR 0169): gets this producer's id now instead of with its
+    /// first batch, so that a named producer fences the earlier instance before anything is written.
+    pub async fn start_producer(&self) -> Result<(), ClientError> {
+        self.next_sequence(&(0, 0)).await.map(drop)
+    }
+
     /// Internal, used by a node serving a Kafka client's `InitProducerId`:
     /// a new producer id and its epoch from the transaction coordinator, as
     /// an idempotent producer gets one, for a producer without a

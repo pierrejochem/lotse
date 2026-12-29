@@ -2173,3 +2173,40 @@ fn the_largest_change_alter_change_takes_round_trips() {
     applied.apply(4, &payload(&change)).unwrap();
     assert_eq!(MetadataState::decode(&applied.encode()).unwrap(), applied, "in the snapshot and back");
 }
+
+#[test]
+fn the_offsets_stream_is_the_broker_s_own_and_goes_with_its_tenant() {
+    let mut s = acl_state();
+    s.cluster_version = Some(crate::version::KAFKA_SINCE);
+    let create = Change::CreateOffsetsStream { tenant: "shop".into(), partitions: vec![vec![1]] };
+    s.apply(4, &payload(&create)).unwrap();
+    let id = s.id_of("__consumer_offsets.shop").expect("created");
+    assert!(s.offsets_streams.contains(&id));
+    assert_eq!(s.streams[&id].settings.cleanup, Some(Cleanup::Compact));
+    assert_eq!(s.resources_in("shop"), 0, "it does not hold its tenant back");
+    assert_eq!(MetadataState::decode(&s.encode()).unwrap(), s, "written at 0.5");
+    // Applied again, or over a stream of a client's that has the name: nothing.
+    let before = s.clone();
+    s.apply(5, &payload(&create)).unwrap();
+    assert_eq!(s, before);
+    s.apply(6, &payload(&Change::DeleteTenant { name: "shop".into() })).unwrap();
+    assert_eq!(s.id_of("__consumer_offsets.shop"), None);
+    assert!(s.offsets_streams.is_empty());
+    assert!(s.deleted.contains_key(&id), "its replicas are removed like any deleted stream's");
+}
+
+#[test]
+fn a_client_s_stream_of_that_name_stays_its_own() {
+    let mut s = acl_state();
+    s.cluster_version = Some(crate::version::KAFKA_SINCE);
+    let theirs = Change::CreateStream {
+        name: "__consumer_offsets.shop".into(),
+        tenant: "shop".into(),
+        partitions: vec![vec![1]],
+        settings: StreamSettings::default(),
+    };
+    s.apply(4, &payload(&theirs)).unwrap();
+    s.apply(5, &payload(&Change::CreateOffsetsStream { tenant: "shop".into(), partitions: vec![vec![1]] })).unwrap();
+    assert!(s.offsets_streams.is_empty());
+    assert_eq!(s.resources_in("shop"), 1);
+}

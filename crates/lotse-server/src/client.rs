@@ -76,13 +76,15 @@ pub(crate) use forward::{AdminForwardJob, FORWARD_TIMEOUT, Forwarded};
 mod group_configs;
 mod groups;
 pub(crate) mod hold;
-mod ids;
+pub(crate) mod ids;
 mod kafka;
 pub(crate) use kafka::ProducerIdJob;
+pub(crate) use kafka::names::KafkaNames;
 pub(crate) use kafka::share::{LetterOutcome, ShareAnswer, ShareJob, ShareKey, ShareRequest};
 pub(crate) use kafka::share_dlq::{LetterJob, outcome_of};
 pub(crate) use kafka::share_fetch::fetches_nothing;
 pub(crate) use kafka::share_offsets::{SHARE_ENDS_TIMEOUT, ShareEndsJob};
+pub(crate) use kafka::topic_id;
 mod length;
 mod limits;
 mod nodes;
@@ -444,6 +446,7 @@ struct PendingFetch {
 }
 
 /// What the main loop knows about the cluster, for answering clients.
+#[derive(Clone, Copy)]
 pub(crate) struct ClusterView<'a> {
     pub(crate) streams: &'a [StreamConfig],
     pub(crate) queues: &'a [QueueConfig],
@@ -588,6 +591,10 @@ impl ClusterView<'_> {
             return None;
         }
         let (id, _) = self.resource_of(g)?;
+        // The broker's copy of committed offsets goes on (ADR 0169).
+        if self.access.offsets.contains(&id) {
+            return None;
+        }
         let (name, tenant) = self.access.resources.get(&id)?;
         if self.node.quotas_full.contains(&(tenant.clone(), String::new())) {
             return Some(format!(
@@ -1063,7 +1070,16 @@ impl Clients {
         groups: &mut BTreeMap<GroupId, Replica<R, S>>,
     ) -> Result<(), Error> {
         let served = match req.dialect {
-            Dialect::Kafka(_) => self.kafka(req, view, groups).await,
+            Dialect::Kafka(_) => {
+                // A tenant with an offsets stream sees it under Kafka's name (ADR 0169).
+                match req.outbox.kafka_tenant().and_then(|t| view.access.kafka_names.get(&t)) {
+                    Some(n) => {
+                        let view = ClusterView { streams: &n.streams, access: &n.access, ..*view };
+                        self.kafka(req, &view, groups).await
+                    }
+                    None => self.kafka(req, view, groups).await,
+                }
+            }
             Dialect::Native | Dialect::Translated { .. } => self.handle_one(req, view, groups).await,
         };
         // What the node proposes later, outside a request, is its own

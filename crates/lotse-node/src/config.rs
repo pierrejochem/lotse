@@ -92,6 +92,10 @@ pub struct KafkaSection {
     /// The listeners.
     #[serde(default, rename = "listener")]
     pub listeners: Vec<KafkaListenerEntry>,
+    /// The partitions of each tenant's `__consumer_offsets` (1 to 100,
+    /// default 1).
+    #[serde(default)]
+    pub offsets_partitions: Option<u32>,
     /// The default of every share group's `share.record.lock.duration.ms`,
     /// as Kafka's `group.share.record.lock.duration.ms` (Kafka's 30,000).
     #[serde(default)]
@@ -141,6 +145,7 @@ impl KafkaSection {
     pub fn config(&self) -> lotse_server::KafkaConfig {
         lotse_server::KafkaConfig {
             port: self.port,
+            offsets_partitions: self.offsets_partitions.unwrap_or(1),
             listeners: self
                 .listeners
                 .iter()

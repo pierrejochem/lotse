@@ -32,6 +32,10 @@
 //! written only when the state holds what records of cluster version 0.5
 //! made, so never before 0.5 is in force; all five are read.
 //!
+//! Version 7 begins with [`SNAPSHOT_MARK`] and [`SNAPSHOT_OFFSETS`] and is
+//! version 6's layout followed by what the offsets topic has not been told
+//! ([`DirtyState`], ADR 0169), written while a tenant's topic is filled.
+//!
 //! Share groups' settled states (Kafka's share-group state, KIP-932) are
 //! records of their own (internal control type 13, [`crate::share::record`]),
 //! applied into [`ShareStates`]: a write with a lower leader or state epoch
@@ -53,7 +57,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lotse_record::{Batch, Control, InternalControl};
 
-use crate::groups::{Committed, GroupKind, GroupMeta, GroupsState, OffsetKey, get_offset, put_offset};
+use crate::groups::{Committed, GroupKind, GroupMeta, GroupsState, OffsetKey, get_offset, get_str, put_offset};
+use crate::offsets_topic::{Dirty, DirtyKey, DirtyState, OffsetsRecord, parse_offsets_topic_record};
 use crate::share::record::{ShareRecord, parse_share};
 use crate::share::states::ShareStates;
 
@@ -78,6 +83,10 @@ const SNAPSHOT_TXN_GROUPS: u8 = 5;
 /// The snapshot version after [`SNAPSHOT_MARK`] that is version 5's layout
 /// followed by the share states.
 const SNAPSHOT_SHARES: u8 = 6;
+/// The snapshot version after [`SNAPSHOT_MARK`] that is version 6's layout,
+/// its share states there even when none are held, followed by what the
+/// offsets topic has not been told (ADR 0169).
+const SNAPSHOT_OFFSETS: u8 = 7;
 
 /// Where a transaction is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,12 +404,21 @@ fn decode_forget(mut b: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// What the offsets topic shows of one group.
+struct GroupView {
+    id: String,
+    kafka: Option<GroupMeta>,
+    classic: Option<crate::classic::ClassicStable>,
+    offsets: BTreeSet<OffsetKey>,
+}
+
 /// See the module docs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CoordinatorState {
     txns: BTreeMap<String, TxnMeta>,
     groups: GroupsState,
     shares: ShareStates,
+    dirty: DirtyState,
 }
 
 impl CoordinatorState {
@@ -424,6 +442,11 @@ impl CoordinatorState {
         &self.shares
     }
 
+    /// What the offsets topic has not been told.
+    pub(crate) fn dirty(&self) -> &DirtyState {
+        &self.dirty
+    }
+
     /// Whether an open transaction holds an offset for `key` that is not
     /// committed yet.
     pub(crate) fn offset_pending(&self, key: &OffsetKey) -> bool {
@@ -434,19 +457,41 @@ impl CoordinatorState {
     /// coordinator record is ignored. A damaged record is an error: the log
     /// cannot be trusted.
     pub(crate) fn applied(&mut self, last: u64, batch: &Batch) -> Result<(), String> {
+        let now = Dirty { seq: last, time_ms: batch.base_timestamp() };
         let payload = match lotse_record::control(batch) {
             Ok(Some(Control::Internal(InternalControl::TxnState, payload))) => payload,
             Ok(Some(Control::Internal(InternalControl::GroupState, payload))) => {
+                let before = self.watched(&payload);
                 let id = self.groups.apply_group(&payload, |id| self.shares.holds(id))?;
                 self.shares_of_share_groups_only(&id);
+                self.mark_changes(before, now);
                 return Ok(());
             }
             Ok(Some(Control::Internal(InternalControl::GroupOffsets, payload))) => {
-                return self.groups.apply_offsets(&payload);
+                for key in self.groups.apply_offsets(&payload)? {
+                    self.dirty.mark(DirtyKey::Offset(key), now);
+                }
+                return Ok(());
             }
             Ok(Some(Control::Internal(InternalControl::ClassicGroup, payload))) => {
+                let before = self.watched(&payload);
                 let id = self.groups.apply_classic(&payload, |id| self.shares.holds(id))?;
                 self.shares_of_share_groups_only(&id);
+                self.mark_changes(before, now);
+                return Ok(());
+            }
+            Ok(Some(Control::Internal(InternalControl::OffsetsTopic, payload))) => {
+                match parse_offsets_topic_record(&payload)? {
+                    OffsetsRecord::Enable { tenant, incarnation } => self.enable(tenant, incarnation, now),
+                    OffsetsRecord::Disable { tenant } => {
+                        self.dirty.tenants.remove(&tenant);
+                        self.dirty.keys.retain(|k, _| crate::client::ids::parse(k.group()).0 != tenant);
+                    }
+                    OffsetsRecord::Copied { tenant, through } => self
+                        .dirty
+                        .keys
+                        .retain(|k, d| d.seq > through || crate::client::ids::parse(k.group()).0 != tenant),
+                }
                 return Ok(());
             }
             Ok(Some(Control::Internal(InternalControl::ShareState, payload))) => {
@@ -471,7 +516,9 @@ impl CoordinatorState {
             }
             Ok(Some(Control::Internal(InternalControl::Forget, payload))) => {
                 for key in decode_forget(&payload)? {
+                    let before = self.dirty.wants(&key).then(|| self.group_view(key.clone()));
                     self.forget(&key);
+                    self.mark_changes(before, now);
                 }
                 return Ok(());
             }
@@ -497,10 +544,85 @@ impl CoordinatorState {
                     continue;
                 }
                 self.groups.offsets.insert(k.clone(), c.clone());
+                self.dirty.mark(DirtyKey::Offset(k.clone()), now);
             }
         }
         self.txns.insert(txn_id, meta);
         Ok(())
+    }
+
+    /// What the offsets topic shows of the group a group record names, before it applies: `None` when its changes
+    /// are not kept. Records of every kind begin with their version and the group's id.
+    fn watched(&self, payload: &[u8]) -> Option<GroupView> {
+        let id = payload.get(1..).and_then(|mut b| get_str(&mut b).ok())?;
+        self.dirty.wants(&id).then(|| self.group_view(id))
+    }
+
+    fn group_view(&self, id: String) -> GroupView {
+        let offsets = self.offsets_of(&id).cloned().collect();
+        let kafka = self.groups.groups.get(&id).filter(|g| g.kind == GroupKind::Kafka).cloned();
+        let classic = self.groups.classic.get(&id).cloned();
+        GroupView { id, kafka, classic, offsets }
+    }
+
+    fn offsets_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a OffsetKey> {
+        self.groups.offsets.range((id.to_string(), 0, 0)..).map(|(k, _)| k).take_while(move |k| k.0 == id)
+    }
+
+    /// Marks what differs between `before` and the group as it is now.
+    fn mark_changes(&mut self, before: Option<GroupView>, now: Dirty) {
+        let Some(before) = before else {
+            return;
+        };
+        let after = self.group_view(before.id.clone());
+        let id = &before.id;
+        for gone in before.offsets.difference(&after.offsets) {
+            self.dirty.mark(DirtyKey::Offset(gone.clone()), now);
+        }
+        if before.classic != after.classic {
+            self.dirty.mark(DirtyKey::Classic(id.clone()), now);
+        }
+        if before.kafka != after.kafka {
+            self.dirty.mark(DirtyKey::Consumer(id.clone()), now);
+            let empty = BTreeMap::new();
+            let was = before.kafka.as_ref().map_or(&empty, |g| &g.members);
+            let is = after.kafka.as_ref().map_or(&empty, |g| &g.members);
+            for member in was.keys().chain(is.keys()) {
+                if was.get(member) != is.get(member) {
+                    self.dirty.mark(DirtyKey::Member(id.clone(), member.clone()), now);
+                }
+            }
+        }
+    }
+
+    /// Keeps `tenant`'s changes from here on, and queues everything it has.
+    fn enable(&mut self, tenant: String, incarnation: u64, now: Dirty) {
+        self.dirty.keys.retain(|k, _| crate::client::ids::parse(k.group()).0 != tenant);
+        self.dirty.tenants.insert(tenant.clone(), incarnation);
+        // What the tenant has: each offset by itself, a group's records together.
+        let theirs = |key: &str| crate::client::ids::parse(key).0 == tenant;
+        let offsets = self.groups.offsets.keys().filter(|k| theirs(&k.0));
+        let mut places: Vec<Vec<DirtyKey>> = offsets.map(|k| vec![DirtyKey::Offset(k.clone())]).collect();
+        let mut groups: BTreeMap<&str, Vec<DirtyKey>> = BTreeMap::new();
+        for id in self.groups.classic.keys().filter(|id| theirs(id)) {
+            groups.entry(id).or_default().push(DirtyKey::Classic(id.clone()));
+        }
+        for (id, g) in self.groups.groups.iter().filter(|(id, g)| g.kind == GroupKind::Kafka && theirs(id)) {
+            let keys = groups.entry(id).or_default();
+            keys.push(DirtyKey::Consumer(id.clone()));
+            keys.extend(g.members.keys().map(|member| DirtyKey::Member(id.clone(), member.clone())));
+        }
+        places.extend(groups.into_values());
+        // Places counted back from this record, so that every later change comes after all of them and `Copied`
+        // can forget a part of the fill (ADR 0169).
+        let last = now.seq;
+        let count = places.len() as u64;
+        for (i, keys) in places.into_iter().enumerate() {
+            let seq = last.saturating_sub(count - 1 - i as u64).max(1);
+            for key in keys {
+                self.dirty.mark(key, Dirty { seq, ..now });
+            }
+        }
     }
 
     /// Drops the share states under `key` once no share group is there: it was
@@ -536,7 +658,8 @@ impl CoordinatorState {
     /// The applied state, for a snapshot.
     pub(crate) fn encode(&self) -> Bytes {
         let mut b = BytesMut::new();
-        let shares = !self.shares.is_empty();
+        let offsets = !self.dirty.tenants.is_empty();
+        let shares = !self.shares.is_empty() || offsets;
         let txn_form = match self.txns.values().map(TxnMeta::form).max().unwrap_or(Form::Native) {
             // Version 6 is version 5's layout: every transaction in record version 4's fields.
             _ if shares => Form::Groups,
@@ -546,6 +669,7 @@ impl CoordinatorState {
         if kafka {
             b.put_u32_le(SNAPSHOT_MARK);
             b.put_u8(match txn_form {
+                _ if offsets => SNAPSHOT_OFFSETS,
                 _ if shares => SNAPSHOT_SHARES,
                 Form::Native => SNAPSHOT_KAFKA,
                 Form::Kafka => SNAPSHOT_TXN_KAFKA,
@@ -560,6 +684,9 @@ impl CoordinatorState {
             self.groups.encode_kafka(&mut b);
             if shares {
                 self.shares.encode(&mut b);
+            }
+            if offsets {
+                self.dirty.encode(&mut b);
             }
         } else {
             self.groups.encode(&mut b);
@@ -577,7 +704,7 @@ impl CoordinatorState {
             return Err(short());
         }
         let kafka = b[..4] == SNAPSHOT_MARK.to_le_bytes();
-        let (mut txn_form, mut shares) = (Form::Native, false);
+        let (mut txn_form, mut shares, mut offsets) = (Form::Native, false, false);
         if kafka {
             b.advance(4);
             match if b.remaining() < 1 { 0 } else { b.get_u8() } {
@@ -585,6 +712,7 @@ impl CoordinatorState {
                 SNAPSHOT_TXN_KAFKA => txn_form = Form::Kafka,
                 SNAPSHOT_TXN_GROUPS => txn_form = Form::Groups,
                 SNAPSHOT_SHARES => (txn_form, shares) = (Form::Groups, true),
+                SNAPSHOT_OFFSETS => (txn_form, shares, offsets) = (Form::Groups, true, true),
                 _ => return Err("coordinator state has an unknown version".into()),
             }
             if b.remaining() < 4 {
@@ -606,12 +734,14 @@ impl CoordinatorState {
             groups
         };
         let shares = if shares { ShareStates::decode(&mut b)? } else { ShareStates::default() };
+        let dirty = if offsets { DirtyState::decode(&mut b)? } else { DirtyState::default() };
         if b.has_remaining() {
             return Err("coordinator state has trailing bytes".into());
         }
         self.txns = txns;
         self.groups = groups;
         self.shares = shares;
+        self.dirty = dirty;
         Ok(())
     }
 }
@@ -619,6 +749,7 @@ impl CoordinatorState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::offsets_topic::offsets_topic_record;
 
     /// A native meta: Kafka's fields all at their defaults.
     fn plain() -> TxnMeta {
@@ -1290,5 +1421,175 @@ mod tests {
         assert_eq!(v2[..4], 1u32.to_le_bytes(), "version 2, as before");
         let v3 = with_kafka_groups().encode();
         assert_eq!(v3[..5], [0xff, 0xff, 0xff, 0xff, SNAPSHOT_KAFKA], "version 3, as before");
+    }
+
+    // The offsets topic's dirty keys.
+
+    fn offsets_record_of(group: &str, partition: u32, offset: u64) -> Bytes {
+        let c = Committed { offset, leader_term: 1, metadata: None };
+        crate::groups::offsets_record(group, &[((7, partition), c)]).unwrap()
+    }
+
+    fn enable(tenant: &str, incarnation: u64) -> Bytes {
+        offsets_topic_record(&OffsetsRecord::Enable { tenant: tenant.into(), incarnation })
+    }
+
+    fn dirty_offset(group: &str, partition: u32) -> DirtyKey {
+        DirtyKey::Offset((group.into(), 7, partition))
+    }
+
+    fn seqs(s: &CoordinatorState) -> Vec<(DirtyKey, u64)> {
+        s.dirty().keys.iter().map(|(k, d)| (k.clone(), d.seq)).collect()
+    }
+
+    #[test]
+    fn a_commit_of_an_enabled_tenant_is_dirty() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        let mut stamped = BytesMut::from(&offsets_record_of("g", 0, 3)[..]);
+        lotse_record::set_base_timestamp(&mut stamped, 4_000).unwrap();
+        apply(&mut s, 2, &stamped.freeze());
+        assert_eq!(s.dirty().keys.get(&dirty_offset("g", 0)), Some(&Dirty { seq: 2, time_ms: 4_000 }));
+        assert_eq!(s.dirty().keys.len(), 1);
+    }
+
+    #[test]
+    fn a_tenant_not_enabled_queues_nothing() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &offsets_record_of("g", 0, 3));
+        apply(&mut s, 2, &enable("default", 0));
+        apply(&mut s, 3, &offsets_record_of("acme\0g", 0, 3));
+        apply(&mut s, 4, &offsets_record_of("\x009\0default\0g", 0, 3));
+        assert_eq!(seqs(&s), [(dirty_offset("g", 0), 2)], "another tenant and another incarnation are not queued");
+    }
+
+    #[test]
+    fn enable_queues_what_exists() {
+        let mut s = with_kafka_groups();
+        apply(&mut s, 30, &enable("default", 0));
+        let want = [
+            DirtyKey::Offset(("native".into(), 7, 0)),
+            DirtyKey::Classic("classic".into()),
+            DirtyKey::Classic("empty".into()),
+            DirtyKey::Consumer("kip848".into()),
+            DirtyKey::Member("kip848".into(), "k1".into()),
+        ];
+        let got: BTreeSet<&DirtyKey> = s.dirty().keys.keys().collect();
+        assert_eq!(got, want.iter().collect(), "a native group has no group data in Kafka's format");
+        // Each offset has a place of its own and a group's records share one, so that the first fill is written and
+        // recorded a round at a time; none after the record that enabled.
+        let seq = |k: &DirtyKey| s.dirty().keys[k].seq;
+        assert!(s.dirty().keys.values().all(|d| (1..=30).contains(&d.seq)));
+        assert_eq!(seq(&want[3]), seq(&want[4]));
+        let places: BTreeSet<u64> = s.dirty().keys.keys().map(seq).collect();
+        assert_eq!(places.len(), 4, "one offset, two classic groups, one KIP-848 group: {places:?}");
+    }
+
+    #[test]
+    fn a_member_that_leaves_and_a_deleted_group_stay_dirty_as_keys() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        let two = of_kind(GroupKind::Kafka, &["a", "b"]);
+        apply(&mut s, 2, &group_record("g", None, &two));
+        apply(&mut s, 3, &offsets_record_of("g", 0, 3));
+        let one = GroupMeta { epoch: 2, ..of_kind(GroupKind::Kafka, &["a"]) };
+        apply(&mut s, 4, &group_record("g", Some(&two), &one));
+        let member = |m: &str| DirtyKey::Member("g".into(), m.into());
+        assert_eq!(s.dirty().keys[&member("b")].seq, 4);
+        assert_eq!(s.dirty().keys[&member("a")].seq, 2, "an unchanged member is not queued again");
+        assert_eq!(s.dirty().keys[&DirtyKey::Consumer("g".into())].seq, 4);
+        apply(&mut s, 5, &crate::groups::group_delete_record("g", true).unwrap());
+        assert!(s.groups().offsets.is_empty());
+        for k in [dirty_offset("g", 0), member("a"), DirtyKey::Consumer("g".into())] {
+            assert_eq!(s.dirty().keys[&k].seq, 5, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_offset_stays_dirty_as_a_key() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        apply(&mut s, 2, &offsets_record_of("g", 0, 3));
+        apply(&mut s, 3, &crate::groups::offsets_delete_record("g", &[(7, 0), (7, 1)], true).unwrap());
+        assert_eq!(seqs(&s), [(dirty_offset("g", 0), 3)], "a partition that had no offset is not queued");
+    }
+
+    #[test]
+    fn copied_leaves_other_tenants_keys() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        apply(&mut s, 2, &enable("billing", 4));
+        let theirs = crate::client::ids::key("billing", 4, "g");
+        apply(&mut s, 5, &offsets_record_of(&theirs, 0, 3));
+        apply(&mut s, 6, &offsets_record_of("g", 0, 3));
+        apply(&mut s, 7, &offsets_topic_record(&OffsetsRecord::Copied { tenant: "default".into(), through: 6 }));
+        assert_eq!(seqs(&s), [(dirty_offset(&theirs, 0), 5)]);
+    }
+
+    #[test]
+    fn copied_keeps_what_changed_since() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        apply(&mut s, 5, &offsets_record_of("g", 0, 3));
+        apply(&mut s, 6, &offsets_record_of("g", 1, 3));
+        apply(&mut s, 7, &offsets_record_of("g", 0, 4));
+        apply(&mut s, 8, &offsets_topic_record(&OffsetsRecord::Copied { tenant: "default".into(), through: 6 }));
+        assert_eq!(seqs(&s), [(dirty_offset("g", 0), 7)]);
+    }
+
+    #[test]
+    fn a_transaction_s_offsets_are_dirty_at_prepare_commit() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        let offsets = [(("g".to_string(), 7, 0), Committed { offset: 5, leader_term: 1, metadata: None })];
+        let ongoing = TxnMeta { offsets: offsets.into(), ..plain() };
+        apply(&mut s, 2, &record("t", &ongoing, false).unwrap());
+        assert!(s.dirty().keys.is_empty(), "not committed yet");
+        let commit = TxnMeta { phase: Phase::PrepareCommit, ..ongoing };
+        apply(&mut s, 3, &record("t", &commit, false).unwrap());
+        assert_eq!(seqs(&s), [(dirty_offset("g", 0), 3)]);
+    }
+
+    #[test]
+    fn a_disabled_tenant_loses_its_dirty_keys() {
+        let mut s = CoordinatorState::default();
+        apply(&mut s, 1, &enable("default", 0));
+        apply(&mut s, 2, &enable("acme", 0));
+        apply(&mut s, 3, &offsets_record_of("g", 0, 3));
+        apply(&mut s, 4, &offsets_record_of("acme\0g", 0, 3));
+        apply(&mut s, 5, &offsets_topic_record(&OffsetsRecord::Disable { tenant: "default".into() }));
+        assert_eq!(seqs(&s), [(dirty_offset("acme\0g", 0), 4)]);
+        assert_eq!(s.dirty().tenants.keys().collect::<Vec<_>>(), ["acme"]);
+    }
+
+    #[test]
+    fn the_snapshot_round_trips_and_is_unchanged_without_tenants() {
+        for mut s in [native_state(), with_kafka_groups(), with_shares()] {
+            let before = s.encode();
+            apply(&mut s, 90, &enable("default", 0));
+            let bytes = s.encode();
+            assert_eq!(bytes[4], 7);
+            let mut back = CoordinatorState::default();
+            back.restore(&bytes).unwrap();
+            assert_eq!(back, s);
+            for cut in 0..bytes.len() {
+                assert!(CoordinatorState::default().restore(&bytes[..cut]).is_err(), "cut at {cut}");
+            }
+            apply(&mut s, 91, &offsets_topic_record(&OffsetsRecord::Disable { tenant: "default".into() }));
+            assert_eq!(s.encode(), before);
+        }
+    }
+
+    #[test]
+    fn a_damaged_offsets_topic_record_is_an_error() {
+        let good = enable("default", 0);
+        let payload = match lotse_record::control(&Batch::parse(&good).unwrap().0) {
+            Ok(Some(Control::Internal(InternalControl::OffsetsTopic, p))) => p.to_vec(),
+            other => panic!("{other:?}"),
+        };
+        for cut in 0..payload.len() {
+            let b = lotse_record::internal_control_batch(InternalControl::OffsetsTopic, &payload[..cut]).unwrap();
+            assert!(CoordinatorState::default().applied(1, &Batch::parse(&b).unwrap().0).is_err(), "cut at {cut}");
+        }
     }
 }

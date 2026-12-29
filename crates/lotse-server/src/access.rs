@@ -17,6 +17,11 @@ use crate::metadata::MetadataState;
 /// names another; it always exists.
 pub use lotse_proto::DEFAULT_TENANT;
 
+/// Whether `name` is the offsets stream of `tenant` as native clients know it (ADR 0169).
+fn is_offsets_stream(name: &str, tenant: &str) -> bool {
+    name.strip_prefix(crate::offsets_topic::PREFIX).and_then(|rest| rest.strip_prefix('.')) == Some(tenant)
+}
+
 /// What the access checks consult.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Access {
@@ -33,6 +38,12 @@ pub(crate) struct Access {
     pub(crate) incarnations: BTreeMap<String, u64>,
     /// Tenants deleted at runtime, with the incarnation they had.
     pub(crate) gone: BTreeMap<String, u64>,
+    /// The broker's offsets streams (ADR 0169), which no client writes, changes or deletes.
+    pub(crate) offsets: BTreeSet<u64>,
+    /// What each tenant's Kafka requests see, where its offsets stream has Kafka's name (ADR 0169).
+    pub(crate) kafka_names: BTreeMap<String, std::sync::Arc<crate::client::KafkaNames>>,
+    /// Whether peers prove who they are: without it a node is anonymous.
+    pub(crate) verifies_peers: bool,
     /// Each tenant's Kafka ACLs (ADR 0156).
     pub(crate) acls: BTreeMap<String, Acls>,
 }
@@ -159,6 +170,9 @@ impl Access {
             configured: configured_bindings,
             tenants,
             resources,
+            offsets: state.offsets_streams.clone(),
+            verifies_peers: true,
+            kafka_names: BTreeMap::new(),
             incarnations,
             gone,
             acls: state.acls.clone(),
@@ -242,6 +256,8 @@ impl Access {
     ) -> Result<(), Option<Acl>> {
         let (acl_name, role_name) = match resource {
             ResourceType::Cluster => (lotse_auth::acl::CLUSTER_NAME, ""),
+            // An offsets stream is one topic to ACLs, by Kafka's name, whichever name a request knows it by.
+            ResourceType::Topic if is_offsets_stream(name, tenant) => (crate::offsets_topic::PREFIX, name),
             _ => (name, name),
         };
         if let (Some(op), Some(who), Some(acls)) = (acl, acl_who(p), self.acls.get(tenant)) {
@@ -381,12 +397,40 @@ impl Access {
         if let Some(gate) = self.gate(p, req) {
             return gate.map_err(Denial::from);
         }
+        if let Some(why) = self.offsets_change(p, req) {
+            return Err(why.into());
+        }
         match (p, self.checks(p, host, req)) {
             // Without authentication everything is allowed but what a Kafka
             // ACL denies, as Kafka's `User:ANONYMOUS`.
             (Principal::Anonymous, Err(d)) if d.acl.is_none() => Ok(()),
             (_, checked) => checked,
         }
+    }
+
+    /// Why `req` is refused whoever sends it: it writes, changes or deletes an offsets stream (ADR 0169). The
+    /// broker writes those itself, as a node, which without proven peers is anonymous.
+    fn offsets_change(&self, p: &Principal, req: &Request) -> Option<String> {
+        let node = matches!(p, Principal::Node(_)) || (*p == Principal::Anonymous && !self.verifies_peers);
+        // The broker's own producer names: whoever took one could stop it writing.
+        if let Request::InitProducer(r) = req
+            && !node
+            && r.txn_id.as_deref().is_some_and(|id| id.starts_with(crate::offsets_topic::PREFIX))
+        {
+            return Some("names that start with __consumer_offsets are the broker's own (ADR 0169)".into());
+        }
+        let mut ids: Box<dyn Iterator<Item = u64> + '_> = match req {
+            Request::Produce(r) if !node => Box::new(r.resources.iter().map(|x| x.resource_id)),
+            Request::DeleteRecords(r) => Box::new(r.resources.iter().map(|x| x.resource_id)),
+            Request::AddPartitionsToTxn(r) => Box::new(r.resources.iter().map(|x| x.resource_id)),
+            Request::DeleteResource(r) => Box::new(std::iter::once(r.resource_id)),
+            Request::AlterConfigs(r) => Box::new(std::iter::once(r.resource_id)),
+            Request::CreatePartitions(r) => Box::new(std::iter::once(r.resource_id)),
+            _ => return None,
+        };
+        let id = ids.find(|id| self.offsets.contains(id))?;
+        let name = self.resources.get(&id).map_or("the offsets stream", |(n, _)| n.as_str());
+        Some(format!("{name} is written and managed by the broker alone (ADR 0169)"))
     }
 
     /// The checks of `req` for a principal past [`Access::gate`].
@@ -694,6 +738,12 @@ impl Access {
             // (ADR 0079); never in a transaction.
             (Principal::Node(_), Request::Produce(r)) if r.txn_id.is_none() => Ok(()),
             (Principal::Node(_), Request::InitProducer(r)) if r.txn_id.is_none() => Ok(()),
+            // The named producer a node fills an offsets topic with (ADR 0169).
+            (Principal::Node(_), Request::InitProducer(r))
+                if r.txn_id.as_deref().is_some_and(|id| id.starts_with(crate::offsets_topic::PREFIX)) =>
+            {
+                Ok(())
+            }
             (_, Request::WriteTxnMarkers(_)) => Err("only broker nodes write transaction markers".into()),
             (_, Request::SettleVoters(_)) => Err("only broker nodes report a group's voters".into()),
             (_, Request::RecordCertificates(_)) => Err("only broker nodes report client certificates".into()),

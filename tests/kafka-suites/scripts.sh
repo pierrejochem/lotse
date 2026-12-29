@@ -56,14 +56,33 @@ expect '^cli$'
 step "console producer and consumer"
 seq 1 100 >"$work/input"
 run kafka-console-producer --command-config "$props" --topic cli <"$work/input"
+# Read until nothing more comes, not up to 100 messages: stopped at the last one, the consumer may commit before it
+# has a position in every partition, and the group then shows fewer than six.
 timeout 120 "$dist/bin/kafka-console-consumer.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" \
-    --command-config "$props" --topic cli --group cli-group --from-beginning --max-messages 100 >"$work/consumed"
+    --command-config "$props" --topic cli --group cli-group --from-beginning --timeout-ms 20000 >"$work/consumed"
 diff <(sort -n "$work/consumed") "$work/input"
 
 step "consumer groups"
 admin kafka-consumer-groups --describe --group cli-group
 awk '$1 == "cli-group" && $2 == "cli" { n++; if ($6 != "0") bad = 1 } END { exit !(n == 6 && !bad) }' "$out" ||
     { echo "expected lag 0 on all six partitions" >&2; exit 1; }
+step "the offsets topic"
+# Kafka's own formatters read every record of the topic: one they cannot parse stops them.
+read_offsets_topic() {
+    timeout 120 "$dist/bin/kafka-console-consumer.sh" --bootstrap-server "$LOTSE_KAFKA_BOOTSTRAP" \
+        --command-config "$props" --topic __consumer_offsets --from-beginning --timeout-ms 20000 \
+        --formatter "org.apache.kafka.tools.consumer.$1" >"$out" 2>"$work/offsets.log"
+    cat "$out"
+    echo
+    if grep -q 'Could not read record' "$work/offsets.log"; then
+        cat "$work/offsets.log" >&2
+        exit 1
+    fi
+}
+read_offsets_topic OffsetsMessageFormatter
+expect '"group":"cli-group","topic":"cli"'
+read_offsets_topic GroupMetadataMessageFormatter
+expect '"group":"cli-group"'
 admin kafka-consumer-groups --group cli-group --reset-offsets --to-earliest --topic cli --execute
 admin kafka-consumer-groups --list
 expect '^cli-group$'

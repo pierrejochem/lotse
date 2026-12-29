@@ -652,6 +652,11 @@ impl Clients {
             outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
             return None;
         }
+        if name.starts_with(crate::offsets_topic::PREFIX) {
+            let why = format!("names starting with {} are the broker's (ADR 0169)", crate::offsets_topic::PREFIX);
+            outbox.push(id, &created(ErrorCode::INVALID_REQUEST, 0, Some(&why), None));
+            return None;
+        }
         if let Some(r) = replication
             && (r == 0 || usize::from(r) > view.admin.nodes.len())
         {
