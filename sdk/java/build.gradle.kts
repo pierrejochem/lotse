@@ -23,7 +23,7 @@ java {
     withJavadocJar()
 }
 
-val zstdJni = "com.github.luben:zstd-jni:1.6.0-1"
+val zstdJni = "com.github.luben:zstd-jni:1.6.0-3"
 // The maintained fork of lz4-java, with the fixes for CVE-2025-12183 and CVE-2025-66566.
 val lz4Java = "at.yawk.lz4:lz4-java:1.16.0"
 // Snappy as Kafka's Java client uses it; raw blocks and the xerial framing are read by Codecs itself.
